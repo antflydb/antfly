@@ -70,10 +70,35 @@ func run(ctx context.Context, in io.Reader, out io.Writer, c *sdk.AntflyClient, 
 	return jobs.Err()
 }
 
+func applyAccess(ctx context.Context, c *sdk.AntflyClient, raw []byte, revoke bool) (uint64, error) {
+	if revoke {
+		var change struct {
+			TenantID    string                `json:"tenant_id"`
+			Principal   string                `json:"principal"`
+			Publication sdk.TenantPublication `json:"publication"`
+			IDs         []string              `json:"ids"`
+		}
+		if jsonv2.Unmarshal(raw, &change, jsonv2.RejectUnknownMembers(true)) != nil {
+			return 0, errors.New("invalid contribution withdrawal")
+		}
+		return c.RevokeTenantContributions(ctx, change.TenantID, change.Principal, change.Publication, change.IDs...)
+	}
+	var policy sdk.TenantContributionAccess
+	if jsonv2.Unmarshal(raw, &policy, jsonv2.RejectUnknownMembers(true)) != nil || policy.Allow == nil {
+		return 0, errors.New("invalid contribution policy")
+	}
+	return c.SetTenantContributionAccess(ctx, policy)
+}
+
 func start() error {
 	base := flag.String("url", "", "trusted HTTPS origin")
 	policy := flag.String("promotion-policy", "", "path to issuer-controlled publication policy")
+	access := flag.String("access-policy", "", "issuer JSON granting specific revisions in a staged publication")
+	revoke := flag.String("revoke", "", "issuer JSON withdrawing contribution IDs from a publication")
 	flag.Parse()
+	if *access != "" && *revoke != "" || *policy != "" && (*access != "" || *revoke != "") {
+		return errors.New("choose one issuer operation")
+	}
 	var target *sdk.TenantIndexPromotion
 	if *policy != "" {
 		raw, err := os.ReadFile(*policy)
@@ -97,6 +122,26 @@ func start() error {
 	defer c.Close()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	if *access != "" || *revoke != "" {
+		path := *access
+		if *revoke != "" {
+			path = *revoke
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		raw, err := io.ReadAll(io.LimitReader(file, (32<<20)+1))
+		if err != nil || len(raw) > 32<<20 {
+			return errors.New("invalid contribution file")
+		}
+		version, err := applyAccess(ctx, c, raw, *revoke != "")
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(map[string]uint64{"grant_version": version})
+	}
 	stop := context.AfterFunc(ctx, func() { _ = os.Stdin.Close() })
 	defer stop()
 	return run(ctx, os.Stdin, os.Stdout, c, target)

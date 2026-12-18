@@ -73,6 +73,9 @@ func (c *AntflyClient) publicationGrant(ctx context.Context, key string) (Tenant
 // withdrawals and competing publishers invalidate the whole operation.
 // Retries can acknowledge identical generations but cannot roll them back.
 func (c *AntflyClient) PublishTenantIndex(ctx context.Context, job TenantIndexJob, target TenantIndexPromotion) (*TenantPublication, error) {
+	if job.ContributionACL {
+		return nil, errors.New("stage the projection and issue an explicit contribution grant")
+	}
 	scope := job.Scope
 	if scope.TenantID != target.TenantID || scope.AudienceID != target.AudienceID || scope.Collection != target.Collection || scope.TableID != target.TableID || target.Revision == 0 || target.FirstGeneration == 0 || scope.Generation < target.FirstGeneration {
 		return nil, errors.New("snapshot outside issuer policy")
@@ -84,6 +87,9 @@ func (c *AntflyClient) PublishTenantIndex(ctx context.Context, job TenantIndexJo
 	grant, version, err := c.publicationGrant(ctx, key)
 	if err != nil {
 		return nil, err
+	}
+	if grant.AccessDigest != "" || grant.AccessExpires != 0 {
+		return nil, errors.New("unrestricted promotion cannot replace a contribution grant")
 	}
 	if !grant.Enabled || grant.Revision != target.Revision || grant.AudienceID != target.AudienceID {
 		return nil, errors.New("credential grant no longer authorized")
@@ -101,7 +107,7 @@ func (c *AntflyClient) PublishTenantIndex(ctx context.Context, job TenantIndexJo
 		return nil, err
 	}
 	confirmed := func(current TenantGrant) bool {
-		return current.Enabled && current.AudienceID == target.AudienceID && current.Revision == target.Revision &&
+		return current.AccessDigest == "" && current.AccessExpires == 0 && current.Enabled && current.AudienceID == target.AudienceID && current.Revision == target.Revision &&
 			slices.Equal(current.Withdrawn, grant.Withdrawn) && current.Publication != nil && *current.Publication == *pub
 	}
 	if prev != nil && prev.Generation == pub.Generation {
@@ -115,12 +121,23 @@ func (c *AntflyClient) PublishTenantIndex(ctx context.Context, job TenantIndexJo
 		return pub, nil
 	}
 	grant.Publication = pub
+	if _, err := c.replaceTenantGrant(ctx, key, version, grant); err != nil {
+		return nil, err
+	}
+	return pub, nil
+}
+
+func (c *AntflyClient) replaceTenantGrant(ctx context.Context, key string, version uint64, grant TenantGrant) (uint64, error) {
 	data, err := json.Marshal(grant)
 	if err != nil || len(data) > 2048 {
-		return nil, errors.New("updated grant exceeds server limit")
+		return 0, errors.New("updated grant exceeds server limit")
 	}
 	// Keep uint64 table IDs and revisions out of float64 interface conversions.
-	doc := map[string]any{"publication": pub, "enabled": grant.Enabled, "revision": grant.Revision, "audience_id": grant.AudienceID}
+	doc := map[string]any{"publication": grant.Publication, "enabled": grant.Enabled, "revision": grant.Revision, "audience_id": grant.AudienceID}
+	if grant.AccessDigest != "" {
+		doc["access_digest"] = grant.AccessDigest
+		doc["access_expires"] = grant.AccessExpires
+	}
 	if len(grant.Withdrawn) > 0 {
 		doc["withdrawn"] = grant.Withdrawn
 	}
@@ -128,16 +145,18 @@ func (c *AntflyClient) PublishTenantIndex(ctx context.Context, job TenantIndexJo
 	tx.readSet = []oapi.TransactionReadItem{{Table: "tenant_grants", Key: key, Version: strconv.FormatUint(version, 10)}}
 	result, err := tx.Commit(ctx, map[string]BatchRequest{"tenant_grants": {Inserts: map[string]any{key: doc}, SyncLevel: SyncLevelWrite}})
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	if result == nil || result.Status != "committed" || result.Conflict != nil {
-		return nil, errors.New("grant rotation not confirmed")
+		return 0, errors.New("grant rotation not confirmed")
 	}
 	current, v, err := c.publicationGrant(ctx, key)
-	if err != nil || v == version || !confirmed(current) {
-		return nil, errors.New("publication readback failed")
+	if err != nil || v == version || current.Enabled != grant.Enabled || current.AudienceID != grant.AudienceID ||
+		current.Revision != grant.Revision || current.Publication == nil || *current.Publication != *grant.Publication ||
+		!slices.Equal(current.Withdrawn, grant.Withdrawn) || current.AccessDigest != grant.AccessDigest || current.AccessExpires != grant.AccessExpires {
+		return 0, errors.New("publication readback failed")
 	}
-	return pub, nil
+	return v, nil
 }
 
 func validPublicationDigest(s string) bool {

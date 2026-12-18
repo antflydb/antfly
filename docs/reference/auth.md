@@ -510,10 +510,10 @@ It does not meter CPU, disk, or the work of unrelated background jobs.
 ### Published collection indexes
 
 Use `SEARCH TENANT INDEX $1 ON $2` to read a durable collection produced
-from **independently authorized source records**. This gives a credential
-access to a whole published collection within its tenant and audience,
-minus its individual withdrawals. It must never be used to export records
-that have additional row restrictions into a broader collection.
+from **independently authorized source records**. Versions 1 and 2 grant
+the whole tenant and audience collection minus individual withdrawals.
+Use [contribution access](#contribution-access) for different readers of
+the same collection. Treat the pages and the issuer as privileged.
 
 1. Provision a protected `audience_scoped` document table with string
    columns `tenant_id`, `audience_id` and `collection_id`. Install the
@@ -561,6 +561,79 @@ A minimal job looks like this, shown expanded for readability.
 }
 ```
 
+#### Contribution access
+
+Upgrade all readers first. Set `"contribution_acl":true` on the snapshot
+job, or `TenantIndexJob.ContributionACL` in Go. Stage once per generation.
+This selects version 3 even for a small input. The initial grant must
+already exist and be enabled for the reviewed audience and credential
+revision. Use a dedicated principal and a membership-only relation.
+Keep credentials out of circulation until the restricted grant is active.
+
+For each credential, read the version of its `tenant_grants` record with
+`LookupKeyWithVersion`. Approve the exact publication receipt, expiration
+(Unix seconds) and a map from evidence ID to allowed evidence revision.
+The document version in `expected_version` is distinct from the
+credential's `revision`. Substitute real receipt and grant values in
+these examples.
+
+```json
+{
+  "tenant_id":"alpha","audience_id":"red","principal":"basic:tenant-reader",
+  "revision":1,"expected_version":73,"expires":1900000000,
+  "publication":{"table_id":19,"collection":"handbook","generation":7,"digest":"<receipt digest>"},
+  "allow":{"first-source":3,"second-source":1,"root":1}
+}
+```
+
+Use `SetTenantContributionAccess` or run the issuer command below.
+Missing IDs have no access. An empty map denies all contributions.
+An unknown ID or stale revision rejects the change. Replacing a positive
+list is an explicit grant decision. Never retry it against a newer
+document version without rechecking permissions.
+
+```sh
+GOEXPERIMENT=simd GOWORK=off go run ./cmd/tenant-indexer -url https://db.example.com -access-policy access.json
+```
+
+To withdraw an owner's contribution, call `RevokeTenantContributions`
+or supply the exact active receipt and IDs in `withdraw.json`.
+
+```json
+{
+  "tenant_id":"alpha","principal":"basic:tenant-reader",
+  "publication":{"table_id":19,"collection":"handbook","generation":7,"digest":"<receipt digest>"},
+  "ids":["first-source"]
+}
+```
+
+```sh
+GOEXPERIMENT=simd GOWORK=off go run ./cmd/tenant-indexer -url https://db.example.com -revoke withdraw.json
+```
+
+Both commands operate on one credential and return its grant version.
+Repeat for every affected credential. A conflict, timeout or uncertain
+acknowledgement requires rereading the current grant and reconciling
+before reporting success. Disable a grant if its authority is uncertain.
+A withdrawal only clears bits. It preserves independent `withdrawn` IDs
+and the existing expiry. A newer generation needs new approvals.
+
+The issuer stores a content-addressed bitmap bound to the credential
+key, revision, publication digest and deadline. Bit zero of byte zero
+is the first evidence ID in sorted order. At the 65,536-row limit, the
+bitmap uses 8 KiB before base64 encoding. The grant holds its digest and
+expiry. A conditional transaction switches the grant after readback of
+the immutable object. Keep all referenced access objects during cleanup.
+
+The server checks the grant at admission and again before releasing
+results. Hidden rows cannot supply a label, a score, support, a graph
+hop or a candidate count. Removing one owner keeps surviving evidence
+under the same entity ID. Removing the last owner removes the entity.
+A missing, expired or mismatched access object fails closed. The plain
+`SEARCH TENANT` command is disabled for a contribution grant.
+The [source projection](../design/source-knowledge.md#contribution-access-on-shared-entities)
+can recalculate withdrawals from live source publications.
+
 #### Automatic publication
 
 For a single preapproved grant, store a separate issuer policy outside the
@@ -580,7 +653,8 @@ first publication. Omit `initial_version` to allow rotations only.
 GOEXPERIMENT=simd GOWORK=off go run ./cmd/tenant-indexer -url https://db.example.com -promotion-policy issuer.json < jobs.ndjson > receipts.ndjson
 ```
 
-This calls `AntflyClient.PublishTenantIndex`. The grant must already be
+This calls `AntflyClient.PublishTenantIndex` for versions 1 and 2 only.
+It rejects restricted jobs and grants. The grant must already be
 enabled. The worker checks the target before staging, preserves withdrawals
 and commits the new publication only if the grant version is unchanged.
 It confirms the result with a fresh read before issuing a receipt.
@@ -600,11 +674,13 @@ generation, audience or index key parameter.
 ```
 
 The reader verifies the SHA-256 digest and scope of every object it reads.
-Snapshots with up to 256 contributions use the original inline format.
-Larger snapshots use version 2. Upgrade every reader before promoting
-version 2. Older readers reject the new manifest.
+Uniform snapshots with up to 256 contributions use the original inline
+format. Larger uniform snapshots use version 2. Restricted snapshots
+use version 3. Older readers reject unsupported manifests.
 
-Each request reads the directory pages containing evidence, graph edges,
+Version 3 skips directory pages with no allowed rows. Within a selected
+page the reader retains only allowed rows and preserves their original
+vector positions. Directory pages contain evidence, graph edges,
 angular and term postings, and quantized vector directions. After filtering
 withdrawals and graph reachability, the reader bounds the cosine score of
 each candidate. It fetches full vectors only for blocks that can still
@@ -683,8 +759,10 @@ Standalone source extraction and entity resolution support
 and [shared domain tables](../design/source-knowledge.md#shared-domain-tables).
 For shared tables the operator pins each source to one tenant and audience.
 The writer encodes that domain in each record key. Resolution, graph edges,
-promotion and curation use the same domain. Sources that share canonical
-entities must have equivalent permissions across their complete inputs.
+promotion and curation use the same domain. Uniform sources that share
+canonical entities must have equivalent permissions across their complete
+inputs. Use [contribution access](#contribution-access) with the separate
+non-promoting recipe for mixed permissions.
 Keep raw tables and native APIs private to the operator. Expose approved
 evidence through tenant search. Rebuild affected projections before changing
 ownership or audience. The original `instance_one_audience` mode still

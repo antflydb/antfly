@@ -1,0 +1,276 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sdk
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"slices"
+	"sort"
+	"time"
+
+	jsonv2 "github.com/go-json-experiment/json"
+)
+
+// TenantContributionAccess is an issuer decision. The admission version is
+// the current grant document version, distinct from the credential revision.
+// Allow contains the exact evidence revisions approved for this principal.
+// Unlisted evidence is hidden, including future revisions of existing IDs.
+type TenantContributionAccess struct {
+	TenantID        string            `json:"tenant_id"`
+	AudienceID      string            `json:"audience_id"`
+	Principal       string            `json:"principal"`
+	Revision        uint64            `json:"revision"`
+	ExpectedVersion uint64            `json:"expected_version"`
+	Publication     TenantPublication `json:"publication"`
+	Expires         int64             `json:"expires"`
+	Allow           map[string]uint64 `json:"allow"`
+}
+
+type tenantVisibility struct {
+	Version     int    `json:"version"`
+	GrantKey    string `json:"grant_key"`
+	Revision    uint64 `json:"revision"`
+	Expires     int64  `json:"expires"`
+	Publication string `json:"publication"`
+	Allow       string `json:"allow"`
+}
+
+type tenantPageReader func(context.Context, string, any) error
+
+func (c *AntflyClient) readTenantPage(ctx context.Context, digest string, dst any) error {
+	if !validPublicationDigest(digest) {
+		return errors.New("invalid tenant page digest")
+	}
+	doc, err := c.LookupKey(ctx, "tenant_grants", "p1/"+digest)
+	if err != nil {
+		return err
+	}
+	raw, ok := doc["index_page"].(string)
+	if !ok || len(raw) > 512<<10 {
+		return errors.New("invalid tenant page")
+	}
+	hash := sha256.Sum256([]byte(raw))
+	if hex.EncodeToString(hash[:]) != digest {
+		return errors.New("tenant page digest mismatch")
+	}
+	return jsonv2.Unmarshal([]byte(raw), dst, jsonv2.RejectUnknownMembers(true))
+}
+
+// Use the authenticated sorted page boundaries to visit only directories
+// that contain a requested ID. A withdrawal never needs a vector payload.
+func (m *tenantManifest) change(ctx context.Context, read tenantPageReader, bits []byte, ids map[string]uint64, grant bool) error {
+	if m.Version != 3 || m.Rows < 0 || m.Rows > 65536 || len(bits) != (m.Rows+7)/8 || len(ids) > m.Rows ||
+		len(m.Pages) > 512 || len(m.PageRows) != len(m.Pages) || len(m.LastIDs) != len(m.Pages) {
+		return errors.New("invalid contribution directory")
+	}
+	starts := make([]int, len(m.Pages))
+	total := 0
+	for i, n := range m.PageRows {
+		if n < 1 || n > 2048 || !tenantKeyValid(m.LastIDs[i]) || i > 0 && m.LastIDs[i-1] >= m.LastIDs[i] {
+			return errors.New("invalid contribution boundary")
+		}
+		starts[i] = total
+		total += n
+	}
+	if total != m.Rows {
+		return errors.New("incorrect contribution count")
+	}
+	groups := make(map[int][]string)
+	for id, revision := range ids {
+		if !tenantKeyValid(id) || grant && revision == 0 {
+			return errors.New("invalid contribution identity")
+		}
+		i := sort.SearchStrings(m.LastIDs, id)
+		if i == len(m.Pages) {
+			return errors.New("unknown contribution")
+		}
+		groups[i] = append(groups[i], id)
+	}
+	for i, selected := range groups {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var p tenantIndexPage
+		if err := read(ctx, m.Pages[i], &p); err != nil {
+			return err
+		}
+		if p.TenantID != m.TenantID || p.AudienceID != m.AudienceID || p.Collection != m.Collection || p.Generation != m.Generation ||
+			len(p.Rows) != m.PageRows[i] || len(p.Revisions) != len(p.Rows) || p.Rows[len(p.Rows)-1][0] != m.LastIDs[i] {
+			return errors.New("invalid contribution page")
+		}
+		last := ""
+		if i > 0 {
+			last = m.LastIDs[i-1]
+		}
+		for _, r := range p.Rows {
+			if r[0] <= last {
+				return errors.New("unordered contribution directory")
+			}
+			last = r[0]
+		}
+		for _, id := range selected {
+			j := sort.Search(len(p.Rows), func(j int) bool { return p.Rows[j][0] >= id })
+			if j == len(p.Rows) || p.Rows[j][0] != id || p.Revisions[j] == 0 || grant && p.Revisions[j] != ids[id] {
+				return errors.New("missing or stale contribution")
+			}
+			pos := starts[i] + j
+			flag := byte(1 << (pos % 8))
+			if grant {
+				bits[pos/8] |= flag
+			} else {
+				bits[pos/8] &^= flag
+			}
+		}
+	}
+	return nil
+}
+
+func (c *AntflyClient) writeVisibility(ctx context.Context, key string, version uint64, grant TenantGrant, bits []byte) (uint64, error) {
+	raw, err := json.Marshal(tenantVisibility{Version: 1, GrantKey: key, Revision: grant.Revision, Expires: grant.AccessExpires, Publication: grant.Publication.Digest, Allow: base64.StdEncoding.EncodeToString(bits)})
+	if err != nil || len(raw) > 32<<10 {
+		return 0, errors.New("tenant visibility record exceeds limit")
+	}
+	h := sha256.Sum256(raw)
+	grant.AccessDigest = hex.EncodeToString(h[:])
+	if err := c.writeTenantPage(ctx, "p1/"+grant.AccessDigest, string(raw)); err != nil {
+		return 0, err
+	}
+	if grant.AccessExpires <= time.Now().Unix() {
+		return 0, errors.New("contribution authorization expired")
+	}
+	return c.replaceTenantGrant(ctx, key, version, grant)
+}
+
+func (c *AntflyClient) contributionDirectory(ctx context.Context, tenant, audience string, pub TenantPublication) (*tenantManifest, error) {
+	var m tenantManifest
+	if err := c.readTenantPage(ctx, pub.Digest, &m); err != nil {
+		return nil, err
+	}
+	if m.Version != 3 || m.Rows < 0 || m.Rows > 65536 || m.TenantID != tenant || m.AudienceID != audience || pub.Collection != m.Collection ||
+		pub.Generation != m.Generation || pub.Generation == 0 || pub.TableID != m.MembershipTableID || pub.TableID == 0 || !tenantKeyValid(pub.Collection) {
+		return nil, errors.New("publication outside contribution scope")
+	}
+	return &m, nil
+}
+
+// SetTenantContributionAccess atomically replaces the positive allowlist
+// and selects its publication. A stale decision cannot undo a revocation.
+func (c *AntflyClient) SetTenantContributionAccess(ctx context.Context, access TenantContributionAccess) (uint64, error) {
+	return c.setContributionAccess(ctx, access, nil)
+}
+
+func (c *AntflyClient) setContributionAccess(ctx context.Context, access TenantContributionAccess, ordinals tenantOrdinals) (uint64, error) {
+	if access.ExpectedVersion == 0 || access.Revision == 0 || access.Expires <= time.Now().Unix() || !tenantKeyValid(access.AudienceID) {
+		return 0, errors.New("invalid contribution grant")
+	}
+	key, err := TenantGrantKey(access.TenantID, access.Principal)
+	if err != nil {
+		return 0, err
+	}
+	grant, v, err := c.publicationGrant(ctx, key)
+	if err != nil {
+		return 0, err
+	}
+	if !grant.Enabled || v != access.ExpectedVersion || grant.Revision != access.Revision || grant.AudienceID != access.AudienceID {
+		return 0, errors.New("credential grant changed")
+	}
+	pub := access.Publication
+	if prior := grant.Publication; prior != nil && (prior.TableID != pub.TableID || prior.Collection != pub.Collection ||
+		prior.Generation > pub.Generation || prior.Generation == pub.Generation && *prior != pub) {
+		return 0, errors.New("invalid contribution publication predecessor")
+	}
+	m, err := c.contributionDirectory(ctx, access.TenantID, access.AudienceID, pub)
+	if err != nil {
+		return 0, err
+	}
+	bits := make([]byte, (m.Rows+7)/8)
+	if err = ordinals.apply(ctx, m, c.readTenantPage, bits, access.Allow); err != nil {
+		return 0, err
+	}
+	grant.Publication = &pub
+	grant.AccessExpires = access.Expires
+	return c.writeVisibility(ctx, key, v, grant, bits)
+}
+
+// RevokeTenantContributions only clears bits. It preserves other evidence,
+// independent withdrawals and the original expiry. A conflict must be
+// retried against the current publication before acknowledging revocation.
+func (c *AntflyClient) RevokeTenantContributions(ctx context.Context, tenant, principal string, pub TenantPublication, ids ...string) (uint64, error) {
+	if len(ids) == 0 || len(ids) > 65536 {
+		return 0, errors.New("invalid withdrawal count")
+	}
+	return c.restrictTenantContributions(ctx, tenant, principal, pub, func(m *tenantManifest, bits []byte, grant *TenantGrant) error {
+		remove := make(map[string]uint64, len(ids))
+		for _, id := range ids {
+			remove[id] = 0
+		}
+		return m.change(ctx, c.readTenantPage, bits, remove, false)
+	})
+}
+
+func (c *AntflyClient) restrictTenantContributions(ctx context.Context, tenant, principal string, pub TenantPublication, restrict func(*tenantManifest, []byte, *TenantGrant) error) (uint64, error) {
+	key, err := TenantGrantKey(tenant, principal)
+	if err != nil {
+		return 0, err
+	}
+	grant, v, err := c.publicationGrant(ctx, key)
+	if err != nil {
+		return 0, err
+	}
+	if !grant.Enabled || grant.Revision == 0 || grant.Publication == nil || *grant.Publication != pub || grant.AccessExpires <= time.Now().Unix() {
+		return 0, errors.New("inactive or superseded contribution grant")
+	}
+	var current tenantVisibility
+	if err = c.readTenantPage(ctx, grant.AccessDigest, &current); err != nil {
+		return 0, err
+	}
+	if current.Version != 1 || current.GrantKey != key || current.Publication != pub.Digest || current.Expires != grant.AccessExpires || current.Revision != grant.Revision {
+		return 0, errors.New("invalid current access binding")
+	}
+	m, err := c.contributionDirectory(ctx, tenant, grant.AudienceID, pub)
+	if err != nil {
+		return 0, err
+	}
+	bits, err := base64.StdEncoding.Strict().DecodeString(current.Allow)
+	if err != nil || len(bits) != (m.Rows+7)/8 || m.Rows%8 != 0 && bits[len(bits)-1]>>(m.Rows%8) != 0 {
+		return 0, errors.New("invalid current visibility bitmap")
+	}
+	prior := slices.Clone(bits)
+	expiry := grant.AccessExpires
+	if err = restrict(m, bits, &grant); err != nil {
+		return 0, err
+	}
+	if grant.AccessExpires > expiry {
+		return 0, errors.New("revocation cannot extend lease")
+	}
+	for i := range bits {
+		bits[i] &= prior[i]
+	}
+	if grant.AccessExpires == expiry && slices.Equal(bits, prior) {
+		// A no-op still needs a current witness after the policy lookup.
+		_, currentVersion, err := c.publicationGrant(ctx, key)
+		if err != nil || currentVersion != v {
+			return 0, errors.New("grant changed during withdrawal")
+		}
+		return v, nil
+	}
+	return c.writeVisibility(ctx, key, v, grant, bits)
+}

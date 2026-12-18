@@ -93,7 +93,7 @@ The runner provisions an input table and an entity table per source. Source iden
 
 ### Shared domain tables
 
-Use `shared_domain_tables` on standalone when several complete sources can use exactly the same processing declaration. A group shares one input table, one entity table, one resolver and one graph index. The operator assigns each source to one tenant and one audience. Two sources share canonical entities only when group, tenant and audience all match. Those sources must have equivalent visibility across the entire input. Startup checks their declared permissions and permission lifetime. The operator must still check the upstream grants.
+Use `shared_domain_tables` on standalone when several complete sources can use exactly the same processing declaration. A group shares one input table, one entity table, one resolver and one graph index. The operator assigns each source to one tenant and one audience. Two sources share canonical entities only when group, tenant and audience all match. By default those sources must have equivalent visibility across the entire input. Startup checks their declared permissions and permission lifetime. The operator must still check the upstream grants.
 
 Use the private source setup above with this change before calling `domain.Tables()`. Give each source its own UUID. Use the same group and recipe for each member of the physical pair.
 
@@ -114,9 +114,118 @@ Pin every source after building its recipe and pass the resulting file via `--kn
 - A relationship needs two local, resolved mentions in the same domain. The graph writer derives source and domain provenance from the record key. Traversal requires an entity binding and concrete start keys, and applies both source and domain filters at each hop. Two sources can therefore share an entity while returning different evidence.
 - Curation uses concrete keys. A merge, alias or distinct decision cannot cross domains. Use key suppression for shared recipes. Global text suppression could affect every audience. Promotion and recovery validate the recorded owner before writing to the entity table.
 
-Use fresh tables for a migration. Rebuild and verify each domain before switching discovery. If a source changes ownership or visibility, isolate the old data and rebuild affected projections before releasing them. This mode assumes a uniform audience per source and does not retract individual contributions from a shared entity when upstream grants change. Use separate domains for different permissions. Colony continues to require the single-audience mode.
+Use fresh tables for a migration. Rebuild and verify each domain before switching discovery. If a source changes ownership or visibility, isolate the old data and rebuild affected projections before releasing them. Use the contribution mode below when readers of the same identity have different permissions. Colony continues to require the single-audience mode.
 
 Unknown modes and missing or mismatched audience grants fail closed. Every installed resolver must have a matching entity binding. Native administration remains separately authorized. Embedding-cache domains are unrelated. Current permissions continue to apply to historical queries.
+
+### Contribution access on shared entities
+
+Set `KnowledgeDomain.ContributionACL` on every participating source before
+deriving its tables and record namespace. This selects a separate table
+pair and namespace for the shared group. Keep the resolver at its exact,
+non-promoting defaults. A source can supply a different permission set
+and lifetime from its peers. The operator supplies a structured extraction
+field with `entities` and `relations` on the primary record. Each entity
+needs a stable local ID, label and original text. Configure the field on
+the preset, for example `facts` or `metadata.facts`.
+
+Use the operator's publisher and a complete reviewed profile. Pin the
+deployment offline with `domains.PinAll(profile)` and deploy the pinned
+file. Compile those pins once per profile revision. The following example
+shows one record in a complete snapshot. Use the same projection for
+the other approved owners in this tenant, audience and collection.
+
+```go
+index, err := pins.CompileKnowledgeProjector(publisher, profile)
+if err != nil { return err }
+projection, err := index.Open(ctx, "contacts", "alpha", "red", "people")
+if err != nil { return err }
+ids, err := projection.AddRecord(ctx, source.ID, relativeKey, sourceRevision, 3, []sources.KnowledgeMention{
+    {LocalID: "a", Readers: []string{"basic:alice"}, Embedding: personVector, Targets: []string{"b"}},
+    {LocalID: "b", Readers: []string{"basic:alice"}, Embedding: orgVector},
+})
+if err != nil { return err }
+```
+
+Keep the returned IDs with the owner's revocation records. Their order
+matches the input mentions. Derive each vector and outgoing relationship
+from that mention alone. The issuer intersects the source permissions,
+the primary record permissions and the explicit mention reader list.
+An empty list releases nothing. Reader strings must identify the actual
+credential principal, including the authentication scheme.
+
+To narrow individual mentions on a live record, the trusted writer can
+also supply a top-level `knowledge_permissions` object keyed by local ID.
+
+```json
+{"knowledge_permissions":{"a":{"readers":["basic:alice"]},"b":{"public":true}}}
+```
+
+Only the intersection with the other three checks is eligible. A missing
+entry in this map denies the mention. Removing the whole map from a record
+that originally required it also denies access. A record with no map when
+first projected relies on the other three permission checks.
+
+The projection verifies the owner, record revision, exact native key and
+local relationship endpoints. It rejects redirected, suppressed and
+unresolved mentions. It reads the display text from the primary record.
+A canonical document can contain someone else's alias, so the projection
+never reads it. Keep raw tables, catalog and curation operator-only.
+
+Use the SDK to stage the complete snapshot and activate individual grants.
+The example assumes a separately provisioned membership relation and
+an enabled grant. See [contribution access](../reference/auth.md#contribution-access)
+for the version and membership checks.
+
+```go
+scope := sdk.TenantIndexScope{
+    TenantID: "alpha", AudienceID: "red", Collection: "people",
+    Generation: 7, TableID: membershipTableID, Dimensions: len(personVector),
+}
+published, err := admin.StageTenantKnowledge(ctx, scope, projection)
+if err != nil { return err }
+_, err = published.Grant(ctx, "basic:alice", credentialRevision, grantVersion, time.Now().Add(time.Hour))
+if err != nil { return err }
+
+// On a revocation event, remove just this mention and its outgoing claims.
+_, err = admin.RevokeTenantContributions(ctx, "alpha", "basic:alice", published.Publication(), ids[0])
+if err != nil { return err }
+```
+
+Run `published.Watch(ctx, principal, interval)` in the trusted issuer
+or call `Reconcile` on each change. The worker checks current catalog
+fences and reads the relevant primary permission fields in batches of 100.
+A changed mention can lose access independently of other mentions in the
+same record. The worker removes support from deleted records, changed
+record revisions and stale or superseded source publications. It intersects
+the result with the current grant, so a manual withdrawal stays withdrawn.
+On a catalog error it attempts to clear visibility and returns the error.
+Monitor errors and retry against the current publication. A disconnected
+issuer cannot commit a revocation. The server continues to enforce the
+earliest approved source or issuer expiry.
+
+Wire upstream mention and record ACL changes to `RevokeTenantContributions`
+for each affected credential immediately. Use a full index write barrier for primary ACL updates. The worker
+observes published record and catalog changes at the polling interval. It cannot see upstream changes that have
+yet to reach Antfly. New rights, a changed acquisition or a new publication
+require a fresh review. Use a new generation when the evidence changes.
+
+### Large shared deployments
+
+A standalone profile accepts up to 10,000 sources, 64 MiB each for the
+profile and local catalog, and 8 MiB for the pin file. These are independent
+limits. Use `PinAll` and reuse the compiled projector to avoid searching
+the whole profile for each owner. A full shared sync checks the common
+recipe once per table and checkpoints the local catalog in at most 16
+batches. Each batch is marked unavailable before its records change.
+An interrupted batch can be recovered by resyncing it. Individual syncs
+and Microsoft 365 retain their per-source checkpoints.
+
+Run `ANTFLY_SOURCES_KNOWLEDGE_SCALE=10000 python3 scripts/ci/check_source_native.py --no-build`
+with a local native build to exercise repeated names and relationships
+in one table pair. The test samples graph reads after publishing one
+record per domain. Run the SDK mounted SQL probe separately to exercise
+per-reader access, withdrawal and ranking.
 
 ## Stable entities and client composition
 

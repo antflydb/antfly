@@ -136,7 +136,7 @@ func NewService(o ServiceOptions) (*Service, error) {
 		return nil, err
 	}
 	var persisted Profile
-	if err := loadJSON(s.profilePath(), &persisted, 1<<20); err == nil {
+	if err := loadJSON(s.profilePath(), &persisted, MaxProfileBytes); err == nil {
 		if persisted.Endpoint != o.Profile.Endpoint {
 			return nil, fmt.Errorf("service state belongs to another endpoint")
 		}
@@ -158,7 +158,7 @@ func NewService(o ServiceOptions) (*Service, error) {
 	if err := s.validateProfile(s.profile); err != nil {
 		return nil, err
 	}
-	if err := writeJSON(s.profilePath(), s.profile, 1<<20); err != nil {
+	if err := writeJSON(s.profilePath(), s.profile, MaxProfileBytes); err != nil {
 		return nil, err
 	}
 	var job SyncJob
@@ -556,7 +556,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			next := cloneProfile(s.profile)
 			delete(next.Connections, name)
-			if err := writeJSON(s.profilePath(), next, 1<<20); err != nil {
+			if err := writeJSON(s.profilePath(), next, MaxProfileBytes); err != nil {
 				serviceError(w, 500, "state_write_failed")
 				return
 			}
@@ -587,7 +587,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			serviceError(w, 400, "invalid_source_profile")
 			return
 		}
-		if err := writeJSON(s.profilePath(), next, 1<<20); err != nil {
+		if err := writeJSON(s.profilePath(), next, MaxProfileBytes); err != nil {
 			serviceError(w, 500, "state_write_failed")
 			return
 		}
@@ -767,7 +767,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			serviceError(w, 400, "invalid_source_profile")
 			return
 		}
-		if err := writeJSON(s.profilePath(), next, 1<<20); err != nil {
+		if err := writeJSON(s.profilePath(), next, MaxProfileBytes); err != nil {
 			if r.Method == http.MethodDelete && r.URL.Query().Get("purge") == "true" {
 				// The durable tombstone already committed. Keep in-memory
 				// authority consistent even if the profile write now fails.

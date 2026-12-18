@@ -82,6 +82,7 @@ const Evidence = struct {
     upper: f64 = 0,
 };
 const Entity = struct {
+    winner: bool = false,
     evidence: std.ArrayList(String) = .empty,
     edges: std.ArrayList(String) = .empty,
     depth: ?u8 = null,
@@ -169,6 +170,34 @@ fn lowerFirst(_: void, a: f64, b: f64) bool {
     return a > b;
 }
 
+// Keep the worst retained value at the root. Both the pruning bound
+// and the final ranking need only k winners, even for an exact scan.
+fn retainBest(comptime T: type, comptime better: fn (void, T, T) bool, heap: []T, used: *usize, item: T) void {
+    if (heap.len == 0) return;
+    if (used.* < heap.len) {
+        var i = used.*;
+        used.* += 1;
+        while (i > 0) {
+            const parent = (i - 1) / 2;
+            if (!better({}, heap[parent], item)) break;
+            heap[i] = heap[parent];
+            i = parent;
+        }
+        heap[i] = item;
+        return;
+    }
+    if (!better({}, item, heap[0])) return;
+    var i: usize = 0;
+    while (i * 2 + 1 < heap.len) {
+        var child = i * 2 + 1;
+        if (child + 1 < heap.len and better({}, heap[child], heap[child + 1])) child += 1;
+        if (!better({}, item, heap[child])) break;
+        heap[i] = heap[child];
+        i = child;
+    }
+    heap[i] = item;
+}
+
 // For each entity keep its greatest lower bound. A contribution can be
 // skipped only if its upper bound is strictly below the kth such bound.
 // At equality, stable entity and evidence ordering still matter.
@@ -203,8 +232,10 @@ fn prune(a: A, rows: []const []const Json, docs: []Evidence, selected: []bool, c
         best.* = @max(best.*, estimate - radius);
     }
     if (candidates < needed) return null;
-    std.mem.sort(f64, lower, {}, lowerFirst);
-    const cutoff = lower[needed - 1];
+    const bounds = try a.alloc(f64, needed);
+    var used: usize = 0;
+    for (lower) |bound| retainBest(f64, lowerFirst, bounds, &used, bound);
+    const cutoff = bounds[0];
     for (docs, selected) |doc, *take| if (doc.upper < cutoff) {
         take.* = false;
     };
@@ -254,8 +285,7 @@ pub fn runPaged(a: A, req: Request, tenant: String, audience: String, withdrawn:
         edge_count += neighbors.len;
         if (neighbors.len > 128 or edge_count > @as(usize, if (matches != null) 262144 else 32768)) return error.SqlProgramLimitExceeded;
         for (neighbors) |target| try validKey(target);
-        try nodes[entity].evidence.append(a, id);
-        try nodes[entity].edges.appendSlice(a, neighbors);
+        if (req.anchor != null) try nodes[entity].edges.appendSlice(a, neighbors);
         doc.* = .{ .entity = entity, .id = id, .label = row[4].string, .ordinal = ordinal, .vector = vector, .length = if (vectors == null) try norm(vector) else 0 };
         if (matches) |mask| {
             doc.candidate = mask[ordinal].angular or mask[ordinal].text;
@@ -350,14 +380,27 @@ pub fn runPaged(a: A, req: Request, tenant: String, audience: String, withdrawn:
         exact = true;
         for (nodes[0..count]) |*node| node.best = null;
     }
-    var hits: std.ArrayList(Hit) = .empty;
+    const heap = try a.alloc(Hit, @min(eligible, req.k));
+    var used: usize = 0;
     for (nodes[0..count], keys[0..count]) |node, key| {
         const best = node.best orelse continue;
-        std.mem.sort(String, node.evidence.items, {}, less);
-        try hits.append(a, .{ .entity_id = key, .label = documents[best].label, .score = node.score, .depth = node.depth.?, .evidence = node.evidence.items });
+        retainBest(Hit, Hit.before, heap, &used, .{ .entity_id = key, .label = documents[best].label, .score = node.score, .depth = node.depth.?, .evidence = &.{} });
     }
-    std.mem.sort(Hit, hits.items, {}, Hit.before);
-    return .{ .hits = hits.items[0..@min(hits.items.len, req.k)], .eligible = eligible, .candidates = potential orelse candidates, .exact = exact };
+    // Retain all visible support for each winner, including non-candidates.
+    // Avoid allocating and sorting provenance for every losing entity.
+    const hits = heap[0..used];
+    for (hits) |hit| nodes[names.get(hit.entity_id).?].winner = true;
+    for (documents) |doc| {
+        const node = &nodes[doc.entity];
+        if (node.winner) try node.evidence.append(a, doc.id);
+    }
+    for (hits) |*hit| {
+        const ids = nodes[names.get(hit.entity_id).?].evidence.items;
+        std.mem.sort(String, ids, {}, less);
+        hit.evidence = ids;
+    }
+    std.mem.sort(Hit, hits, {}, Hit.before);
+    return .{ .hits = hits, .eligible = eligible, .candidates = potential orelse candidates, .exact = exact };
 }
 
 const TestContext = struct {

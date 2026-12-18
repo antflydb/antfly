@@ -139,8 +139,8 @@ func loadKnowledgeDomains(path string) (sources.KnowledgeDomains, error) {
 		return nil, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, 1<<20+1))
-	if err != nil || len(data) > 1<<20 {
+	data, err := io.ReadAll(io.LimitReader(f, sources.MaxKnowledgeDomainsBytes+1))
+	if err != nil || len(data) > sources.MaxKnowledgeDomainsBytes {
 		return nil, errors.New("invalid knowledge domain file")
 	}
 	var domains sources.KnowledgeDomains
@@ -159,7 +159,7 @@ func loadProfile(path string) (sources.Profile, error) {
 		return configuration, err
 	}
 	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, 1<<20+1))
+	data, err := io.ReadAll(io.LimitReader(file, sources.MaxProfileBytes+1))
 	if err != nil {
 		return configuration, err
 	}
@@ -168,8 +168,8 @@ func loadProfile(path string) (sources.Profile, error) {
 
 func decodeProfile(data []byte) (sources.Profile, error) {
 	var configuration sources.Profile
-	if len(data) > 1<<20 {
-		return configuration, fmt.Errorf("source profile exceeds 1 MiB")
+	if len(data) > sources.MaxProfileBytes {
+		return configuration, fmt.Errorf("source profile exceeds 64 MiB")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()

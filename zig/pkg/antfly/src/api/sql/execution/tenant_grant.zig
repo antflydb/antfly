@@ -25,6 +25,8 @@ const Allocator = std.mem.Allocator;
 const Publication = local.sql_runtime.tenant_retrieval.Publication;
 const Grant = struct {
     publication: ?Publication = null,
+    access_digest: []const u8 = "",
+    access_expires: i64 = 0,
     enabled: bool,
     revision: u64,
     audience_id: []const u8,
@@ -32,7 +34,10 @@ const Grant = struct {
 };
 
 pub const Cut = struct {
+    grant_key: []const u8 = "",
     publication: ?Publication = null,
+    access_digest: []const u8 = "",
+    access_expires: i64 = 0,
     version: u64,
     audience_id: []const u8,
     withdrawn: []const []const u8 = &.{},
@@ -43,6 +48,9 @@ pub const Cut = struct {
         // same application revision while a statement was in flight.
         if (self.version != next.version or self.revision != next.revision or
             !std.mem.eql(u8, self.audience_id, next.audience_id) or
+            self.access_expires != next.access_expires or
+            !std.mem.eql(u8, self.access_digest, next.access_digest) or
+            !std.mem.eql(u8, self.grant_key, next.grant_key) or
             self.withdrawn.len != next.withdrawn.len) return error.Forbidden;
         if (self.publication) |pub1| {
             if (!pub1.same(next.publication orelse return error.Forbidden)) return error.Forbidden;
@@ -109,7 +117,12 @@ fn readGrant(a: Allocator, server: *http.ApiHttpServer, identity: http.Authentic
     if (grant.withdrawn.len > 128) return error.Forbidden;
     for (grant.withdrawn) |key_id| if (key_id.len == 0 or key_id.len > 256 or std.mem.indexOfScalar(u8, key_id, 0) != null) return error.Forbidden;
     if (grant.publication) |publication| publication.validate() catch return error.Forbidden;
-    return .{ .publication = grant.publication, .withdrawn = grant.withdrawn, .version = found.version, .audience_id = grant.audience_id, .revision = revision };
+    if (grant.access_digest.len != 0) {
+        if (grant.publication == null or grant.access_digest.len != 64 or
+            grant.access_expires <= @divFloor(server.internalAuthRealtimeNs(), std.time.ns_per_s)) return error.Forbidden;
+        for (grant.access_digest) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.Forbidden;
+    } else if (grant.access_expires != 0) return error.Forbidden;
+    return .{ .grant_key = key, .access_digest = grant.access_digest, .access_expires = grant.access_expires, .publication = grant.publication, .withdrawn = grant.withdrawn, .version = found.version, .audience_id = grant.audience_id, .revision = revision };
 }
 
 pub fn controlTable(a: Allocator, server: *http.ApiHttpServer, request: local.api_operation.RequestContext, id: u64) ![]const u8 {

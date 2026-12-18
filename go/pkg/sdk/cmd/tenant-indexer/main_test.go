@@ -100,3 +100,20 @@ func TestRejectMalformedSnapshotBeforeStaging(t *testing.T) {
 		}
 	}
 }
+
+func TestIssuerAccessFileRequiresExplicitOperation(t *testing.T) {
+	for _, in := range []string{
+		`{"tenant_id":"a","principal":"basic:r","allow":{"a":1,"a":2}}`,
+		`{"allow":{},"principal":"one","principal":"two"}`,
+		`{"allow":{},"access_digest":"injected"}`,
+		`{"allow":{},"ids":["a"]}`,
+		`{"ids":["a"],"extra":1}`,
+		`{}`,
+	} {
+		for _, withdraw := range []bool{true, false} {
+			if _, err := applyAccess(t.Context(), nil, []byte(in), withdraw); err == nil {
+				t.Fatalf("unexpected issuer access %s", in)
+			}
+		}
+	}
+}

@@ -161,14 +161,14 @@ def main():
                         "-count=1",
                         "-v",
                         "-run",
-                        "^TestNative(SourceSearchStreams|TranscriptSearchEvidence|PDFInputAdmission|SourceKnowledge|SourceKnowledgePrivateDomains|SourceKnowledgeSharedDomains|SourceKnowledgePrefixResolution|SourceKnowledgeRecipeMigration)$",
+                        "^TestNative(SourceSearchStreams|TranscriptSearchEvidence|PDFInputAdmission|SourceKnowledge|SourceKnowledgePrivateDomains|SourceKnowledgeSharedDomains|SourceKnowledgeContributionACL|SourceKnowledgeCardinality|SourceKnowledgePrefixResolution|SourceKnowledgeRecipeMigration)$",
                         "-timeout",
-                        "4m",
+                        "12m" if env.get("ANTFLY_SOURCES_KNOWLEDGE_SCALE") else "4m",
                     ],
                     cwd=root,
                     env=env,
                     check=True,
-                    timeout=270,
+                    timeout=750 if env.get("ANTFLY_SOURCES_KNOWLEDGE_SCALE") else 270,
                 )
                 subprocess.run(
                     [

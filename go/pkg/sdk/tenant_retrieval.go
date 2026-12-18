@@ -29,11 +29,14 @@ import (
 // Bump Revision whenever the audience changes. Withdrawn removes individual
 // evidence IDs from this principal's index before resolution or traversal.
 type TenantGrant struct {
-	Publication *TenantPublication `json:"publication,omitempty"`
-	Enabled     bool               `json:"enabled"`
-	Revision    uint64             `json:"revision"`
-	AudienceID  string             `json:"audience_id"`
-	Withdrawn   []string           `json:"withdrawn,omitempty"`
+	// Both fields are required for a contribution-scoped publication.
+	AccessDigest  string             `json:"access_digest,omitempty"`
+	AccessExpires int64              `json:"access_expires,omitempty"`
+	Publication   *TenantPublication `json:"publication,omitempty"`
+	Enabled       bool               `json:"enabled"`
+	Revision      uint64             `json:"revision"`
+	AudienceID    string             `json:"audience_id"`
+	Withdrawn     []string           `json:"withdrawn,omitempty"`
 }
 
 // TenantGrantKey uses the authenticated credential principal, e.g.

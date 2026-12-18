@@ -155,6 +155,9 @@ func TestPrivateKnowledgeDomains(t *testing.T) {
 }
 
 func sharedKnowledgeFixture(t *testing.T, endpoint string) (Profile, KnowledgeDomains) {
+	return sharedFixture(t, endpoint, false)
+}
+func sharedFixture(t *testing.T, endpoint string, acl bool) (Profile, KnowledgeDomains) {
 	t.Helper()
 	domains := KnowledgeDomains{
 		{SharedGroup: "contacts", TenantID: "one", AudienceID: "red", SourceID: testSourceID},
@@ -163,12 +166,18 @@ func sharedKnowledgeFixture(t *testing.T, endpoint string) (Profile, KnowledgeDo
 		{SharedGroup: "contacts", TenantID: "one", AudienceID: "red", SourceID: "44444444-4444-4444-8444-444444444444"},
 	}
 	profile := Profile{Version: 1, Endpoint: endpoint, Connections: map[string]Connection{"local": {Provider: ProviderLocal}}}
-	for _, d := range domains {
+	for i := range domains {
+		domains[i].ContributionACL = acl
+		d := domains[i]
 		input, _, err := d.Tables()
 		require.NoError(t, err)
 		ns, err := d.RecordNamespace()
 		require.NoError(t, err)
-		plan, k, artifact, err := d.BuildKnowledgeProcessing(KnowledgePreset{Name: "facts", Field: "facts", Resolver: map[string]any{"promote": true}})
+		resolver := map[string]any{"promote": true}
+		if acl {
+			resolver = nil
+		}
+		plan, k, artifact, err := d.BuildKnowledgeProcessing(KnowledgePreset{Name: "facts", Field: "facts", Resolver: resolver})
 		require.NoError(t, err)
 		profile.Sources = append(profile.Sources, Source{ID: d.SourceID, Identity: Identity{Namespace: ns}, Table: input, Connection: "local", Permissions: &Permissions{Readers: []string{d.TenantID + "-" + d.AudienceID}}, SearchVersion: 2, Artifacts: []ArtifactBinding{artifact}, Knowledge: &k, Processing: &plan})
 	}

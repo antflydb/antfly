@@ -36,7 +36,7 @@ func (b localManagement) QueryKnowledge(ctx context.Context, id string, input Kn
 		return nil, management.Failure(403, "knowledge_deployment_boundary_unavailable")
 	}
 	var catalog Catalog
-	if err = loadJSON(filepath.Join(b.s.runnerPath(), "catalog.json"), &catalog, 32<<20); err != nil {
+	if err = loadJSON(filepath.Join(b.s.runnerPath(), "catalog.json"), &catalog, MaxCatalogBytes); err != nil {
 		return nil, management.Failure(409, "source_not_published")
 	}
 	for _, binding := range catalog.Sources {
@@ -61,7 +61,7 @@ func (b localManagement) QueryKnowledge(ctx context.Context, id string, input Kn
 			}
 			// Publication can retire a source independently of its desired config.
 			var published Catalog
-			if err = loadJSON(filepath.Join(b.s.runnerPath(), "catalog.json"), &published, 32<<20); err != nil {
+			if err = loadJSON(filepath.Join(b.s.runnerPath(), "catalog.json"), &published, MaxCatalogBytes); err != nil {
 				return nil, management.Failure(409, "source_not_published")
 			}
 			for _, currentBinding := range published.Sources {

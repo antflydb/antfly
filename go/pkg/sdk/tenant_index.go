@@ -54,10 +54,13 @@ type TenantContribution struct {
 // TenantIndexJob contains the complete history needed to reproduce a
 // generation. Redirects and suppression belong to this scope alone.
 type TenantIndexJob struct {
-	Scope      TenantIndexScope     `json:"scope"`
-	Events     []TenantContribution `json:"events"`
-	Redirects  map[string]string    `json:"redirects,omitempty"`
-	Suppressed []string             `json:"suppressed,omitempty"`
+	// ContributionACL creates a version 3 publication. Readers require
+	// an explicit issuer-approved set of evidence revisions.
+	ContributionACL bool                 `json:"contribution_acl,omitempty"`
+	Scope           TenantIndexScope     `json:"scope"`
+	Events          []TenantContribution `json:"events"`
+	Redirects       map[string]string    `json:"redirects,omitempty"`
+	Suppressed      []string             `json:"suppressed,omitempty"`
 }
 
 // TenantPublication goes in the credential grant after durable staging.
@@ -69,14 +72,17 @@ type TenantPublication struct {
 }
 
 type tenantManifest struct {
-	Version    int      `json:"version"`
-	TenantID   string   `json:"tenant_id"`
-	AudienceID string   `json:"audience_id"`
-	Collection string   `json:"collection"`
-	Generation uint64   `json:"generation"`
-	Dimensions int      `json:"dimensions"`
-	Rows       int      `json:"rows"`
-	Pages      []string `json:"pages"`
+	MembershipTableID uint64   `json:"membership_table_id,omitempty"`
+	PageRows          []int    `json:"page_rows,omitempty"`
+	LastIDs           []string `json:"last_ids,omitempty"`
+	Version           int      `json:"version"`
+	TenantID          string   `json:"tenant_id"`
+	AudienceID        string   `json:"audience_id"`
+	Collection        string   `json:"collection"`
+	Generation        uint64   `json:"generation"`
+	Dimensions        int      `json:"dimensions"`
+	Rows              int      `json:"rows"`
+	Pages             []string `json:"pages"`
 }
 type bucketPosting struct {
 	Bucket int   `json:"bucket"`
@@ -91,6 +97,7 @@ type tenantVectorBlock struct {
 	Rows   int    `json:"rows"`
 }
 type tenantIndexPage struct {
+	Revisions  []uint64            `json:"revisions,omitempty"`
 	Vectors    []tenantVectorBlock `json:"vectors,omitempty"`
 	TenantID   string              `json:"tenant_id"`
 	AudienceID string              `json:"audience_id"`
@@ -343,13 +350,26 @@ func (page *tenantIndexPage) splitVectors(scope TenantIndexScope, base int) ([][
 type tenantPageWriter func(context.Context, string, string) error
 
 func (job *TenantIndexJob) stage(ctx context.Context, write tenantPageWriter) (*TenantPublication, error) {
+	return job.stageWithOrdinals(ctx, write, nil, nil)
+}
+
+func (job *TenantIndexJob) stageWithOrdinals(ctx context.Context, write tenantPageWriter, ordinals tenantOrdinals, flush func() error) (*TenantPublication, error) {
 	rows, err := job.resolve(ctx)
 	if err != nil {
 		return nil, err
 	}
 	s := job.Scope
-	manifest := tenantManifest{1, s.TenantID, s.AudienceID, s.Collection, s.Generation, s.Dimensions, len(rows), []string{}}
-	if len(rows) > 256 {
+	manifest := tenantManifest{Version: 1, TenantID: s.TenantID, AudienceID: s.AudienceID, Collection: s.Collection, Generation: s.Generation, Dimensions: s.Dimensions, Rows: len(rows), Pages: []string{}}
+	var revisions map[string]uint64
+	if job.ContributionACL {
+		manifest.Version = 3
+		manifest.MembershipTableID = s.TableID
+		revisions = make(map[string]uint64, len(rows))
+		for _, ev := range job.Events {
+			id := ev.Evidence.ID
+			revisions[id] = max(revisions[id], ev.Revision)
+		}
+	} else if len(rows) > 256 {
 		manifest.Version = 2
 	}
 	total := 0
@@ -371,13 +391,22 @@ func (job *TenantIndexJob) stage(ctx context.Context, write tenantPageWriter) (*
 			return nil, errors.New("too many index pages")
 		}
 		n := min(len(rows), 256)
-		if manifest.Version == 2 {
+		if manifest.Version >= 2 {
 			n = min(len(rows), 2048)
 		}
 		for {
 			dir := tenantPage(s, rows[:n])
+			if job.ContributionACL {
+				dir.Revisions = make([]uint64, n)
+				for i, item := range rows[:n] {
+					dir.Revisions[i] = revisions[item.ID]
+					if ordinals != nil {
+						ordinals[item.ID] = tenantOrdinal{manifest.Rows - len(rows) + i, dir.Revisions[i]}
+					}
+				}
+			}
 			var vectors [][]byte
-			if manifest.Version == 2 {
+			if manifest.Version >= 2 {
 				vectors, err = dir.splitVectors(s, manifest.Rows-len(rows))
 				if err != nil {
 					return nil, err
@@ -407,9 +436,20 @@ func (job *TenantIndexJob) stage(ctx context.Context, write tenantPageWriter) (*
 			if err != nil {
 				return nil, err
 			}
+			if job.ContributionACL {
+				manifest.PageRows = append(manifest.PageRows, n)
+				manifest.LastIDs = append(manifest.LastIDs, rows[n-1].ID)
+			}
 			manifest.Pages = append(manifest.Pages, digest)
 			rows = rows[n:]
 			break
+		}
+	}
+	// A root must never become visible before all of its children
+	// have been durably acknowledged and independently verified.
+	if flush != nil {
+		if err := flush(); err != nil {
+			return nil, err
 		}
 	}
 	root, err := json.Marshal(manifest)
@@ -426,16 +466,63 @@ func (job *TenantIndexJob) stage(ctx context.Context, write tenantPageWriter) (*
 // StageTenantIndex writes immutable pages first, then the manifest. Staging
 // never edits a grant, including on replay, cancellation or partial failure.
 func (c *AntflyClient) StageTenantIndex(ctx context.Context, job TenantIndexJob) (*TenantPublication, error) {
-	return job.stage(ctx, func(ctx context.Context, key, payload string) error {
-		result, err := c.Batch(ctx, "tenant_grants", BatchRequest{Inserts: map[string]any{key: map[string]string{"index_page": payload}}, SyncLevel: SyncLevelWrite})
-		if err != nil {
+	return c.stageTenantIndex(ctx, &job, nil)
+}
+
+// Amortize the write barrier across immutable pages. Each object still
+// receives a separate exact readback, including the final manifest.
+func (c *AntflyClient) stageTenantIndex(ctx context.Context, job *TenantIndexJob, ordinals tenantOrdinals) (*TenantPublication, error) {
+	pending := map[string]string{}
+	size := 0
+	flush := func() error {
+		if len(pending) == 0 {
+			return nil
+		}
+		if err := c.writeTenantPages(ctx, pending); err != nil {
 			return err
 		}
-		if result == nil || len(result.Failed) != 0 || result.Inserted != 1 || result.Status != "" && result.Status != "committed" {
-			return errors.New("index write not confirmed")
+		clear(pending)
+		size = 0
+		return nil
+	}
+	enqueue := func(_ context.Context, key, data string) error {
+		if size+len(data) > 1<<20 || len(pending) >= 64 {
+			if err := flush(); err != nil {
+				return err
+			}
 		}
-		// Batch permits empty success bodies. Verify exact stored bytes before
-		// the worker acknowledges even an idempotent replay.
+		pending[key] = data
+		size += len(data)
+		return nil
+	}
+	ref, err := job.stageWithOrdinals(ctx, enqueue, ordinals, flush)
+	if err != nil {
+		return nil, err
+	}
+	if err = flush(); err != nil {
+		return nil, err
+	}
+	return ref, nil
+}
+
+func (c *AntflyClient) writeTenantPage(ctx context.Context, key, payload string) error {
+	return c.writeTenantPages(ctx, map[string]string{key: payload})
+}
+func (c *AntflyClient) writeTenantPages(ctx context.Context, pages map[string]string) error {
+	inserts := make(map[string]any, len(pages))
+	for key, payload := range pages {
+		inserts[key] = map[string]string{"index_page": payload}
+	}
+	result, err := c.Batch(ctx, "tenant_grants", BatchRequest{Inserts: inserts, SyncLevel: SyncLevelWrite})
+	if err != nil {
+		return err
+	}
+	if result == nil || len(result.Failed) != 0 || result.Inserted != len(pages) || result.Status != "" && result.Status != "committed" {
+		return errors.New("index write not confirmed")
+	}
+	// Batch permits empty success bodies. Verify exact stored bytes before
+	// the worker acknowledges even an idempotent replay.
+	for key, payload := range pages {
 		doc, err := c.LookupKey(ctx, "tenant_grants", key)
 		if err != nil {
 			return err
@@ -443,6 +530,6 @@ func (c *AntflyClient) StageTenantIndex(ctx context.Context, job TenantIndexJob)
 		if doc["index_page"] != payload {
 			return errors.New("index write verification failed")
 		}
-		return nil
-	})
+	}
+	return nil
 }

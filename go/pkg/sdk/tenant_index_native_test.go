@@ -57,7 +57,7 @@ func TestTenantNativeIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 	job := TenantIndexJob{Scope: TenantIndexScope{"alpha", "red", "handbook", 9, table, 16}}
 	rng := rand.New(rand.NewPCG(37, 19))
@@ -153,4 +153,5 @@ outer:
 	if found < 80 || candidates >= 99980 {
 		t.Fatal("unexpected angular recall or pruning")
 	}
+	testNativeContributionAccess(t, ctx, admin, reader, job, policy, key)
 }

@@ -27,28 +27,41 @@ import (
 	"github.com/antflydb/antfly/go/pkg/sources/management"
 )
 
+const (
+	MaxProfileSources        = 10000
+	MaxProfileBytes          = 64 << 20
+	MaxCatalogBytes          = 64 << 20
+	MaxKnowledgeDomainsBytes = 8 << 20
+)
+
 // KnowledgeDomain is operator policy, never a source or request attribute.
-// Each source is an independently authorized input. A shared group uses
-// one physical pair and recipe with separate tenant/audience key ranges.
+// A shared group uses one physical pair and recipe with distinct key ranges.
+// ContributionACL isolates non-promoting recipes from uniform audiences.
 type KnowledgeDomain struct {
-	SharedGroup   string `json:"shared_group,omitempty"`
-	SourceID      string `json:"source_id"`
-	TenantID      string `json:"tenant_id"`
-	AudienceID    string `json:"audience_id"`
-	AcquisitionID string `json:"acquisition_id"`
-	BindingDigest string `json:"binding_digest"`
+	ContributionACL bool   `json:"contribution_acl,omitempty"`
+	SharedGroup     string `json:"shared_group,omitempty"`
+	SourceID        string `json:"source_id"`
+	TenantID        string `json:"tenant_id"`
+	AudienceID      string `json:"audience_id"`
+	AcquisitionID   string `json:"acquisition_id"`
+	BindingDigest   string `json:"binding_digest"`
 }
 
 func (d KnowledgeDomain) identity() (string, error) {
-	if !canonicalID(d.SourceID) || !validBindingName(d.TenantID) || !validBindingName(d.AudienceID) || len(d.TenantID) > 256 || len(d.AudienceID) > 256 {
+	if d.ContributionACL && d.SharedGroup == "" || !canonicalID(d.SourceID) || !validBindingName(d.TenantID) || !validBindingName(d.AudienceID) || len(d.TenantID) > 256 || len(d.AudienceID) > 256 {
 		return "", errors.New("invalid knowledge domain")
 	}
 	if d.SharedGroup != "" {
 		if !validBindingName(d.SharedGroup) || len(d.SharedGroup) > 256 {
 			return "", errors.New("invalid shared knowledge group")
 		}
-		group := sha256.Sum256([]byte(d.SharedGroup))
-		witness, _ := json.Marshal([]string{"antfly-shared-domain-v1", d.SharedGroup, d.TenantID, d.AudienceID})
+		name, tag := d.SharedGroup, "antfly-shared-domain-v1"
+		if d.ContributionACL {
+			name = "contribution-acl\x00" + name
+			tag = "antfly-contribution-domain-v1"
+		}
+		group := sha256.Sum256([]byte(name))
+		witness, _ := json.Marshal([]string{tag, d.SharedGroup, d.TenantID, d.AudienceID})
 		return fmt.Sprintf("shared-%x-%x", group[:16], sha256.Sum256(witness)), nil
 	}
 	witness, _ := json.Marshal([]string{"antfly-source-domain-v1", d.TenantID, d.AudienceID, d.SourceID})
@@ -80,6 +93,9 @@ func (d KnowledgeDomain) BuildKnowledgeProcessing(p KnowledgePreset) (Processing
 	id, err := d.identity()
 	if err != nil || p.SourceID != "" && p.SourceID != d.SourceID || p.EntityTable != "" && p.EntityTable != declarations.EntityTable(id) || p.Audience != "" && p.Audience != d.AudienceID || p.UpstreamArtifact != "" {
 		return ProcessingDeclaration{}, KnowledgeDeclaration{}, ArtifactBinding{}, errors.New("pinned resolver requires its own source and extraction")
+	}
+	if d.ContributionACL && (len(p.Resolver) != 0 || len(p.Producer) != 0) {
+		return ProcessingDeclaration{}, KnowledgeDeclaration{}, ArtifactBinding{}, errors.New("contribution ACL requires a local extraction and the default exact, non-promoting resolver")
 	}
 	p.ScopeByAudience = d.SharedGroup == ""
 	p.SourceID = d.SourceID
@@ -129,6 +145,25 @@ func (d KnowledgeDomain) pin(profile Profile, source Source, allowRevoked bool) 
 	} else if k.Mode != management.PrivateSourceTables || strings.HasPrefix(source.Identity.Namespace, "knowledge/v1/") || e.Namespace != declarations.AudiencePrefix(id)+"source/"+d.SourceID+"/"+e.Name+"/" {
 		return d, errors.New("private acquisition requires its own namespace")
 	}
+	if d.ContributionACL {
+		// Recheck handwritten and reloaded plans, too. A fused candidate or
+		// a promoted alias could otherwise affect someone else's mention.
+		resolvers, _ := source.Processing.Indexes[0].Config["resolvers"].([]any)
+		if len(resolvers) != 1 || source.Permissions.Mode != "" {
+			return d, errors.New("invalid contribution recipe")
+		}
+		r, _ := resolvers[0].(map[string]any)
+		for key := range r {
+			switch key {
+			case "name", "source_artifact", "resolution_artifact", "source_artifact_kind", "table", "key_template", "candidate_key_prefix", "config_generation", "min_confidence", "promote":
+			default:
+				return d, errors.New("unsupported contribution resolver option")
+			}
+		}
+		if r["promote"] != false || fmt.Sprint(r["min_confidence"]) != "0" || fmt.Sprint(r["config_generation"]) != "1" || r["source_artifact_kind"] != "asset" || r["key_template"] != declarations.RecipePrefix(e)+"{{ slug _entity.label }}/{{ slug _entity.text }}" {
+			return d, errors.New("contribution resolver must use independent exact keys")
+		}
+	}
 	if e.Table != declarations.EntityTable(id) || e.Index != source.Processing.Indexes[0].Name || len(k.Graphs[0].Entities) != 1 {
 		return d, errors.New("graph outside approved domain")
 	}
@@ -165,6 +200,44 @@ func (d KnowledgeDomain) pin(profile Profile, source Source, allowRevoked bool) 
 
 type KnowledgeDomains []KnowledgeDomain
 
+// PinAll resolves each source once for bulk offline provisioning.
+func (domains KnowledgeDomains) PinAll(profile Profile) (KnowledgeDomains, error) {
+	if len(domains) == 0 || len(domains) > MaxProfileSources || len(profile.Sources) != len(domains) {
+		return nil, errors.New("incomplete knowledge domain policy")
+	}
+	sources := make(map[string]Source, len(profile.Sources))
+	for _, s := range profile.Sources {
+		sources[s.ID] = s
+	}
+	pinned := make(KnowledgeDomains, len(domains))
+	for i, d := range domains {
+		s, ok := sources[d.SourceID]
+		if !ok {
+			return nil, errors.New("missing knowledge source")
+		}
+		var err error
+		pinned[i], err = d.pin(profile, s, false)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := pinned.validate(profile, ""); err != nil {
+		return nil, err
+	}
+	return pinned, nil
+}
+
+func (domains KnowledgeDomains) audienceLookup(legacy string) func(string) string {
+	if len(domains) == 0 {
+		return func(string) string { return legacy }
+	}
+	byID := make(map[string]string, len(domains))
+	for _, d := range domains {
+		byID[d.SourceID], _ = d.identity()
+	}
+	return func(id string) string { return byID[id] }
+}
+
 func (domains KnowledgeDomains) audience(id, legacy string) string {
 	if len(domains) == 0 {
 		return legacy
@@ -179,7 +252,7 @@ func (domains KnowledgeDomains) audience(id, legacy string) string {
 }
 
 func (domains KnowledgeDomains) validate(profile Profile, legacy string) error {
-	if len(domains) > 1000 || len(domains) > 0 && legacy != "" {
+	if len(domains) > MaxProfileSources || len(domains) > 0 && legacy != "" {
 		return errors.New("ambiguous knowledge deployment policy")
 	}
 	reserved := map[string]string{}
@@ -218,6 +291,9 @@ func (domains KnowledgeDomains) validate(profile Profile, legacy string) error {
 					return errors.New("sources sharing an input table must use the same native recipe")
 				}
 				recipes[source.Table] = source.Processing
+				if domain.ContributionACL {
+					continue
+				}
 				// Sharing an entity also shares the effects of matching and
 				// promotion. Different authorization needs a narrower domain.
 				id := source.Knowledge.Audience

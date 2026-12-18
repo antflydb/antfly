@@ -587,11 +587,102 @@ const GrantCampaign = struct {
         try write(ctx, "tenant_grants", try std.fmt.allocPrint(a, "{{\"inserts\":{{\"{s}\":{s}}},\"sync_level\":\"write\"}}", .{ grant_key, body }));
     }
 
+    fn stagePage(ctx: *fixture.Context, a: std.mem.Allocator, data: []const u8) ![]const u8 {
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(data, &hash, .{});
+        const digest = try a.dupe(u8, &std.fmt.bytesToHex(hash, .lower));
+        const page = try std.json.Stringify.valueAlloc(a, .{ .index_page = data }, .{});
+        try write(ctx, "tenant_grants", try std.fmt.allocPrint(a, "{{\"inserts\":{{\"p1/{s}\":{s}}},\"sync_level\":\"write\"}}", .{ digest, page }));
+        return digest;
+    }
+
+    fn accessGrant(ctx: *fixture.Context, a: std.mem.Allocator, pub1: search.Publication, owner: []const u8, allow: []const u8, expires: i64) !void {
+        const access = try stagePage(ctx, a, try std.json.Stringify.valueAlloc(a, .{ .version = 1, .grant_key = owner, .revision = 1, .expires = expires, .publication = pub1.digest, .allow = allow }, .{}));
+        const body = try std.json.Stringify.valueAlloc(a, .{ .enabled = true, .revision = 1, .audience_id = "red", .publication = pub1, .access_digest = access, .access_expires = expires }, .{});
+        const key1 = try grants.keyAlloc(a, "alpha", "basic:tenant-reader");
+        try write(ctx, "tenant_grants", try std.fmt.allocPrint(a, "{{\"inserts\":{{\"{s}\":{s}}},\"sync_level\":\"write\"}}", .{ key1, body }));
+    }
+
+    fn accessCampaign(self: *@This(), ctx: *fixture.Context, basic: *fixture.Context, a: std.mem.Allocator, params: []const Json) !void {
+        // Table IDs are assigned at startup. Bind the same three rows as
+        // the SDK fixture to this instance's actual membership relation.
+        const table = self.base.approved.?.table_id;
+        const block = try stagePage(ctx, a, try std.json.Stringify.valueAlloc(a, .{
+            .scope = .{ .tenant_id = "alpha", .audience_id = "red", .collection = "handbook", .generation = 8, .table_id = table, .dimensions = 2 },
+            .start = 0,
+            .values = [_][]const u8{ "[1,0]", "[-1,0]", "[1,0]" },
+        }, .{}));
+        const page = try stagePage(ctx, a, try std.fmt.allocPrint(a,
+            \\{{"tenant_id":"alpha","audience_id":"red","collection":"handbook","generation":8,"vectors":[{{"digest":"{s}","rows":3}}],"revisions":[1,1,1],
+            \\"rows":[["a","john","Red handbook","/4A=","[]"],["b","john","Other source","AYA=","[]"],["r","root","Root","/4A=","[\"john\"]"]],
+            \\"angular":[{{"bucket":14,"docs":[0,2]}}],"terms":[]}}
+        , .{block}));
+        const root = try stagePage(ctx, a, try std.json.Stringify.valueAlloc(a, .{
+            .version = 3,
+            .tenant_id = "alpha",
+            .audience_id = "red",
+            .collection = "handbook",
+            .generation = 8,
+            .membership_table_id = table,
+            .dimensions = 2,
+            .rows = 3,
+            .pages = [_][]const u8{page},
+            .page_rows = [_]u16{3},
+            .last_ids = [_][]const u8{"r"},
+        }, .{}));
+        const pub1: search.Publication = .{ .table_id = table, .collection = "handbook", .generation = 8, .digest = root };
+        const owner = try grants.keyAlloc(a, "alpha", "basic:tenant-reader");
+        const expiry = 4102444800;
+        // The legacy publisher cannot make a version 3 root readable.
+        try self.publish(ctx, a, root, 8, &.{});
+        try readIndex(basic, a, null);
+        try accessGrant(ctx, a, pub1, try key(a), "Bw==", expiry);
+        try readIndex(basic, a, null);
+        try accessGrant(ctx, a, pub1, owner, "/w==", expiry);
+        try readIndex(basic, a, null);
+        try accessGrant(ctx, a, pub1, owner, "Bw==", 1);
+        try readIndex(basic, a, null);
+        try accessGrant(ctx, a, pub1, owner, "Bw==", expiry);
+        try readIndex(basic, a, "Red handbook");
+        try probe(basic, params, null);
+
+        const metadata = ctx.metadata.server.owned_public_http_server orelse return error.MissingMetadataApi;
+        const gate = &metadata.tenant_release_test;
+        var pending = PendingProbe{ .ctx = basic, .params = params, .indexed = true };
+        var group: std.Io.Group = .init;
+        defer group.cancel(ctx.io);
+        gate.store(1, .release);
+        defer gate.store(0, .release);
+        try group.concurrent(ctx.io, PendingProbe.run, .{&pending});
+        const time = @import("antfly_platform").time;
+        const started = time.monotonicNs();
+        while (gate.load(.acquire) != 2) {
+            if (time.monotonicNs() - started > 12 * std.time.ns_per_s) return error.TestReleaseTimeout;
+            try ctx.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        // Only the bitmap pointer changes between admission and release.
+        try accessGrant(ctx, a, pub1, owner, "Bg==", expiry);
+        gate.store(0, .release);
+        try group.await(ctx.io);
+        if (pending.failure) |err| return err;
+        try readIndex(basic, a, "Other source");
+    }
+
     const PendingProbe = struct {
         ctx: *fixture.Context,
         params: []const Json,
         failure: ?anyerror = null,
+        indexed: bool = false,
         fn run(self: *@This()) std.Io.Cancelable!void {
+            if (self.indexed) {
+                var response = query(self.ctx, search.index_statement, false, self.params) catch |err| {
+                    self.failure = err;
+                    return;
+                };
+                defer response.deinit(self.ctx.alloc);
+                if (response.status != 403 or std.mem.indexOf(u8, response.body, "Red handbook") != null) self.failure = error.StaleAccessReleased;
+                return;
+            }
             probe(self.ctx, self.params, null) catch |err| {
                 self.failure = err;
             };
@@ -725,6 +816,8 @@ const GrantCampaign = struct {
         , .{snapshot.digest}));
         try readIndex(&basic, a, null);
 
+        try self.accessCampaign(ctx, &basic, a, params);
+
         // Optional cross-language test using the SDK against both live
         // loopback endpoints, including real page readback and grant writes.
         if (@import("antfly_platform").env.getenv("ANTFLY_TENANT_SDK_PROBE")) |exe| {
@@ -733,7 +826,7 @@ const GrantCampaign = struct {
                 .argv = &.{ exe, "-test.run=^TestTenantNativeIndex$", "-test.v", "--", "tenant-fixture", ctx.base, ctx.metadata_uri, id },
             });
             std.debug.print("{s}{s}", .{ run.stdout, run.stderr });
-            if (run.term != .exited or run.term.exited != 0 or std.mem.indexOf(u8, run.stdout, "tenant_index rows=10000") == null)
+            if (run.term != .exited or run.term.exited != 0 or std.mem.indexOf(u8, run.stdout, "tenant_index rows=10000") == null or std.mem.indexOf(u8, run.stdout, "tenant_acl rows=10000") == null)
                 return error.TenantIndexProbeFailed;
         }
     }

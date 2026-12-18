@@ -26,6 +26,7 @@ const S = []const u8;
 const Json = std.json.Value;
 const Context = local.api_operation.RequestContext;
 const Manifest = struct {
+    membership_table_id: u64 = 0,
     version: u8,
     tenant_id: S,
     audience_id: S,
@@ -34,10 +35,54 @@ const Manifest = struct {
     dimensions: u16,
     rows: u32,
     pages: []const S,
+    page_rows: []const u16 = &.{},
+    last_ids: []const S = &.{},
+};
+
+// Version 3 keeps the data pages common to the audience. Only the issuer
+// may select this immutable bitmap. Its ordinals refer to one exact root,
+// credential and lease, including for a read already in progress.
+const Visibility = struct {
+    bits: S,
+    count: usize,
+
+    fn read(a: A, raw: S, cut: grants.Cut, rows: usize) !Visibility {
+        if (raw.len > 32 << 10) return error.Forbidden;
+        const record = std.json.parseFromSliceLeaky(struct {
+            version: u8,
+            grant_key: S,
+            revision: u64,
+            expires: i64,
+            publication: S,
+            allow: S,
+        }, a, raw, .{}) catch return error.Forbidden;
+        if (record.version != 1 or record.revision != cut.revision or record.expires != cut.access_expires or
+            !std.mem.eql(u8, record.grant_key, cut.grant_key) or
+            !std.mem.eql(u8, record.publication, (cut.publication orelse return error.Forbidden).digest)) return error.Forbidden;
+        const decoder = std.base64.standard.Decoder;
+        const n = decoder.calcSizeForSlice(record.allow) catch return error.Forbidden;
+        if (n != (rows + 7) / 8) return error.Forbidden;
+        const bits = try a.alloc(u8, n);
+        decoder.decode(bits, record.allow) catch return error.Forbidden;
+        if (rows % 8 != 0 and bits[n - 1] >> @intCast(rows % 8) != 0) return error.Forbidden;
+        var count: usize = 0;
+        for (bits) |b| count += @popCount(b);
+        return .{ .bits = bits, .count = count };
+    }
+
+    fn allows(self: Visibility, index: usize) bool {
+        return (self.bits[index / 8] & (@as(u8, 1) << @intCast(index % 8))) != 0;
+    }
+
+    fn any(self: Visibility, start: usize, len: usize) bool {
+        for (start..start + len) |i| if (self.allows(i)) return true;
+        return false;
+    }
 };
 const Block = struct { digest: S, rows: u16 };
 const Page = struct {
     vectors: []const Block = &.{},
+    revisions: []const u64 = &.{},
     tenant_id: S,
     audience_id: S,
     collection: S,
@@ -101,8 +146,11 @@ const BlockReader = struct {
     data: ?[]const S = null,
     fetched: usize = 0,
 
-    fn load(ptr: *anyopaque, ordinal: usize) ![]const f64 {
+    positions: ?[]const u32,
+
+    fn load(ptr: *anyopaque, visible: usize) ![]const f64 {
         const self: *@This() = @ptrCast(@alignCast(ptr));
+        const ordinal: usize = if (self.positions) |positions| positions[visible] else visible;
         if (ordinal < self.base) return error.Forbidden;
         while (self.blocks.len != 0 and ordinal >= self.base + self.blocks[0].rows) {
             self.base += self.blocks[0].rows;
@@ -147,18 +195,40 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
     const root = try fetch(a, server, table, pub1.digest, ctx);
     var bytes: usize = root.len;
     const manifest = std.json.parseFromSliceLeaky(Manifest, a, root, .{}) catch return error.Forbidden;
-    if ((manifest.version != 1 and manifest.version != 2) or manifest.generation != pub1.generation or !std.mem.eql(u8, manifest.collection, pub1.collection) or
+    const restricted = manifest.version == 3;
+    if (restricted != (cut.access_digest.len != 0) or
+        manifest.last_ids.len != manifest.page_rows.len or
+        (if (restricted) manifest.page_rows.len != manifest.pages.len else manifest.page_rows.len != 0)) return error.Forbidden;
+    if ((manifest.version != 1 and manifest.version != 2 and !restricted) or manifest.generation != pub1.generation or !std.mem.eql(u8, manifest.collection, pub1.collection) or
         !std.mem.eql(u8, manifest.tenant_id, tenant) or !std.mem.eql(u8, manifest.audience_id, cut.audience_id)) return error.Forbidden;
+    if (manifest.membership_table_id != (if (restricted) pub1.table_id else @as(u64, 0))) return error.Forbidden;
     if (manifest.rows > engine.index_limit or manifest.pages.len > 512) return error.SqlProgramLimitExceeded;
     if (manifest.dimensions != req.vector.len) return error.InvalidSqlParameters;
-    const rows = try a.alloc([]const Json, manifest.rows);
+    const access = if (restricted) try Visibility.read(a, try fetch(a, server, table, cut.access_digest, ctx), cut, manifest.rows) else null;
+    const rows = try a.alloc([]const Json, if (access) |v| v.count else manifest.rows);
+    const positions = if (restricted) try a.alloc(u32, rows.len) else null;
     const mask = try a.alloc(engine.Match, rows.len);
     @memset(mask, .{});
     const bits = queryBits(req.vector);
     var blocks: std.ArrayList(Block) = .empty;
-    const paged = manifest.version == 2;
+    const paged = manifest.version >= 2;
     var at: usize = 0;
-    for (manifest.pages) |digest| {
+    var visible: usize = 0;
+    var fetched_pages: usize = 0;
+    for (manifest.pages, 0..) |digest, page_index| {
+        try ctx.ensureActive();
+        if (access) |v| {
+            const length = manifest.page_rows[page_index];
+            if (length == 0 or length > 2048 or length > manifest.rows - at) return error.Forbidden;
+            if (!v.any(at, length)) {
+                // Advance the original vector ordinals without fetching any
+                // metadata or vectors belonging to this denied page.
+                try blocks.append(a, .{ .digest = "", .rows = length });
+                at += length;
+                continue;
+            }
+        }
+        fetched_pages += 1;
         // Keep only the row data and selected ordinals. Discard the lookup,
         // decoded envelope and postings before fetching the next page.
         var arena = std.heap.ArenaAllocator.init(scratch);
@@ -171,7 +241,12 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
         if (page.generation != pub1.generation or !std.mem.eql(u8, page.collection, pub1.collection) or
             !std.mem.eql(u8, page.tenant_id, tenant) or !std.mem.eql(u8, page.audience_id, cut.audience_id)) return error.Forbidden;
         const max_rows: usize = if (paged) 2048 else 256;
-        if (page.rows.len == 0 or page.rows.len > max_rows or page.rows.len > rows.len - at) return error.Forbidden;
+        if (page.rows.len == 0 or page.rows.len > max_rows or page.rows.len > manifest.rows - at or
+            (restricted and page.rows.len != manifest.page_rows[page_index])) return error.Forbidden;
+        if (restricted) {
+            if (page.revisions.len != page.rows.len or !std.mem.eql(u8, page.rows[page.rows.len - 1][0], manifest.last_ids[page_index])) return error.Forbidden;
+            for (page.revisions) |revision| if (revision == 0) return error.Forbidden;
+        } else if (page.revisions.len != 0) return error.Forbidden;
         if (paged != (page.vectors.len > 0)) return error.Forbidden;
         var covered: usize = 0;
         for (page.vectors) |block| {
@@ -181,14 +256,8 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
             try blocks.append(a, .{ .digest = try a.dupe(u8, block.digest), .rows = block.rows });
         }
         if (paged and covered != page.rows.len) return error.Forbidden;
-        const matches = mask[at..][0..page.rows.len];
-        for (page.rows, 0..) |row, i| {
-            const cells = try a.alloc(Json, 7);
-            cells[0] = .{ .string = tenant };
-            cells[1] = .{ .string = cut.audience_id };
-            for (cells[2..], row) |*cell, s| cell.* = .{ .string = try a.dupe(u8, s) };
-            rows[at + i] = cells;
-        }
+        const matches = try tmp.alloc(engine.Match, page.rows.len);
+        @memset(matches, .{});
         if (!req.exact) {
             for (page.angular) |list| {
                 if (list.bucket >= 1024) return error.Forbidden;
@@ -207,14 +276,27 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
                 }
             };
         }
+        for (page.rows, 0..) |row, i| {
+            if (access) |v| if (!v.allows(at + i)) continue;
+            if (visible >= rows.len) return error.Forbidden;
+            const cells = try a.alloc(Json, 7);
+            cells[0] = .{ .string = tenant };
+            cells[1] = .{ .string = cut.audience_id };
+            for (cells[2..], row) |*cell, s| cell.* = .{ .string = try a.dupe(u8, s) };
+            rows[visible] = cells;
+            mask[visible] = matches[i];
+            if (positions) |p| p[visible] = @intCast(at + i);
+            visible += 1;
+        }
         at += page.rows.len;
     }
-    if (at != rows.len) return error.Forbidden;
+    if (at != manifest.rows or visible != rows.len) return error.Forbidden;
     if (!paged) return engine.run(a, req, tenant, cut.audience_id, cut.withdrawn, rows, mask, ctx);
-    var reader = BlockReader{ .arena = .init(scratch), .blocks = blocks.items, .manifest = &manifest, .table_id = pub1.table_id, .server = server, .table = table, .ctx = ctx, .remaining = (24 << 20) - bytes };
+    var reader = BlockReader{ .positions = positions, .arena = .init(scratch), .blocks = blocks.items, .manifest = &manifest, .table_id = pub1.table_id, .server = server, .table = table, .ctx = ctx, .remaining = (24 << 20) - bytes };
     defer reader.arena.deinit();
     const result = try engine.runPaged(a, req, tenant, cut.audience_id, cut.withdrawn, rows, mask, .{ .ptr = &reader, .load = BlockReader.load }, ctx);
     if (@import("builtin").is_test) {
+        if (restricted) std.debug.print("tenant_access visible={d} directories={d}/{d}\n", .{ visible, fetched_pages, manifest.pages.len });
         std.debug.print("tenant_vector_blocks exact={} fetched={d} total={d}\n", .{ result.exact, reader.fetched, blocks.items.len });
     }
     return result;

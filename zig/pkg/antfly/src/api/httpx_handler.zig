@@ -9303,7 +9303,9 @@ pub const AntflyApiHandler = struct {
             var audience_parameter: [2]std.json.Value = undefined;
             if (self.retrieval != null) {
                 const admitted = grant orelse return error.Forbidden;
-                if (admitted.audience_id.len == 0) return error.Forbidden;
+                // A credential with a contribution allowlist cannot fall back
+                // to the audience-wide primary evidence scan.
+                if (admitted.audience_id.len == 0 or (!self.indexed and admitted.access_digest.len != 0)) return error.Forbidden;
                 audience_parameter[0] = .{ .string = admitted.audience_id };
                 if (self.indexed) {
                     const publication = admitted.publication orelse return error.Forbidden;

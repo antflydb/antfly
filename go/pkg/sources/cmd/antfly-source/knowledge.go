@@ -54,11 +54,11 @@ func knowledgeCommand(args []string) error {
 		return err
 	}
 	defer file.Close()
-	raw, err := io.ReadAll(io.LimitReader(file, (32<<20)+1))
+	raw, err := io.ReadAll(io.LimitReader(file, sources.MaxCatalogBytes+1))
 	if err != nil {
 		return err
 	}
-	if len(raw) > 32<<20 {
+	if len(raw) > sources.MaxCatalogBytes {
 		return fmt.Errorf("catalog exceeds budget")
 	}
 	var catalog sources.Catalog

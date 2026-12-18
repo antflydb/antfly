@@ -16,16 +16,34 @@
 package sdk
 
 import (
+	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
+type projectionFixture struct {
+	events   []TenantContribution
+	allow    map[string]uint64
+	deadline int64
+	err      error
+}
+
+func (p *projectionFixture) TenantEvents(_, _, _ string) ([]byte, error) {
+	return json.Marshal(p.events)
+}
+func (p *projectionFixture) TenantAllow(context.Context, string, string, string, string) (map[string]uint64, int64, error) {
+	return p.allow, p.deadline, p.err
+}
+
 func TestTenantPromotion(t *testing.T) {
-	for _, scenario := range []string{"rotate", "conflict", "disabled", "wrong revision", "wrong audience", "stale initial", "wrong table", "rollback", "skip", "same generation", "pending", "changed readback"} {
+	for _, scenario := range []string{"rotate", "conflict", "knowledge", "acl conflict", "disabled", "wrong revision", "wrong audience", "stale initial", "wrong table", "rollback", "skip", "same generation", "pending", "changed readback"} {
 		t.Run(scenario, func(t *testing.T) {
 			job := fixtureJob()
 			job.Scope.TableID = 1<<63 + 3
@@ -79,16 +97,18 @@ func TestTenantPromotion(t *testing.T) {
 							Body string `json:"index_page"`
 						} `json:"inserts"`
 					}
-					if json.NewDecoder(r.Body).Decode(&batch) != nil || len(batch.Inserts) != 1 {
+					if json.NewDecoder(r.Body).Decode(&batch) != nil || len(batch.Inserts) == 0 || len(batch.Inserts) > 64 {
 						t.Error("bad staging")
 					}
+					isACL := false
 					for k, v := range batch.Inserts {
+						isACL = strings.Contains(v.Body, `"grant_key"`)
 						if !strings.HasPrefix(k, "p1/") {
 							t.Error("unchecked grant update")
 						}
 						pages[k] = v.Body
 					}
-					if scenario == "conflict" {
+					if scenario == "conflict" || scenario == "acl conflict" && isACL {
 						grant.Enabled = false
 						version++
 					}
@@ -102,12 +122,12 @@ func TestTenantPromotion(t *testing.T) {
 						Inserts map[string]TenantGrant `json:"inserts"`
 					} `json:"tables"`
 				}
-				if json.NewDecoder(r.Body).Decode(&body) != nil || len(body.Reads) != 1 || body.Reads[0].Key != key || body.Reads[0].Table != "tenant_grants" || body.Reads[0].Version != "73" {
+				if json.NewDecoder(r.Body).Decode(&body) != nil || len(body.Reads) != 1 || body.Reads[0].Key != key || body.Reads[0].Table != "tenant_grants" || body.Reads[0].Version != strconv.Itoa(72+commits) {
 					t.Error("missing original grant precondition")
 					w.WriteHeader(400)
 					return
 				}
-				if version != 73 {
+				if version != uint64(72+commits) {
 					w.WriteHeader(409)
 					_, _ = w.Write([]byte(`{"status":"aborted"}`))
 					return
@@ -133,6 +153,57 @@ func TestTenantPromotion(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer c.Close()
+			if scenario == "knowledge" || scenario == "acl conflict" {
+				ctx := t.Context()
+				expiry := time.Now().Add(time.Hour)
+				provider := &projectionFixture{events: job.Events[:3], allow: map[string]uint64{"a": 1, "b": 1, "r": 1}, deadline: expiry.Unix()}
+				handle, err := c.StageTenantKnowledge(ctx, job.Scope, provider)
+				if err != nil {
+					t.Fatal(err)
+				}
+				v, err := handle.Grant(ctx, target.Principal, target.Revision, 73, expiry.Add(time.Hour))
+				if scenario == "acl conflict" {
+					if err == nil || grant.Enabled || commits != 1 {
+						t.Fatal("concurrent revocation lost", err)
+					}
+					return
+				}
+				if err != nil || v != 74 || grant.AccessExpires != expiry.Unix() {
+					t.Fatal("initial contribution access", v, err)
+				}
+				check := func(want byte) {
+					t.Helper()
+					var record tenantVisibility
+					if err := json.Unmarshal([]byte(pages["p1/"+grant.AccessDigest]), &record); err != nil {
+						t.Fatal(err)
+					}
+					bits, err := base64.StdEncoding.DecodeString(record.Allow)
+					if err != nil || len(bits) != 1 || bits[0] != want {
+						t.Fatal("unexpected allowed set", bits, want, err)
+					}
+				}
+				check(7)
+				if _, err = c.RevokeTenantContributions(ctx, target.TenantID, target.Principal, handle.Publication(), "b"); err != nil {
+					t.Fatal(err)
+				}
+				check(5)
+				delete(provider.allow, "a")
+				if _, err = handle.Reconcile(ctx, target.Principal); err != nil {
+					t.Fatal(err)
+				}
+				check(4)
+				provider.allow["a"] = 1
+				if _, err = handle.Reconcile(ctx, target.Principal); err != nil || commits != 3 {
+					t.Fatal("no-op refresh wrote grant", commits, err)
+				}
+				check(4)
+				provider.err = errors.New("catalog unavailable")
+				if err = handle.Watch(ctx, target.Principal, time.Hour); !errors.Is(err, provider.err) {
+					t.Fatal("unreported failure", err)
+				}
+				check(0)
+				return
+			}
 			ref, err := c.PublishTenantIndex(t.Context(), job, target)
 			if scenario == "rotate" {
 				if err != nil || ref == nil || ref.Generation != 7 {
