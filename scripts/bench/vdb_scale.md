@@ -343,6 +343,35 @@ run. Three of four runs failed this additional check. Keep the setting
 experimental. These small burst results do not establish a gain on
 large replacement indexes.
 
+### Reproduce packed row consolidation without a server build
+
+Use the Linux checkpoint fixture on an isolated test device. Supply its
+actual block device and cgroup device number, and choose a new directory.
+
+```sh
+ANTFLY_BENCH_PACKED_DIAGNOSTIC=1 bash scripts/bench/run_hbc_lifecycle.sh \
+  "$fixture" /dev/vda 254:0 "$out"
+```
+
+The diagnostic inserts 2,048 synthetic 128-dimensional vectors after
+a 4,096-vector seed. It runs both arm orders at 300 read IOPS and
+keeps the fixture hash, environment, logs and per-order JSON reports.
+Compare ordinary four-bit postings with incremental rows, WAL trimming
+and packing, ingestion and batched repacking, metadata ranges, deferred
+age work and adaptive idle scheduling. To exercise the native payload
+read-ahead planner on both layouts, also set `ANTFLY_BENCH_PAYLOAD_ADVICE=1`
+and use a separate output directory. The default lifecycle command still
+runs the larger four-arm experiment.
+
+Inspect both `apply_rows_s` and `apply_and_drain_rows_s`. A faster
+writer can leave a longer wait for consolidation. The cold payload
+probes themselves take time before the first idle request and can
+consume the quiet period. The rates exclude those probes. Use the
+reported wait, work and device counters together. This short test uses
+50 ms polling, intermittent reads during idle waits and a small base
+eligible for early consolidation. It cannot qualify a large retained
+index or establish a statistically significant change.
+
 ### Identify which thread incurred storage traffic
 
 On Linux, `hbc_lifecycle.py` reports `thread_charges` under each arm.

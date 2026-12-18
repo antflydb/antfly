@@ -33,6 +33,8 @@ case "${ANTFLY_BENCH_STREAM_BINARY:-0}" in
     1) input=(-i -e STREAM_FIXTURE=1); source_file=$fixture ;;
     *) echo "ANTFLY_BENCH_STREAM_BINARY must be 0 or 1" >&2; exit 2 ;;
 esac
+packed=${ANTFLY_BENCH_PACKED_DIAGNOSTIC:-0}
+[[ "$packed" == 0 || "$packed" == 1 ]] || exit 2
 fine=${ANTFLY_BENCH_FINE_IDLE_POLL:-0}
 case "$fine" in
     0|1) ;;
@@ -48,6 +50,7 @@ overflow=${ANTFLY_BENCH_OVERFLOW_STREAM:-0}
 [[ "$overflow" == 0 || "$overflow" == 1 ]] || exit 2
 [[ "$overflow" == 0 || "$discovery" == 0 ]] || exit 2
 if [[ ${ANTFLY_BENCH_DIRECTORY_STREAM:-0} == 1 || $discovery == 1 || $overflow == 1 ]]; then
+    [[ $packed == 0 ]] || exit 2
     for mixed in 0 1; do
         for turn in 0 1 2 3; do
             pair=0
@@ -119,25 +122,44 @@ ANTFLY_EXPERIMENT_PACK_ROW_WAL=1
 ANTFLY_EXPERIMENT_INGEST_ROW_REPACK=1
 ANTFLY_EXPERIMENT_BATCH_ROW_REPACK=1
 ANTFLY_EXPERIMENT_DEFER_AGE_REPACK=1
-ANTFLY_EXPERIMENT_SCAN_EDGES=1
 ANTFLY_EXPERIMENT_DELTA_METADATA_RANGES=1
+ANTFLY_EXPERIMENT_ADAPTIVE_ROW_IDLE=1
+ANTFLY_CHECKPOINT_PREFIX=4096
+EOF
+if [[ $packed == 1 ]]; then
+    # Keep the small cold-payload diagnostic out of release qualification.
+    # Payload probes can consume the idle grace period on a capped disk.
+    fine=1
+    case "${ANTFLY_BENCH_PAYLOAD_ADVICE:-0}" in
+        0) ;;
+        1) echo ANTFLY_BENCH_PAYLOAD_ADVICE=1 >>"$out/profile.env" ;;
+        *) echo "ANTFLY_BENCH_PAYLOAD_ADVICE must be 0 or 1" >&2; exit 2 ;;
+    esac
+    cat >>"$out/profile.env" <<'EOF'
+ANTFLY_BENCH_SMP_ALLOCATOR=1
+ANTFLY_BENCH_COLD_PAYLOAD=1
+ANTFLY_BENCH_SYNTHETIC_ROWS=6144
+ANTFLY_BENCH_SYNTHETIC_DIMS=128
+EOF
+else
+    cat >>"$out/profile.env" <<'EOF'
+ANTFLY_EXPERIMENT_SCAN_EDGES=1
 ANTFLY_EXPERIMENT_REPACK_CACHE=1
 ANTFLY_EXPERIMENT_DIRECTORY_CACHE=1
 ANTFLY_EXPERIMENT_COUNT_RERANK_BOUNDS=1
 ANTFLY_EXPERIMENT_SKIP_STABLE_OVERFLOW=1
 ANTFLY_EXPERIMENT_COMPACT_RERANK_SORT=1
-ANTFLY_EXPERIMENT_ADAPTIVE_ROW_IDLE=1
 ANTFLY_EXPERIMENT_INHERIT_DELTA_SCANS=1
 ANTFLY_EXPERIMENT_CACHE_WAL_NODES=1
 ANTFLY_BENCH_SYNTHETIC_ROWS=22528
 ANTFLY_BENCH_WINDOWS=9
-ANTFLY_CHECKPOINT_PREFIX=4096
 ANTFLY_BENCH_RESTART_PATH=fixture
 EOF
+fi
 for option in ANTFLY_EXPERIMENT_REFINE_MASK ANTFLY_BENCH_MASK_PAIRS; do
     case "${!option:-0}" in
         0) ;;
-        1) echo "$option=1" >>"$out/profile.env" ;;
+        1) [[ $packed == 0 ]] || exit 2; echo "$option=1" >>"$out/profile.env" ;;
         *) echo "$option must be 0 or 1" >&2; exit 2 ;;
     esac
 done
@@ -146,7 +168,9 @@ if [[ $fine == 1 ]]; then
     echo ANTFLY_BENCH_FINE_IDLE_POLL=1 >>"$out/profile.env"
 fi
 failed=0
-for arm in 10 11 00 01; do
+arms=(10 11 00 01)
+if [[ $packed == 1 ]]; then arms=(00 01); fi
+for arm in "${arms[@]}"; do
     log=$out/$arm.log
     echo "Running sustained=${arm:0:1} rows_first=${arm:1:1}" >&2
     # A failed latency gate still produces a valid receipt. Collect all
@@ -175,6 +199,23 @@ for arm in 10 11 00 01; do
             [[ -s "$out/$arm.diagnostic.json" ]] || exit 1
             failed=1
         }
+        if [[ $packed == 1 ]]; then
+            python3 - "$out/$arm.diagnostic.json" <<'PYREPORT' || failed=1
+import json
+import sys
+with open(sys.argv[1]) as stream:
+    report = json.load(stream)
+for name in ("defaults", "rows"):
+    arm = report[name]
+    if not arm["thread_charges"]:
+        raise SystemExit("Missing thread accounting")
+    print(name, "apply rows/s", round(arm["apply_rows_s"]),
+          "through drain", round(arm["apply_and_drain_rows_s"]),
+          "reopened p95 ms", round(arm["search_p95_ms"]["interleaved"], 3))
+if not report["drain_throughput_ok"]:
+    raise SystemExit("Throughput regression including consolidation")
+PYREPORT
+        fi
     fi
 done
 if [[ $fine == 1 ]]; then exit "$failed"; fi
