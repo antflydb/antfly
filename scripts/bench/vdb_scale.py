@@ -849,6 +849,7 @@ POLICY_FLAGS = {
         "RESERVE_SCAN_EDGES",
     ),
     "defer_wide": ("DEFER_WIDE_MAINTENANCE",),
+    "defer_obsolete": ("DEFER_OBSOLETE_REWRITE",),
     "rows": ROW_STORAGE,
     "row_wal": (*ROW_STORAGE, "TRIM_ROW_WAL"),
     "row_repack": (*ROW_STORAGE, "TRIM_ROW_WAL", "INGEST_ROW_REPACK"),
@@ -865,11 +866,15 @@ POLICY_FLAGS["broad_directory"] = (
     *POLICY_FLAGS["broad_flatten"],
     "FLATTEN_DIRECTORY_PLAN",
 )
-POLICY_FLAGS["broad_refill"] = (
-    *POLICY_FLAGS["broad_directory"],
-    "SAMPLE_POSTING_RESIDENCY",
-    "REFILL_EVICTED_POSTINGS",
-)
+for base, treatment in (
+    ("broad_directory", "broad_refill"),
+    ("checkpoint_plan", "planned_refill"),
+):
+    POLICY_FLAGS[treatment] = (
+        *POLICY_FLAGS[base],
+        "SAMPLE_POSTING_RESIDENCY",
+        "REFILL_EVICTED_POSTINGS",
+    )
 POLICY_FLAGS["row_pack"] = (*POLICY_FLAGS["row_batch"], "PACK_ROW_WAL")
 POLICY_FLAGS["row_edges"] = (*POLICY_FLAGS["row_pack"], "SCAN_EDGES")
 POLICY_FLAGS["row_cache"] = (*POLICY_FLAGS["row_edges"], "REPACK_CACHE")

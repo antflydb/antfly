@@ -3337,6 +3337,18 @@ cannot qualify a configuration or replace the restart and recall checks.
 
 ### Replacement witness overlap
 
+When request intervals are available,
+`source_progress.driver_timing.vector_probe_writes` intersects each
+acknowledged batch interval with the vector probes through the final
+acknowledgement. Report the overlap in seconds, batches with any
+overlap, batches acknowledged during a probe and batches entirely
+inside a single probe. A batch spanning several probes contributes
+once to the count and only the intersecting seconds to the duration.
+Synchronous overlap invalidates the timeline. A positive count of
+complete batches during asynchronous probes demonstrates concurrent
+progress. Zero can also occur when probes are short. Keep the full
+wall time in the throughput denominator in both modes.
+
 For timed receipts with observation intervals,
 `source_progress.driver_timing.scheduled_reads` separates serving arrivals
 scheduled inside a replacement vector probe from other ingestion arrivals.
@@ -5823,6 +5835,42 @@ spent 4.77–4.87 s. Lifecycle reads increased from 2,988–2,992 to
 3,010–3,028. All ordered results and checkpoint sizes matched. The
 faster split phase alone does not establish higher throughput.
 
+### Bounding the interval between a delta and an obsolete-scan rewrite
+
+On Wolfspider, `e60fc83a19` with `delta_scan_edges` acknowledged
+249,728 of 250,000 additional rows. The following 128-row batch hit
+the 180 s read timeout. Its commit status is unknown. The verified
+receipt contains 1,951 acknowledged requests with p95 9.40 s and
+maximum 131.38 s. Of 31,270 scheduled reads, 5,881 hit the client
+limit and zero dispatched requests reported errors. Synchronous vector
+probes occupied 9,260.74 s and acknowledged write requests occupied
+6,099.80 s before the timed-out batch. This diagnostic cannot establish
+the throughput of the asynchronous driver.
+
+Generation 40 spent 1,877.48 s constructing a delta. It installed with
+127,623,146 WAL bytes left. An acceleration request for generation 41
+started a full rewrite with three deltas and 1,644,994,204 obsolete
+scan bytes. The worker overlapped at least 179.97 s of the timed-out
+batch, then exited unsuccessfully during teardown. The watchdog fired
+in `provider_kernel`. Neither overlap nor the watchdog stage identifies
+the blocking call.
+
+Test `--policy defer_obsolete` against the same binary's `shipping`
+control. This independent experiment applies only to optional dead
+scan reclamation after a delta publishes a tail in [64, 128) MiB.
+The maximum wait is the preceding build and publication time excluding
+voluntary pauses, capped at 30 s from installation. Writes cannot
+extend it. A change of WAL generation, a 128 MiB prefix, or a required
+checkpoint bypasses it. Maintenance retains its ordinary opportunity
+to retry after the deadline. The timer does not guarantee dispatch.
+
+Require a successful full publication with measurable obsolete scan
+debt, a larger prefix and a later covered source sequence than at the
+deferred request. Compare output bytes per inserted row, convergence,
+search latency, skipped arrivals and shutdown. The delay can amortize
+work across source batches. It does not cap a running worker's I/O
+or establish recovery from the observed timeout.
+
 ### Testing the broad rewrite threshold
 
 `checkpoint_work.delta_threshold_coverage` reports published deltas
@@ -6020,6 +6068,46 @@ broad rewrite, matching ordered results, and fewer reads per row
 through catch-up and validation than the preceding treatment. It flags
 increased read bytes for review. Keep these experiments opt-in until
 sustained runs establish the tradeoff.
+
+### Comparing both layouts with posting refill
+
+Reuse the sealed active full rewrites from `layouts-directory`. Run only
+the missing planned delta pair on the same mixed sample and binary.
+
+```sh
+bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/mix240-cut-refill" /dev/vda 254:0 layouts-cut-refill "$out/mix240.f32"
+python3 -B scripts/bench/summarize_hbc_nodes.py layouts-cut-refill "$out/mix240-cut-refill" "$out/mix240-directory"
+```
+
+The verifier checks both manifests, the input hash, the changed keys,
+node counts, sealed WAL sizes, exact loads, matrix rows, splits and
+ordered probes at every boundary. The full rewrite fixture also samples
+cgroup counters at worker phase boundaries. The trials ran separately
+and the first delta trial had a slower initial warm p95 (3.84 ms versus
+1.42 ms for the second). Treat elapsed differences as diagnostic.
+
+| Three checkpoints with sampled refill | Planned delta | Planned full |
+|---|---:|---:|
+| Time to install (s) | 5.72 | 3.97–3.98 |
+| Reader drain (s) | 0.72–0.73 | 0.006–0.030 |
+| Checkpoint output (MB) | 74.33 | 99.17 |
+| Output bytes per WAL byte | 4.15 | 5.53 |
+| Checkpoint reads | 1,965–1,986 | 1,208 |
+| Reads through reopen | 4,448–4,461 | 3,311–3,314 |
+| Read MB through reopen | 170.47 | 157.72 |
+| Elapsed through reopen (s) | 33.31–34.18 | 30.60–30.74 |
+| Worst search during consolidation (s) | 0.81 | 0.71 |
+| Final warm p95 (ms) | 1.62 | 1.64–1.66 |
+
+At 66–69% changed keys the full rewrite saved about a quarter of reads
+and wrote a third more bytes. The delta trials spent 2.22–2.34 seconds
+looking up quantized data. The test forces both layouts below the
+production WAL floor. Keep the 75% experimental cutoff unchanged until
+a sustained test accounts for the later cost of merging deltas. To
+isolate sampled refill on the delta path at scale, compare `shipping`,
+`checkpoint_plan` and `planned_refill` with `--policy planned_refill`.
+The comparator requires published delta advice in both planner arms and
+reports read counts and bytes through catch-up and validation.
 
 ### Competing for directory retention during checkpoint output
 

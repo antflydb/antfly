@@ -67,6 +67,48 @@ def receipt():
 
 
 class TestCycles(unittest.TestCase):
+    def test_reused_full_pair_requires_matching_work_and_rankings(self):
+        from summarize_hbc_nodes import compare_cut_pairs
+
+        cycle = {
+            "wal_bytes": 20,
+            "changed_scan_keys": 70,
+            "node_count": 100,
+            "output_bytes": 42,
+            "writer_work": [(10, 11, 2)],
+        }
+        row = {"reader drain ms": 0, "lifecycle reads": 43, "cycles": [cycle]}
+        active = dict(
+            row, sampled_refill=True, directory_plan=True, checkpoint_reader="active"
+        )
+        full = {
+            "sample_sha256": "a",
+            "binary_sha256": "b",
+            "input_hash": "c",
+            "ordered": ["d"],
+            "trials": [active, active],
+        }
+        alternate = dict(cycle, output_bytes=32)
+        delta = dict(full, trials=[dict(row, cycles=[alternate]) for _ in range(2)])
+        self.assertFalse(compare_cut_pairs(full, delta)["interleaved"])
+        for key in ("sample_sha256", "binary_sha256", "input_hash", "ordered"):
+            with self.assertRaises(ValueError):
+                compare_cut_pairs(full, dict(delta, **{key: "changed"}))
+        for key in ("wal_bytes", "changed_scan_keys", "node_count", "writer_work"):
+            with self.assertRaises(ValueError):
+                compare_cut_pairs(
+                    full,
+                    dict(
+                        delta,
+                        trials=[dict(row, cycles=[dict(alternate, **{key: 99})])] * 2,
+                    ),
+                )
+        with self.assertRaises(ValueError):
+            compare_cut_pairs(
+                dict(full, trials=[active, dict(active, checkpoint_reader="parked")]),
+                delta,
+            )
+
     def test_writer_windows_exclude_concurrent_reader_work(self):
         from summarize_hbc_nodes import batch_trace
 

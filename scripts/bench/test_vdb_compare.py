@@ -654,6 +654,24 @@ class CompareTests(unittest.TestCase):
                 checkpoint_work(path)["longest_builds_ns"]["delta.true"],
             )
 
+    def test_probe_intersections_count_acknowledgements_and_split_intervals(self):
+        from vdb_compare import probe_write_overlap
+
+        overlap = probe_write_overlap(
+            [(1, 2), (3, 6), (8, 10)],
+            [(0, 1), (1, 1.25), (1.25, 4), (4, 5), (6, 8), (9, 11)],
+        )
+        self.assertEqual(
+            overlap,
+            {
+                "write_overlap_s": 4,
+                "writes_overlapping": 4,
+                "writes_completed_by_probe_end": 3,
+                "writes_fully_inside": 2,
+                "acknowledged_writes": 6,
+            },
+        )
+
     def test_background_probes_can_overlap_writes_but_not_each_other(self):
         from vdb_compare import driver_timing
 
@@ -671,7 +689,8 @@ class CompareTests(unittest.TestCase):
             probe={"rank": 1},
             witness_s={"vector_probe": [1, 6], "text_probe": [6, 7], "verify": [7, 8]},
         )
-        timing = driver_timing([a, b], 5, [5000])
+        timing = driver_timing([a, b], 5, [5000], write_intervals=[(0, 5)])
+        self.assertEqual(timing["vector_probe_writes"]["write_overlap_s"], 4)
         self.assertEqual(timing["independent_operations_s"], {"vector_probe": 4})
         self.assertEqual(timing["diagnostics_s"], 0)
         b.update(
@@ -728,7 +747,12 @@ class CompareTests(unittest.TestCase):
             {"i": 9, "ms": 2000},
             {"i": 19, "error": "timeout"},
         ]
-        timing = driver_timing([rec, final], 15, [1000], slots)
+        with self.assertRaisesRegex(ValueError, "synchronous vector probe overlaps"):
+            driver_timing(
+                [rec, final], 15, [1000, 2000], write_intervals=[(0, 1), (5, 7)]
+            )
+        timing = driver_timing([rec, final], 15, [1000], slots, [(0, 1)])
+        self.assertEqual(timing["vector_probe_writes"]["writes_overlapping"], 0)
         self.assertEqual(timing["vector_probe_count"], 1)
         self.assertEqual(timing["vector_probe_max_s"], 5)
         groups = timing["scheduled_reads"]
@@ -2830,6 +2854,41 @@ class CompareTests(unittest.TestCase):
             trials["shipping"][1]["checkpoint_work"] = checkpoint_work(path)
             self.assertIn("contaminated_wide_control", issues())
 
+    def test_defer_obsolete_requires_full_publication_of_a_larger_tail(self):
+        self.assertEqual(
+            arm_args("defer_obsolete"),
+            ["-e", "ANTFLY_EXPERIMENT_DEFER_OBSOLETE_REWRITE=1"],
+        )
+        trials = {a: fixture(a) for a in ("shipping", "defer_obsolete")}
+        key = "generation=41 sequence=9900 kind=full attempt=13_1"
+        text = "\n".join(
+            [
+                f"dense posting checkpoint resumed {key} deferred_prefix=127623146 deferred_sequence=9875",
+                f"dense posting checkpoint build started {key} wal_prefix_bytes=135000000 obsolete_scan_bytes=1644994204",
+                f"dense checkpoint worker {key} success=true build_wall_ns=4200",
+                f"dense checkpoint handoff {key} written_bytes=501 completed_wait_ns=40",
+                f"dense posting checkpoint published {key} bytes=501 wal_prefix_bytes=135000000",
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+
+            def exercised(log):
+                path.write_text(log)
+                trials["defer_obsolete"][1]["checkpoint_work"] = checkpoint_work(path)
+                return (
+                    "checkpoint_policy_not_exercised"
+                    not in compare(trials, policy="defer_obsolete")["arms"][
+                        "defer_obsolete"
+                    ]["review"]
+                )
+
+            self.assertTrue(exercised(text))
+            self.assertFalse(exercised(text.replace("kind=full", "kind=delta")))
+            self.assertFalse(exercised(text.replace("1644994204", "0")))
+            self.assertFalse(exercised(text.replace("135000000", "127623146")))
+            self.assertFalse(exercised(text.replace("success=true", "success=false")))
+
     def test_checkpoint_plan_requires_published_savings(self):
         self.assertEqual(
             arm_args("checkpoint_plan"),
@@ -2865,6 +2924,44 @@ class CompareTests(unittest.TestCase):
             self.assertIn("no_quantized_lookup_saving", issues(ns=4000000))
             evidence("shipping", 1, 4096, 4000000)
             self.assertIn("contaminated_page_plan_control", issues())
+
+    def test_refill_is_measured_against_an_active_planner(self):
+        self.assertEqual(
+            arm_args("planned_refill"),
+            [
+                *arm_args("checkpoint_plan"),
+                "-e",
+                "ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY=1",
+                "-e",
+                "ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=1",
+            ],
+        )
+        trials = {
+            a: fixture(a) for a in ("shipping", "checkpoint_plan", "planned_refill")
+        }
+
+        def issues():
+            return compare(trials, policy="planned_refill")["arms"]["planned_refill"][
+                "review"
+            ]
+
+        for count, (_, m) in enumerate(trials.values()):
+            m.update(
+                guest_reads_per_row=3 - count,
+                reads_per_row_through_validation=3 - count,
+                guest_read_bytes_per_row=10,
+                read_bytes_per_row_through_validation=11,
+            )
+            m["checkpoint_work"] = {
+                "work": {"published.delta.page_plan_calls": {"total": count}}
+            }
+        self.assertEqual([], issues())
+        trials["planned_refill"][1]["guest_read_bytes_per_row"] = 12
+        self.assertIn("higher_refill_guest_read_bytes_per_row", issues())
+        trials["checkpoint_plan"][1]["checkpoint_work"] = {}
+        self.assertIn("missing_checkpoint_plan_control", issues())
+        trials["planned_refill"][1]["checkpoint_work"] = {}
+        self.assertIn("checkpoint_policy_not_exercised", issues())
 
     def test_node_budget_requires_bounded_publication_and_measured_savings(self):
         self.assertEqual(
