@@ -4651,6 +4651,10 @@ components:
           enum: [all, incomplete, needs_review]
           default: all
           description: "all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion."
+        exact_key:
+          type: string
+          minLength: 1
+          description: Restrict this pass to one nonempty source key. Cannot be combined with range bounds or shard cursors. A missing key scans zero rows.
         from_key:
           type: string
           description: Exclusive lower bound source document key. Use the prior response next_key to continue.

@@ -2099,6 +2099,9 @@ pub const QualitySummary = struct {
 pub const ArtifactReprocessSelection = enum { all, incomplete, needs_review, preview_review };
 
 pub const DocumentArtifactTableReprocessRequest = struct {
+    // Internal owner-wire flag. Both bounds carry the same nonempty ID so
+    // dropping the flag can only narrow the selection to an empty range.
+    exact: bool = false,
     selection: ArtifactReprocessSelection = .all,
     reasons: []const ReviewReason = &.{},
     from_key: []const u8 = "",
@@ -2114,7 +2117,7 @@ pub const DocumentArtifactTableReprocessRequest = struct {
         // Preserve the legacy initial-request envelope. Only actual resumes
         // add the marker; an empty cursor remains distinct from an open bound.
         inline for (comptime std.meta.fieldNames(@This())) |name| {
-            const emit = if (comptime std.mem.eql(u8, name, "resume_from_key")) self.resume_from_key else if (comptime std.mem.eql(u8, name, "selection")) self.selection != .all else if (comptime std.mem.eql(u8, name, "reasons")) self.reasons.len != 0 else true;
+            const emit = if (comptime std.mem.eql(u8, name, "exact")) self.exact else if (comptime std.mem.eql(u8, name, "resume_from_key")) self.resume_from_key else if (comptime std.mem.eql(u8, name, "selection")) self.selection != .all else if (comptime std.mem.eql(u8, name, "reasons")) self.reasons.len != 0 else true;
             if (emit) {
                 try writer.objectField(name);
                 try writer.write(@field(self, name));
