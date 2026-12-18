@@ -6712,6 +6712,17 @@ pub const ApiHttpServer = struct {
             error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable, error.LogicalCaptureControlChanged, error.LogicalCaptureReceiptPending, error.MetadataMutationOutcomeUnknown, error.TableTopologyProtocolUpgradeRequired => {},
             else => std.log.warn("publication capture maintenance deferred err={s}", .{@errorName(err)}),
         };
+        // The metadata leader serves cluster backups even when its session
+        // supervisor is local-only. Resume unfinished pin cleanup there after
+        // failover, using the same durable cohort cursor as other coordinators.
+        if (self.mutationBackgroundExecutionPermitted() and
+            (!self.cfg.session_maintenance_local_only or self.permitPublicationCoordinator()))
+        {
+            self.recoverBackupCohortSlice() catch |err| switch (err) {
+                error.UnsupportedOperation, error.Canceled, error.DeadlineExceeded => {},
+                else => std.log.warn("backup cohort recovery deferred err={s}", .{@errorName(err)}),
+            };
+        }
         if (self.cfg.session_maintenance_local_only) {
             // The metadata issuer owns prepared decisions and native source
             // cleanup even when session maintenance is local-only.
@@ -6744,10 +6755,6 @@ pub const ApiHttpServer = struct {
             try self.scheduleDocumentsOnce();
             return;
         }
-        self.recoverBackupCohortSlice() catch |err| switch (err) {
-            error.UnsupportedOperation, error.Canceled, error.DeadlineExceeded => {},
-            else => std.log.warn("backup cohort recovery deferred err={s}", .{@errorName(err)}),
-        };
         self.scheduleMemoryOnce() catch |err| switch (err) {
             error.UnsupportedOperation, error.MemoryRevisionConflict, error.MemoryCommitPending, error.MemoryRetryNotReady, error.StoredDestinationAuthorizationRevoked, error.StoredDestinationCredentialUnsupported, error.GroupLeaderUnavailable, error.NotLeader, error.ShardWorkChanged, error.TableNotFound => {},
             else => std.log.warn("native memory maintenance deferred err={s}", .{@errorName(err)}),

@@ -10517,24 +10517,12 @@ pub const DataServer = struct {
             _ = self.kernel_owner_source.?.withContextHost(&self.context_host.?);
         }
         self.syncInferenceRuntimeConfig();
-        if (self.quepaxa_shards != null) {
+        // Any distributed data server may resume a committed backup.
+        // Cleanup must reach its original capture node even when another
+        // replica wins the recovery race.
+        if (self.quepaxa_shards != null or (self.data_raft != null and self.remote_metadata != null)) {
             const router = self.dataReadGroupRouter();
             const executor = try self.distributedReadExecutor();
-            // A QuePaxa frontend may host none of a transaction's shards.
-            // Route phase messages to their voters through the participant
-            // service, with the same local port for co-located participants.
-            self.write_source.hosted_transaction_worker = antfly.public_api.distributed_txn.HostedParticipantWorker.init(
-                self.write_source.catalog,
-                router,
-                self.write_source.source(),
-                .{
-                    .ptr = self,
-                    .vtable = &.{ .execute = executeDistributedParticipant },
-                    .realtime_ns_fn = executor.realtime_ns_fn,
-                    .clock_io = executor.clock_io,
-                },
-            );
-            _ = self.write_source.hosted_transaction_worker.?.withInternalServiceAuth(api_server_cfg.internal_service_secret, api_server_cfg.internal_service_issuer);
             self.routed_backup_source = antfly.public_api.table_writes.HostedProvisionedTableWriteSource.init(
                 self.write_source.replica_root_dir,
                 self.write_source.catalog,
@@ -10544,24 +10532,40 @@ pub const DataServer = struct {
             const backup = &self.routed_backup_source.?;
             backup.backend_runtime = self.backend_runtime;
             _ = backup.withInternalServiceAuth(api_server_cfg.internal_service_secret, api_server_cfg.internal_service_issuer);
-            self.routed_index_activation = antfly.raft.hosted_shard_ops.HostedShardDbAdapter.init(
-                self.alloc,
-                self.write_source.catalog,
-                router,
-                executor,
-                self.localShardDbAdapter(),
-            );
-            const activation = &self.routed_index_activation.?;
-            _ = activation.withInternalServiceAuth(api_server_cfg.internal_service_secret, api_server_cfg.internal_service_issuer);
-            _ = backup.withIndexActivationAdapter(activation.adapter());
-            const routed_source = backup.source();
             self.write_source.backup_local_node_id = if (self.store_registration) |registration| registration.node_id else router.localNodeId();
-            self.write_source.routed_backup_source = routed_source;
-            self.write_source.routed_index_activation_source = routed_source;
-            self.liveRuntimeWriteSource().index_activation_ownership = .{
-                .ptr = self,
-                .vtable = &.{ .is_local_leader = ownsLocalIndexActivation },
-            };
+            self.write_source.routed_backup_source = backup.source();
+            if (self.quepaxa_shards != null) {
+                // A QuePaxa frontend may host none of a transaction's shards.
+                // Route phase messages to their voters through the participant
+                // service, with the same local port for co-located participants.
+                self.write_source.hosted_transaction_worker = antfly.public_api.distributed_txn.HostedParticipantWorker.init(
+                    self.write_source.catalog,
+                    router,
+                    self.write_source.source(),
+                    .{
+                        .ptr = self,
+                        .vtable = &.{ .execute = executeDistributedParticipant },
+                        .realtime_ns_fn = executor.realtime_ns_fn,
+                        .clock_io = executor.clock_io,
+                    },
+                );
+                _ = self.write_source.hosted_transaction_worker.?.withInternalServiceAuth(api_server_cfg.internal_service_secret, api_server_cfg.internal_service_issuer);
+                self.routed_index_activation = antfly.raft.hosted_shard_ops.HostedShardDbAdapter.init(
+                    self.alloc,
+                    self.write_source.catalog,
+                    router,
+                    executor,
+                    self.localShardDbAdapter(),
+                );
+                const activation = &self.routed_index_activation.?;
+                _ = activation.withInternalServiceAuth(api_server_cfg.internal_service_secret, api_server_cfg.internal_service_issuer);
+                _ = backup.withIndexActivationAdapter(activation.adapter());
+                self.write_source.routed_index_activation_source = backup.source();
+                self.liveRuntimeWriteSource().index_activation_ownership = .{
+                    .ptr = self,
+                    .vtable = &.{ .is_local_leader = ownsLocalIndexActivation },
+                };
+            }
         }
         // Request allocations must share identity with the process allocator
         // used by DB internals (c_allocator when libc is linked): search hits

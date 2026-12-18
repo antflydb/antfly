@@ -1356,6 +1356,23 @@ class BackupReplyFault(OwnerLinkFault):
         super().__init__(window)
         self.replies = []
         self.seals = []
+        self.coordinator = None
+        self.replica_root = None
+        self.live_pin = None
+        self.crashed = threading.Event()
+
+    def block(self, index, body):
+        if not super().block(index, body):
+            return False
+        # Release is issued only after the aggregate manifest is durable.
+        # Cut delivery before the owner can write its release tombstone.
+        if self.window == "backup_release_crash":
+            with self.lock:
+                if not self.crashed.is_set():
+                    self.coordinator.kill()
+                    self.coordinator.wait(timeout=10)
+                    self.crashed.set()
+        return True
 
     def matches(self, body):
         # Pin control and artifact export share the same HTTP route.
@@ -1363,6 +1380,7 @@ class BackupReplyFault(OwnerLinkFault):
             "backup_pin_reply": "seal",
             "backup_shard_reply": "backup_id",
             "backup_release_reply": "release",
+            "backup_release_crash": "release",
         }[self.window]
         return field in body and body.get("_fault_path", "").endswith("/backup-shard")
 
@@ -1374,6 +1392,12 @@ class BackupReplyFault(OwnerLinkFault):
             with self.lock:
                 if "seal" in body:
                     self.seals.append((index, response.json()))
+                if self.window == "backup_release_crash" and "backup_id" in body:
+                    # Once the aggregate commits, a surviving worker may
+                    # reclaim locally before the client sees the disconnect.
+                    pins = list(self.replica_root.rglob("cohort-pin-*"))
+                    if len(pins) == 1 and pins[0].is_dir():
+                        self.live_pin = pins[0]
                 if self.matches(body):
                     self.replies.append((index, body, response.json()))
 
@@ -1384,6 +1408,7 @@ def owner_link_fault(request, monkeypatch):
         "backup_shard_reply",
         "backup_pin_reply",
         "backup_release_reply",
+        "backup_release_crash",
     ):
         fault_type = BackupReplyFault
     elif request.param.startswith("cdc_"):
@@ -1641,7 +1666,12 @@ def faulted_merge_cluster(owner_link_fault, three_by_three_backup_cluster):
 @backups.both_replication_backends
 @pytest.mark.parametrize(
     "owner_link_fault",
-    ["backup_shard_reply", "backup_pin_reply", "backup_release_reply"],
+    [
+        "backup_shard_reply",
+        "backup_pin_reply",
+        "backup_release_reply",
+        "backup_release_crash",
+    ],
     indirect=True,
 )
 @pytest.mark.parametrize("backup_format", ["portable", "native"])
@@ -1669,6 +1699,7 @@ def test_backup_recovers_lost_owner_reply(
             if item.is_file()
         }
 
+    crash = owner_link_fault.window == "backup_release_crash"
     pin = owner_link_fault.window != "backup_shard_reply"
     with requests.Session() as session, ExitStack() as stack:
         backups._create_cluster_table_when_admitted(
@@ -1686,39 +1717,63 @@ def test_backup_recovers_lost_owner_reply(
         # is remote even when all three data voters host every shard.
         ingress = None
         if pin and cluster.backend == "quepaxa":
-            ingress, log, _ = stack.enter_context(cluster.additional_data_frontend())
+            ingress, log, owner_link_fault.coordinator = stack.enter_context(
+                cluster.additional_data_frontend()
+            )
 
         def submit(body):
             for _ in range(3):
                 url = ingress or cluster.backup_url(timeout_s=30)
+                if crash and not ingress:
+                    owner_link_fault.coordinator = cluster.metadata_procs[
+                        cluster.metadata_public_urls.index(url)
+                    ]
                 response = session.post(f"{url}/backup", json=body, timeout=30)
                 if not backups._is_metadata_not_leader_response(response):
                     return response
             pytest.fail(cluster.debug_logs())
 
-        owner_link_fault.heal_with_lost_reply()
-        response = submit(request)
-        assert owner_link_fault.reply_dropped.is_set(), (
-            response.text,
-            backups._read_log_tail(log) if ingress else cluster.debug_logs(),
-        )
-        assert response.status_code == 200, (
-            response.text,
-            backups._read_log_tail(log) if ingress else cluster.debug_logs(),
-        )
-        outcome = backups._check_response(response)
+        aggregate_path = repository / "lost-shard-reply-cluster-metadata.json"
+        if crash:
+            owner_link_fault.replica_root = cluster.root
+            with pytest.raises(requests.ConnectionError):
+                submit(request)
+            assert owner_link_fault.crashed.wait(10), cluster.debug_logs()
+            assert owner_link_fault.coordinator.poll() is not None
+            committed = aggregate_path.read_bytes()
+            assert owner_link_fault.live_pin is not None
+            owner_link_fault.heal()
+        else:
+            owner_link_fault.heal_with_lost_reply()
+            response = submit(request)
+            assert owner_link_fault.reply_dropped.is_set(), (
+                response.text,
+                backups._read_log_tail(log) if ingress else cluster.debug_logs(),
+            )
+            assert response.status_code == 200, (
+                response.text,
+                backups._read_log_tail(log) if ingress else cluster.debug_logs(),
+            )
+            outcome = backups._check_response(response)
         if pin:
-            assert outcome["status"] == "completed", outcome
-            first = owner_link_fault.replies[0]
-            if owner_link_fault.window == "backup_pin_reply":
-                _, replay = owner_link_fault.replies
-                assert first == replay, "pin retry changed the source, fence or handle"
-                handle = first[2]
+            if crash:
+                index, handle = owner_link_fault.seals[0]
+                assert owner_link_fault.observed() == {index}
             else:
-                handle = first[1]["release"]
+                assert outcome["status"] == "completed", outcome
+                first = owner_link_fault.replies[0]
+                index = first[0]
+                if owner_link_fault.window == "backup_pin_reply":
+                    _, replay = owner_link_fault.replies
+                    assert first == replay, (
+                        "pin retry changed the source, fence or handle"
+                    )
+                    handle = first[2]
+                else:
+                    handle = first[1]["release"]
 
-            assert owner_link_fault.seals[0] == (first[0], handle)
-            node_id = cluster.data_node_ids[first[0]]
+            assert owner_link_fault.seals[0] == (index, handle)
+            node_id = cluster.data_node_ids[index]
             owner_root = cluster.root / f"data-{node_id}-replicas"
 
             # Only the node that supplied the pin may reclaim it. Check the
@@ -1727,15 +1782,27 @@ def test_backup_recovers_lost_owner_reply(
                 markers = list(cluster.root.rglob("cohort-pin-*.released"))
                 return (
                     len(markers) == 1
+                    and (
+                        not crash
+                        or markers[0].with_suffix("") == owner_link_fault.live_pin
+                    )
                     and markers[0].is_relative_to(owner_root)
                     and markers[0].read_bytes() == bytes(handle["digest"])
                     and not markers[0].with_suffix("").exists()
                 )
 
-            assert wait_until(released, timeout_s=30), cluster.debug_logs()
-            aggregate = json.loads(
-                (repository / "lost-shard-reply-cluster-metadata.json").read_bytes()
+            assert wait_until(released, timeout_s=30), (
+                owner_link_fault.live_pin,
+                [
+                    (path, path.read_bytes().hex())
+                    for path in cluster.root.rglob("cohort-pin-*.released")
+                ],
+                owner_link_fault.replies,
+                cluster.debug_logs(),
             )
+            if crash:
+                assert aggregate_path.read_bytes() == committed
+            aggregate = json.loads(aggregate_path.read_bytes())
             (published,) = aggregate["tables"]
             manifest = json.loads(
                 (

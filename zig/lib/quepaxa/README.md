@@ -181,6 +181,10 @@ reserved for reconciliation. The [backup fault tests](../../e2e/antfly/test_onli
 check both outcomes for portable and native backups on Raft and QuePaxa.
 They also drop the successful release reply and verify that the original
 owner durably recorded the handle digest and removed the pinned directory.
+A separate case kills the backup coordinator before the release reaches
+the owner. A surviving server resumes cleanup from the catalog, leaving
+the committed manifest unchanged and recording the release only on the
+original capture node.
 
 The shared host enrollment binds a fresh disk to an independently authorized
 successor configuration and sealed predecessor cut. Its directory claim and
