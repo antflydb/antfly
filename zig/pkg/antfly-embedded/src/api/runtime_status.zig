@@ -310,6 +310,7 @@ const TargetedIndexAuthority = struct {
     // The observation generation which bound `expectation`. A delayed
     // targeted publication may never roll desired authority backwards.
     expectation_observation_generation: u64 = 0,
+    catalog_identity_epoch: u64 = 0,
     // Once the exact target publishes queryable state (or an exact failure),
     // it no longer remains stale. The active transition still waits for a
     // fresh post-release table observation; the accepted identity then
@@ -1735,6 +1736,65 @@ pub const TableRuntimeSnapshotCache = struct {
         errdefer token.alloc.free(owned);
         const state = try self.ensureTableLocked(name);
         token.table_epochs.putAssumeCapacityNoClobber(owned, .{ .epoch = state.epoch, .removal_candidate = false });
+    }
+
+    // A replica can observe index replacement without owning the DDL. A
+    // data-plane watermark for the retired identity must not permanently
+    // quarantine the new writer. Only a fenced catalog read may replace it.
+    fn retiredExpectation(state: *TableState, item: db_mod.types.DBIndexStats) ?*TargetedIndexAuthority {
+        if (!item.coverage_identity_ready or item.coverage_generation == 0) return null;
+        const authority = state.index_authorities.getPtr(item.name) orelse return null;
+        if (authority.owner_active or authority.transition_active or !authority.target_authority_handed_off) return null;
+        const exact = switch (authority.expectation) {
+            .exact => |identity| identity,
+            else => return null,
+        };
+        if (exact.incarnation == item.coverage_generation) return null;
+        return authority;
+    }
+
+    pub fn needsCatalogIdentity(self: *@This(), table: []const u8, item: db_mod.types.DBIndexStats) bool {
+        lockAtomic(&self.mutex);
+        defer self.mutex.unlock();
+        return retiredExpectation(self.tables.get(table) orelse return false, item) != null;
+    }
+
+    pub fn reconcileCatalogIdentity(
+        self: *@This(),
+        token: *const CatalogToken,
+        table: []const u8,
+        metadata_epoch: u64,
+        desired: IndexIdentity,
+        item: db_mod.types.DBIndexStats,
+    ) bool {
+        if (metadata_epoch == 0 or !indexMatchesTargetIdentity(item, desired)) return false;
+        const captured = token.table_epochs.get(table) orelse return false;
+        const state = self.lockExistingTableMutation(table) orelse return false;
+        defer self.unlockTableMutation(state);
+        lockAtomic(&self.mutex);
+        defer self.mutex.unlock();
+        if (!std.meta.eql(captured.epoch, state.epoch)) return false;
+        const authority = retiredExpectation(state, item) orelse return false;
+        if (metadata_epoch <= authority.catalog_identity_epoch) return false;
+
+        // Fence every previously sampled publisher. Keep the old rows stale
+        // until a new observation supplies its own serving and replay proof.
+        self.advanceInvalidationEpochLocked();
+        self.advanceTopologyRevisionLocked();
+        state.epoch.invalidation_epoch = self.next_invalidation_epoch;
+        authority.deinit(self.alloc);
+        authority.* = .{
+            .transition_revision = self.takeTargetedIndexTransitionRevisionLocked(),
+            .transition_active = false,
+            .owner_active = false,
+            .accept_target_after_observation_generation = self.next_observation_generation,
+            .catalog_identity_epoch = metadata_epoch,
+            .expectation = .{ .exact = .{ .kind = desired.kind, .incarnation = desired.incarnation, .config_hash = desired.config_hash } },
+            .target_authority_handed_off = true,
+        };
+        markTargetObservationStaleLocked(state, desired.index_name);
+        self.syncReadViewAuthorityLocked(table, state);
+        return true;
     }
 
     /// Publishes one owned observation in O(indexes in that group), independent
@@ -8807,6 +8867,56 @@ fn consumerTests() type {
             var unknown = (try cache.snapshotGroupStatus(alloc, "docs", 7)).?;
             defer unknown.deinit(alloc);
             try std.testing.expect(!unknown.metadata.target_observation_complete);
+        }
+
+        test "catalog replacement requires matching writer and fences retired observations" {
+            const alloc = std.testing.allocator;
+            var cache = TableRuntimeSnapshotCache.init(alloc);
+            defer cache.deinit();
+            const old = TableRuntimeSnapshotCache.IndexIdentity{ .index_name = "links", .kind = .graph, .incarnation = 10, .config_hash = 21 };
+            const desired = TableRuntimeSnapshotCache.IndexIdentity{ .index_name = "links", .kind = .graph, .incarnation = 2, .config_hash = 22 };
+            var indexes = [_]db_mod.types.DBIndexStats{.{
+                .name = @constCast("links"),
+                .kind = .graph,
+                .coverage_identity_ready = true,
+                .coverage_generation = 10,
+                .coverage_config_hash = 21,
+            }};
+            const status = LocalTableRuntimeStatus{
+                .group_id = 7,
+                .metadata = .{ .source = .live_writer_publish, .freshness = .fresh },
+                .stats = .{ .index_count = 1, .indexes = &indexes },
+            };
+            const initial = try cache.capturePublicationToken("docs");
+            try std.testing.expectEqual(TableRuntimeSnapshotCache.PublishResult.published, try cache.publishGroup(initial, "docs", status));
+            cache.markIndexTargetObservationPending("docs", 7, old, 1);
+            const delayed = try cache.capturePublicationToken("docs");
+            var catalog = try cache.beginCatalogRead(alloc, null);
+            defer catalog.deinit();
+            const retired = indexes[0];
+            indexes[0].coverage_generation = 2;
+            try std.testing.expect(!cache.reconcileCatalogIdentity(&catalog, "docs", 5, desired, indexes[0]));
+            indexes[0].coverage_config_hash = 22;
+            try std.testing.expect(cache.needsCatalogIdentity("docs", indexes[0]));
+            try std.testing.expect(cache.reconcileCatalogIdentity(&catalog, "docs", 5, desired, indexes[0]));
+            try std.testing.expect(!cache.reconcileCatalogIdentity(&catalog, "docs", 6, old, retired));
+            try std.testing.expectEqual(TableRuntimeSnapshotCache.PublishResult.stale_table, try cache.publishGroup(delayed, "docs", status));
+            var stale = (try cache.snapshotGroupStatus(alloc, "docs", 7)).?;
+            defer stale.deinit(alloc);
+            try std.testing.expect(stale.stats.indexes[0].runtime_observation_stale);
+            var current = try cache.beginCatalogRead(alloc, null);
+            defer current.deinit();
+            try std.testing.expect(!cache.reconcileCatalogIdentity(&current, "docs", 4, old, retired));
+            const token = try cache.capturePublicationToken("docs");
+            try std.testing.expectEqual(TableRuntimeSnapshotCache.PublishResult.published, try cache.publishGroup(token, "docs", status));
+            var observed = (try cache.snapshotGroupStatus(alloc, "docs", 7)).?;
+            defer observed.deinit(alloc);
+            try std.testing.expect(!observed.stats.indexes[0].runtime_observation_stale);
+            try std.testing.expectEqual(@as(u64, 2), observed.stats.indexes[0].coverage_generation);
+            _ = cache.fenceTargetedIndexPublications("docs", "links").?;
+            var concurrent = try cache.beginCatalogRead(alloc, null);
+            defer concurrent.deinit();
+            try std.testing.expect(!cache.reconcileCatalogIdentity(&concurrent, "docs", 7, old, retired));
         }
 
         test "exact target advance before first status remains index scoped" {

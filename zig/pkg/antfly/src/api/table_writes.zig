@@ -32349,7 +32349,7 @@ fn parseStartupConfiguredIndexes(
     };
 }
 
-fn targetedIndexExpectationFromCatalog(
+pub fn targetedIndexExpectationFromCatalog(
     alloc: std.mem.Allocator,
     indexes_json: []const u8,
     index_name: []const u8,

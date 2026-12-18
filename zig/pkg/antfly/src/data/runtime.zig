@@ -37510,6 +37510,19 @@ pub const DataServer = struct {
             if (try self.collectOwnedRuntimeSnapshotForTable(local_groups, table, active_target, budget)) |entry| {
                 var owned_entry = entry;
                 errdefer owned_entry.deinit(self.alloc);
+                // Reconcile only a fresh local writer against this head-fenced
+                // catalog. Cached and synthetic rows cannot replace a watermark.
+                reconcile: for (owned_entry.statuses.items) |status| {
+                    if (status.metadata.source != .live_writer_publish or status.metadata.freshness != .fresh) continue;
+                    for (status.stats.indexes) |item| {
+                        if (!cache.needsCatalogIdentity(table.name, item)) continue;
+                        const desired = antfly.public_api.table_writes.targetedIndexExpectationFromCatalog(self.alloc, table.indexes_json, item.name) catch continue;
+                        if (desired == .exact and cache.reconcileCatalogIdentity(&catalog_token, table.name, snapshot.status.metadata_epoch, desired.exact, item)) {
+                            self.runtime_status_dirty.store(true, .release);
+                            break :reconcile;
+                        }
+                    }
+                }
                 annotateRuntimeSnapshotOwner(&owned_entry, registration, status_generation);
                 try snapshots.append(self.alloc, owned_entry);
             }

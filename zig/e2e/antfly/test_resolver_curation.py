@@ -890,7 +890,17 @@ def test_runtime_entity_curation_preserves_future_promotion(
 
 
 def test_retired_resolver_requires_explicit_namespace_migration(stateful_api):
-    api = stateful_api
+    _assert_retired_resolver(stateful_api)
+
+
+@both_replication_backends
+def test_distributed_retired_resolver_requires_explicit_namespace_migration(
+    three_by_three_backup_cluster, replicated_api
+):
+    _assert_retired_resolver(replicated_api, cluster=three_by_three_backup_cluster)
+
+
+def _assert_retired_resolver(api, *, cluster=None):
     suffix = uuid4().hex[:8]
     destination = f"namespace_entities_{suffix}"
     source = f"namespace_docs_{suffix}"
@@ -935,30 +945,75 @@ def test_retired_resolver_requires_explicit_namespace_migration(stateful_api):
             }
         ],
     }
+    if cluster is not None:
+        read_committed_document(api, f"/tables/{source}/documents/note", 404)
     api.post(f"/tables/{source}/batch", {"inserts": {"note": {"kg": extraction}}})
 
     def wait_for_graph(prefix):
+        traversal = {
+            "index": "knowledge",
+            "traverse": {
+                "start": {"keys": ["note"]},
+                "direction": "out",
+                "max_depth": 1,
+            },
+        }
+        gateways = (
+            [api]
+            if cluster is None
+            else [type(api)(api.s, url, None) for url in cluster.data_api_urls]
+        )
+        expected = {
+            prefix + "/juniper",
+            ("entity" if prefix == "entity" else "product") + "/ledger",
+        }
+        observations = {}
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
-            status = api.get(path)["status"]
-            if status["total_edges"] == 3 and not status["rebuilding"]:
-                traversal = {
-                    "index": "knowledge",
-                    "traverse": {
-                        "start": {"keys": ["note"]},
-                        "direction": "out",
-                        "max_depth": 1,
-                    },
+            for index, gateway in enumerate(gateways):
+                # An observing gateway can still have the catalog cut between
+                # DELETE and POST. Only poll reads during propagation.
+                detail = gateway._request("GET", path)
+                if cluster is not None and detail.status_code in (404, 503):
+                    observations[index] = {"detail": detail.status_code}
+                    continue
+                detail.raise_for_status()
+                status = detail.json()["status"]
+                observations[index] = {
+                    key: status.get(key)
+                    for key in (
+                        "total_edges",
+                        "rebuilding",
+                        "readiness_state",
+                        "pending_reasons",
+                        "replay_applied_sequence",
+                        "replay_target_sequence",
+                    )
                 }
-                result = api.post(
+                if (
+                    status["total_edges"] != 3
+                    or status["rebuilding"]
+                    or status["readiness_state"] != "ready"
+                ):
+                    continue
+                reply = gateway._request(
+                    "POST",
                     f"/tables/{source}/query",
                     {"limit": 0, "graph_queries": {"n": traversal}},
                 )
-                nodes = result["responses"][0]["graph_results"]["n"]["nodes"]
-                if prefix + "/juniper" in {node["key"] for node in nodes}:
-                    return
+                if cluster is not None and reply.status_code == 503:
+                    observations[index]["query"] = reply.text[:200]
+                    continue
+                reply.raise_for_status()
+                nodes = reply.json()["responses"][0]["graph_results"]["n"]["nodes"]
+                observations[index]["keys"] = {node["key"] for node in nodes}
+            if observations and all(
+                row.get("keys") == expected for row in observations.values()
+            ):
+                return
             time.sleep(0.25)
-        pytest.fail(f"Graph did not converge for {prefix}: {status}")
+        logs = cluster.debug_logs() if cluster is not None else ""
+        pytest.fail(f"Graph did not converge for {prefix}: {observations}\n{logs}")
 
     wait_for_graph("entity")
     api._request("DELETE", path).raise_for_status()
@@ -992,4 +1047,7 @@ def test_retired_resolver_requires_explicit_namespace_migration(stateful_api):
     response = api._request(
         "POST", f"/tables/{source}/artifacts/resolved/reprocess", {"limit": 10}
     )
-    assert response.status_code == 202, response.text
+    assert response.status_code == 202, (
+        response.text,
+        cluster.debug_logs() if cluster is not None else "",
+    )
