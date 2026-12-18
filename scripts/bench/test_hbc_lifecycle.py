@@ -158,6 +158,26 @@ class Lifecycle(unittest.TestCase):
             ).replace("1 passed", "\n".join(extra) + "\n1 passed")
 
         control, logical = chain(False), chain(True)
+        single = control.replace("cap=3 captures=2", "cap=1 captures=4")
+        shared = control.replace("wal=512", "wal=510")
+        report = compare_record_deltas(single, shared, share_captures=True)
+        self.assertEqual(report["saved_wal_bytes"], 8)
+        self.assertEqual([p["segments"] for p in report["cuts"]], [2, 3, 4, 1])
+        self.assertEqual(report["cuts"][-1]["shared"]["wal"], 510)
+        self.assertEqual(report["cuts"][-1]["individual"]["wal"], 512)
+        self.assertEqual(report["shared"]["captures"], 8)
+        self.assertEqual(report["individual"]["captures"], 16)
+        for bad in (
+            single,
+            logical,
+            shared.replace("queries=16", "queries=15"),
+            shared.replace("order_hash=b", "order_hash=c", 1),
+            shared.replace("placement_hash=a", "placement_hash=c", 1),
+            shared.replace("query_hash=ff", "query_hash=fe"),
+            shared.replace("changed=1", "changed=2", 1),
+        ):
+            with self.assertRaises(ValueError):
+                compare_record_deltas(single, bad, share_captures=True)
         self.assertEqual(
             compare_record_deltas(control, logical)["control"]["delta_scan_bytes"], 1536
         )

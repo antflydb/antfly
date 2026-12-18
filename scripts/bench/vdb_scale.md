@@ -8370,6 +8370,48 @@ membership and centroid bytes still match. Using the published parent
 alone caused an extra exact split and changed three of 16 rankings at
 22,528 rows. The smaller fixture did not expose this case.
 
+Use `captures` to isolate persistence grouping from routing batches at
+the same 4:1 prefix-to-insert ratio as the retained benchmark.
+
+```sh
+bash ../scripts/bench/run_hbc_replay_cuts.sh zig-out/bin/checkpoint-layout-bench .zig-cache/capture-pair captures
+```
+
+The fixture starts with 8,192 synthetic 128-dimensional vectors and adds
+four groups of 512. Each group contains four 128-vector records. The
+first negative control disables split-prefix reuse across batches. It
+must change leaf placement and at least one ordered top-100 result on
+the first suffix. With prefix reuse enabled, compare one durable capture
+per record with one per group. Both arms still route records separately.
+A second negative control joins routing batches in pairs and must change
+at least one ranking. The checker compares every placement and order hash
+across arms, verifies the three delta checkpoints and final full rewrite,
+and checks each serialized segment's component accounting. The Zig test
+also checks the final order on reopen. See `captures.json` for the
+individual intervals, including the last full rewrite.
+
+On the local Linux fixture, both branches wrote 2,532,111 logical WAL
+bytes across 16 captures and 1,426,334 across four. Both installed
+6,220,357 segment bytes. All five placement and ordered-result hashes
+matched across the four runs. On main the legacy control changed five
+of 16 rankings at the first suffix. With validated prefixes, joining
+routing batches changed 15, 16, 16 and 16 rankings over the four suffixes.
+These are ordered-result differences, not recall losses. Logical WAL
+savings do not establish lower physical I/O or faster convergence on
+the capped device.
+
+Local Linux test binaries used four CPUs and 8 GiB of memory without
+a device rate limit. Rates below cover only the 2,048 inserted vectors.
+Each row is one pair. The first main shared run spent 1.30 s persisting
+the final group and 2.48 s building the final segment. The opposite
+order did not reproduce those delays. Keep both measurements.
+
+| Branch and order | Individual searchable rows/s | Shared searchable rows/s | Individual including checkpoints | Shared including checkpoints |
+|---|---:|---:|---:|---:|
+| Main, individual first | 1,733 | 965 | 1,245 | 404 |
+| Main, shared first | 1,786 | 2,392 | 1,324 | 1,437 |
+| v0.3.x, individual first | 1,608 | 2,738 | 1,158 | 1,789 |
+
 The fixture holds the sequence of 128-vector inserts fixed and varies
 how often the replay session finishes. Each suffix contains four records.
 `ANTFLY_BENCH_RECORDS_PER_CAPTURE` limits the number of records per durable

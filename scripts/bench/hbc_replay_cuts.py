@@ -435,9 +435,10 @@ def compare_record_plans(control, planned, inherited=None):
     return reports
 
 
-def compare_record_deltas(control, logical):
-    """Require matching replay boundaries and inspect actual serialized components."""
+def compare_record_deltas(control, logical, *, share_captures=False):
+    """Compare one change at a time, either delta layout or capture width."""
     arms = []
+    cut_pairs = []
     for log in (control, logical):
         summary = check_schedule(log, require_costs=True)
         records = checkpoint_records(log)
@@ -461,7 +462,11 @@ def compare_record_deltas(control, logical):
                 key = (r["through"], r["kind"])
                 require(key not in components, "duplicate segment component")
                 components[key] = r
-        identity = [tuple(int(c["wal"]) for c in costs)]
+        # Grouping persistence can change WAL framing. Logical layout changes
+        # must preserve the WAL boundary at every individual cut.
+        identity = [summary["queries"], summary["joined_changes"]]
+        if not share_captures:
+            identity.append(tuple(int(c["wal"]) for c in costs))
         for i, view in enumerate(views):
             step = int(costs[0]["inserted"])
             through = summary["rows"] - (4 - i) * step
@@ -498,9 +503,37 @@ def compare_record_deltas(control, logical):
                 "segment accounting mismatch",
             )
             scan = int(parts.get("quantized_directory", {}).get("bytes", 0))
-            require((scan > 0) == (not arms or i == 4), "unexpected directory coverage")
+            require(
+                (scan > 0) == (share_captures or not arms or i == 4),
+                "unexpected directory coverage",
+            )
             if i < 4:
                 scans += scan
+        if share_captures:
+            # Keep every interval, including the last full rewrite. A single
+            # cold publication can dominate the sum across all four cuts.
+            for i, item in enumerate(costs, 1):
+                if not arms:
+                    cut_pairs.append(
+                        {
+                            "cut": i,
+                            "through": int(views[i]["through"]),
+                            "segments": int(views[i]["segments"]),
+                        }
+                    )
+                cut_pairs[i - 1]["shared" if arms else "individual"] = {
+                    k: int(item[k])
+                    for k in (
+                        "apply_ns",
+                        "finish_ns",
+                        "persist_ns",
+                        "searchable_ns",
+                        "wal",
+                        "segment",
+                        "build_ns",
+                        "publish_ns",
+                    )
+                }
         totals = summary["costs"]["records"]
         require(totals["cap"] > 0, "missing capture limit")
         arms.append(
@@ -519,6 +552,26 @@ def compare_record_deltas(control, logical):
         "fixture, WAL boundary, placement or order changed",
     )
     before, after = [a[2] for a in arms]
+    if share_captures:
+        require(
+            before["cap"] == 1
+            and after["cap"] > 1
+            and before["captures"] > after["captures"]
+            and before["batches"] == after["batches"]
+            and before["inserted"] == after["inserted"],
+            "expected independent captures then shared captures at identical routing cuts",
+        )
+        return {
+            "individual": before,
+            "shared": after,
+            "joined_changes": summary["joined_changes"],
+            "queries_per_cut": summary["queries"],
+            "cuts": cut_pairs,
+            "saved_wal_bytes": before["wal"] - after["wal"],
+            "saved_segment_bytes": before["segment"] - after["segment"],
+            "saved_persist_ns": before["persist_ns"] - after["persist_ns"],
+            "saved_searchable_ns": before["searchable_ns"] - after["searchable_ns"],
+        }
     require(
         all(before[k] == after[k] for k in ("inserted", "cap", "batches", "captures")),
         "replay boundaries changed",
@@ -539,6 +592,7 @@ if __name__ == "__main__":
     parser.add_argument("--require-costs", action="store_true")
     pair = parser.add_mutually_exclusive_group()
     pair.add_argument("--logical-log", type=Path)
+    pair.add_argument("--shared-capture-log", type=Path)
     pair.add_argument("--planned-log", type=Path)
     pair.add_argument("--reader-logs", type=Path, nargs=2)
     parser.add_argument("--require-paired-scans", action="store_true")
@@ -548,6 +602,10 @@ if __name__ == "__main__":
         report = compare_record_plans(log, *(p.read_text() for p in args.reader_logs))
     elif args.planned_log:
         report = compare_record_plans(log, args.planned_log.read_text())
+    elif args.shared_capture_log:
+        report = compare_record_deltas(
+            log, args.shared_capture_log.read_text(), share_captures=True
+        )
     elif args.logical_log:
         report = compare_record_deltas(log, args.logical_log.read_text())
     else:
