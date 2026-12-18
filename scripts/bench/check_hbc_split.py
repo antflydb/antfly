@@ -88,6 +88,56 @@ def lifecycle_scores(path, text, phases, seq, reference):
     return results
 
 
+def verify_cold_checkpoint_plan(path, text, *, direct):
+    """Check each predecessor and successor eviction and its published policy."""
+    if re.findall(r"^node_budget=(.+)$", text, re.MULTILINE) != [
+        f"{int(direct)} node_cache=0"
+    ]:
+        raise ValueError(f"{path} unexpected node policy")
+    cycles = text.split("quick_quality through=")
+    if len(cycles) != 4:
+        raise ValueError(f"{path} incomplete cold comparison")
+    for i, cycle in enumerate(cycles[:-1], 1):
+        end = 25600 + i * 1024
+        parts = cycle.split("info: dense_checkpoint_page_plan ")
+        if len(parts) != 2:
+            raise ValueError(f"{path} missing or repeated plan")
+        for count, part in enumerate(parts, i):
+            segments = re.findall(
+                r"^quick_evicted segment=(\d+) pages=[1-9]\d* bytes=[1-9]\d*$",
+                part,
+                re.MULTILINE,
+            )
+            if list(map(int, segments)) != list(range(count)):
+                raise ValueError(f"{path} unexpected evicted segments")
+        plan = re.fullmatch(
+            rf"sequence={end} calls=([1-9]\d*) hint_bytes=([1-9]\d*)",
+            parts[1].splitlines()[0],
+        )
+        published = [
+            dict(field.split("=", 1) for field in line.split() if "=" in field)
+            for line in parts[1].splitlines()
+            if line.startswith("info: dense posting checkpoint published ")
+        ]
+        if not plan or len(published) != 1:
+            raise ValueError(f"{path} missing plan or publication")
+        row = published[0]
+        calls, size = map(int, plan.groups())
+        if (
+            row["kind"] != "delta"
+            or int(row["sequence"]) != end
+            or int(row["page_plan_calls"]) != calls
+            or int(row["page_plan_bytes"]) != size
+            or not calls <= size <= calls * 1024**2
+        ):
+            raise ValueError(f"{path} inconsistent published plan")
+        charged = int(row["direct_node_bytes"])
+        if (charged > 0) != direct or not 0 <= charged <= min(
+            int(row["wal_prefix_bytes"]) // 16, 64 << 20
+        ):
+            raise ValueError(f"{path} invalid node charge")
+
+
 def verify_checkpoint_quality(path, text):
     hashes = re.findall(
         r"^quick_quality through=(\d+) ordered_hash=([a-f0-9]+)$", text, re.MULTILINE

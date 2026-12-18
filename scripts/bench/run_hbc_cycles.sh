@@ -23,7 +23,7 @@ id=${4:?expected major:minor}
 profile=${5:-screen}
 [[ -x "$bin" && "$bin" = /* && "$dev" = /dev/* && "$id" =~ ^[0-9]+:[0-9]+$ ]] || exit 2
 case "$profile" in
-  nodes|cold-nodes|small-delta-nodes|layouts|layouts-refill|layouts-quality|layouts-quality-refill|layouts-quality-cold|layouts-window|layouts-combined|layouts-sampling|layouts-plan-refill|layouts-plan|layouts-wal|layouts-wal-plan|layouts-wal-short)
+  nodes|cold-nodes|small-delta-nodes|layouts|layouts-refill|layouts-quality|layouts-quality-refill|layouts-quality-cold|layouts-quality-direct|layouts-direct|layouts-window|layouts-combined|layouts-sampling|layouts-plan-refill|layouts-plan|layouts-wal|layouts-wal-plan|layouts-wal-short)
     sample=${6:?expected absolute public 1536-dimensional sample path}
     [[ "$sample" = /* && -f "$sample" ]] || exit 2
     [[ $(wc -c < "$sample") -eq 177733632 ]] || exit 2
@@ -48,7 +48,11 @@ if [[ "$profile" == *nodes || "$profile" == layouts* ]]; then
     printf '%s\n' control planned planned control >"$out/order"
   elif [[ "$profile" == layouts-wal ]]; then
     printf '%s\n' control batched batched control >"$out/order"
-  elif [[ "$profile" == layouts-quality-refill || "$profile" == layouts-quality-cold ]]; then
+  elif [[ "$profile" == layouts-direct ]]; then
+    printf '%s\n' coupled direct direct coupled >"$out/order"
+  elif [[ "$profile" == layouts-quality-direct ]]; then
+    printf '%s\n' coupled direct >"$out/order"
+  elif [[ "$profile" == layouts-quality-refill || "$profile" == layouts-quality-cold || "$profile" == layouts-quality-direct ]]; then
     printf '%s\n' delta coupled >"$out/order"
   elif [[ "$profile" == layouts-quality ]]; then
     printf '%s\n' delta full >"$out/order"
@@ -79,7 +83,8 @@ for arm in $(cat "$out/order"); do
     case "$arm" in
       control|delta|full) ;;
       sampled|refill) [[ "$profile" == layouts-sampling ]] || exit 2 ;;
-      coupled) [[ "$profile" == layouts-plan-refill || "$profile" == layouts-quality-refill || "$profile" == layouts-quality-cold ]] || exit 2 ;;
+      direct) [[ "$profile" == layouts-quality-direct || "$profile" == layouts-direct ]] || exit 2; budget=1 ;;
+      coupled) [[ "$profile" == layouts-plan-refill || "$profile" == layouts-quality-refill || "$profile" == layouts-quality-cold || "$profile" == layouts-quality-direct || "$profile" == layouts-direct ]] || exit 2 ;;
       prefetch) [[ "$profile" == layouts-plan ]] || exit 2 ;;
       short) [[ "$profile" == layouts-wal-short ]] || exit 2 ;;
       planned) [[ "$profile" == layouts-wal-plan || "$profile" == layouts-wal-short ]] || exit 2 ;;
@@ -100,17 +105,17 @@ for arm in $(cat "$out/order"); do
         -e ANTFLY_EXPERIMENT_WAL_PATCH_READS="$reads" -e ANTFLY_EXPERIMENT_WAL_PAGE_PLAN="$plan")
     elif [[ "$profile" == layouts-quality* ]]; then
       extra+=(-e ANTFLY_BENCH_HBC_LIFECYCLE=1)
-      if [[ "$profile" == layouts-quality-cold ]]; then extra+=(-e ANTFLY_BENCH_HBC_EVICT_BASES=1); fi
+      if [[ "$profile" == layouts-quality-cold || "$profile" == layouts-quality-direct ]]; then extra+=(-e ANTFLY_BENCH_HBC_EVICT_BASES=1); fi
     elif [[ "$profile" != nodes ]]; then
       extra+=(-e ANTFLY_BENCH_HBC_EVICT_BASES=1)
     fi
-    if [[ "$arm" == prefetch || "$arm" == coupled ]]; then
+    if [[ "$arm" == prefetch || "$arm" == coupled || "$arm" == direct ]]; then
       extra+=(-e ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN=1)
     fi
-    if [[ "$arm" == coupled || "$arm" == sampled ]]; then
+    if [[ "$arm" == coupled || "$arm" == direct || "$arm" == sampled ]]; then
       extra+=(-e ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY=1)
     fi
-    if [[ "$arm" == coupled || "$arm" == sampled || "$arm" == refill || "$profile" == layouts-refill || "$profile" == layouts-combined ]]; then
+    if [[ "$arm" == coupled || "$arm" == direct || "$arm" == sampled || "$arm" == refill || "$profile" == layouts-refill || "$profile" == layouts-combined ]]; then
       extra+=(-e ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=1)
     fi
     if [[ "$arm" == window ]]; then
@@ -175,22 +180,22 @@ for arm in $(cat "$out/order"); do
     diff -u <(grep '^quick_recovery ' "$out/1-$(head -1 "$out/order").log") <(grep '^quick_recovery ' "$log")
   elif [[ "$profile" == layouts-quality* ]]; then
     test "$(grep -c '^quick_quality through=' "$log")" = 3
-    python3 -B - "$(dirname "$0")" "$log" <<'VERIFY'
+    python3 -B - "$(dirname "$0")" "$log" "$profile" "$arm" <<'VERIFY'
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from check_hbc_split import verify_checkpoint_quality
+from check_hbc_split import verify_checkpoint_quality, verify_cold_checkpoint_plan
 path = Path(sys.argv[2])
-verify_checkpoint_quality(path, path.read_text())
+text = path.read_text()
+verify_checkpoint_quality(path, text)
+if sys.argv[3] in ("layouts-quality-cold", "layouts-quality-direct") and sys.argv[4] != "delta":
+    verify_cold_checkpoint_plan(path, text, direct=sys.argv[4] == "direct")
 VERIFY
-    if [[ "$profile" == layouts-quality-cold ]]; then
+    if [[ "$profile" == layouts-quality-cold || "$profile" == layouts-quality-direct ]]; then
       # Three boundaries with 1+2, 2+3 and 3+4 evicted segments.
       test "$(grep -c '^quick_evicted segment=' "$log")" = 15
-      if [[ "$arm" == coupled ]]; then
-        test "$(grep -Ec 'dense_checkpoint_page_plan sequence=[0-9]+ calls=[1-9]' "$log")" = 3
-      fi
     fi
-    if [[ "$arm" == coupled ]]; then
+    if [[ "$arm" == coupled || "$arm" == direct ]]; then
       grep -qx 'refill_evicted=1' "$log"
       grep -qx 'sample_residency=1' "$log"
       test "$(grep -c 'dense_checkpoint_page_plan sequence=' "$log")" = 3
@@ -206,7 +211,7 @@ VERIFY
   grep -E 'stage=wal_reopen |^quick_recovery |quick_cycle end=|stage=checkpoint |quick_reopen|^quick_quality |^life_recall ' "$log"
 done
 if [[ "$profile" == layouts-quality* ]]; then
-  diff -u <(grep -E '^(quick_input|quick_quality|life_recall|life_query) ' "$out/1-delta.log") \
+  diff -u <(grep -E '^(quick_input|quick_quality|life_recall|life_query) ' "$out/1-$(head -1 "$out/order").log") \
           <(grep -E '^(quick_input|quick_quality|life_recall|life_query) ' "$out/2-$(tail -1 "$out/order").log")
 fi
 (cd "$out" && shasum -a 256 *.log order *.sha256 >SHA256SUMS)

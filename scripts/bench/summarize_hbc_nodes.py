@@ -35,9 +35,13 @@ def node_trial(
     refill=False,
     sampled=False,
     prefetch=False,
+    direct=False,
 ):
     # Early standalone builds escaped the line ending on this marker.
     text = re.sub(r"(quick_evicted segment=\d+ pages=\d+ bytes=\d+)\\n", r"\1\n", text)
+    if direct and (policy != "delta" or not prefetch):
+        raise ValueError("direct planner requires a delta checkpoint plan")
+    expect_budget = direct or policy == "budget"
     full = policy == "full"
     stamps, metrics = parse(text, 0, small_delta=small_delta, full=full)
     if (localized or refill) and "reader drain ms" not in metrics:
@@ -61,7 +65,7 @@ def node_trial(
         raise ValueError("unexpected layout override")
     one(
         lines,
-        f"node_budget={int(policy == 'budget')} node_cache={int(policy == 'cache')}",
+        f"node_budget={int(expect_budget)} node_cache={int(policy == 'cache')}",
     )
     sample = one(
         lines, r"quick_input rows=28672 dims=1536 queries=256 hash=([0-9a-f]+)"
@@ -147,10 +151,12 @@ def node_trial(
             calls += wc
             primed += pc
             grouped += gc
-        wal, attempt, direct = output.groups()
-        if int(direct) > min(int(wal) // 16, 64 * 1024 * 1024):
+        wal, attempt, spent = output.groups()
+        if prefetch and bool(int(spent)) != expect_budget:
+            raise ValueError("unexpected planner node charge")
+        if int(spent) > min(int(wal) // 16, 64 * 1024 * 1024):
             raise ValueError("direct write budget exceeded")
-        charged += int(direct)
+        charged += int(spent)
         wal_bytes += int(wal)
         costs = one(
             rows,
@@ -180,7 +186,7 @@ def node_trial(
         raise ValueError("requested patch read path was inactive")
     if policy == "delta" and (calls or primed):
         raise ValueError("unexpected patch read optimization in control")
-    if bool(charged) != (policy == "budget"):
+    if bool(charged) != expect_budget:
         raise ValueError("unexpected direct node charge")
     metrics.update(
         policy=policy,
@@ -361,13 +367,19 @@ def publication_io(text):
     return {"reads": reads, "bytes": size, "stage_ms": ns / 1e6}
 
 
-def compare_sampling(folder, *, localized=False, prefetch=False, coupled=None):
+def compare_sampling(
+    folder, *, localized=False, prefetch=False, coupled=None, direct=False
+):
     read = verified_reader(folder)
     order = (
         ["delta", "prefetch", "prefetch", "delta"]
         if prefetch
         else ["delta", "refill", "sampled", "sampled", "refill", "delta"]
     )
+    if direct:
+        if prefetch or coupled is not None:
+            raise ValueError("direct comparison uses its own matched control")
+        order = ["coupled", "direct", "direct", "coupled"]
     if read("order").split() != order:
         raise ValueError("unexpected sampling order")
     trials = []
@@ -391,14 +403,15 @@ def compare_sampling(folder, *, localized=False, prefetch=False, coupled=None):
             True,
             small_delta=True,
             localized=localized,
-            prefetch=arm in ("prefetch", "coupled"),
-            refill=arm in ("refill", "sampled", "coupled"),
-            sampled=arm in ("sampled", "coupled"),
+            prefetch=arm in ("prefetch", "coupled", "direct"),
+            refill=arm in ("refill", "sampled", "coupled", "direct"),
+            sampled=arm in ("sampled", "coupled", "direct"),
+            direct=arm == "direct",
         )
         if "reader drain ms" not in metrics:
             raise ValueError("missing pinned publication reader")
         signatures.add(
-            (sample, tuple(ids), cycle_signature(metrics, include_output=True))
+            (sample, tuple(ids), cycle_signature(metrics, include_output=not direct))
         )
         metrics["policy"] = arm
         metrics["publication_io"] = publication_io(text)
@@ -588,6 +601,7 @@ if __name__ == "__main__":
             ["layouts-sampling"],
             ["layouts-plan"],
             ["layouts-plan-refill"],
+            ["layouts-direct"],
         ):
             sys.exit("expected a layout profile with --localized")
     if len(sys.argv) == 4 and sys.argv[1] == "layouts-plan-refill":
@@ -603,13 +617,18 @@ if __name__ == "__main__":
             )
         )
         sys.exit(0)
-    if len(sys.argv) == 3 and sys.argv[1] in ("layouts-sampling", "layouts-plan"):
+    if len(sys.argv) == 3 and sys.argv[1] in (
+        "layouts-sampling",
+        "layouts-plan",
+        "layouts-direct",
+    ):
         print(
             json.dumps(
                 compare_sampling(
                     Path(sys.argv[2]),
                     localized=localized,
                     prefetch=sys.argv[1] == "layouts-plan",
+                    direct=sys.argv[1] == "layouts-direct",
                 ),
                 indent=2,
             )
