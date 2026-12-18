@@ -79,7 +79,7 @@ pub fn encodeReplacementPatchAlloc(
     base: []const u8,
     replacement: []const u8,
 ) ![]u8 {
-    return encodeReplacementPatchImpl(alloc, target, base, replacement, false);
+    return (try encodeReplacementPatchImpl(alloc, target, base, replacement, false, false)).?;
 }
 
 /// Skip negative hash-table probes on large, fragmented replacements. A
@@ -92,7 +92,22 @@ pub fn encodeFilteredReplacementPatchAlloc(
 ) ![]u8 {
     if (base.len < 4096 or replacement.len < 4096 or base.len > 512 * 1024)
         return encodeReplacementPatchAlloc(alloc, target, base, replacement);
-    return encodeReplacementPatchImpl(alloc, target, base, replacement, true);
+    return (try encodeReplacementPatchImpl(alloc, target, base, replacement, true, false)).?;
+}
+
+/// Returns the same patch as the full encoder when smaller than the raw
+/// value. An unprofitable patch is never persisted, so avoid materializing
+/// its trailing literals and computing both checksums.
+pub fn smallerReplacementPatchAlloc(
+    alloc: Allocator,
+    target: RecordKind,
+    base: []const u8,
+    replacement: []const u8,
+    filter: bool,
+) !?[]u8 {
+    if (filter and base.len >= 4096 and replacement.len >= 4096 and base.len <= 512 * 1024)
+        return encodeReplacementPatchImpl(alloc, target, base, replacement, true, true);
+    return encodeReplacementPatchImpl(alloc, target, base, replacement, false, true);
 }
 
 fn anchorBit(anchor: u64) u15 {
@@ -105,11 +120,15 @@ fn encodeReplacementPatchImpl(
     base: []const u8,
     replacement: []const u8,
     comptime filter: bool,
-) ![]u8 {
+    comptime smaller_only: bool,
+) !?[]u8 {
     if (!isLookupValueKind(target)) return error.InvalidPostingPatchTarget;
     if (base.len > std.math.maxInt(u32) or replacement.len > std.math.maxInt(u32)) {
         return error.PostingWalRecordTooLarge;
     }
+
+    // At least one nine-byte copy must fit. Literal-only patches grow.
+    if (smaller_only and (replacement.len <= replacement_patch_header_len + 9 or base.len < replacement_patch_min_copy_len)) return null;
 
     // A point insertion or deletion in a packed posting preserves one long
     // prefix and suffix. This is the overwhelmingly common mutation shape,
@@ -121,7 +140,7 @@ fn encodeReplacementPatchImpl(
     }
 
     var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(alloc);
+    defer out.deinit(alloc);
     try out.resize(alloc, replacement_patch_header_len);
 
     // Index sparse base anchors. Replacement scanning remains byte-aligned, so
@@ -188,6 +207,13 @@ fn encodeReplacementPatchImpl(
             continue;
         }
 
+        // Operations are append-only. The pending literal and this copy
+        // are irrevocable even if the remaining suffix compresses perfectly.
+        if (smaller_only) {
+            const pending = replacement_offset - literal_start;
+            const literal_cost = if (pending == 0) 0 else pending +| 5;
+            if (out.items.len +| literal_cost +| 9 >= replacement.len) return null;
+        }
         if (literal_start < replacement_offset) {
             try appendReplacementPatchLiteral(alloc, &out, replacement[literal_start..replacement_offset]);
             op_count += 1;
@@ -198,6 +224,7 @@ fn encodeReplacementPatchImpl(
         literal_start = replacement_offset;
     }
     if (literal_start < replacement.len) {
+        if (smaller_only and out.items.len +| 5 +| (replacement.len - literal_start) >= replacement.len) return null;
         try appendReplacementPatchLiteral(alloc, &out, replacement[literal_start..]);
         op_count += 1;
     }
@@ -1755,4 +1782,40 @@ test "composed checkpoint indexes only posting history but authenticates skipped
     defer alloc.free(damaged);
     damaged[frame_header_len] ^= 1;
     try std.testing.expectError(error.PostingWalChecksumMismatch, CheckpointPatchExperiment.indexSealed(alloc, damaged));
+}
+
+test "smaller posting patches preserve exact encoding and skip unprofitable literals" {
+    const a = std.testing.allocator;
+    var base: [8192]u8 = undefined;
+    var random = std.Random.DefaultPrng.init(83);
+    random.random().bytes(&base);
+    var next: [8192]u8 = undefined;
+    for ([_]usize{ 0, 16, 41, 42, 46, 47, 128, 4096, 8192 }) |len| {
+        for ([_]usize{ 0, 16, 41, 46, 47, len / 2, len }) |common| {
+            random.random().bytes(&next);
+            const copied = @min(common, len);
+            @memcpy(next[0..copied], base[0..copied]);
+            for ([_]bool{ false, true }) |filter| {
+                const expected = try encodeReplacementPatchAlloc(a, .base, base[0..len], next[0..len]);
+                defer a.free(expected);
+                const patch = try smallerReplacementPatchAlloc(a, .base, base[0..len], next[0..len], filter);
+                defer if (patch) |bytes| a.free(bytes);
+                try std.testing.expectEqual(expected.len < len, patch != null);
+                if (patch) |bytes| try std.testing.expectEqualSlices(u8, expected, bytes);
+            }
+        }
+    }
+    // Force literal-only output and prevent in-place growth so a discarded
+    // payload would be visible in the total allocation count.
+    @memset(&next, 0);
+    var full = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+    var trimmed = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+    const literal = try encodeReplacementPatchAlloc(full.allocator(), .base, &base, &next);
+    defer full.allocator().free(literal);
+    try std.testing.expect(literal.len > next.len);
+    try std.testing.expect(try smallerReplacementPatchAlloc(trimmed.allocator(), .base, &base, &next, false) == null);
+    try std.testing.expect(full.allocated_bytes >= trimmed.allocated_bytes + next.len);
+    var deny = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expect(try smallerReplacementPatchAlloc(deny.allocator(), .base, &base, next[0..41], false) == null);
+    try std.testing.expectError(error.InvalidPostingPatchTarget, smallerReplacementPatchAlloc(deny.allocator(), .commit, "", "", false));
 }

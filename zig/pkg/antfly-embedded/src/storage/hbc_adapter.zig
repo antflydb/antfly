@@ -15753,8 +15753,7 @@ pub const HBCIndex = struct {
                         // An identical value needs neither a WAL record nor an
                         // overlay that would invalidate its native scan plane.
                         if (std.mem.eql(u8, base.value.bytes, value)) continue;
-                        const patch = try vectorindex_posting_wal.encodeReplacementPatchAlloc(self.alloc, kind, base.value.bytes, value);
-                        if (patch.len < value.len) {
+                        if (try vectorindex_posting_wal.smallerReplacementPatchAlloc(self.alloc, kind, base.value.bytes, value, false)) |patch| {
                             commit_workspace.owned_patches.appendAssumeCapacity(patch);
                             commit_workspace.records.appendAssumeCapacity(.{
                                 .kind = .mutation,
@@ -15763,8 +15762,6 @@ pub const HBCIndex = struct {
                                 .payload = patch,
                             });
                             emitted_patch = true;
-                        } else {
-                            self.alloc.free(patch);
                         }
                     }
                 }
@@ -17390,10 +17387,7 @@ pub const HBCIndex = struct {
                                 patch_stats.hit_bytes +|= base.value.bytes.len;
                             }
                             const encode_start = nowNs();
-                            const diff = if (filter_anchors)
-                                try vectorindex_posting_wal.encodeFilteredReplacementPatchAlloc(alloc, record_kind, base.value.bytes, value_bytes)
-                            else
-                                try vectorindex_posting_wal.encodeReplacementPatchAlloc(alloc, record_kind, base.value.bytes, value_bytes);
+                            const diff = try vectorindex_posting_wal.smallerReplacementPatchAlloc(alloc, record_kind, base.value.bytes, value_bytes, filter_anchors);
                             patch_stats.encode_ns +|= elapsedSince(encode_start);
                             break :encode diff;
                         }
