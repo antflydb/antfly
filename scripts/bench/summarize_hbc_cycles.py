@@ -31,9 +31,15 @@ def one(lines, pattern):
     return matches[0]
 
 
-def parse(text, arm, *, small_delta=False, full=False):
+def parse(text, arm, *, small_delta=False, full=False, parked=False):
     kind = "full" if full else "delta"
     pinned = "quick_publication " in text
+    if (
+        parked != ("quick_parked " in text)
+        or parked
+        and (pinned or "phase=consolidating " in text)
+    ):
+        raise ValueError("mismatched parked reader")
     parts = text.split("quick_cycle start=")
     if len(parts) != 4:
         raise ValueError("expected three cycles")
@@ -83,6 +89,8 @@ def parse(text, arm, *, small_delta=False, full=False):
             "consolidating",
             "published",
         ):
+            if parked and phase == "consolidating":
+                continue
             stat = one(
                 lines, rf"quick phase={phase} queries=([1-9]\d*) p95_us=(\d+) .*"
             )
@@ -104,6 +112,14 @@ def parse(text, arm, *, small_delta=False, full=False):
             row[stage + " ns"] = int(io[1])
             row[stage + " reads"] = int(io[2])
             row[stage + " written"] = int(io[3])
+        if parked:
+            held = one(
+                lines,
+                rf"quick_parked pinned=true installed_ns=([1-9]\d*) sequence={end}",
+            )
+            row["installed ns"] = int(held[1])
+            if row["installed ns"] > row["checkpoint ns"]:
+                raise ValueError("parked snapshot outlasted checkpoint")
         if pinned:
             publication = one(
                 lines,
@@ -150,15 +166,18 @@ def parse(text, arm, *, small_delta=False, full=False):
         2 * increment * 1e9 / sum(m["insert ns"] for m in metrics[1:])
     )
     total["incl checkpoint/s"] = 3 * increment * 1e9 / (capture_ns + checkpoint_ns)
-    if pinned:
+    if parked or pinned:
         installed_ns = sum(m["installed ns"] for m in metrics)
         total["to publication ms"] = installed_ns / 1e6
-        total["reader drain ms"] = sum(m["drain ns"] for m in metrics) / 1e6
+        if pinned:
+            total["reader drain ms"] = sum(m["drain ns"] for m in metrics) / 1e6
         total["through publication/s"] = (
             3 * increment * 1e9 / (capture_ns + installed_ns)
         )
         for i, m in enumerate(metrics, 1):
             total[f"{i} installed ms"] = m["installed ns"] / 1e6
+            if parked:
+                continue
             total[f"{i} reader drain ms"] = m["drain ns"] / 1e6
             total[f"{i} checkpoint queries"] = m["checkpoint queries"]
             total[f"{i} consolidating max us"] = m["consolidating max us"]
@@ -220,6 +239,8 @@ def parse(text, arm, *, small_delta=False, full=False):
             "checkpoint reads",
             "capture reads",
         ):
+            if parked and key == "consolidating p95 us":
+                continue
             total[f"{i} {key}"] = m[key]
     return stamps, total
 

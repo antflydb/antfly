@@ -7065,6 +7065,8 @@ const CheckpointPatchStats = struct {
     delta_group_calls: usize = 0,
     page_plan_calls: usize = 0,
     page_plan_bytes: usize = 0,
+    directory_plan_calls: usize = 0,
+    directory_plan_bytes: usize = 0,
     direct_node_bytes: usize = 0,
     edge_hint_bytes: usize = 0,
     compact_hint_bytes: usize = 0,
@@ -7086,6 +7088,13 @@ const CheckpointPatchStats = struct {
     quantized_saved: u64 = 0,
     quantized_lookup_ns: u64 = 0,
     encode_ns: u64 = 0,
+    // One formatter keeps all advice on the same publication event within
+    // the log writer's argument limit. Only the full writer issues directory hints.
+    pub fn format(self: *const @This(), w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("page_plan_calls={} page_plan_bytes={} directory_plan_calls={} directory_plan_bytes={}", .{
+            self.page_plan_calls, self.page_plan_bytes, self.directory_plan_calls, self.directory_plan_bytes,
+        });
+    }
 };
 
 const ExperimentalPostingCheckpointBuildResult = struct {
@@ -12940,7 +12949,7 @@ pub const HBCIndex = struct {
         // installed prefix independently of any rebased WAL tail. An
         // unstaged publication has unknown coverage, not zero manifests.
         const staged_root = if (build.staged_readers) |readers| experimentalPostingRootState(readers) else null;
-        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} deferred_append_repack={} repacked_leaves={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{} window_calls={} window_entries={} window_bytes={} window_warm={} edge_hint_bytes={} compact_hint_bytes={} directory_hint_bytes={} direct_node_bytes={} scan_edge_bytes={} scan_padding_bytes={} delta_prime_calls={} delta_prime_bytes={} delta_group_calls={} page_plan_calls={} page_plan_bytes={}", .{
+        std.log.info("dense posting checkpoint published generation={} sequence={} bytes={} kind={s} wal_tail_bytes={} chain_deltas={} patches={} patched_value_bytes={} encoded_patch_bytes={} trimmed_row_bytes={} deferred_append_repack={} repacked_leaves={} row_manifests={?} row_debts={?} wal_prefix_bytes={} attempt={}_{} window_calls={} window_entries={} window_bytes={} window_warm={} edge_hint_bytes={} compact_hint_bytes={} directory_hint_bytes={} direct_node_bytes={} scan_edge_bytes={} scan_padding_bytes={} delta_prime_calls={} delta_prime_bytes={} delta_group_calls={} {f}", .{
             build.segment_generation,
             build.covered_source_sequence,
             result.segment_len,
@@ -12971,8 +12980,7 @@ pub const HBCIndex = struct {
             result.patch_stats.delta_prime_calls,
             result.patch_stats.delta_prime_bytes,
             result.patch_stats.delta_group_calls,
-            result.patch_stats.page_plan_calls,
-            result.patch_stats.page_plan_bytes,
+            result.patch_stats,
         });
         if (build.kind == .delta) std.log.info("dense posting delta acceleration source_values={} changed_leaves={} scan_rows={} deferred_dirty={} deferred_quantized={} deferred_projection={}", .{
             result.source_value_count,
@@ -15287,7 +15295,15 @@ pub const HBCIndex = struct {
                 .segment_len = staged.bytes,
                 .posting_count = posting_count,
                 .repacked_leaves = idle.repacked,
-                .patch_stats = .{ .edge_hint_bytes = hint_bytes, .compact_hint_bytes = output.compact_hints, .directory_hint_bytes = directory_sink.advised, .page_plan_calls = pages.calls, .page_plan_bytes = pages.bytes },
+                .patch_stats = .{
+                    .edge_hint_bytes = hint_bytes,
+                    .compact_hint_bytes = output.compact_hints,
+                    .directory_hint_bytes = directory_sink.advised,
+                    .page_plan_calls = pages.calls,
+                    .page_plan_bytes = pages.bytes,
+                    .directory_plan_calls = if (directory_plan) |p| p.calls else 0,
+                    .directory_plan_bytes = if (directory_plan) |p| p.bytes else 0,
+                },
             },
             .staged = staged,
         };
@@ -30658,6 +30674,20 @@ test "checkpoint patch window retains only unissued hints on read pressure" {
     try std.testing.expectEqual(1, pages.resumed_calls);
     try std.testing.expectEqual(2, pages.calls);
     try std.testing.expectEqual(CheckpointPagePlan.budget - 4 * page, pages.remaining);
+}
+
+test "checkpoint patch window publication distinguishes topology and directory advice" {
+    var buf: [160]u8 = undefined;
+    const stats: CheckpointPatchStats = .{
+        .page_plan_calls = 3,
+        .page_plan_bytes = 12288,
+        .directory_plan_calls = 2,
+        .directory_plan_bytes = 524288,
+    };
+    try std.testing.expectEqualStrings(
+        "page_plan_calls=3 page_plan_bytes=12288 directory_plan_calls=2 directory_plan_bytes=524288",
+        try std.fmt.bufPrint(&buf, "{f}", .{stats}),
+    );
 }
 
 test "checkpoint patch window full directory plans bounded nonoverlapping windows from the live cursor" {

@@ -311,6 +311,59 @@ class TestCycles(unittest.TestCase):
             "quick_publication pinned=true installed_ns=100000000 drain_ns=900000000 queries=1\nquick phase=consolidating queries=1 p95_us=1000000 max_us=1000000",
         )
 
+    def test_parked_snapshot_proves_pin_without_reporting_reader_latency(self):
+        source = receipt()
+        for end in (12288, 20480, 28672):
+            source = source.replace(
+                "quick phase=consolidating queries=15 p95_us=102 p99_us=202",
+                f"quick_parked pinned=true installed_ns=500000000 sequence={end}",
+                1,
+            )
+        _, stats = parse(source, 1, parked=True)
+        self.assertEqual(stats["to publication ms"], 1500)
+        self.assertNotIn("reader drain ms", stats)
+        self.assertNotIn("1 consolidating p95 us", stats)
+        for invalid in (
+            source.replace("sequence=12288", "sequence=42"),
+            source.replace("500000000", "1000000001"),
+            source + "\nquick phase=consolidating queries=1",
+            receipt(),
+        ):
+            with self.assertRaises(ValueError):
+                parse(invalid, 1, parked=True)
+        with self.assertRaises(ValueError):
+            parse(source, 1)
+
+    def test_worker_samples_must_fit_one_checkpoint(self):
+        from summarize_hbc_nodes import worker_io
+
+        rows = [
+            f"quick_worker sequence=42 phase={name} reads={i} bytes={i * 4096} writes=2 written=8192"
+            for i, name in enumerate(
+                ("begin", "overlay", "topology", "scans", "directory"), 1
+            )
+        ]
+        rows.append(
+            "quick_io stage=checkpoint elapsed_ns=1234 loads=7 reads=5 read_bytes=20480 writes=1 written_bytes=400"
+        )
+        values, loads = worker_io(rows, 42)
+        self.assertEqual(loads, 7)
+        self.assertEqual(values["scans"]["reads"], 1)
+        self.assertEqual(
+            values["outside"], {"reads": 1, "bytes": 4096, "writes": 1, "written": 400}
+        )
+        for invalid in (
+            rows[1:],
+            rows + [rows[2]],
+            rows[::-1],
+            [s.replace("reads=4 ", "reads=0 ") for s in rows],
+            [*rows[:-1], rows[-1].replace("reads=5 ", "reads=3 ")],
+        ):
+            with self.assertRaises(ValueError):
+                worker_io(invalid, 42)
+        with self.assertRaises(ValueError):
+            worker_io(rows, 43)
+
     def test_pinned_search_outlives_publication(self):
         source = self.pinned_receipt(receipt())
         _, m = parse(source, 1)

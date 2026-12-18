@@ -64,6 +64,41 @@ def checkpoint_start(rows, sequence, attempt):
     }
 
 
+def worker_io(rows, sequence):
+    """Partition checkpoint I/O by elapsed phase, including overlapping reads."""
+    events = [line for line in rows if line.startswith("quick_worker ")]
+    stages = ("begin", "overlay", "topology", "scans", "directory")
+    if len(events) != len(stages):
+        raise ValueError("missing or duplicate checkpoint samples")
+    counters = ("reads", "bytes", "writes", "written")
+    outer = one(
+        rows,
+        r"quick_io stage=checkpoint elapsed_ns=\d+ loads=(\d+) reads=(\d+) read_bytes=(\d+) writes=(\d+) written_bytes=(\d+)",
+    )
+    loads, *left = map(int, outer.groups())
+    result = {}
+    previous = None
+    for event, stage in zip(events, stages, strict=True):
+        current = list(
+            map(
+                int,
+                one(
+                    [event],
+                    rf"quick_worker sequence={sequence} phase={stage} reads=(\d+) bytes=(\d+) writes=(\d+) written=(\d+)",
+                ).groups(),
+            )
+        )
+        if previous is not None:
+            delta = [x - y for x, y in zip(current, previous, strict=True)]
+            left = [x - y for x, y in zip(left, delta, strict=True)]
+            if min(delta) < 0 or min(left) < 0:
+                raise ValueError("inconsistent checkpoint device counters")
+            result[stage] = dict(zip(counters, delta, strict=True))
+        previous = current
+    result["outside"] = dict(zip(counters, left, strict=True))
+    return result, loads
+
+
 def flatten_hints(rows, end, nodes):
     log = one(
         rows, rf"info: dense_flatten_plan sequence={end} calls=(\d+) hint_bytes=(\d+)"
@@ -95,6 +130,8 @@ def node_trial(
     allow_idle_plan=False,
     cut=False,
     flatten=False,
+    reader=None,
+    directory_plan=False,
 ):
     # Early standalone builds escaped the line ending on this marker.
     text = re.sub(r"(quick_evicted segment=\d+ pages=\d+ bytes=\d+)\\n", r"\1\n", text)
@@ -103,7 +140,11 @@ def node_trial(
     expect_budget = direct or policy == "budget"
     full = policy == "full"
     stamps, metrics = parse(
-        text, int(reserve is not None), small_delta=small_delta, full=full
+        text,
+        int(reserve is not None),
+        small_delta=small_delta,
+        full=full,
+        parked=reader == "parked",
     )
     if (localized or refill) and "reader drain ms" not in metrics:
         raise ValueError("localized trials require a pinned publication reader")
@@ -114,6 +155,20 @@ def node_trial(
         line.startswith(("quick_edge_limit ", "reserve_scan_edges=")) for line in lines
     ):
         raise ValueError("unexpected scaled edge budget")
+    if reader is not None:
+        if (
+            reader not in ("active", "parked")
+            or not flatten
+            or (reader == "active") != ("reader drain ms" in metrics)
+        ):
+            raise ValueError("wrong reader state")
+        metrics["checkpoint_reader"] = reader
+        metrics["directory_plan"] = directory_plan
+        metrics["sampled_refill"] = sampled
+    elif "quick_worker " in text:
+        raise ValueError("unexpected worker instrumentation")
+    if not directory_plan and "dense_flatten_directory " in text:
+        raise ValueError("unexpected directory plan")
     if flatten and (not full or not cut):
         raise ValueError("expected full matrix rewrite")
     if not flatten and "dense_flatten_plan " in text:
@@ -240,6 +295,18 @@ def node_trial(
                 )
             if flatten:
                 cycles[-1].update(flatten_hints(rows, end, nodes))
+            if reader is not None:
+                if directory_plan:
+                    hint = one(
+                        rows,
+                        rf"info: dense_flatten_directory sequence={end} calls=([1-9]\d*) hint_bytes=([1-9]\d*)",
+                    )
+                    n, size = map(int, hint.groups())
+                    if not n * 8192 <= size <= n * 256 * 1024 or size % 4096:
+                        raise ValueError("invalid directory planning budget")
+                    cycles[-1].update(directory_calls=n, directory_hint_bytes=size)
+                phases, loads = worker_io(rows, end)
+                cycles[-1].update(worker_io=phases, checkpoint_loads=loads)
             published = one(
                 rows,
                 rf"info: dense posting checkpoint published .*sequence={end} .*kind=full "
@@ -362,11 +429,24 @@ def screen(
     refill=False,
     cut=False,
     flatten=False,
+    worker=False,
+    directory_plan=False,
 ):
     read = verified_reader(folder)
     order = ["delta", "full", "full", "delta"] if layouts else ORDER
     if flatten:
         order = ["full", "flatten", "flatten", "full"]
+    if worker:
+        order = ["parked", "active", "active", "parked"]
+        if directory_plan:
+            order = [
+                "parked",
+                "parked-dir",
+                "active",
+                "active-dir",
+                "active-refill-dir",
+            ]
+            order += order[::-1]
     if read("order").split() != order:
         raise ValueError("unexpected node trial order")
     sample = read("sample.sha256").strip()
@@ -377,10 +457,13 @@ def screen(
             read(f"{i}-{arm}.log"),
             "full" if flatten else arm,
             cold,
-            flatten=arm == "flatten",
+            flatten=worker or arm == "flatten",
+            reader=arm.split("-")[0] if worker else None,
+            directory_plan=arm.endswith("-dir"),
             small_delta=small_delta,
             localized=localized,
-            refill=refill,
+            refill=refill or arm == "active-refill-dir",
+            sampled=arm == "active-refill-dir",
             cut=cut,
             prefetch=cut and arm == "delta",
         )
@@ -389,11 +472,12 @@ def screen(
     if len({(h, tuple(ids)) for h, ids, _ in trials}) != 1:
         raise ValueError("input or ordered results changed")
     rows = [m for _, _, m in trials]
-    if len({"reader drain ms" in row for row in rows}) != 1:
+    if not worker and len({"reader drain ms" in row for row in rows}) != 1:
         raise ValueError("mixed publication readers")
     if cut:
         if any(
-            "reader drain ms" not in row or "lifecycle reads" not in row for row in rows
+            "to publication ms" not in row or "lifecycle reads" not in row
+            for row in rows
         ):
             raise ValueError("missing pinned reader or lifecycle accounting")
         if any(
@@ -423,7 +507,7 @@ def screen(
         raise ValueError("node caching changed output size")
     return {
         "cold": cold,
-        "refill": refill,
+        "refill": None if directory_plan else refill,
         "localized": localized if layouts and not cut else None,
         "small_delta": small_delta,
         "binary_sha256": read("binary.sha256")[:64],
@@ -973,7 +1057,12 @@ def compare_wal(folder, planned, *, short=False):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] in ("layouts-cut", "layouts-flatten"):
+    if len(sys.argv) == 3 and sys.argv[1] in (
+        "layouts-cut",
+        "layouts-flatten",
+        "layouts-worker",
+        "layouts-directory",
+    ):
         print(
             json.dumps(
                 screen(
@@ -982,7 +1071,10 @@ if __name__ == "__main__":
                     small_delta=True,
                     layouts=True,
                     cut=True,
-                    flatten=sys.argv[1] == "layouts-flatten",
+                    flatten=sys.argv[1]
+                    in ("layouts-flatten", "layouts-worker", "layouts-directory"),
+                    worker=sys.argv[1] in ("layouts-worker", "layouts-directory"),
+                    directory_plan=sys.argv[1] == "layouts-directory",
                 ),
                 indent=2,
             )

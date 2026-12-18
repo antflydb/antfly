@@ -82,6 +82,15 @@ if io.exists() and "pub fn capEdgeBudgetForTest" in io.read_text():
             writer.sink.capEdgeBudgetForTest(1024 * 1024);
             std.debug.print("quick_edge_limit bytes=1048576\\n", .{});
         }"""))
+    # Insert cgroup sampling only into the disposable standalone build.
+    # Older revisions without the stage boundaries can run other profiles.
+    source=adapter.read_text()
+    marks=("stage_started_ns","overlay_finished_ns","topology_finished_ns","scans_finished_ns","directory_finished_ns")
+    if all(source.count(f"const {mark} = nowNs();")==1 for mark in marks):
+        for mark,phase in zip(marks,("begin","overlay","topology","scans","directory")):
+            needle=f"const {mark} = nowNs();"
+            source=source.replace(needle,needle+f'\n        try quickWorkerSample(covered_source_sequence, "{phase}");')
+        adapter.write_text(source)
 PY
 echo "pub const quick_dims = $dims;" >>pkg/antfly-embedded/src/storage/hbc_adapter.zig
 cat >>pkg/antfly-embedded/src/storage/hbc_adapter.zig <<'ZIG'
@@ -101,6 +110,15 @@ pub fn quickWalWaveLimit() usize {
     return if (std.c.getenv("ANTFLY_BENCH_HBC_SHORT_WAVES") != null) 256 else 65536;
 }
 pub const QuickDeviceIo = @import("quick_device_io.zig");
+// Configured before any worker is started. Each sample covers the whole
+// cgroup, including any concurrent search. Never attribute it to a thread.
+pub var quick_worker_io: ?std.Io = null;
+fn quickWorkerSample(sequence: u64, comptime phase: []const u8) !void {
+    const io = quick_worker_io orelse return;
+    const sample = (try QuickDeviceIo.Device.sampleWithIo(io)) orelse return error.MissingDevice;
+    std.debug.print("quick_worker sequence={} phase={s} reads={} bytes={} writes={} written={}\n", .{sequence,phase,sample.reads,sample.bytes,sample.writes.?,sample.written.?});
+}
+
 pub const QuickResources = resource_manager_mod.ResourceManager;
 pub fn quickProcessAllocator() std.mem.Allocator {
     return platform.allocator.processAllocator(platform.allocator.concurrentFallback());

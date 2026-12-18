@@ -477,12 +477,13 @@ fn checkpoint(io: std.Io, idx: *Index, full: bool, expected: ?Order, times: []u6
         .latency = Latency.init(times),
     };
     defer if (expected != null) reader.snapshot.deinit();
-    var task = if (expected != null) try io.concurrent(Reader.run, .{&reader}) else null;
+    const parked = expected != null and std.c.getenv("ANTFLY_BENCH_PARK_CHECKPOINT_READER") != null;
+    var task = if (expected != null and !parked) try io.concurrent(Reader.run, .{&reader}) else null;
     defer if (task) |*f| {
         reader.stop.store(true, .release);
         f.await(io) catch {};
     };
-    if (expected != null) while (!reader.started.load(.acquire)) {
+    if (task != null) while (!reader.started.load(.acquire)) {
         std.atomic.spinLoopHint();
     };
     const t = now();
@@ -492,6 +493,7 @@ fn checkpoint(io: std.Io, idx: *Index, full: bool, expected: ?Order, times: []u6
     const prepared = now();
     if (!try idx.publishReadyExperimentalPostingCheckpointForRecovery()) return error.NotPublished;
     const installed = now();
+    if (parked) std.debug.print("quick_parked pinned=true installed_ns={} sequence={}\n", .{ installed - t, reader.snapshot.sourceSequence() });
     if (task) |*f| {
         reader.stop.store(true, .release);
         const result = f.await(io);
@@ -643,6 +645,10 @@ pub fn main(init: std.process.Init) !void {
         break :blk full;
     } else false;
     if (cycles > 1 and only_search) return error.ExpectedCheckpointComparison;
+    if (std.c.getenv("ANTFLY_BENCH_WORKER_IO") != null) {
+        if (!full_cycles or quality or !mapped or !mixed) return error.InvalidLayout;
+        hbc.quick_worker_io = init.io;
+    } else if (std.c.getenv("ANTFLY_BENCH_PARK_CHECKPOINT_READER") != null) return error.InvalidLayout;
     const cycle_rows = suffix / cycles;
     var lifecycle_io: ?Source.Device = null;
     var lifecycle_start: u64 = 0;

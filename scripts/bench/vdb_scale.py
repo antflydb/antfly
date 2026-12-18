@@ -861,6 +861,15 @@ POLICY_FLAGS = {
         "DELTA_METADATA_RANGES",
     ),
 }
+POLICY_FLAGS["broad_directory"] = (
+    *POLICY_FLAGS["broad_flatten"],
+    "FLATTEN_DIRECTORY_PLAN",
+)
+POLICY_FLAGS["broad_refill"] = (
+    *POLICY_FLAGS["broad_directory"],
+    "SAMPLE_POSTING_RESIDENCY",
+    "REFILL_EVICTED_POSTINGS",
+)
 POLICY_FLAGS["row_pack"] = (*POLICY_FLAGS["row_batch"], "PACK_ROW_WAL")
 POLICY_FLAGS["row_edges"] = (*POLICY_FLAGS["row_pack"], "SCAN_EDGES")
 POLICY_FLAGS["row_cache"] = (*POLICY_FLAGS["row_edges"], "REPACK_CACHE")
