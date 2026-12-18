@@ -1305,7 +1305,86 @@ def segment_output(attempts, direct, observed):
     }
 
 
-def checkpoint_work(path):
+def installed_worker_windows(attempts, observed, cuts):
+    """Separate installed segment sizes from device counters and publication time.
+
+    The guest clock brackets load through the final witness, then validation.
+    Classify whole worker intervals only. An overlapping worker's segment
+    cannot be prorated by time, especially when foreground queries pause it.
+    """
+    if cuts is None:
+        return None
+    begin, drain, validation = cuts
+    if not all(type(t) is int for t in cuts) or not 0 < begin < drain <= validation:
+        return {"unavailable": "missing or unordered guest samples"}
+    groups = {}
+    matched = 0
+    for (_, _, kind, attempt), events in attempts.items():
+        names = ("start", "worker", "published", "handoff")
+        if not attempt or any(len(events.get(n, ())) != 1 for n in names):
+            continue
+        start, worker, pub, handoff = (events[n][0] for n in names)
+        fields = [
+            worker.get(name, "")
+            for name in ("queue_ns", "admission_ns", "build_wall_ns")
+        ]
+        fields.extend(
+            pub.get(name, "")
+            for name in ("wal_prefix_bytes", "wal_tail_bytes", "bytes")
+        )
+        if (
+            worker.get("success") != "true"
+            or not all(v.isdecimal() for v in fields)
+            or start.get("wal_prefix_bytes") != fields[3]
+            or handoff.get("written_bytes") != fields[5]
+            or worker.get("staged_bytes", fields[5]) != fields[5]
+        ):
+            continue
+        queue, admission, duration, prefix, tail, size = map(int, fields)
+        left = int(attempt.split("_")[0]) + queue + admission
+        right = left + duration
+        if not duration or not size:
+            continue
+        if right <= begin:
+            phase = "before_load"
+        elif left >= validation:
+            phase = "after_validation"
+        elif begin <= left and right <= drain:
+            phase = "load_and_drain"
+        elif drain <= left and right <= validation:
+            phase = "validation"
+        else:
+            phase = "crosses_" + "_and_".join(
+                name
+                for name, cut in (
+                    ("load_start", begin),
+                    ("drain", drain),
+                    ("validation_end", validation),
+                )
+                if left < cut < right
+            )
+        label = kind + "." + start.get("trigger", "unknown")
+        row = groups.setdefault(phase, {}).setdefault(label, Counter())
+        matched += 1
+        row["count"] += 1
+        row["build_ns"] += duration
+        row["load_and_drain_overlap_ns"] += max(0, min(right, drain) - max(left, begin))
+        row["validation_overlap_ns"] += max(
+            0, min(right, validation) - max(left, drain)
+        )
+        row["segment_bytes"] += size
+        row["prefix_bytes"] += prefix
+        row["tail_bytes"] += tail
+        # Policy threshold only. This does not establish a capacity stall.
+        row["prefix_plus_tail_ge_256_mib"] += int(prefix + tail >= 256 * 2**20)
+    return {
+        "groups": groups,
+        "matched": matched,
+        "excluded_publications": observed["published"] - matched,
+    }
+
+
+def checkpoint_work(path, *, cuts=None):
     """Summarize worker attempts independently of published byte totals."""
     replay_pressure = []
     worker_failures = Counter()
@@ -1959,6 +2038,7 @@ def checkpoint_work(path):
             "most_at_one_index_sequence": max(rejected_sequences.values(), default=0),
         },
         "segment_output": segment_output(attempts, direct_outputs, observed),
+        "installed_worker_windows": installed_worker_windows(attempts, observed, cuts),
         "replay_pressure_ns": replay_pressure,
         "derived_worker_failures": dict(worker_failures),
         "watchdog_exits": shutdown_timeouts,
@@ -4080,7 +4160,13 @@ def read(root, device, *, replay_probe=False):
         io == r["load_and_drain_io"] and device in io,
         "missing or inconsistent guest I/O",
     )
-    history = checkpoint_work(root / "server.log")
+    history = checkpoint_work(
+        root / "server.log",
+        cuts=tuple(
+            (r.get(name) or {}).get("monotonic_ns")
+            for name in ("baseline", "before_restart", "after_validation")
+        ),
+    )
     finished = history["segment_output"]["completed_bytes"]
     metrics = {
         "slowest_acknowledged_write": slowest_acknowledged_write(

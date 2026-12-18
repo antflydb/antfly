@@ -776,6 +776,57 @@ class CompareTests(unittest.TestCase):
                 self.assertEqual(checkpoint_work(path)["matched_layouts"], {})
                 self.assertEqual(checkpoint_summary(path)["wal_comparison"]["pairs"], 0)
 
+    def test_installed_worker_windows_do_not_prorate_crossing_segments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+
+            def logs(queued, tail):
+                key = f"generation=3 sequence=9 kind=full attempt={queued}_1"
+                return (
+                    f"dense posting checkpoint build started {key} wal_prefix_bytes=40 trigger=wal\n"
+                    f"dense checkpoint worker {key} queue_ns=3 admission_ns=2 success=true build_wall_ns=10\n"
+                    f"dense checkpoint handoff {key} written_bytes=80\n"
+                    f"dense posting checkpoint published {key} wal_prefix_bytes=40 wal_tail_bytes={tail} bytes=80\n"
+                )
+
+            def read(cuts=(100, 120, 140)):
+                return checkpoint_work(path, cuts=cuts)["installed_worker_windows"]
+
+            limit = 256 * 2**20 - 40
+            path.write_text(
+                "".join(logs(n, limit) for n in (85, 105, 111, 115, 135))
+                + logs(95, limit - 1)
+            )
+            result = read()
+            self.assertEqual(result["matched"], 6)
+            self.assertEqual(result["excluded_publications"], 0)
+            groups = result["groups"]
+            load = groups["load_and_drain"]["full.wal"]
+            self.assertEqual(load["segment_bytes"], 160)
+            self.assertEqual(load["prefix_plus_tail_ge_256_mib"], 1)
+            crossing = groups["crosses_drain"]["full.wal"]
+            self.assertEqual(crossing["segment_bytes"], 80)
+            self.assertEqual(crossing["load_and_drain_overlap_ns"], 4)
+            self.assertEqual(crossing["validation_overlap_ns"], 6)
+            self.assertEqual(groups["validation"]["full.wal"]["segment_bytes"], 80)
+            path.write_text(logs(93, limit) + logs(130, limit))
+            self.assertEqual(
+                set(read()["groups"]), {"crosses_load_start", "crosses_validation_end"}
+            )
+            path.write_text(
+                logs(93, limit).replace("success=true", "success=true staged_bytes=79")
+            )
+            self.assertEqual(read()["excluded_publications"], 1)
+            self.assertIn("unavailable", read((100, 90, 200)))
+            self.assertIn("unavailable", read((100, 120, None)))
+            path.write_text(
+                logs(105, limit) * 2
+                + logs(115, limit).replace("written_bytes=80", "written_bytes=20")
+            )
+            self.assertEqual(
+                read(), dict(groups={}, matched=0, excluded_publications=3)
+            )
+
     def test_replacement_drift_separates_restart_from_search_differences(self):
         a = {
             "_ranking_proof": {
