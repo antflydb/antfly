@@ -3998,6 +3998,8 @@ const ExperimentalPostingReadState = struct {
             if (mutations == 32) break;
         }
         if (mutations < 32) return self.materializeWalLane(records, 0, 1);
+        if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_WAL_PAGE_PLAN"))
+            WalPagePlan.prime(self, records);
         try self.materializePartitionedWal(records);
     }
 
@@ -6337,6 +6339,136 @@ pub const PostingCheckpointStats = struct {
     posting_count: u64,
     segment_bytes: u64,
     flattened_generation: bool,
+};
+
+// Plan only immutable dependencies of the first WAL operation on each
+// logical value. The plan never supplies bytes to replay. It is discarded
+// before workers start and is optional even under allocation pressure.
+const WalPagePlan = struct {
+    const Kind = vectorindex_posting_wal.RecordKind;
+    const max_ranges = 32768;
+    const max_bytes = 64 * 1024 * 1024;
+    const max_span = 1024 * 1024;
+    const Range = struct {
+        segment: usize,
+        start: usize,
+        end: usize,
+
+        fn less(_: void, a: Range, b: Range) bool {
+            return a.segment < b.segment or (a.segment == b.segment and a.start < b.start);
+        }
+    };
+
+    ranges: std.ArrayListUnmanaged(Range) = .empty,
+
+    fn add(plan: *@This(), root: *ExperimentalPostingReadState, segment: usize, offset: usize, len: usize) !void {
+        const payload = root.segments[segment].payloadBytes();
+        if (len == 0 or offset > payload.len or len > payload.len - offset) return;
+        if (plan.ranges.items.len == max_ranges) return error.PlanFull;
+        try plan.ranges.append(root.alloc, .{
+            .segment = segment,
+            .start = std.mem.alignBackward(usize, offset, std.heap.pageSize()),
+            .end = offset + len,
+        });
+    }
+
+    fn dependency(plan: *@This(), root: *ExperimentalPostingReadState, id: u64, kind: Kind) !void {
+        const full = experimentalPostingSegmentKind(kind).?;
+        const tombstone = experimentalPostingSegmentTombstoneKind(kind).?;
+        const patch = experimentalPostingSegmentPatchKind(kind).?;
+        var n = root.leafSegmentLimit(id, kind);
+        while (n > 0) {
+            n -= 1;
+            const segment = &root.segments[n];
+            if (try segment.latestPayloadExtent(id, full)) |value|
+                return plan.add(root, n, value.offset, value.len);
+            if (try segment.containsEntry(id, tombstone)) return;
+            if (n > 0) {
+                if (try segment.latestPayloadExtent(id, patch)) |value|
+                    try plan.add(root, n, value.offset, value.len);
+            } else if (kind == .quantized_checkpoint) {
+                const dir = if (root.quantized_directory) |*d| d else return;
+                const loc = dir.entryLocation(id) orelse return;
+                const payload = segment.payloadBytes();
+                const bytes = dir.encodedBytes();
+                const base = @intFromPtr(bytes.ptr) -% @intFromPtr(payload.ptr);
+                if (base > payload.len or bytes.len > payload.len - base or loc.offset > bytes.len) return;
+                try plan.add(root, n, base + @as(usize, @intCast(loc.offset)), loc.len);
+            }
+        }
+    }
+
+    fn collect(plan: *@This(), root: *ExperimentalPostingReadState, records: []const vectorindex_posting_wal.Record) !void {
+        var seen: std.AutoHashMapUnmanaged(u128, void) = .empty;
+        defer seen.deinit(root.alloc);
+        for (records) |r| {
+            if (seen.count() >= max_ranges - 1) break;
+            const id = r.posting_id;
+            const kind: Kind = switch (r.kind) {
+                .tombstone => {
+                    try seen.put(root.alloc, experimentalPostingValueKey(id, .base), {});
+                    try seen.put(root.alloc, experimentalPostingValueKey(id, .quantized_checkpoint), {});
+                    continue;
+                },
+                .base, .base_tombstone => .base,
+                .quantized_checkpoint, .quantized_checkpoint_tombstone => .quantized_checkpoint,
+                .mutation => if (r.payload.len < 6) break else switch (r.payload[5]) {
+                    @backingInt(Kind.base) => .base,
+                    @backingInt(Kind.quantized_checkpoint) => .quantized_checkpoint,
+                    else => continue,
+                },
+                else => continue,
+            };
+            const key = experimentalPostingValueKey(id, kind);
+            if ((try seen.getOrPut(root.alloc, key)).found_existing or r.kind != .mutation or root.materialized.contains(key)) continue;
+            try plan.dependency(root, id, kind);
+        }
+    }
+
+    // Only join adjacent pages of the same immutable file. Leave singleton
+    // pages on the demand path. No ordering changes to actual WAL records.
+    fn coalesce(plan: *@This()) []const Range {
+        const ranges = plan.ranges.items;
+        std.mem.sort(Range, ranges, {}, Range.less);
+        var count: usize = 0;
+        for (ranges) |r| {
+            if (count > 0) {
+                const last = &ranges[count - 1];
+                if (r.segment == last.segment and r.start <= std.mem.alignForward(usize, last.end, std.heap.pageSize()) and
+                    r.end - last.start <= max_span)
+                {
+                    last.end = @max(last.end, r.end);
+                    continue;
+                }
+            }
+            ranges[count] = r;
+            count += 1;
+        }
+        return ranges[0..count];
+    }
+
+    fn prime(root: *ExperimentalPostingReadState, records: []const vectorindex_posting_wal.Record) void {
+        if (comptime builtin.os.tag != .linux) return;
+        if (root.retained_segments.len != root.segments.len) return;
+        var plan: WalPagePlan = .{};
+        defer plan.ranges.deinit(root.alloc);
+        plan.collect(root, records) catch return;
+        var issued: usize = 0;
+        var calls: usize = 0;
+        for (plan.coalesce()) |span| {
+            const len = span.end - span.start;
+            if (len <= std.heap.pageSize() or len > max_span) continue;
+            const charge = std.mem.alignForward(usize, len, std.heap.pageSize());
+            if (charge > max_bytes - issued) break;
+            const map = root.retained_segments[span.segment].mappedBytes() orelse continue;
+            if (span.end > map.len or map.ptr != root.segments[span.segment].payloadBytes().ptr) continue;
+            std.posix.madvise(@alignCast(map.ptr + span.start), len, std.posix.MADV.WILLNEED) catch continue;
+            issued += charge;
+            calls += 1;
+        }
+        if (@import("dense_perf_experiments.zig").enabled("ANTFLY_DB_OPEN_PROFILE"))
+            std.log.info("dense_wal_page_plan ranges={} hints={} hint_bytes={}", .{ plan.ranges.items.len, calls, issued });
+    }
 };
 
 // A single checkpoint worker borrows a single immutable root. Resolve
@@ -29771,6 +29903,63 @@ test "posting WAL restart replays repeated base and quantized patches across com
         try std.testing.expectEqualSlices(u8, &changed, (try state.value(id, kind)).?);
     };
     try std.testing.expectEqual(@as(u64, 0), state.patch_cache_accounting.current());
+}
+
+test "partitioned posting WAL recovery plans only first-touch dependencies and contiguous pages" {
+    const alloc = std.testing.allocator;
+    const base = try buildTestExperimentalPostingSegment(alloc, 1, .base, 1, &.{1});
+    defer alloc.free(base);
+    const delta = try buildTestExperimentalPostingSegment(alloc, 1, .base_patch, 2, &.{2});
+    defer alloc.free(delta);
+    const newer = try buildTestExperimentalPostingSegment(alloc, 1, .base, 3, &.{3});
+    defer alloc.free(newer);
+    const state = try createTestExperimentalPostingReadState(alloc, &.{ base, delta, newer });
+    defer {
+        state.deinit();
+        alloc.destroy(state);
+    }
+    var plan: WalPagePlan = .{};
+    defer plan.ranges.deinit(alloc);
+    const mutation = vectorindex_posting_wal.Record{
+        .kind = .mutation,
+        .posting_id = 1,
+        .batch_id = 1,
+        .source_sequence = 4,
+        .payload = &.{ 0, 0, 0, 0, 0, @backingInt(vectorindex_posting_wal.RecordKind.base) },
+    };
+    var first = mutation;
+    for ([_]vectorindex_posting_wal.RecordKind{ .base, .base_tombstone, .tombstone }) |kind| {
+        first.kind = kind;
+        try plan.collect(state, &.{ first, mutation });
+        try std.testing.expectEqual(0, plan.ranges.items.len);
+    }
+    try plan.collect(state, &.{ mutation, mutation });
+    try std.testing.expectEqual(1, plan.ranges.items.len);
+    try std.testing.expectEqual(2, plan.ranges.items[0].segment);
+    plan.ranges.clearRetainingCapacity();
+    {
+        const original = state.segments;
+        state.segments = original[0..2];
+        defer state.segments = original;
+        try plan.collect(state, &.{ mutation, mutation });
+        try std.testing.expectEqual(2, plan.ranges.items.len);
+        try std.testing.expectEqual(1, plan.ranges.items[0].segment);
+        try std.testing.expectEqual(0, plan.ranges.items[1].segment);
+    }
+    const page = std.heap.pageSize();
+    plan.ranges.clearRetainingCapacity();
+    try plan.ranges.appendSlice(alloc, &.{
+        .{ .segment = 1, .start = page, .end = page + 10 },
+        .{ .segment = 0, .start = 0, .end = 1 },
+        .{ .segment = 1, .start = 0, .end = 123 },
+        .{ .segment = 1, .start = 3 * page, .end = 4 * page },
+        .{ .segment = 1, .start = 4 * page, .end = 4 * page + WalPagePlan.max_span },
+    });
+    const spans = plan.coalesce();
+    try std.testing.expectEqual(4, spans.len);
+    try std.testing.expectEqual(0, spans[1].start);
+    try std.testing.expectEqual(page + 10, spans[1].end);
+    try std.testing.expectEqual(3 * page, spans[2].start);
 }
 
 test "partitioned posting WAL recovery preserves patch order and fails atomically" {
