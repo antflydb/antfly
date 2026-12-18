@@ -440,7 +440,12 @@ test "retained read client search cohort intersects native primary pins after co
     // still caps visibility. Both owners can close beyond that vote.
     const tx = imports.storage_transactions;
     const id: tx.TxnId = @splat(56);
-    const roster = [_][]const u8{ "left", "right" };
+    const participants = imports.api_local_transaction_contract;
+    const coordinator_key = try participants.participantIdForGroup(a, "docs", ids[0]);
+    defer a.free(coordinator_key);
+    const participant_key = try participants.participantIdForGroup(a, "docs", ids[1]);
+    defer a.free(participant_key);
+    const roster = [_][]const u8{ coordinator_key, participant_key };
     var votes: [2]tx.TimelineVote = undefined;
     var decisions: [2]tx.TimelineDecision = undefined;
     for ([_]*db_mod.DB{ &left, &right }, 0..) |database, i| {
@@ -448,14 +453,53 @@ test "retained read client search cohort intersects native primary pins after co
         const index: u64 = if (i == 0) 12 else 111;
         var manager = try tx.TxnManager.init(a, database.core.store);
         defer manager.deinit();
-        for (0..2) |_| {
-            _ = try database.beginReplicatedTransactionAtOrderedReceipt(id, 100, 100, &roster, i == 0, false, .{ .term = 5, .index = index - 1 });
-        }
-        try database.prepareTimelineVote(id, &.{.{ .key = if (i == 0) "a" else "z", .value = "{\"n\":13}" }}, &.{}, .{
-            .ordinal = @intCast(i),
-            .entry = .{ .owner = owner, .term = 5, .index = index, .predecessor = index - 1 },
-            .assignment = .{ .physical = 25, .dependency = T.tick(23), .proposed = T.tick(if (i == 0) 27 else 31) },
+        const destination = if (i == 0) target else idle_target;
+        const begin = try ordered.encodeParticipant(a, destination, .{
+            .id = id,
+            .groups = &ids,
+            .operation = .{ .begin = .{ .timestamp = 100, .created = 100 } },
         });
+        defer a.free(begin);
+        for (0..2) |_| try ordered.apply(a, database, destination, .{ .term = 5, .index = index - 1 }, begin, false);
+        var command = ordered.Participant{
+            .id = id,
+            .groups = &ids,
+            .operation = .{ .prepare = .{
+                .physical = 25,
+                .dependency = @bitCast(std.mem.nativeToBig(u128, @backingInt(T.tick(23)))),
+                .proposed = @bitCast(std.mem.nativeToBig(u128, @backingInt(T.tick(if (i == 0) 27 else 31)))),
+                .writes = &.{.{ .key = if (i == 0) "a" else "z", .value = "{\"n\":13}" }},
+                .deletes = &.{},
+            } },
+        };
+        const prepared_probe = try database.probeTimeline(timeline.lineage) orelse return error.ExpectedLeaderProbe;
+        var prepare_proof = if (i == 0) proof12 else idle_proof;
+        prepare_proof.term = 5;
+        prepare_proof.applied_index = index - 1;
+        var ready = if (i == 0) admission else idle_admission;
+        ready.group_id = ids[i];
+        ready.term = 5;
+        ready.completed = index - 1;
+        ready.committed = index - 1;
+        ready.current_term_barrier = .{ .term = 5, .index = index - 1 };
+        try std.testing.expectError(error.ReadUnavailable, ordered.proposeParticipant(a, destination, prepare_proof, prepared_probe, ready, index, command));
+        const prepare = try ordered.proposeParticipant(a, destination, prepare_proof, prepared_probe, ready, index - 1, command);
+        defer a.free(prepare);
+        var participant_entry = try ordered.decode(a, destination, prepare);
+        defer participant_entry.deinit(a);
+        try std.testing.expect(participant_entry.rows == null);
+        const body = participant_entry.participant_body.?;
+        body[0] ^= 1;
+        const position: receipts.OrderedApplyReceipt = .{ .term = 5, .index = index };
+        try std.testing.expectError(error.InvalidTimelineRecord, ordered.applyParticipant(a, database, destination.table, destination.fence, position, &participant_entry.stamp, body));
+        command.groups = &.{ ids[i], ids[i] };
+        try std.testing.expectError(error.InvalidTimelineVote, ordered.encodeParticipant(a, destination, command));
+        command.groups = if (i == 0) &.{ ids[0], 99 } else &.{ 99, ids[1] };
+        const mismatch = try ordered.encodeParticipant(a, destination, command);
+        defer a.free(mismatch);
+        try std.testing.expectError(error.InvalidTimelineVote, ordered.apply(a, database, destination, position, mismatch, false));
+        try std.testing.expect(!try manager.hasIntents(id));
+        for (0..2) |_| try ordered.apply(a, database, destination, position, prepare, false);
         try database.applyOrderedTimelineClose(.{ .term = 5, .index = index + 1 }, owner, T.tick(40 + i));
         var other_owner = owner;
         other_owner.incarnation = domains[1 - i];
@@ -495,7 +539,7 @@ test "retained read client search cohort intersects native primary pins after co
         const recovered = try manager.readRecoveryDecision(a, page.items[0]);
         defer recovered.deinit(a);
         decisions[1].commit = recovered.logical;
-        try right.resolveTimelineDecision(recovered.id, recovered.version, decisions[1]);
+        try right.resolveTimelineDecision(recovered.id, recovered.resolutionTimestamp(), decisions[1]);
     }
     var final = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts);
     defer final.deinit();

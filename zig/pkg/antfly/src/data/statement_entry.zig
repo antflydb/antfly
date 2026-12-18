@@ -72,11 +72,144 @@ const Wire = struct {
     statement_rows: ?[]const u8,
 };
 
+// A phase-one command never contains a projected row batch. BEGIN and
+// PREPARE are private to the replicated owner until a durable decision.
+pub const Participant = struct {
+    id: [16]u8,
+    groups: []const u64,
+    operation: union(enum) {
+        begin: struct { timestamp: u64, created: u64 },
+        prepare: struct {
+            physical: u64,
+            dependency: [16]u8,
+            proposed: [16]u8,
+            writes: []const struct { key: []const u8, value: []const u8 },
+            deletes: []const []const u8,
+        },
+    },
+
+    fn validate(self: Participant, a: std.mem.Allocator, group: u64) !u32 {
+        if (self.groups.len == 0 or self.groups.len > 64) return error.InvalidTimelineVote;
+        var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer seen.deinit(a);
+        var ordinal: ?u32 = null;
+        for (self.groups, 0..) |candidate, i| {
+            if (candidate == 0 or (try seen.getOrPut(a, candidate)).found_existing) return error.InvalidTimelineVote;
+            if (candidate == group) ordinal = @intCast(i);
+        }
+        switch (self.operation) {
+            .begin => |b| if (b.timestamp == 0 or b.created == 0) return error.InvalidTimelineVote,
+            .prepare => |p| {
+                const proposed = std.mem.readInt(u128, &p.proposed, .big);
+                if (p.physical == 0 or proposed == std.math.maxInt(u128) or
+                    proposed < (@as(u128, p.physical) << 64) or proposed <= std.mem.readInt(u128, &p.dependency, .big) or
+                    (p.writes.len == 0 and p.deletes.len == 0)) return error.InvalidTimelineVote;
+                var keys: std.StringHashMapUnmanaged(void) = .empty;
+                defer keys.deinit(a);
+                for (p.writes) |row| try checkKey(&keys, a, row.key);
+                for (p.deletes) |key| try checkKey(&keys, a, key);
+            },
+        }
+        return ordinal orelse error.InvalidTimelineOwner;
+    }
+
+    fn checkKey(keys: *std.StringHashMapUnmanaged(void), a: std.mem.Allocator, key: []const u8) !void {
+        if (key.len == 0 or key[0] == 0 or (try keys.getOrPut(a, key)).found_existing) return error.InvalidTimelineVote;
+    }
+
+    fn digest(body: []const u8) [32]u8 {
+        var result: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(body, &result, .{});
+        return result;
+    }
+
+    fn parse(a: std.mem.Allocator, fence: *const Fence, hash: [32]u8, body: []const u8) !std.json.Parsed(Participant) {
+        if (body.len > max_bytes or !std.meta.eql(hash, digest(body))) return error.InvalidTimelineRecord;
+        const parsed = try std.json.parseFromSlice(Participant, a, body, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
+        errdefer parsed.deinit();
+        _ = try parsed.value.validate(a, fence.route.group_id);
+        const canonical = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+        defer a.free(canonical);
+        if (!std.mem.eql(u8, body, canonical)) return error.InvalidTimelineRecord;
+        return parsed;
+    }
+
+    fn applyTo(self: Participant, a: std.mem.Allocator, db: anytype, table: []const u8, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt) !void {
+        const ordinal = try self.validate(a, fence.route.group_id);
+        const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
+        const current = try db.probeTimeline(timeline.lineage) orelse return error.RaftApplyWriterUnavailable;
+        const ns = fence.route.identity_namespace;
+        if (!current.binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id })) return error.InvalidTimelineOwner;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const roster = try scratch.alloc([]const u8, self.groups.len);
+        for (self.groups, roster) |group, *name| name.* = try local.api_local_transaction_contract.participantIdForGroup(scratch, table, group);
+        switch (self.operation) {
+            .begin => |b| {
+                if (comptime @hasDecl(@TypeOf(db.*), "beginReplicatedProducerTransactionScoped")) {
+                    _ = try db.beginReplicatedProducerTransactionScoped(self.id, b.timestamp, b.created, roster, ordinal == 0, false, receipt, null, .ordinary);
+                } else {
+                    _ = try db.beginReplicatedTransactionAtOrderedReceipt(self.id, b.timestamp, b.created, roster, ordinal == 0, false, receipt);
+                }
+            },
+            .prepare => |p| {
+                const writes = try scratch.alloc(local.storage_db_selected_root.db.types.TransactionWrite, p.writes.len);
+                for (writes, p.writes) |*dest, row| dest.* = .{ .key = row.key, .value = row.value };
+                try db.prepareTimelineVote(self.id, writes, p.deletes, .{
+                    .ordinal = ordinal,
+                    .roster = roster,
+                    .entry = .{ .owner = current.progress.owner, .term = receipt.term, .index = receipt.index, .predecessor = current.progress.position.index },
+                    .assignment = .{ .physical = p.physical, .dependency = @fromBackingInt(std.mem.readInt(u128, &p.dependency, .big)), .proposed = @fromBackingInt(std.mem.readInt(u128, &p.proposed, .big)) },
+                });
+            },
+        }
+    }
+};
+
+/// A prepare fixes its reservation before replication. Unlike a plain
+/// row it cannot be reordered behind an outstanding clock advance.
+pub fn proposeParticipant(a: std.mem.Allocator, target: Target, before: Proof, probe: visibility.TimelineProbe, now: admission.Admission, last_index: u64, command: Participant) ![]u8 {
+    if (last_index != now.completed or !try admission.admitsProposal(target.fence, before, probe.binding, probe.progress, now))
+        return error.ReadUnavailable;
+    if (command.operation == .prepare) {
+        const p = command.operation.prepare;
+        const floor = try probe.progress.propose(p.physical, @fromBackingInt(std.mem.readInt(u128, &p.dependency, .big)));
+        if (std.mem.readInt(u128, &p.proposed, .big) < @backingInt(floor.proposed)) return error.InvalidTimelineVote;
+    }
+    return encodeParticipant(a, target, command);
+}
+
+pub fn encodeParticipant(a: std.mem.Allocator, target: Target, command: Participant) ![]u8 {
+    try target.validate();
+    _ = try command.validate(a, target.fence.route.group_id);
+    const body = try std.json.Stringify.valueAlloc(a, command, .{});
+    defer a.free(body);
+    if (body.len > max_bytes) return error.InvalidReplicatedBatch;
+    const header = try Stamp.encode(target.fence, .{ .participant = Participant.digest(body) });
+    const descriptor = try std.json.Stringify.valueAlloc(a, target.descriptor, .{});
+    defer a.free(descriptor);
+    const bytes = try std.json.Stringify.valueAlloc(a, Wire{ .table = target.table, .batch = null, .statement_v1 = header, .descriptor_json = descriptor, .statement_rows = body }, .{ .emit_null_optional_fields = true });
+    errdefer a.free(bytes);
+    if (bytes.len > max_bytes) return error.InvalidReplicatedBatch;
+    return bytes;
+}
+
+pub fn applyParticipant(a: std.mem.Allocator, db: anytype, table: []const u8, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, body: []const u8) !void {
+    const payload = try Stamp.decode(stamp, fence);
+    if (payload != .participant) return error.UnsupportedTimelineEffect;
+    const parsed = try Participant.parse(a, fence, payload.participant, body);
+    defer parsed.deinit();
+    return parsed.value.applyTo(a, db, table, fence, receipt);
+}
+
 pub const Owned = struct {
+    participant_body: ?[]u8 = null,
     stamp: Stamp.Bytes,
     rows: ?batch.OwnedBatchRequest,
 
     pub fn deinit(self: *Owned, a: std.mem.Allocator) void {
+        if (self.participant_body) |body| a.free(body);
         if (self.rows) |*r| r.deinit(a);
         self.* = undefined;
     }
@@ -84,6 +217,7 @@ pub const Owned = struct {
 
 fn check(payload: Stamp.Payload, rows: ?Request) !void {
     switch (payload) {
+        .participant => return error.UnsupportedTimelineEffect,
         .close => if (rows != null) return error.UnsupportedTimelineEffect,
         .rows => {
             const req = rows orelse return error.MissingTimelineRows;
@@ -205,6 +339,14 @@ pub fn decode(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned {
     const descriptor = try std.json.Stringify.valueAlloc(a, target.descriptor, .{});
     defer a.free(descriptor);
     if (!std.mem.eql(u8, descriptor, wire.descriptor_json)) return error.InvalidTimelineOwner;
+    if (payload == .participant) {
+        const body = wire.statement_rows orelse return error.InvalidTimelineRecord;
+        const phase = try Participant.parse(a, target.fence, payload.participant, body);
+        defer phase.deinit();
+        // Leave .rows empty. The split projector and changefeed must
+        // never observe an intent as a committed row.
+        return .{ .stamp = wire.statement_v1, .rows = null, .participant_body = try a.dupe(u8, body) };
+    }
     return .{ .stamp = wire.statement_v1, .rows = try decodeRows(a, payload, wire.statement_rows) };
 }
 
@@ -213,6 +355,7 @@ pub fn decode(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned {
 pub fn apply(a: std.mem.Allocator, db: anytype, target: Target, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, bytes: []const u8, bypass: bool) !void {
     var owned = try decode(a, target, bytes);
     defer owned.deinit(a);
+    if (owned.participant_body) |body| return applyParticipant(a, db, target.table, target.fence, receipt, &owned.stamp, body);
     const rows = if (owned.rows) |value| value.req else null;
     try Stamp.apply(db, target.fence, receipt, &owned.stamp, rows, bypass);
 }

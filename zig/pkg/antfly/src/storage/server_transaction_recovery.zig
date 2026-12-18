@@ -351,6 +351,8 @@ test "transaction recovery never sends a timeline abort through a version-only r
             try std.testing.expectEqual(id, decision.id);
             try std.testing.expectEqual(transactions_mod.TxnStatus.aborted, decision.status);
             try std.testing.expect(decision.logical == null);
+            try std.testing.expectEqual(@as(u64, 0), decision.version);
+            try std.testing.expectEqual(@as(u64, 200), decision.resolutionTimestamp());
             try std.testing.expectEqual(2, decision.participants.len);
             try std.testing.expectEqualStrings("B", decision.participants[1]);
             self.delivered += 1;
