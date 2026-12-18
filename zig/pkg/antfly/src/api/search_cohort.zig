@@ -325,11 +325,24 @@ pub const CaptureQueue = struct {
     }
 
     fn waiting(self: *CaptureQueue, table: []const u8, offer: bool) ?u64 {
-        if (!self.mutex.tryLock()) return null;
+        if (offer) {
+            if (!self.mutex.tryLock()) return null;
+        } else self.lock();
         defer self.mutex.unlock();
         const head = self.first(table) orelse return null;
-        if (offer) head.offers +|= 1;
+        if (offer) {
+            head.offers +|= 1;
+            head.writers += 1;
+        }
         return head.ticket;
+    }
+
+    fn withdraw(self: *CaptureQueue, table: []const u8, ticket: u64) void {
+        self.lock();
+        defer self.mutex.unlock();
+        // Only look up a live node. The old head may already be gone.
+        const current = self.first(table) orelse return;
+        if (current.ticket == ticket) current.writers -= 1;
     }
 
     /// A writer can offer a short window before installing new intents.
@@ -337,6 +350,7 @@ pub const CaptureQueue = struct {
     /// projection replay, execution or delivery.
     pub fn yieldToHead(self: *CaptureQueue, table: []const u8, budget: RoutingBudget) !bool {
         const epoch = self.waiting(table, true) orelse return false;
+        defer self.withdraw(table, epoch);
         const end = budget.nowNs() +| 10 * std.time.ns_per_ms;
         for (0..10) |_| {
             try budget.cancellation.check();
@@ -361,6 +375,8 @@ pub const CaptureQueue = struct {
         table: []const u8 = "",
         ticket: u64 = 0,
         offers: usize = 0,
+        writers: usize = 0,
+        retried: bool = false,
         node: std.DoublyLinkedList.Node = .{},
         queued: bool = false,
 
@@ -391,6 +407,15 @@ pub const CaptureQueue = struct {
             while (next) |n| : (next = n.next) {
                 const other: *Turn = @fieldParentPtr("node", n);
                 if (!std.mem.eql(u8, other.table, self.table)) continue;
+                // A writer can offer a gap during an attempt that is
+                // already failing. Keep this ticket for just one fresh
+                // capture, even with several writers offering together.
+                if (self.writers != 0 and !self.retried) {
+                    self.retried = true;
+                    return;
+                }
+                self.writers = 0;
+                self.retried = false;
                 q.pending.remove(&self.node);
                 q.sequence +%= 1;
                 self.ticket = q.sequence;
@@ -419,9 +444,35 @@ pub const CaptureQueue = struct {
             defer q.mutex.unlock();
             q.pending.remove(&self.node);
             self.queued = false;
+            self.writers = 0;
+            self.retried = false;
         }
     };
 };
+
+test "retained read client search cohort preserves a single retry across concurrent writer offers" {
+    var q: CaptureQueue = .{};
+    var a: CaptureQueue.Turn = .{ .queue = &q };
+    var b: CaptureQueue.Turn = .{ .queue = &q };
+    defer a.leave();
+    defer b.leave();
+    try std.testing.expect(a.ready(true));
+    try std.testing.expect(!b.ready(true));
+    const first = q.waiting("", true).?;
+    const overlap = q.waiting("", true).?;
+    q.withdraw("", first);
+    a.conflict();
+    try std.testing.expectEqual(overlap, q.waiting("", false).?);
+    a.conflict();
+    try std.testing.expect(b.ready(false));
+    const next = q.waiting("", true).?;
+    q.withdraw("", overlap);
+    try std.testing.expectEqual(1, b.writers);
+    q.withdraw("", next);
+    b.conflict();
+    try std.testing.expect(a.ready(false));
+    try std.testing.expect(!a.retried and a.writers == 0);
+}
 
 test "retained read client search cohort rotates conflicting readers without blocking other tables" {
     var queue: CaptureQueue = .{};
@@ -466,6 +517,7 @@ test "retained read client search cohort queues busy captures until release or c
     budget.cancellation = .fromAtomic(&signal);
     try std.testing.expectError(error.Canceled, queue.yieldToHead("", budget));
     try std.testing.expectEqual(1, first.offers);
+    try std.testing.expectEqual(0, first.writers);
     try std.testing.expect(!try queue.yieldToHead("unrelated", budget));
     var other = CaptureQueue.Turn{ .queue = &queue, .table = "unrelated" };
     try std.testing.expect(other.ready(true));

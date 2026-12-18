@@ -36,6 +36,14 @@ results apply only to the tested revision. **Activation is disabled.**
 
 ## Release evidence and remaining cases
 
+- On top of main `3df2670e5f` and v0.3.x `4b2b0f6808`,
+  `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1` passed
+  47 executions per branch with no reported leaks. The deterministic
+  case offers two overlapping writer windows during a failed acquisition,
+  withdraws one, allows a single fresh attempt and then rotates the head.
+  A late withdrawal cannot consume the successor’s window. Cancellation
+  leaves no writer registered. No query deadline or visibility rule changed.
+
 - With the native decision and idle admission changes on top of
   `042cf83bbd` and `25cbc7f54a`, run
   `zig build antfly-data-storage-test antfly-api-ranked-cohort-test antfly-storage-owner-source-test -Dstorage-owner-source-test-filter="compiled timeline owner" -Dstrip=true -j1`.
