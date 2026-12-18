@@ -36,7 +36,16 @@ results apply only to the tested revision. **Activation is disabled.**
 
 ## Release evidence and remaining cases
 
-- Private BEGIN and PREPARE replay, roster mismatch, corrupt participant
+- The same 53 checks below passed on both branches after binding the
+  outcome to the local ordinal. Recovery rejects a different coordinator,
+  roster, omitted route or wrong follower before resolution and on retry.
+  A later confirmation cannot silently advance the wrong follower.
+- With the existing main `zig/zig-out/bin/grepaf` as `GREPAF_TEST_BINARY`,
+  `go test -run '^TestGrepafDistributedPublishedRead$' .` in
+  `go/pkg/sources` passed with local HTTP fixtures, including revocation
+  during retrieval. This does not exercise a live provider.
+
+- 75d75c5596 / da7ac33e7c tested private BEGIN and PREPARE replay, roster mismatch, corrupt participant
   payload, duplicate receipt, restart and abort finalization. From `zig/`
   run `zig build antfly-api-ranked-cohort-test antfly-statement-apply-test statement-recovery-test -Dstrip=true -j1`.
   Both branches passed 53 checks without skips or leaks. This exercises

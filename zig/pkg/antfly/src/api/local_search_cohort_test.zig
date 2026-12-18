@@ -524,6 +524,7 @@ test "retained read client search cohort intersects native primary pins after co
         try std.testing.expectEqual(1, previous.aggregation_results.len);
         try std.testing.expectEqualStrings("38", previous.aggregation_results[0].value_json.?);
     }
+    decisions[0].route = .{ .roster = &roster, .ordinal = 0 };
     decisions[0].commit = votes[1].at;
     decisions[0].votes = &votes;
     try left.resolveTimelineDecision(id, 200, decisions[0]);
@@ -539,7 +540,16 @@ test "retained read client search cohort intersects native primary pins after co
         const recovered = try manager.readRecoveryDecision(a, page.items[0]);
         defer recovered.deinit(a);
         decisions[1].commit = recovered.logical;
-        try right.resolveTimelineDecision(recovered.id, recovered.resolutionTimestamp(), decisions[1]);
+        const wrong = [_][]const u8{ coordinator_key, "foreign" };
+        decisions[1].route = .{ .roster = &wrong, .ordinal = 1 };
+        try std.testing.expectError(error.InvalidTimelineDecision, right.resolveTimelineDecision(recovered.id, recovered.resolutionTimestamp(), decisions[1]));
+        try std.testing.expectError(error.InvalidTimelineOwner, recovered.delivery(decisions[1].entry.owner, participant_key, decisions[1].entry));
+        try std.testing.expectError(error.InvalidTimelineDecision, recovered.delivery(decisions[0].entry.owner, coordinator_key, decisions[1].entry));
+        try std.testing.expectError(error.InvalidTimelineDecision, recovered.delivery(decisions[0].entry.owner, "absent", decisions[1].entry));
+        decisions[1] = try recovered.delivery(decisions[0].entry.owner, participant_key, decisions[1].entry);
+        for (0..2) |_| try right.resolveTimelineDecision(recovered.id, recovered.resolutionTimestamp(), decisions[1]);
+        decisions[1].route = .{ .roster = &wrong, .ordinal = 1 };
+        try std.testing.expectError(error.InvalidTimelineDecision, right.resolveTimelineDecision(recovered.id, recovered.resolutionTimestamp(), decisions[1]));
     }
     var final = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts);
     defer final.deinit();
@@ -566,10 +576,26 @@ test "retained read client search cohort intersects native primary pins after co
     });
     try std.testing.expectError(error.InvalidTimelineVote, follower.readTimelineVote(next_id, right_owner, &three, "third"));
     try std.testing.expectEqual(T.tick(43), (try follower.readTimelineVote(next_id, right_owner, &three, "right")).at);
-    try right.resolveTimelineDecision(next_id, 202, .{
+    var abort = tx.TimelineDecision{
         .entry = .{ .owner = right_owner, .term = 6, .index = 116, .predecessor = 115 },
         .commit = null,
-    });
+        .route = .{ .roster = &three, .ordinal = 2 },
+    };
+    try std.testing.expectError(error.InvalidTimelineDecision, right.resolveTimelineDecision(next_id, 202, abort));
+    try std.testing.expect(try follower.hasIntents(next_id));
+    var unbound = abort;
+    unbound.route = null;
+    try std.testing.expectError(error.InvalidTimelineDecision, right.resolveTimelineDecision(next_id, 202, unbound));
+    abort.route.?.ordinal = 1;
+    try right.resolveTimelineDecision(next_id, 202, abort);
+    try std.testing.expectError(error.InvalidTimelineDecision, right.resolveTimelineDecision(next_id, 202, unbound));
+    abort.route.?.ordinal = 2;
+    try std.testing.expectError(error.InvalidTimelineDecision, right.resolveTimelineDecision(next_id, 202, abort));
+    abort.entry.index += 1;
+    abort.entry.predecessor += 1;
+    try std.testing.expectError(error.InvalidTimelineDecision, right.resolveTimelineDecision(next_id, 202, abort));
+    abort.route.?.ordinal = 1;
+    try right.resolveTimelineDecision(next_id, 202, abort);
 }
 
 pub fn rankedAggregation(comptime Owner: type) !void {

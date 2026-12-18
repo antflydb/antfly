@@ -38,20 +38,32 @@ pub fn decisionKey(id: Id) [decision_prefix.len + 16]u8 {
 pub const Outcome = struct {
     commit: ?Time,
 
-    fn encode(self: Outcome, id: Id) [24]u8 {
-        var bytes: [24]u8 = undefined;
+    // Retain the local participant even when the reservation is removed.
+    // Old 24-byte outcomes have no such evidence.
+    ordinal: ?u32 = null,
+
+    fn encode(self: Outcome, id: Id, bytes: *[28]u8) []const u8 {
         std.mem.writeInt(u128, bytes[0..16], if (self.commit) |t| @backingInt(t) else 0, .big);
+        if (self.ordinal) |index| {
+            std.mem.writeInt(u32, bytes[16..20], index, .big);
+            std.mem.writeInt(u64, bytes[20..28], std.hash.XxHash64.hash(0, &(id ++ bytes[0..20].*)), .big);
+            return bytes;
+        }
         std.mem.writeInt(u64, bytes[16..24], std.hash.XxHash64.hash(0, &(id ++ bytes[0..16].*)), .big);
-        return bytes;
+        return bytes[0..24];
     }
 };
 
 pub fn outcome(txn: anytype, id: Id) !?Outcome {
     const bytes = (try raw(txn, &decisionKey(id))) orelse return null;
-    if (bytes.len != 24) return error.InvalidTimelineRecord;
+    if (bytes.len != 24 and bytes.len != 28) return error.InvalidTimelineRecord;
     const t = try decodeTime(bytes[0..16]);
-    const value = Outcome{ .commit = if (@backingInt(t) == 0) null else t };
-    if (!std.mem.eql(u8, bytes, &value.encode(id))) return error.InvalidTimelineRecord;
+    const value = Outcome{
+        .commit = if (@backingInt(t) == 0) null else t,
+        .ordinal = if (bytes.len == 28) std.mem.readInt(u32, bytes[16..20], .big) else null,
+    };
+    var buffer: [28]u8 = undefined;
+    if (!std.mem.eql(u8, bytes, value.encode(id, &buffer))) return error.InvalidTimelineRecord;
     return value;
 }
 
@@ -98,11 +110,11 @@ pub const Command = union(enum) {
     baseline: Time,
     commit: Assignment,
     prepare: struct { id: Id, vote: Assignment, ordinal: ?u32 = null },
-    resolve: struct { id: Id, commit: ?Time },
+    resolve: struct { id: Id, commit: ?Time, ordinal: ?u32 = null },
     /// The participant has a durable BEGIN but never voted. An abort
     /// records the decision without releasing another transaction's debt.
-    abort_unprepared: Id,
-    confirm: struct { id: Id, commit: ?Time },
+    abort_unprepared: struct { id: Id, ordinal: ?u32 = null },
+    confirm: struct { id: Id, commit: ?Time, ordinal: ?u32 = null },
     close: Time,
 };
 
@@ -559,7 +571,9 @@ pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
         },
         .resolve => |r| {
             if (try outcome(txn, r.id) != null) return error.InvalidTimelineDecision;
-            const t = try reservation(txn, r.id);
+            const vote = try readReservation(txn, r.id);
+            if (vote.ordinal != r.ordinal) return error.InvalidTimelineDecision;
+            const t = vote.at;
             const key = orderedKey(t, r.id);
             if (s.debts == 0) return error.InvalidTimelineRecord;
             if (r.commit) |commit| {
@@ -593,20 +607,23 @@ pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
             s.debts -= 1;
             try txn.delete(&key);
             try txn.delete(&(intent_prefix ++ r.id));
-            const terminal = Outcome{ .commit = r.commit };
-            try txn.put(&decisionKey(r.id), &terminal.encode(r.id));
+            const terminal = Outcome{ .commit = r.commit, .ordinal = vote.ordinal };
+            var buffer: [28]u8 = undefined;
+            try txn.put(&decisionKey(r.id), terminal.encode(r.id, &buffer));
         },
-        .abort_unprepared => |id| {
+        .abort_unprepared => |aborted| {
+            const id = aborted.id;
             if (try raw(txn, &intentKey(id)) != null or try outcome(txn, id) != null)
                 return error.InvalidTimelineDecision;
-            const terminal = Outcome{ .commit = null };
-            try txn.put(&decisionKey(id), &terminal.encode(id));
+            const terminal = Outcome{ .commit = null, .ordinal = aborted.ordinal };
+            var buffer: [28]u8 = undefined;
+            try txn.put(&decisionKey(id), terminal.encode(id, &buffer));
         },
         .confirm => |r| {
             // A new log position can repeat a lost phase-two response.
             // Advance the receipt without touching documents or voting again.
             const prior = (try outcome(txn, r.id)) orelse return error.MissingTimelineDecision;
-            if (prior.commit != r.commit or try raw(txn, &intentKey(r.id)) != null)
+            if (prior.ordinal != r.ordinal or prior.commit != r.commit or try raw(txn, &intentKey(r.id)) != null)
                 return error.InvalidTimelineDecision;
         },
         .close => |through| {
