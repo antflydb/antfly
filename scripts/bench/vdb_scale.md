@@ -1419,6 +1419,41 @@ and planned_paired. Keep the driver, seed, binary and witness schedule
 fixed across each group. Neither screen can establish serving performance
 or justify switching production defaults by itself.
 
+### Repeated reads between topology and scan construction
+
+Run the following from the Zig directory with a Linux checkpoint fixture.
+Replace the device and major/minor pair with those of the Docker volume.
+
+```sh
+ANTFLY_BENCH_REFAULT_SCANS=1 ANTFLY_BENCH_SYNTHETIC_DIMS=1536 \
+  bash ../scripts/bench/run_hbc_flatten.sh "$binary" /dev/vda 254:0 "$new_output"
+```
+
+This runs the same three-delta full rewrite in forward and reverse order.
+The retained pair leaves pages alone after topology. The evicted pair
+drops the four synced synthetic inputs again before constructing the scan
+directory. Both pairs toggle only FLATTEN_SCAN_INPUTS on top of
+`flatten_stages`. The report checks the eviction markers, complete output
+file hash and ordered query results. Forced eviction is a stress test.
+It does not measure how much data a real deployment evicts.
+
+On a 4,096-row synthetic fixture at 300 read IOPS, both evicted trials
+went from 110 to 47 scan reads and 190 to 127 total reads, each reading
+1,933,312 bytes. Wall time ranged from 486–666 ms for the control and
+417–548 ms for the added planner. With retained pages both paths used
+91 reads. These observations support fewer reads after eviction. The
+timing ranges overlap and the encoded checkpoint size did not change.
+
+For sustained tests, use `--policy flatten_inputs` with `shipping`,
+`flatten_stages` and `flatten_inputs` from the same binary. The latter
+adds immutable node dependencies and borrowed code ranges to the scan
+plan. Its published `scan_input_ranges` counts extra candidate extents
+before coalescing. It does not count physical reads. Require a full
+publication with all three planners active and extra extents present,
+matching ordered results, and lower device reads per row through both
+catch-up and validation compared with each control. Keep the existing
+throughput, recovery, serving and write amplification checks.
+
 ### Isolating delta and full checkpoint planning
 
 Use the same cold suffix, hash, eviction and restart settings as the

@@ -307,6 +307,29 @@ class Lifecycle(unittest.TestCase):
             with self.assertRaises(ValueError):
                 suffix_costs(invalid, True)
 
+    def test_refault_proof_requires_all_pages_and_output_digest(self):
+        from hbc_flatten import refault_proof
+
+        text = "checkpoint_evicted through=42 pages=15 bytes=61440 segment=0\ncheckpoint_evicted through=42 pages=12 bytes=49152 segment=1\n"
+        marker = "checkpoint_scan_refault through=42 pages=27\n"
+        digest = "checkpoint_flatten_hash through=42 bytes=128 sha256=" + "ab" * 32
+
+        def proof(log, evicted=True):
+            return refault_proof(log, {"through": 42}, {"written": 128}, evicted)
+
+        self.assertEqual(proof(text + marker + digest), proof(text + digest, False))
+        for bad in (
+            text + digest,
+            text + marker,
+            text + marker + marker + digest,
+            text + marker.replace("27", "26") + digest,
+            text + marker + digest.replace("128", "129"),
+        ):
+            with self.assertRaises(ValueError):
+                proof(bad)
+        with self.assertRaises(ValueError):
+            proof(text + marker + digest, False)
+
     def test_rewrite_phases_must_balance_and_match_the_boundary(self):
         from hbc_flatten import phase_costs
 

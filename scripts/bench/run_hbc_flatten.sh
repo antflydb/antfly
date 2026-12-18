@@ -36,6 +36,13 @@ if [[ "$extra" == 1 ]]; then
     arms=(1-combined 1-defer 1-plan 1-shipping 2-shipping 2-plan 2-defer 2-combined)
     echo stages >"$out/profile"
 fi
+refault=${ANTFLY_BENCH_REFAULT_SCANS:-0}
+[[ "$refault" == 0 || "$refault" == 1 ]] || exit 2
+if [[ "$refault" == 1 ]]; then
+    [[ "$extra" == 0 ]] || exit 2
+    echo refault >"$out/profile"
+    arms=(1-retained 1-retainedinputs 1-evicted 1-evictedinputs 2-evictedinputs 2-evicted 2-retainedinputs 2-retained)
+fi
 for spec in "${arms[@]}"; do
     log="$out/$spec.log"
     arm=${spec#*-}
@@ -43,7 +50,15 @@ for spec in "${arms[@]}"; do
     plan=0
     window=0
     combined=0
+    evict=0
+    inputs=0
     case "$arm" in
+        retained|retainedinputs|evicted|evictedinputs)
+            plan=1
+            combined=1
+            if [[ "$arm" == evicted* ]]; then evict=1; fi
+            if [[ "$arm" == *inputs ]]; then inputs=1; fi
+            ;;
         shipping) deferred=0 ;;
         plan) plan=1 ;;
         window) window=1 ;;
@@ -59,6 +74,9 @@ for spec in "${arms[@]}"; do
         -e "ANTFLY_EXPERIMENT_FLATTEN_PAGE_PLAN=$combined" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_DIRECTORY_PLAN=$combined" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_SCAN_PLAN=$plan" \
+        -e "ANTFLY_BENCH_REFAULT_SCANS=$evict" \
+        -e "ANTFLY_BENCH_FLATTEN_HASH=$refault" \
+        -e "ANTFLY_EXPERIMENT_FLATTEN_SCAN_INPUTS=$inputs" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_SCAN_WINDOW=$window" \
         "${ANTFLY_BENCH_ALPINE_IMAGE:-alpine:3.22}" sh -ec '
             cat >/fixture
