@@ -4558,6 +4558,102 @@ class CompareTests(unittest.TestCase):
                 "no_saving_guest_reads_per_row", issues("flatten_nodes", nodes, reads=2)
             )
 
+    def test_record_sharing_needs_successful_background_publication(self):
+        arms = (
+            "shipping",
+            "record_replay",
+            "record_shared",
+            "record_shared_prefix",
+            "record_shared_plan",
+        )
+        self.assertEqual(comparison_arms(False, "record_shared_plan"), arms)
+        self.assertEqual(
+            arm_args("record_shared"),
+            arm_args("record_replay")
+            + ["-e", "ANTFLY_EXPERIMENT_DENSE_REPLAY_SLICES=1"],
+        )
+        trials = {a: fixture(a) for a in arms[:3]}
+
+        def report():
+            return compare(trials, policy="record_shared")["arms"]["record_shared"]
+
+        attempts = "dense replay record boundaries windows=4 records=4 items=512 apply_ns=500\n"
+        sliced = "dense replay sliced apply windows=4 items=512 apply_ns=500 collect_ns=100\n"
+        success = "dense replay records persisted records=4 items=512 forced=false checkpoint_yield=false\n"
+        single = success.replace("records=4 items=512", "records=1 items=128")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+
+            def put(arm, source):
+                path.write_text(source)
+                trials[arm][1]["checkpoint_work"] = checkpoint_work(path)
+
+            put(
+                "record_replay",
+                (
+                    attempts.replace(
+                        "windows=4 records=4 items=512", "windows=1 records=1 items=128"
+                    )
+                    + single
+                )
+                * 4,
+            )
+            put("record_shared", attempts + sliced)
+            self.assertIn("missing_shared_publication", report()["review"])
+            put(
+                "record_shared",
+                attempts + sliced + success.replace("forced=false", "forced=true"),
+            )
+            self.assertIn("missing_shared_publication", report()["review"])
+            put("record_shared", attempts + sliced + success)
+            value = report()
+            self.assertEqual(
+                4,
+                value["record_publications"]["background"]["callbacks_per_publication"],
+            )
+            self.assertEqual(
+                1,
+                value["record_control_publications"]["background"][
+                    "callbacks_per_publication"
+                ],
+            )
+            self.assertNotIn("missing_shared_publication", value["review"])
+            self.assertNotIn("invalid_unshared_reference", value["review"])
+            self.assertNotIn("unmatched_record_publications", report()["review"])
+            handoff_arms = comparison_arms(False, "record_handoff")
+            self.assertEqual(handoff_arms, (*arms[:3], "record_handoff"))
+            trials["record_handoff"] = fixture("record_handoff")
+
+            def handoff_review():
+                return compare(trials, policy="record_handoff")["arms"][
+                    "record_handoff"
+                ]["review"]
+
+            put("record_handoff", attempts + sliced + success)
+            self.assertIn("missing_checkpoint_handoff", handoff_review())
+            put(
+                "record_handoff",
+                attempts
+                + sliced
+                + success.replace("checkpoint_yield=false", "checkpoint_yield=true"),
+            )
+            self.assertNotIn("missing_checkpoint_handoff", handoff_review())
+            del trials["record_handoff"]
+            put(
+                "record_shared",
+                attempts + sliced + success.replace("items=512", "items=513"),
+            )
+            self.assertIn("unmatched_record_publications", report()["review"])
+            put("record_shared", attempts + sliced + success * 2)
+            self.assertIn("unmatched_record_publications", report()["review"])
+            put("record_replay", attempts + success)
+            self.assertIn("invalid_unshared_reference", report()["review"])
+            put(
+                "record_shared",
+                attempts + sliced + success.replace("records=4", "records=0"),
+            )
+            self.assertIn("invalid_record_publications", report()["review"])
+
     def test_capture_prefix_requires_runtime_evidence_and_matching_plan_order(self):
         arms = ("shipping", "record_replay", "record_prefix", "record_prefix_plan")
         self.assertEqual(comparison_arms(False, "record_prefix_plan"), arms)

@@ -905,6 +905,19 @@ POLICY_FLAGS = {
         "DELTA_METADATA_RANGES",
     ),
 }
+POLICY_FLAGS["record_shared"] = (*POLICY_FLAGS["record_replay"], "DENSE_REPLAY_SLICES")
+POLICY_FLAGS["record_handoff"] = (
+    *POLICY_FLAGS["record_shared"],
+    "DENSE_CHECKPOINT_YIELD",
+)
+POLICY_FLAGS["record_shared_prefix"] = (
+    *POLICY_FLAGS["record_shared"],
+    "CAPTURE_SPLIT_PREFIX",
+)
+POLICY_FLAGS["record_shared_plan"] = (
+    *POLICY_FLAGS["record_shared_prefix"],
+    "CHECKPOINT_PAGE_PLAN",
+)
 POLICY_FLAGS["broad_defer"] = (*POLICY_FLAGS["broad"], *POLICY_FLAGS["defer_wide"])
 POLICY_FLAGS["flatten_stages"] = (
     *POLICY_FLAGS["flatten_scans"],

@@ -1263,6 +1263,27 @@ def checkpoint_work(path):
                 counts["capture_prefix_reports"] = (
                     counts.get("capture_prefix_reports", 0) + 1
                 )
+            if "dense replay records persisted " in line:
+                event = re.search(
+                    r"dense replay records persisted records=([1-9]\d*) items=([1-9]\d*) forced=(true|false) checkpoint_yield=(true|false)(?=\s|$)",
+                    line,
+                )
+                if event:
+                    callbacks, items = int(event[1]), int(event[2])
+                    lane = "forced" if event[3] == "true" else "background"
+                    for field, value in (
+                        ("publications", 1),
+                        ("callbacks", callbacks),
+                        ("items", items),
+                        ("shared", int(callbacks > 1)),
+                        ("handoffs", int(event[4] == "true")),
+                    ):
+                        key = f"record_{lane}_{field}"
+                        counts[key] = counts.get(key, 0) + value
+                else:
+                    counts["invalid_record_publications"] = (
+                        counts.get("invalid_record_publications", 0) + 1
+                    )
             if "dense replay record boundaries " in line:
                 fields = dict(re.findall(r"(\w+)=(\d+)(?=\s|$)", line))
                 windows = int(fields.get("windows", 0))
@@ -3827,6 +3848,10 @@ POLICY_PARENT = {
     "record_plan": "record_replay",
     "record_prefix": "record_replay",
     "record_prefix_plan": "record_prefix",
+    "record_shared": "record_replay",
+    "record_shared_prefix": "record_shared",
+    "record_handoff": "record_shared",
+    "record_shared_plan": "record_shared_prefix",
     "planned_paired": "planned_reserved",
     "planned_elastic": "planned_paired",
     "planned_refill": "checkpoint_plan",
@@ -3879,6 +3904,37 @@ def lifecycle_publications(counters):
     }
 
 
+def record_publications(events):
+    """Do not count failed applies or forced visibility drains as sharing wins."""
+    result = {}
+    for lane in ("background", "forced"):
+        totals = {
+            field: events.get(f"record_{lane}_{field}", 0)
+            for field in ("publications", "callbacks", "items", "shared", "handoffs")
+        }
+        count = totals["publications"]
+        totals["callbacks_per_publication"] = (
+            totals["callbacks"] / count if count else None
+        )
+        result[lane] = totals
+    return result
+
+
+def publication_counts_match(events):
+    # Attempts can fail before publication. The reverse is impossible.
+    publications = record_publications(events)
+    lanes = publications.values()
+    background = publications["background"]
+    return (
+        sum(a["callbacks"] for a in lanes) <= events.get("record_records", 0)
+        and sum(a["items"] for a in lanes) <= events.get("record_items", 0)
+        and sum(a["publications"] for a in lanes) <= events.get("record_calls", 0)
+        and background["shared"] <= events.get("sliced_calls", 0)
+        and background["callbacks"]
+        <= background["publications"] + 15 * background["shared"]
+    )
+
+
 def comparison_arms(checkpoint_policies, policy):
     if policy is not None:
         check(
@@ -3906,6 +3962,9 @@ def comparison_arms(checkpoint_policies, policy):
             "planned_elastic",
             "paired_members",
             "record_prefix_plan",
+            "record_handoff",
+            "record_shared_prefix",
+            "record_shared_plan",
         ):
             return (*comparison_arms(False, POLICY_PARENT[policy]), policy)
         if policy in POLICY_PARENT:
@@ -4515,12 +4574,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     )
         if arm in POLICY_FLAGS:
             counters = m.get("checkpoint_work", {})
-            if arm in (
-                "record_replay",
-                "record_plan",
-                "record_prefix",
-                "record_prefix_plan",
-            ):
+            if "DENSE_RECORD_BOUNDARIES" in POLICY_FLAGS[arm]:
                 events = counters.get("events", {})
                 triggered = events.get("record_calls", 0)
                 if events.get("invalid_record_calls"):
@@ -4536,7 +4590,38 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     .get("published.delta.page_plan_calls", {})
                     .get("total", 0)
                 )
-                expects_prefix = arm in ("record_prefix", "record_prefix_plan")
+                expects_prefix = "CAPTURE_SPLIT_PREFIX" in POLICY_FLAGS[arm]
+                if events.get("invalid_record_publications"):
+                    report["review"].append("invalid_record_publications")
+                if "DENSE_REPLAY_SLICES" in POLICY_FLAGS[arm]:
+                    report["record_publications"] = record_publications(events)
+                    if not events.get("sliced_calls") or not events.get(
+                        "record_background_shared"
+                    ):
+                        report["review"].append("missing_shared_publication")
+                    if not publication_counts_match(events):
+                        report["review"].append("unmatched_record_publications")
+                    if arm == "record_handoff":
+                        if not events.get("record_background_handoffs"):
+                            report["review"].append("missing_checkpoint_handoff")
+                    elif events.get("record_background_handoffs"):
+                        report["review"].append("unexpected_checkpoint_handoff")
+                    if arm == "record_shared":
+                        prior_events = (
+                            receipts["record_replay"][1]
+                            .get("checkpoint_work", {})
+                            .get("events", {})
+                        )
+                        control_publications = record_publications(prior_events)
+                        report["record_control_publications"] = control_publications
+                        if (
+                            not control_publications["background"]["publications"]
+                            or not publication_counts_match(prior_events)
+                            or prior_events.get("invalid_record_publications")
+                            or prior_events.get("record_background_shared")
+                            or prior_events.get("sliced_calls")
+                        ):
+                            report["review"].append("invalid_unshared_reference")
                 if bool(events.get("capture_prefix_reports")) != expects_prefix:
                     report["review"].append(
                         "missing_capture_prefix"
@@ -4549,7 +4634,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     .get("capture_prefix_reports")
                 ):
                     report["review"].append("contaminated_prefix_control")
-                if arm in ("record_plan", "record_prefix_plan"):
+                if "CHECKPOINT_PAGE_PLAN" in POLICY_FLAGS[arm]:
                     if not calls or events.get("invalid_page_plan"):
                         report["review"].append("missing_valid_record_plan")
                 elif calls:
@@ -4565,7 +4650,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     ):
                         report["review"].append("missing_record_control")
                     if bool(prior_events.get("capture_prefix_reports")) != (
-                        reference_arm == "record_prefix"
+                        "CAPTURE_SPLIT_PREFIX" in POLICY_FLAGS[reference_arm]
                     ):
                         report["review"].append("invalid_prefix_reference")
                     if not prior.get("_ranking_proof") or not r.get("_ranking_proof"):

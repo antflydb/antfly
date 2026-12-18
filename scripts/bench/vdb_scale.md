@@ -7883,3 +7883,47 @@ index instance. Because the routing choice can change relative to
 shipping, retain exhaustive recall validation and the ordered comparison
 against shipping. An isolated match between the last two arms alone
 cannot qualify new defaults.
+
+### Sharing a durable capture without joining routing batches
+
+Use the standalone worker tests alongside the HBC schedule fixture. From
+`zig/`, run
+
+```sh
+zig build install-checkpoint-layout-bench
+zig-out/bin/checkpoint-layout-bench --suite-filter 'io threaded dense replay slices'
+```
+
+Eight journal records with overlapping keys must result in eight separate
+apply callbacks. In the unshared control the worker closes eight captures.
+With slicing enabled the worker closes one. With checkpoint yielding
+enabled and a completion injected after the first callback, it persists
+the first record, returns to the scheduler and persists the remaining
+seven in a second capture. The test checks callback and token ownership,
+session counts and final sequence using the worker's test hooks. The HBC
+fixture separately checks the physical WAL and reopened index.
+
+For the sustained diagnostic, reuse the same asynchronous probe schedule,
+seed and binary for each arm. The policy determines the required input
+order for `vdb_compare.py --require-matched`.
+
+| Policy | Required arms in order | Added behavior |
+|---|---|---|
+| `record_shared` | shipping, record_replay, record_shared | Share bounded replay slices while retaining record boundaries |
+| `record_handoff` | preceding three, record_handoff | Yield at a complete record when a checkpoint finishes |
+| `record_shared_prefix` | first three, record_shared_prefix | Reuse validated split prefixes within a shared capture |
+| `record_shared_plan` | first three, record_shared_prefix, record_shared_plan | Plan sequential checkpoint reads |
+
+`record_publications` separates ordinary background work from forced
+drains. Count only calls that advanced the sequence and confirmed
+persistence. Failed attempts can appear in collection and apply counters.
+Each shared arm must show an ordinary durable publication with multiple
+callbacks. The handoff arm additionally needs a checkpoint yield.
+A forced drain alone cannot demonstrate sharing. The item count is the
+worker's applied item count, which may include both document and artifact
+keys. Use the externally acknowledged row count for throughput.
+
+Compare against the immediate parent and shipping. Keep the same
+ordered-result, convergence, consolidation and recovery gates. A lower
+publication count alone cannot establish improved throughput or lower
+write amplification.
