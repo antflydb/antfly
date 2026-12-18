@@ -870,6 +870,7 @@ class MultiNodeScalingCluster:
         *,
         initial_data_node_count: int = 5,
         max_shard_size_bytes: int = 0,
+        manual_merges: bool = False,
         startup_deadline_at: float | None = None,
         tick_ms: int | None = 25,
         backend: str = "raft",
@@ -891,6 +892,7 @@ class MultiNodeScalingCluster:
         self.host = "127.0.0.1"
         self.tempdir = tempfile.TemporaryDirectory(prefix="antfly-zig-scaling-e2e-")
         self.root = Path(self.tempdir.name)
+        self.manual_merges = manual_merges
         self.max_shard_size_bytes = max_shard_size_bytes
         self.tick_ms = tick_ms
         self.startup_deadline = (
@@ -995,6 +997,9 @@ class MultiNodeScalingCluster:
                 "local": {"base_dir": str(self.root / "config-storage")},
             },
         }
+        if self.manual_merges:
+            config["disable_shard_alloc"] = True
+            config["min_shard_merge_age_millis"] = 0
         self.config_path.write_text(json.dumps(config), encoding="utf-8")
 
     def _open_log(self, name: str) -> Any:
@@ -1925,6 +1930,7 @@ def _replicated_scaling_cluster(
     initial_data_node_count: int,
     *,
     max_shard_size_bytes: int = 0,
+    manual_merges: bool = False,
 ) -> Iterator[MultiNodeScalingCluster]:
     if backend == "quepaxa" and os.environ.get("ANTFLY_E2E_QUEPAXA") != "1":
         pytest.skip("set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification")
@@ -1936,6 +1942,7 @@ def _replicated_scaling_cluster(
         initial_data_node_count=initial_data_node_count,
         replication_factor=3,
         max_shard_size_bytes=max_shard_size_bytes,
+        manual_merges=manual_merges,
         metadata_binary=resolve_binary_path(metadata) if metadata else None,
         data_binary=resolve_binary_path(data) if data else None,
     )
@@ -1971,6 +1978,19 @@ def forced_scan_cluster(
 ) -> Iterator[MultiNodeScalingCluster]:
     yield from _replicated_scaling_cluster(
         request, request.param, 3, max_shard_size_bytes=64 * 1024 * 1024
+    )
+
+
+@pytest.fixture(params=["raft", "quepaxa"])
+def manual_merge_cluster(
+    request: pytest.FixtureRequest,
+) -> Iterator[MultiNodeScalingCluster]:
+    yield from _replicated_scaling_cluster(
+        request,
+        request.param,
+        3,
+        max_shard_size_bytes=64 * 1024 * 1024,
+        manual_merges=True,
     )
 
 
@@ -3293,6 +3313,45 @@ def test_reallocation_waits_for_each_voter_to_observe_request(
         cluster.metadata_snapshot_diagnostic()
     )
     _assert_docs_readable(cluster, table, docs, consistency="read_index")
+
+
+def test_requested_reallocation_merges_undersized_ranges(
+    manual_merge_cluster: MultiNodeScalingCluster,
+) -> None:
+    cluster = manual_merge_cluster
+    table = f"manual_merge_{time.time_ns()}"
+    cluster.create_table(table, num_shards=2)
+    groups = _wait_for_group_count(cluster, table, min_count=2)
+    receiver, donor = sorted(
+        (
+            r
+            for r in cluster.metadata_snapshot()["ranges"]
+            if int(r["group_id"]) in groups
+        ),
+        key=lambda r: r["start_key"],
+    )
+    donor_key = donor["start_key"] + "before"
+    original = {donor_key: {"rank": 1}}
+    _insert_docs(cluster, table, original, min_group_count=2)
+    _assert_docs_readable(cluster, table, original, consistency="read_index")
+    assert _table_group_ids(cluster, table) == groups
+    cluster.trigger_reallocate()
+
+    def completed() -> bool:
+        snapshot = cluster.metadata_snapshot()
+        return (
+            not snapshot.get("reallocation_request")
+            and not snapshot.get("merge_transitions")
+            and _table_group_ids_from_snapshot(snapshot, table)
+            == {int(receiver["group_id"])}
+        )
+
+    assert wait_until(completed, timeout_s=120, interval_s=0.5), (
+        cluster.metadata_snapshot_diagnostic()
+    )
+    fresh = {donor["start_key"] + "after": {"rank": 2}}
+    _insert_docs(cluster, table, fresh)
+    _assert_docs_readable(cluster, table, original | fresh, consistency="read_index")
 
 
 def test_autoscaling_finalizes_shard_split_from_size_threshold(
