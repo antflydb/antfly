@@ -2813,7 +2813,8 @@ issuers worked during trust overlap. With only the successor trusted,
 queries succeeded through the new leaf and failed through the original
 leaf. The relay also rejected the wrong hostname, unrelated CA,
 P-384 alone, X25519MLKEM768 and a classical leaf. Successful connections
-logged TLS 1.3 and SecP384r1MLKEM1024 on both hops. Each configuration
+logged TLS 1.3, SecP384r1MLKEM1024 and TLS_AES_256_GCM_SHA384 on
+both hops. Each configuration
 started fresh proxies on loopback.
 
 A second local drill changed the client-facing issuer on the same API
@@ -2856,6 +2857,13 @@ signature policy additionally requires ML-DSA-87 chain and handshake
 evidence and rejection of classical signatures. Optional rejection and
 chain flags must be booleans. A hop that negotiated X25519MLKEM768
 cannot also claim to have rejected it.
+
+For the strict relay, set `cipher_suite` to `TLS_AES_256_GCM_SHA384`
+on each plan hop and supply the corresponding observation on that hop.
+The final two relay log fields record the frontend and backend ciphers,
+respectively. The checker rejects a missing, mismatched or unplanned
+cipher. Omitting the field on both sides leaves the record cipher
+unqualified and the receipt omits it.
 
 For a rotation drill, pin an `issuer_rotation` object on each affected
 plan hop. Set `cutover_at` to the UTC time the old issuer was removed

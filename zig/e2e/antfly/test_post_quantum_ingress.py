@@ -1669,17 +1669,21 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path):
                         matching = [
                             fields
                             for line in lines
-                            if len(fields := line.split()) == 9
+                            if len(fields := line.split()) == 11
                             and fields[:4] == ["relay", f"{name}~", name, "TLSv1.3"]
                             and fields[4].upper() == group.upper()
                         ]
                         if not matching:
+                            return False
+                        cipher = "TLS_AES_256_GCM_SHA384"
+                        if any(fields[9] != cipher for fields in matching):
                             return False
                         if accepted:
                             if not any(
                                 fields[5] == "TLSv1.3"
                                 and fields[6].upper() == group.upper()
                                 and int(fields[7]) > 0
+                                and fields[10] == cipher
                                 for fields in matching
                             ):
                                 return False

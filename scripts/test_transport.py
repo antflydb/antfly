@@ -367,3 +367,30 @@ def test_long_proxy_path_needs_terminal_per_channel(inputs):
         doc["hops"][-1]["server"] = chain[0]
     with pytest.raises(ValueError, match="terminal server"):
         verify(plan, data, NOW)
+
+
+def test_record_cipher_requires_an_independent_pin_per_hop(inputs):
+    plan, data = inputs
+    suite = "TLS_AES_256_GCM_SHA384"
+    plan["hops"][1]["cipher_suite"] = suite
+    data["hops"][1]["cipher_suite"] = suite
+    ingress, upstream = verify(plan, data, NOW)["verified_hops"]
+    assert "cipher_suite" not in ingress
+    assert upstream["cipher_suite"] == suite
+    data["hops"][0]["cipher_suite"] = data["hops"][1].pop("cipher_suite")
+    with pytest.raises(ValueError, match="cipher_suite"):
+        verify(plan, data, NOW)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("invalid", [None, "", False, [], "TLS_AES_128_GCM_SHA256"])
+def test_cipher_must_be_pinned_and_observed(inputs, side, invalid):
+    for doc in inputs:
+        doc["hops"][1]["cipher_suite"] = "TLS_AES_256_GCM_SHA384"
+    hop = inputs[side]["hops"][1]
+    hop["cipher_suite"] = invalid
+    with pytest.raises(ValueError, match="cipher_suite"):
+        verify(*inputs, NOW)
+    del hop["cipher_suite"]
+    with pytest.raises(ValueError, match="cipher_suite"):
+        verify(*inputs, NOW)

@@ -52,6 +52,7 @@ _OBSERVATION = _IDENTITY | {
     "observed_at",
     "key_exchange",
     "tls_version",
+    "cipher_suite",
     "peer_verified",
     "classical_kex_rejected",
     "mlkem768_rejected",
@@ -105,7 +106,7 @@ def _hops(data, plan=False):
         if not plan and hop.keys() - _OBSERVATION:
             raise ValueError("unexpected transport observation fields")
         if plan and (
-            hop.keys() - {"issuer_rotation"} != _IDENTITY | {"policy"}
+            hop.keys() - {"issuer_rotation", "cipher_suite"} != _IDENTITY | {"policy"}
             or not isinstance(hop["policy"], str)
             or hop["policy"] not in _GROUPS
         ):
@@ -247,12 +248,23 @@ def verify(plan, evidence, now=None):
             or row.get("classical_signature_rejected") is not True
         ):
             raise ValueError(f"unverified ML-DSA-87 authentication for {name}")
+        # Key exchange and authentication alone do not establish the
+        # record cipher. Only attest it when separately pinned on this hop.
+        cipher = {}
+        if "cipher_suite" in hop or "cipher_suite" in row:
+            if (
+                hop.get("cipher_suite") != "TLS_AES_256_GCM_SHA384"
+                or row.get("cipher_suite") != hop["cipher_suite"]
+            ):
+                raise ValueError(f"unverified cipher_suite for {name}")
+            cipher["cipher_suite"] = hop["cipher_suite"]
         verified.append(
             {
                 "id": name,
                 "policy": policy,
                 "observed_at": row["observed_at"],
                 "key_exchange": group,
+                **cipher,
                 **_issuer_rotation(hop, row, observed),
             }
         )
