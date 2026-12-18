@@ -69,6 +69,7 @@ const Worker = struct {
     catch_up_active: bool = false,
     last_replay_tail_records: u64 = 0,
     recoverable_retry_backoff: catch_up_policy.RecoverableRetryBackoff = .{},
+    checkpoint_wait_backoff: catch_up_policy.RecoverableRetryBackoff = .{},
     capacity_blocked: std.atomic.Value(bool) = .init(false),
     retry_not_before_ns: u64 = 0,
     dependency_wait_epoch: ?u64 = null,
@@ -1552,6 +1553,7 @@ fn workerMain(worker: *Worker) void {
         }
         setCapacityBlocked(worker, false);
         worker.recoverable_retry_backoff.reset();
+        worker.checkpoint_wait_backoff.reset();
         worker.retry_not_before_ns = 0;
         if (pace_start) |start| {
             if (applied_sequence_advanced and interactiveReplay(runtime, worker, window)) {
@@ -1859,6 +1861,16 @@ fn workerIsStopping(runtime: *DerivedRuntime, worker: *const Worker, io: Io) boo
 /// virtual clock was supposed to let the caller skip.
 fn scheduleRecoverableCatchUpRetry(worker: *Worker, err: anyerror) bool {
     setCapacityBlocked(worker, err == error.CapacityUnavailable);
+    // A live builder may need minutes on a capped device. Yield the
+    // scheduler slot and recheck its ownership on the next dispatch.
+    // Neither spend nor replenish the failure budget while waiting.
+    if (worker.kind.kind == .dense_vector and err == error.PostingCheckpointInFlight) {
+        const wait_ns = worker.checkpoint_wait_backoff.nextDelayNs();
+        worker.retry_not_before_ns = platform_time.awakeNs(worker.runtime.ioContext()) +| wait_ns;
+        worker.next_delay_ms = delayMilliseconds(wait_ns);
+        return true;
+    }
+    worker.checkpoint_wait_backoff.reset();
     const delay_ns = catch_up_policy.recordRecoverableRetry(
         &worker.runtime.recoverable_retry_counters,
         worker.runtime.backlog.resource_manager,
@@ -3933,6 +3945,59 @@ test "io threaded shutdown during dense capture leaves collected records replaya
             try std.testing.expect(worker.replay_cursor == null and !worker.catch_up_open);
             try runtime.failIfUnhealthy();
         }
+    }
+}
+
+test "io threaded dense replay slices wait for a live builder beyond the fault budget" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/checkpoint-wait", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var journal = try change_journal_mod.Journal.open(path, testThreadedRuntimeJournalOpenOptions());
+    defer journal.close();
+    try appendTestThreadedRuntimeRecord(&journal, alloc, .{
+        .sequence = 1,
+        .changed_doc_keys = &.{"doc:a"},
+        .target_hints = &.{.dense_vector},
+    });
+    const begin = struct {
+        fn call(ctx: *anyopaque, index: index_manager_mod.ManagedIndexRef) !CatchUpSessionToken {
+            const capture: *TestThreadedRuntimeCapture = @ptrCast(@alignCast(ctx));
+            if (capture.fail_next_begin) return error.PostingCheckpointInFlight;
+            return testThreadedRuntimeBeginCatchUp(ctx, index);
+        }
+    }.call;
+    for ([_]bool{ false, true }) |deferred| {
+        var manager = resource_manager_mod.ResourceManager.init(.{});
+        defer manager.deinit(alloc);
+        manager.dense_deferred_source_capture = deferred;
+        var capture: TestThreadedRuntimeCapture = .{ .fail_next_begin = true };
+        var runtime = try DerivedRuntime.init(alloc, replay_source_mod.Source.fromJournal(&journal), &capture, testThreadedRuntimeApply, testThreadedRuntimePersist, testThreadedRuntimeTruncate, begin, testThreadedRuntimeFinishCatchUp, null, null, &manager, null);
+        defer runtime.deinit();
+        var name = "dense".*;
+        var worker: Worker = .{ .runtime = &runtime, .name = &name, .kind = .{ .name = &name, .kind = .dense_vector }, .applied_sequence = 0, .persisted_sequence = 0, .target_sequence = 1 };
+        defer _ = closeWorkerCatchUpState(&runtime, &worker, null, false) catch {};
+        // Seed a real rejection and advance only the dispatch deadline.
+        _ = scheduleRecoverableCatchUpRetry(&worker, error.PostingWalTooLarge);
+        for (0..40) |_| {
+            worker.retry_not_before_ns = 0;
+            const delay = workerStep(&worker) orelse return error.CheckpointWaitStoppedWorker;
+            try std.testing.expect(delay > 0 and delay <= 250);
+            try std.testing.expectEqual(1, worker.recoverable_retry_backoff.failures);
+            try std.testing.expect(!worker.catch_up_open and worker.replay_cursor == null);
+            try std.testing.expectEqual(0, worker.applied_sequence);
+            try runtime.failIfUnhealthy();
+        }
+        try std.testing.expectEqual(0, capture.apply_calls.load(.monotonic));
+        capture.fail_next_begin = false;
+        worker.retry_not_before_ns = 0;
+        _ = workerStep(&worker);
+        try runtime.failIfUnhealthy();
+        try std.testing.expectEqual(1, worker.persisted_sequence);
+        try std.testing.expectEqual(1, capture.apply_calls.load(.monotonic));
+        try std.testing.expectEqual(0, worker.checkpoint_wait_backoff.failures);
+        try std.testing.expectEqual(0, worker.recoverable_retry_backoff.failures);
     }
 }
 

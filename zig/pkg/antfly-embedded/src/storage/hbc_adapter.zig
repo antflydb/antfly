@@ -15263,7 +15263,7 @@ pub const HBCIndex = struct {
 
     /// Called with index apply admission before a new replay window owns
     /// any mutations. Never wait here or gate the primary durability path.
-    pub fn postingReplayAdmission(self: *HBCIndex) enum { capture, retry, publish, publish_if_ready } {
+    pub fn postingReplayAdmission(self: *HBCIndex) enum { capture, retry, preparing, publish, publish_if_ready } {
         const predictive = if (self.resource_manager) |manager| manager.dense_replay_headroom else false;
         const yield_ready = if (self.resource_manager) |manager| manager.dense_checkpoint_yield else false;
         const rejected = self.posting_wal_rejected.load(.acquire);
@@ -15298,7 +15298,10 @@ pub const HBCIndex = struct {
         }
         if (completed) return .publish;
         build.pacing.forced.store(true, .release);
-        return .retry;
+        // Only a verified unfinished builder is a scheduling dependency.
+        // Lock conflicts, failed builders and oversized records still use
+        // the ordinary finite failure policy.
+        return .preparing;
     }
 
     pub fn beginExperimentalPostingMutationCapture(self: *HBCIndex) !void {
@@ -35591,7 +35594,7 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
                     defer idx.experimental_posting_checkpoint_build_mu.unlock();
                     try std.testing.expect(idx.postingReplayAdmission() == .capture);
                 }
-                try std.testing.expect(idx.postingReplayAdmission() == .retry);
+                try std.testing.expect(idx.postingReplayAdmission() == .preparing);
                 try std.testing.expect(build.pacing.forced.load(.acquire));
                 try std.testing.expect(!idx.experimentalPostingMutationCaptureActive());
 
@@ -35624,7 +35627,7 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
                     defer idx.experimental_posting_checkpoint_build_mu.unlock();
                     try std.testing.expect(idx.postingReplayAdmission() == .retry);
                 }
-                if (idx.postingReplayAdmission() != .retry) return error.RepeatedCaptureAfterWalRejection;
+                if (idx.postingReplayAdmission() != .preparing) return error.RepeatedCaptureAfterWalRejection;
                 try std.testing.expect(build.replay_deferred);
                 build.completed.store(true, .release);
                 try std.testing.expect(idx.postingReplayAdmission() == .publish);

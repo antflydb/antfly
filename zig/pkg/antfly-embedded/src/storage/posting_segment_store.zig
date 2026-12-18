@@ -594,12 +594,20 @@ pub const Store = struct {
     poisoned: bool,
     // Volatile admission estimate only. Reopening starts without a sample.
     last_state_batch_bytes: u64 = 0,
+    // Exercise the actual pre-append rejection and retry without forging
+    // committed offsets or allocating a format-sized WAL in each test.
+    test_wal_capacity: if (builtin.is_test) u64 else void = if (builtin.is_test) max_wal_bytes else {},
+
+    fn walCapacity(self: *const Store) u64 {
+        return if (builtin.is_test) @min(self.test_wal_capacity, max_wal_bytes) else max_wal_bytes;
+    }
 
     pub fn replayNeedsHeadroom(self: *const Store) bool {
         // Leave room for two similar windows, capped at an eighth of the
         // format limit so a single bulk write cannot throttle a fresh tail.
-        const reserve = @min(self.last_state_batch_bytes *| 2, max_wal_bytes / 8);
-        return reserve > max_wal_bytes -| self.wal_committed_bytes;
+        const capacity = self.walCapacity();
+        const reserve = @min(self.last_state_batch_bytes *| 2, capacity / 8);
+        return reserve > capacity -| self.wal_committed_bytes;
     }
 
     pub fn open(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8) !Store {
@@ -885,7 +893,7 @@ pub const Store = struct {
         try writer.commit(batch_id, covered_source_sequence);
         const next_committed_bytes = std.math.add(u64, self.wal_committed_bytes, writer.bytes().len) catch
             return error.PostingWalTooLarge;
-        if (next_committed_bytes > max_wal_bytes) return error.PostingWalTooLarge;
+        if (next_committed_bytes > self.walCapacity()) return error.PostingWalTooLarge;
 
         const wal_path = try self.walPathAlloc(self.wal_generation);
         defer self.alloc.free(wal_path);
