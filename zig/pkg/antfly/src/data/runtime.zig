@@ -10629,7 +10629,7 @@ pub const DataServer = struct {
             .enqueue_fn = enqueueArtifactPublication,
             .enqueue_tracked_fn = enqueueTrackedArtifactPublication,
             .applied_fn = artifactPublicationApplied,
-            .acquire_work_fn = acquireArtifactWork,
+            .acquire_work_fn = acquireLocalWorkToken,
             .enqueue_owned_fn = enqueueOwnedArtifactPublication,
         };
     }
@@ -10642,7 +10642,7 @@ pub const DataServer = struct {
         return enqueueArtifactPublicationObserved(ptr, group_id, namespace, command, receipt, null);
     }
 
-    fn acquireArtifactWork(ptr: *anyopaque, group_id: u64) !?artifact_publication_dispatch.WorkToken {
+    fn acquireLocalWorkToken(ptr: *anyopaque, group_id: u64) !?artifact_publication_dispatch.WorkToken {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
@@ -10652,7 +10652,7 @@ pub const DataServer = struct {
             .raft => {},
         };
         if (self.data_raft == null) return null;
-        return encodeArtifactRaftWork(group_id, try self.acquireLocalRaftWork(group_id));
+        return encodeRaftWork(group_id, try self.acquireLocalRaftWork(group_id));
     }
 
     fn acquireLocalRaftWork(self: *DataServer, group_id: u64) !RaftLocalWork {
@@ -10663,7 +10663,7 @@ pub const DataServer = struct {
         return self.localRaftWorkLocked(group_id) orelse error.NotLeader;
     }
 
-    fn encodeArtifactRaftWork(group_id: u64, authority: RaftLocalWork) artifact_publication_dispatch.WorkToken {
+    fn encodeRaftWork(group_id: u64, authority: RaftLocalWork) artifact_publication_dispatch.WorkToken {
         // The kernel only borrows these bytes and returns them to this host.
         // Leave the QuePaxa assignment encoding intact.
         var token: artifact_publication_dispatch.WorkToken = @splat(0);
@@ -10674,13 +10674,13 @@ pub const DataServer = struct {
         return token;
     }
 
-    fn decodeArtifactRaftWork(group_id: u64, token: artifact_publication_dispatch.WorkToken) !RaftLocalWork {
+    fn decodeRaftWork(group_id: u64, token: artifact_publication_dispatch.WorkToken) !RaftLocalWork {
         const authority: RaftLocalWork = .{
             .term = std.mem.readInt(u64, token[16..24], .big),
             .replica_epoch = std.mem.readInt(u64, token[24..32], .big),
         };
         if (group_id == 0 or authority.term == 0 or authority.replica_epoch == 0 or
-            !std.mem.eql(u8, &encodeArtifactRaftWork(group_id, authority), &token)) return error.NotLeader;
+            !std.mem.eql(u8, &encodeRaftWork(group_id, authority), &token)) return error.NotLeader;
         return authority;
     }
 
@@ -11096,7 +11096,7 @@ pub const DataServer = struct {
             .raft => {
                 if (self.data_raft != null) {
                     const current = try self.acquireLocalRaftWork(group_id);
-                    raft_work = if (authored_work) |token| try decodeArtifactRaftWork(group_id, token) else current;
+                    raft_work = if (authored_work) |token| try decodeRaftWork(group_id, token) else current;
                     raft_work.?.requireCurrent(current) catch return error.NotLeader;
                 } else {
                     if (authored_work != null) return error.NotLeader;
@@ -11151,7 +11151,7 @@ pub const DataServer = struct {
                 break :work true;
             },
         };
-        const attempt_work = if (raft_work) |work| encodeArtifactRaftWork(group_id, work) else authored_work;
+        const attempt_work = if (raft_work) |work| encodeRaftWork(group_id, work) else authored_work;
         const proposal = (try self.artifact_publication_queue.reserveForWork(io, self.alloc, group_id, namespace, command, class, attempt_work, receipt)) orelse return;
         errdefer self.artifact_publication_queue.release(io, proposal);
         errdefer if (receipt) |out| {
@@ -16585,7 +16585,7 @@ pub const DataServer = struct {
     }
 
     const FkGenerationControlTarget = union(enum) {
-        raft: u64,
+        raft: RaftLocalWork,
         native,
         native_retirement: *antfly.public_api.ProvisionedKernelOwnerSource.NativeRetirementScope,
         quepaxa: *@import("quepaxa_table.zig").TableHost,
@@ -16608,33 +16608,42 @@ pub const DataServer = struct {
             if (!proof.initialized.descriptor.eql(captured)) return error.SqlRelationOwnerChanged;
             return .native;
         }
-        const term = blk: {
+        const work: ?RaftLocalWork = blk: {
             lockAtomic(&self.data_raft_mutex);
             defer self.data_raft_mutex.unlock();
-            const raft = self.data_raft orelse break :blk null;
-            if (!raft.host.http_host.host.isLocalLeader(group_id)) return error.GroupLeaderUnavailable;
-            const status = raft.host.http_host.host.raftStatus(group_id) orelse return error.UnknownGroup;
-            break :blk @as(?u64, status.hard.current_term);
+            if (self.data_raft == null) break :blk null;
+            break :blk self.localRaftWorkLocked(group_id) orelse return error.GroupLeaderUnavailable;
         };
-        if (term != null) {
+        if (work != null) {
             try self.waitDataReadSafeWithCancellation(group_id, "FK-generation", 30_000, context.cancellation);
         } else if (self.api_server_cfg.deployment_mode != .standalone or self.kernel_owner_source == null or
             self.hot_standby_cfg.internal_primary != null or self.hot_standby_cfg.standby_owner != null or
             self.hot_standby_cfg.standby_replication != null or self.hot_standby_promoted_primary != null)
             return error.UnsupportedOperation;
-        return if (term) |value| .{ .raft = value } else .native;
+        return if (work) |value| .{ .raft = value } else .native;
     }
 
     fn applyFkGenerationControl(self: *DataServer, a: std.mem.Allocator, group: u64, table: []const u8, req: antfly.db.types.BatchRequest, target: FkGenerationControlTarget, context: antfly.public_api.operation.RequestContext) !void {
         const WorkToken = @import("quepaxa_table.zig").WorkToken;
         const token = if (context.retirement_work_token) |bytes| decoded: {
-            if (target != .quepaxa or bytes.len != @sizeOf(WorkToken.Encoded)) return error.GenerationAdmissionPending;
-            const authority = WorkToken.decode(bytes[0..@sizeOf(WorkToken.Encoded)].*);
-            if (authority.group != group) return error.GenerationAdmissionPending;
-            break :decoded authority;
+            if (bytes.len != @sizeOf(WorkToken.Encoded)) return error.GenerationAdmissionPending;
+            const encoded = bytes[0..@sizeOf(WorkToken.Encoded)].*;
+            switch (target) {
+                .raft => |current| {
+                    const captured = decodeRaftWork(group, encoded) catch return error.GenerationAdmissionPending;
+                    captured.requireCurrent(current) catch return error.GenerationAdmissionPending;
+                    break :decoded null;
+                },
+                .quepaxa => {
+                    const authority = WorkToken.decode(encoded);
+                    if (authority.group != group) return error.GenerationAdmissionPending;
+                    break :decoded authority;
+                },
+                .native, .native_retirement => return error.GenerationAdmissionPending,
+            }
         } else null;
         switch (target) {
-            .raft => |term| return self.proposeRaftBatchGroup(a, group, table, req, .{ .discovery = .cached, .required_local_term = term }),
+            .raft => |work| return self.proposeRaftBatchGroup(a, group, table, req, try self.raftMaintenanceRoute(work, context)),
             .native => return (self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable).applyFkGenerationNative(a, group, table, req),
             .native_retirement => |retirement| return retirement.apply(a, req, context),
             .quepaxa => |mounted| {
@@ -18961,8 +18970,7 @@ pub const DataServer = struct {
         return .{
             .ptr = self,
             .vtable = &.{
-                .replicated_work = acquireReplicatedWork,
-                .transaction_work = captureTransactionWork,
+                .replicated_work = captureReplicatedWork,
                 .commit_control_update = commitOwnedControlUpdate,
                 .publish_generation_gc = publishOwnedGenerationGc,
                 .is_local_leader = struct {
@@ -18989,9 +18997,9 @@ pub const DataServer = struct {
         };
     }
 
-    fn captureTransactionWork(ptr: *anyopaque, group: u64, context: antfly.public_api.operation.RequestContext) !@import("../api/group_work_ownership.zig").ReplicatedWork {
+    fn captureReplicatedWork(ptr: *anyopaque, group: u64, context: antfly.public_api.operation.RequestContext) !@import("../api/group_work_ownership.zig").ReplicatedWork {
         try context.ensureActive();
-        const token = acquireArtifactWork(ptr, group) catch |err| switch (err) {
+        const token = acquireLocalWorkToken(ptr, group) catch |err| switch (err) {
             error.NotLeader => return .unavailable,
             else => return err,
         };
@@ -19011,7 +19019,7 @@ pub const DataServer = struct {
         try context.ensureActive();
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         const work: ShardWork = switch (if (self.quepaxa_shards) |host| host.route(owner.group_id) else .raft) {
-            .raft => .{ .raft = try decodeArtifactRaftWork(owner.group_id, owner.token) },
+            .raft => .{ .raft = try decodeRaftWork(owner.group_id, owner.token) },
             .mounted => .{ .quepaxa = @import("quepaxa_table.zig").WorkToken.decode(owner.token) },
             .unavailable => return error.NotLeader,
         };
@@ -19026,21 +19034,20 @@ pub const DataServer = struct {
         });
     }
 
-    fn acquireReplicatedWork(ptr: *anyopaque, group: u64, context: antfly.public_api.operation.RequestContext) !@import("../api/group_work_ownership.zig").ReplicatedWork {
-        const self: *DataServer = @ptrCast(@alignCast(ptr));
-        const host = self.quepaxa_shards orelse return .fallback;
+    // Keep maintenance local. Proposal admission revalidates the captured
+    // term and replica incarnation under the Raft owner lock before append.
+    fn raftMaintenanceRoute(self: *DataServer, work: RaftLocalWork, context: antfly.public_api.operation.RequestContext) !DataRaftBatchRoute {
         try context.ensureActive();
-        const mounted = switch (host.route(group)) {
-            .raft => return .fallback,
-            .unavailable => return .unavailable,
-            .mounted => |value| value,
+        const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
+        return .{
+            .discovery = .cached,
+            .admission_deadline_ns = clock.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }),
+            .required_local_work = work,
+            .allow_remote_forward = false,
+            .fail_on_remote_leader = true,
+            .campaign_allowed = false,
+            .visibility_cancellation = context.cancellation,
         };
-        const authority = self.availableShardWork(mounted, group) catch |err| switch (err) {
-            error.NotLeader => return .unavailable,
-            else => return err,
-        };
-        try context.ensureActive();
-        return .{ .owned = authority.encode() };
     }
 
     fn publishOwnedGenerationGc(
@@ -19053,13 +19060,22 @@ pub const DataServer = struct {
     ) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try context.ensureActive();
-        const token = @import("quepaxa_table.zig").WorkToken.decode(encoded);
-        if (token.group != command.owner_group_id) return error.ShardWorkChanged;
-        const host = self.quepaxa_shards orelse return error.ShardWorkChanged;
-        const mounted = switch (host.route(token.group)) {
+        const group = command.owner_group_id;
+        const mounted = switch (if (self.quepaxa_shards) |host| host.route(group) else .raft) {
             .mounted => |value| value,
-            .raft, .unavailable => return error.ShardWorkChanged,
+            .unavailable => return error.ShardWorkChanged,
+            .raft => {
+                const captured = decodeRaftWork(group, encoded) catch return error.ShardWorkChanged;
+                const current = self.acquireLocalRaftWork(group) catch return error.ShardWorkChanged;
+                captured.requireCurrent(current) catch return error.ShardWorkChanged;
+                return self.proposeRaftBatchGroup(alloc, group, table, .{ .relational_generation_gc = command, .sync_level = .write }, try self.raftMaintenanceRoute(captured, context)) catch |err| switch (err) {
+                    error.GroupLeaderUnavailable, error.NotLeader => error.ShardWorkChanged,
+                    else => err,
+                };
+            },
         };
+        const token = @import("quepaxa_table.zig").WorkToken.decode(encoded);
+        if (token.group != group) return error.ShardWorkChanged;
         const catalog = self.write_source.catalog;
         var budget = catalog.budget(null);
         budget.deadline_ns = budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
@@ -19083,7 +19099,7 @@ pub const DataServer = struct {
         const cancellation: antfly.db.types.CancellationToken = .fromAtomic(&self.background_jobs_shutdown);
         try cancellation.check();
         const work: ShardWork = switch (if (self.quepaxa_shards) |host| host.route(source.group) else .raft) {
-            .raft => .{ .raft = try decodeArtifactRaftWork(source.group, source.work) },
+            .raft => .{ .raft = try decodeRaftWork(source.group, source.work) },
             .mounted => .{ .quepaxa = @import("quepaxa_table.zig").WorkToken.decode(source.work) },
             .unavailable => return error.NotLeader,
         };
@@ -55530,9 +55546,10 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(?u64, null), structuralRaftAppliedIndex(null, null));
         }
 
-        test "data runtime hosted FK retirement maintenance is disabled without Raft" {
+        test "data runtime hosted FK retirement maintenance skips servers without either replica host" {
             var server: DataServer = undefined;
             server.data_raft = null;
+            server.quepaxa_shards = null;
             try server.runInitialFkRetirementRound();
         }
 
@@ -69944,7 +69961,10 @@ fn implementationTests() type {
                 defer queued_receipt.release();
                 const port = server.artifactPublicationPort();
                 const before = (try port.acquire_work_fn.?(port.ptr, group)).?;
-                try std.testing.expectError(error.NotLeader, DataServer.decodeArtifactRaftWork(group + 1, before));
+                const maintenance = server.relationalMaintenanceLeadershipSource().?;
+                const scheduled = try maintenance.vtable.replicated_work.?(maintenance.ptr, group, .{});
+                try std.testing.expectEqualSlices(u8, &before, &scheduled.owned);
+                try std.testing.expectError(error.NotLeader, DataServer.decodeRaftWork(group + 1, before));
                 try port.enqueue_owned_fn.?(port.ptr, group, recovery.namespace, "authored output", before, &queued_receipt);
                 const queued_output = lane.pending.?;
                 lane.pending = null;
@@ -69953,10 +69973,26 @@ fn implementationTests() type {
                 try std.testing.expect(host.runtime_host.removeGroup(group));
                 try replica.open(&host, &replacement_log);
                 const after = (try port.acquire_work_fn.?(port.ptr, group)).?;
-                const prior = try DataServer.decodeArtifactRaftWork(group, before);
-                const current = try DataServer.decodeArtifactRaftWork(group, after);
+                const prior = try DataServer.decodeRaftWork(group, before);
+                const current = try DataServer.decodeRaftWork(group, after);
                 try std.testing.expectEqual(prior.term, current.term);
                 try std.testing.expect(prior.replica_epoch != current.replica_epoch);
+
+                // Resume the old maintenance page against the replacement at
+                // the same term. Neither path may reach proposal admission.
+                const stale_page: @import("../api/group_work_ownership.zig").GenerationGc = .{
+                    .owner_group_id = group,
+                    .namespace = .{ .table_id = 1, .shard_id = group, .range_id = group },
+                    .expected = "",
+                    .next = "",
+                    .deletions = &.{},
+                    .inspected = 0,
+                };
+                try std.testing.expectError(error.ShardWorkChanged, maintenance.vtable.publish_generation_gc.?(maintenance.ptr, alloc, "docs", stale_page, scheduled.owned, .{}));
+                try std.testing.expectError(error.GenerationAdmissionPending, server.applyFkGenerationControl(alloc, group, "docs", .{}, .{ .raft = current }, .{ .retirement_work_token = &scheduled.owned }));
+                const route = try server.raftMaintenanceRoute(current, .{});
+                try std.testing.expectEqualDeep(current, route.required_local_work.?);
+                try std.testing.expect(!route.allow_remote_forward and !route.campaign_allowed and route.fail_on_remote_leader);
 
                 var fresh_receipt: artifact_publication_dispatch.Receipt = .{};
                 defer fresh_receipt.release();

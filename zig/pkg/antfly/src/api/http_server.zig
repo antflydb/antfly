@@ -7077,7 +7077,7 @@ pub const ApiHttpServer = struct {
             if (binding.native_service != .memory or binding.table_id != table.table_id or !std.mem.eql(u8, binding.name, table.name)) return;
         } else if (self.cfg.deployment_mode != .standalone) return;
         if (self.cfg.relational_maintenance_leadership) |leadership| {
-            if (leadership.vtable.transaction_work) |capture| {
+            if (leadership.vtable.replicated_work) |capture| {
                 switch (try capture(leadership.ptr, owner_range.group_id, work_context)) {
                     .unavailable => return,
                     .owned => |token| deadline.authority = .{ .table_id = table.table_id, .group_id = owner_range.group_id, .token = token },

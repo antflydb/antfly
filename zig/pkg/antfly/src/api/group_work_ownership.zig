@@ -54,8 +54,9 @@ pub const Source = struct {
     pub const VTable = struct {
         is_local_leader: *const fn (ptr: *anyopaque, group_id: u64) bool,
         native_local: ?*const fn (*anyopaque, std.mem.Allocator, NativeSelection, RequestContext) anyerror!bool = null,
-        transaction_work: ?*const fn (*anyopaque, u64, RequestContext) anyerror!ReplicatedWork = null,
         commit_control_update: ?*const fn (*anyopaque, std.mem.Allocator, OwnedTransaction, []const transaction.TableCommitRequest, SyncLevel, RequestContext) anyerror!?transaction.CommitOutcome = null,
+        /// Capture before reading a page or transaction control row. The
+        /// publishing callback must validate this same token at admission.
         replicated_work: ?*const fn (*anyopaque, u64, RequestContext) anyerror!ReplicatedWork = null,
         publish_generation_gc: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, GenerationGc, WorkToken, RequestContext) anyerror!void = null,
     };
