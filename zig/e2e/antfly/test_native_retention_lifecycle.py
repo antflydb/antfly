@@ -331,3 +331,101 @@ def test_retained_short_sort_page_after_rejected_sort(tmp_path, num_shards):
         failed = False
     finally:
         server.stop(test_failed=failed)
+
+
+def test_composed_cursor_owns_first_page_reservations(tmp_path):
+    """Only a delivered outer continuation may retain native leaf quotas."""
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    config = tmp_path / "composed-retention.json"
+    config.write_text(
+        json.dumps(
+            {
+                "lake_indexes": {
+                    "query_cursors": {
+                        "background_warming": False,
+                        "retention_ms": 300_000,
+                        "max_durable_native_cuts": 2,
+                    }
+                }
+            }
+        )
+    )
+    server = StandaloneAntflyServer(binary, "127.0.0.1", 0, config_path=config)
+    failed = True
+    names = ("history", "current")
+
+    def post(path, body):
+        response = requests.post(server.api_url + path, json=body, timeout=60)
+        assert response.ok, response.text
+        return response.json()
+
+    def write(index):
+        for name in names:
+            post(
+                f"/tables/{name}/batch",
+                {
+                    "sync_level": "full_index",
+                    "inserts": {
+                        f"{name}-{index}": {"version": index, "body": "quasar"}
+                    },
+                },
+            )
+
+    def union(**params):
+        return post(
+            "/query",
+            {
+                "source": {"union": [{"table": name} for name in names]},
+                "source_ranking": "rrf",
+                "full_text_search": {"match": "quasar", "field": "body"},
+                "full_text_index": "body_text",
+                "limit": 1,
+                **params,
+            },
+        )["responses"][0]
+
+    def bindings():
+        return [
+            p
+            for p in server.root.rglob("query-cut.json")
+            if "native-query-links" in p.parts
+        ]
+
+    try:
+        for name in names:
+            post(
+                f"/tables/{name}",
+                {
+                    "num_shards": 1,
+                    "indexes": {
+                        "body_text": {"type": "full_text", "store_source": True}
+                    },
+                },
+            )
+        write(1)
+        complete = union(limit=10)
+        assert len(complete["hits"]["hits"]) == 2
+        assert not complete.get("next_source_cursor")
+        assert not bindings()
+        write(2)
+        counted = union(count=True)
+        assert counted["hits"]["total"]["value"] == 4
+        assert not counted.get("next_source_cursor")
+        assert not bindings()
+        write(3)
+        page = union()
+        cursor = page["next_source_cursor"]
+        assert len(bindings()) == 2
+        write(4)
+        seen = [page["hits"]["hits"][0]["_id"]]
+        while cursor:
+            page = union(source_cursor=cursor)
+            seen.extend(hit["_id"] for hit in page["hits"]["hits"])
+            assert len(seen) <= 6
+            cursor = page.get("next_source_cursor")
+        assert sorted(seen) == sorted(
+            f"{name}-{i}" for name in names for i in range(1, 4)
+        )
+        failed = False
+    finally:
+        server.stop(test_failed=failed)

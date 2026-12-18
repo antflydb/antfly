@@ -109,6 +109,9 @@ pub const Request = struct {
     table_id: u64,
     expires_ms: u64,
     create: bool = false,
+    /// Standalone first-page publishers must still own the admission
+    /// marker when they take the namespace lock. Never set on resume.
+    requires_pending: bool = false,
     /// Internal statement cuts may omit unrelated managed projection assets.
     indexes: ?[]const []const u8 = null,
     /// Authenticated original generation identity. Execution may move to a
@@ -117,6 +120,20 @@ pub const Request = struct {
     timeout_ms: ?u64 = null,
     cover: []const Range = &.{},
     recipe: ?Recipe = null,
+    // Keep existing non-standalone traffic byte compatible with older owners.
+    pub fn jsonStringify(self: Request, jw: anytype) !void {
+        try jw.beginObject();
+        inline for (@typeInfo(Request).@"struct".field_names) |field| {
+            if (comptime !std.mem.eql(u8, field, "requires_pending")) {
+                try jw.objectField(field);
+                try jw.write(@field(self, field));
+            } else if (self.requires_pending) {
+                try jw.objectField(field);
+                try jw.write(true);
+            }
+        }
+        try jw.endObject();
+    }
     /// Bind only at a catalog-fenced physical owner. A resume coordinator
     /// retains the whole cover; its virtual owners bind each original range.
     pub fn forGroup(self: Request, group_id: u64) !Request {

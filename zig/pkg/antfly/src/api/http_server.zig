@@ -16759,7 +16759,7 @@ pub const ApiHttpServer = struct {
                 if (request.create) {
                     var repo = try CutRepository.init(self.alloc, self.cfg.node_config, self.cfg.secret_store, self.cfg.deployment_mode, self.cfg.native_lake_artifact_base_dir);
                     errdefer repo.deinit();
-                    try repo.beginFirstPage(request, cancellation orelse .none);
+                    query_req.req.native_query_cut = try repo.beginFirstPage(request, cancellation orelse .none);
                     pending = repo;
                 }
             }
@@ -24407,6 +24407,7 @@ pub const ApiHttpServer = struct {
                 lake_scope: @import("lake_index_text_query.zig").Scope,
                 lanes: [16]*SourceLane = undefined,
                 lane_count: usize = 0,
+                cursor_requested: bool = false,
                 overlay: bool,
                 deadline: ?u64,
                 identity: ?AuthenticatedIdentity,
@@ -24416,6 +24417,10 @@ pub const ApiHttpServer = struct {
                 const SourceLane = struct {
                     runner: *Self,
                     name: []const u8,
+                    // A lane owns its first cut through the outer response.
+                    // Refills and graph traversal borrow that cut.
+                    pages: FirstPageScope = .{ .composed_leaf = true },
+                    page_arena: std.heap.ArenaAllocator,
                     scope: @import("lake_index_text_query.zig").Scope,
                     profile: @import("lake_query_metrics.zig").ComposedProfile = .{},
                     cancellation: http_common.RequestCancellation,
@@ -24433,7 +24438,7 @@ pub const ApiHttpServer = struct {
                     errdefer a_.destroy(lane);
                     const owned_name = try a_.dupe(u8, name);
                     errdefer a_.free(owned_name);
-                    lane.* = .{ .runner = coordinator, .name = owned_name, .scope = undefined, .cancellation = .fromToken(if (coordinator.cancellation) |cancel| cancel.token() else .none) };
+                    lane.* = .{ .runner = coordinator, .name = owned_name, .page_arena = std.heap.ArenaAllocator.init(coordinator.server.alloc), .scope = undefined, .cancellation = .fromToken(if (coordinator.cancellation) |cancel| cancel.token() else .none) };
                     try coordinator.lake_scope.initChild(&lane.scope);
                     coordinator.lanes[coordinator.lane_count] = lane;
                     coordinator.lane_count += 1;
@@ -24499,11 +24504,16 @@ pub const ApiHttpServer = struct {
                     } else query;
                     var identity = try cloneCatalogIdentity(a, runner.identity);
                     defer if (identity) |*owned| owned.deinit(a);
-                    // A parallel leaf owns its scratch allocator until it
-                    // finishes encoding. Do not share an arena across lanes.
+                    // Only the minting request needs a longer-lived resolver.
+                    // Keep the descriptor and its borrowed cover alive until
+                    // the coordinator knows whether a cursor escaped.
+                    const initial = lane.pages.first == null;
+                    defer if (initial and lane.pages.first == null) {
+                        _ = lane.page_arena.reset(.free_all);
+                    };
                     var pages: FirstPageScope = .{ .composed_leaf = true };
                     defer pages.finish();
-                    var resolver = CatalogQueryResolver{ .first_pages = &pages, .arena = scratch, .lake_scope = &lane.scope, .request_id = runner.request_id, .query_started_ns = leaf_started };
+                    var resolver = CatalogQueryResolver{ .first_pages = &pages, .arena = if (initial) lane.page_arena.allocator() else scratch, .lake_scope = &lane.scope, .request_id = runner.request_id, .query_started_ns = leaf_started };
                     const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = runner.deadline, .cancellation = lane.cancellation.token() };
                     var binding = binding: {
                         const started = @import("antfly_platform").time.monotonicNs();
@@ -24560,7 +24570,11 @@ pub const ApiHttpServer = struct {
                     const encoded = try std.json.Stringify.valueAlloc(runner.server.alloc, parsed, .{});
                     runner.server.alloc.free(response.body);
                     response.body = encoded;
-                    pages.exposed = true;
+                    if (pages.first != null) {
+                        if (!initial) return error.CatalogGenerationChanged;
+                        lane.pages.first = pages.first;
+                        pages.first = null;
+                    }
                     return response;
                 }
                 fn saveCursor(raw: *anyopaque, a: std.mem.Allocator, bytes: []const u8) ![]const u8 {
@@ -24568,6 +24582,9 @@ pub const ApiHttpServer = struct {
                     const started = @import("antfly_platform").time.monotonicNs();
                     defer runner.profile.record(&runner.server.lake_query_metrics, .composed_cursor, started);
                     try checkpoint(raw);
+                    // Graph execution, encoding and the final checkpoint can
+                    // still fail after a cursor has been prepared.
+                    runner.cursor_requested = true;
                     const durable = try runner.lake_scope.publishCursorSources(a, runner.server, bytes);
                     defer a.free(durable);
                     if (try runner.lake_scope.sealCursor(a, durable)) |inline_cursor| return inline_cursor;
@@ -24599,11 +24616,17 @@ pub const ApiHttpServer = struct {
                 composed_profile.io = runner.lake_scope.ioSnapshot();
                 runner.lake_scope.deinit();
                 for (runner.lanes[0..runner.lane_count]) |lane| {
+                    lane.pages.finish();
+                    lane.page_arena.deinit();
                     runner.lake_scope.budget.allocator().free(lane.name);
                     runner.lake_scope.budget.allocator().destroy(lane);
                 }
             }
-            return composed.execute(self.alloc, composed_body, .{ .ptr = &runner, .execute = Runner.execute, .execute_many = Runner.executeMany, .checkpoint = Runner.checkpoint, .save_cursor = Runner.saveCursor, .load_cursor = Runner.loadCursor }) catch |err| return self.publicQueryOperationErrorResponse("", body, err);
+            const response = composed.execute(self.alloc, composed_body, .{ .ptr = &runner, .execute = Runner.execute, .execute_many = Runner.executeMany, .checkpoint = Runner.checkpoint, .save_cursor = Runner.saveCursor, .load_cursor = Runner.loadCursor }) catch |err| return self.publicQueryOperationErrorResponse("", body, err);
+            if (response.status == 200 and runner.cursor_requested) {
+                for (runner.lanes[0..runner.lane_count]) |lane| lane.pages.exposed = true;
+            }
+            return response;
         }
         return try self.handlePublicTableMultiQueryWithCancellation(null, body, authenticated_identity, cancellation, null, null, request_id);
     }

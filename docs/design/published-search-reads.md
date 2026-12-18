@@ -11,11 +11,13 @@
   The focused suites passed 151 test executions on main and 129 on
   v0.3.x. These exercise metadata apply with test signing keys. Live
   proposal dispatch and automatic owner installation remain gated.
-- [ ] Recheck rerank cleanup on both stripped servers after the first-page
+- [x] Recheck rerank cleanup on both stripped servers after the first-page
   fencing change. Run both native retention HTTP modules together. A
   capacity rejection before reservation must leave no marker, and a late
   publisher must fail before charging either linked or chunk inventory.
-  Both pre-fix servers reproduced the marker leak on the first rejected admission.
+  Both pre-fix servers leaked a marker on the first rejected admission.
+  Both rebuilt servers passed all five HTTP cases, including three
+  consecutive rejections and resumption of the original cursor.
 
 - [ ] Admit a fresh coordinator solely from durable owner progress. Keep
   timeline advertisement off until replicated prepare, owner drain,
