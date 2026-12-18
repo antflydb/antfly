@@ -113,6 +113,7 @@ def performance(r, m):
         "guest_io": m["guest_io"],
         "worker_windows": m["worker_windows"],
         "publication_windows": m["publication_windows"],
+        "publication_costs": m["checkpoint_work"].get("publication_costs"),
         "serving_phases": m["serving_phases"],
         "recovered_ready_s": r["recovered_ready_s"],
         "shutdown": r["shutdown"],

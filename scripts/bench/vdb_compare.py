@@ -649,6 +649,69 @@ def checkpoint_layouts(
     return totals
 
 
+def publication_costs(attempts, blockers):
+    """Attribute delayed handoffs to the same build, never independent maxima."""
+    from collections import Counter
+
+    owners = Counter((g, a) for g, _, _, a in attempts if a)
+    groups = {}
+    excluded = 0
+    for (generation, _, kind, attempt), records in attempts.items():
+        handoffs = records.get("handoff", ())
+        if not handoffs:
+            continue
+        if not attempt or any(
+            len(records.get(event, ())) != 1 for event in ("start", "worker", "handoff")
+        ):
+            excluded += len(handoffs)
+            continue
+        start, worker, handoff = (records[k][0] for k in ("start", "worker", "handoff"))
+        fields = {
+            "prefix_bytes": start.get("wal_prefix_bytes", ""),
+            "written_bytes": handoff.get("written_bytes", ""),
+            "build_ns": worker.get("build_wall_ns", ""),
+            "wait_ns": handoff.get("completed_wait_ns", ""),
+            "prepare_ns": handoff.get("prepare_ns", ""),
+            "install_ns": handoff.get("install_ns", ""),
+        }
+        if worker.get("success") != "true" or not all(
+            v.isdecimal() for v in fields.values()
+        ):
+            excluded += 1
+            continue
+        sample = {k: int(v) for k, v in fields.items()}
+        key = (generation, attempt)
+        overlap = blockers.get(key, ())
+        # The blocker record lacks sequence and layout. Never infer those
+        # from log order when several tables or restarts could match.
+        if owners[key] == 1 and len(overlap) == 1:
+            for name in (
+                "source_capture_overlap_ns",
+                "maintenance_capture_overlap_ns",
+                "rebase_stage_ns",
+            ):
+                raw = overlap[0].get(name, "")
+                if raw.isdecimal() and int(raw) <= sample["wait_ns"]:
+                    sample[name] = int(raw)
+        group = ".".join(
+            (
+                kind,
+                start.get("trigger", "unknown"),
+                "wal" if sample["prefix_bytes"] else "no_wal",
+            )
+        )
+        row = groups.setdefault(group, {"count": 0, "totals": {}, "slowest_wait": None})
+        row["count"] += 1
+        for name in fields:
+            row["totals"][name] = row["totals"].get(name, 0) + sample[name]
+        if (
+            row["slowest_wait"] is None
+            or sample["wait_ns"] > row["slowest_wait"]["wait_ns"]
+        ):
+            row["slowest_wait"] = sample
+    return {"groups": groups, "excluded_handoffs": excluded}
+
+
 def longest_builds(attempts, stages):
     """Keep related wall-clock measurements together, including failed attempts."""
     result = {}
@@ -825,6 +888,7 @@ def checkpoint_work(path):
         "install": ("readers", "rebase", "durable", "swap", "cleanup"),
     }
     attempts = {}
+    blockers = {}
     shutdown_timeouts = []
     # Distinct storage owners can be draining concurrently. Pair close
     # markers only within one attempt, and discard open spans at a watchdog.
@@ -1023,6 +1087,9 @@ def checkpoint_work(path):
                 key = checkpoint_key(fields)
                 if key is not None:
                     attempts.setdefault(key, {}).setdefault(name, []).append(fields)
+            if name == "completion blockers":
+                key = (fields.get("generation"), fields.get("attempt"))
+                blockers.setdefault(key, []).append(fields)
             if name == "start":
                 continue
             if name == "published" and (
@@ -1157,6 +1224,7 @@ def checkpoint_work(path):
             and not events.get("handoff")
         ),
         "longest_builds_ns": longest_builds(attempts, events),
+        "publication_costs": publication_costs(attempts, blockers),
         "published_patch_costs": published_patch_costs(attempts),
         "delta_threshold_coverage": delta_threshold_coverage(attempts),
         "matched_layouts": checkpoint_layouts(attempts),
