@@ -2128,6 +2128,21 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
             .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
         }, 0);
         defer a.free(command);
+        // A newly provisioned owner has no replacement generation yet.
+        // Zero is a real descriptor value, not a wildcard on later opens.
+        {
+            const current_generation = @import("antfly_local_sources").api_local_query_contract.backend_current_root_generation;
+            const initial = try control.encodeInstall(a, intent, try intent.digest(a), .{
+                .table = "docs",
+                .fence = &fence,
+                .descriptor = .{ .lsm_root_generation = current_generation, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+            }, 0);
+            defer a.free(initial);
+            const opened = try control.decodeInstall(a, 21, .{ .term = 1, .index = 1 }, initial);
+            defer opened.deinit();
+            try std.testing.expectEqual(current_generation, opened.record.descriptor.lsm_root_generation);
+            try std.testing.expect(!std.mem.eql(u8, command, initial));
+        }
         const parsed = try control.decodeInstall(a, 21, .{ .term = 1, .index = 1 }, command);
         defer parsed.deinit();
         var stale = range.placement;

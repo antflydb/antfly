@@ -8131,6 +8131,12 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
         try std.testing.expect(try target.getStatementPreparationWithBudget(a, group, 9, .{}) == null);
         try std.testing.expect(try target.nextPendingStatement(group, &resume_after, .{}) == null);
         try target.requireStatementActivation(group, activation_plan, .{});
+        // A removal proposed under the old catalog may commit after the
+        // receipt. It cannot strand an active timeline with partial coverage.
+        try target.applyStandaloneCommand(group, .{ .remove_range = .{ .group_id = 301 } });
+        const retained = (try target.getRange(a, group, 301)) orelse return error.MissingActivatedRange;
+        defer metadata_table_manager.freeRange(a, retained);
+        try std.testing.expectEqual(9, retained.table_id);
         var stale_cut = activation_plan;
         stale_cut.baseline += 1;
         try std.testing.expectEqualDeep(try activation_plan.timeline(), try stale_cut.timeline());
@@ -16390,6 +16396,15 @@ pub const RaftApplyStore = struct {
         return self.statementRouteAtFenceTxn(txn, group, incarnation, table_id, items, ranges, budget, false);
     }
 
+    // Both the pending installation and the committed receipt bind an
+    // exact range cover. Legacy range commands carry no successor proof.
+    // Keep unrelated definition and drop operations on their own guards.
+    fn rangeMutationAllowedTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, table_id: u64) !bool {
+        var buf: [192]u8 = undefined;
+        if (try stagingGet(txn, try statementActivationKey(&buf, group_id, table_id)) != null) return false;
+        return self.policyTopologyMutationAllowedTxn(txn, group_id, table_id);
+    }
+
     fn statementPreparing(txn: *docstore.DocStore.Txn, group: u64, table: u64) !bool {
         var buf: [192]u8 = undefined;
         const bytes = try stagingGet(txn, try statementActivationKey(&buf, group, table)) orelse return false;
@@ -16643,7 +16658,7 @@ pub const RaftApplyStore = struct {
         if (!try self.statementActivationMatches(group, intent.table, StatementActivationReceipt.from(intent).encode(), budget)) return error.InvalidTableTransitionFence;
     }
 
-    pub fn statementActivationMatches(self: *RaftApplyStore, group: u64, table: u64, receipt: [84]u8, budget: StatementBudget) !bool {
+    pub fn statementActivationMatches(self: *RaftApplyStore, group: u64, table: u64, receipt: StatementActivationReceipt.Encoded, budget: StatementBudget) !bool {
         try budget.checkpoint();
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
@@ -22816,7 +22831,7 @@ pub const RaftApplyStore = struct {
                     if (metadata_table_manager.rangeRecordsEqual(existing, record)) return;
                 }
                 if (try self.fkGenerationTableLockedTxn(txn, group_id, record.table_id)) return;
-                if (!try self.policyTopologyMutationAllowedTxn(txn, group_id, record.table_id)) return;
+                if (!try self.rangeMutationAllowedTxn(txn, group_id, record.table_id)) return;
                 const value = try encodeRangeRecord(self.alloc, record);
                 defer self.alloc.free(value);
                 try txn.put(key, value);
@@ -22853,7 +22868,7 @@ pub const RaftApplyStore = struct {
                 defer metadata_table_manager.freeRange(self.alloc, current);
                 if (!metadata_table_manager.restoreIntentMatchesRange(expected, current)) break :complete;
                 if (try self.fkGenerationTableLockedTxn(txn, group_id, current.table_id)) break :complete;
-                if (!try self.policyTopologyMutationAllowedTxn(txn, group_id, current.table_id)) break :complete;
+                if (!try self.rangeMutationAllowedTxn(txn, group_id, current.table_id)) break :complete;
 
                 const table_name = try self.lookupTableNameTxn(txn, group_id, current.table_id);
                 defer if (table_name) |name| self.alloc.free(name);
@@ -22898,7 +22913,7 @@ pub const RaftApplyStore = struct {
                 var key_buf: [160]u8 = undefined;
                 const key = try rangeKeyForGroup(&key_buf, group_id, record.group_id);
                 if (existing == null) return;
-                if (!try self.policyTopologyMutationAllowedTxn(txn, group_id, existing_table_id)) return;
+                if (!try self.rangeMutationAllowedTxn(txn, group_id, existing_table_id)) return;
                 try txn.delete(key);
                 try self.deleteTableRangeIndexTxn(txn, group_id, existing_table_id, record.group_id);
                 try self.deleteActiveRestoreRangeIndexTxn(txn, group_id, record.group_id);
@@ -27745,7 +27760,7 @@ pub const RaftApplyStore = struct {
         group_id: u64,
         record: metadata.SplitTransitionRecord,
     ) !void {
-        if (!try self.policyTopologyMutationAllowedTxn(txn, group_id, record.table_contract.table_id)) return;
+        if (!try self.rangeMutationAllowedTxn(txn, group_id, record.table_contract.table_id)) return;
         var key_buf: [160]u8 = undefined;
         const key = try splitTransitionKeyForGroup(&key_buf, group_id, record.transition_id);
         const encoded_existing = txn.get(key) catch |err| switch (err) {
@@ -27823,7 +27838,7 @@ pub const RaftApplyStore = struct {
         if (!std.mem.eql(u8, &OnlineMergeAdmission.digestEncoded(bytes), &admission.expected_record_digest)) return;
         const current = try decodeMergeTransitionRecord(self.alloc, bytes);
         defer metadata_table_manager.freeMergeTransitionRecord(self.alloc, current);
-        if (!try self.policyTopologyMutationAllowedTxn(txn, group_id, current.table_contract.table_id)) return;
+        if (!try self.rangeMutationAllowedTxn(txn, group_id, current.table_contract.table_id)) return;
         if (current.online != null or current.phase != .prepare or current.rollback_reason != null) return;
         // The catalog flag authorizes rebuilding source identities in the
         // receiver namespace. Online row preparation performs that rebuild;
@@ -27859,7 +27874,7 @@ pub const RaftApplyStore = struct {
         const bytes = (try stagingGet(txn, key)) orelse return;
         const current = try decodeMergeTransitionRecord(self.alloc, bytes);
         defer metadata_table_manager.freeMergeTransitionRecord(self.alloc, current);
-        if (!try self.policyTopologyMutationAllowedTxn(txn, group_id, current.table_contract.table_id)) return;
+        if (!try self.rangeMutationAllowedTxn(txn, group_id, current.table_contract.table_id)) return;
         const online = current.online orelse return;
         if (!online.eql(update.expected) or (current.rollback_reason != null) != update.expected_cancel) return;
         var lease_buf: [160]u8 = undefined;
@@ -27900,7 +27915,7 @@ pub const RaftApplyStore = struct {
     }
 
     fn applyMergeTransitionUpsertAuthorizedTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, record: metadata.MergeTransitionRecord, allow_online_change: bool) !void {
-        if (!try self.policyTopologyMutationAllowedTxn(txn, group_id, record.table_contract.table_id)) return;
+        if (!try self.rangeMutationAllowedTxn(txn, group_id, record.table_contract.table_id)) return;
         if (record.online) |online| try online.validateRecord(record);
         var key_buf: [160]u8 = undefined;
         const key = try mergeTransitionKeyForGroup(&key_buf, group_id, record.transition_id);
@@ -27981,7 +27996,7 @@ pub const RaftApplyStore = struct {
         expected_source_epoch: u64,
         record: metadata.SplitTransitionRecord,
     ) !void {
-        if (!try self.policyTopologyMutationAllowedTxn(txn, group_id, record.table_contract.table_id)) return;
+        if (!try self.rangeMutationAllowedTxn(txn, group_id, record.table_contract.table_id)) return;
         const split_key = record.split_key orelse return error.InvalidSplitAdmission;
 
         var transition_key_buf: [160]u8 = undefined;
@@ -34870,6 +34885,8 @@ test "metadata.table storage extension preserves statement timeline through cold
     try source.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = cluster });
     var table = metadata.TableRecord{ .table_id = 7, .name = "docs" };
     try source.applyStandaloneCommand(group, .{ .upsert_table = table });
+    const record = metadata.RangeRecord{ .group_id = 71, .table_id = 7, .range_id = 71, .start_key = "" };
+    try source.applyStandaloneCommand(group, .{ .upsert_range = record });
     {
         var txn = try source.store.beginWriteTxn();
         errdefer txn.abort();
@@ -34898,12 +34915,32 @@ test "metadata.table storage extension preserves statement timeline through cold
         var txn = try source.store.beginWriteTxn();
         errdefer txn.abort();
         try txn.put(try tableKeyForGroup(&buf, group, 7), encoded);
-        const receipt = StatementActivationReceipt{ .table = 7, .generation = 4, .incarnation = cluster, .digest = @splat(1) };
+        const routes = [_]SnapshotStatementRange{SnapshotStatementRange.from(record)};
+        const digest = statement_activation.Intent.cutDigest(cluster, @splat(2), group, 7, 4, 6, &routes);
+        const receipt = StatementActivationReceipt{ .table = 7, .generation = 4, .incarnation = cluster, .digest = digest, .definition = @splat(2), .baseline = 6 };
         try txn.put(try statementActivationKey(&buf, group, 7), &receipt.encode());
         try txn.commit();
     }
     const activated = try source.snapshotBuilder().buildSnapshot(a, group);
     defer a.free(activated);
+    // A cold receiver has no local history. Group membership, epoch and
+    // table identity all still match when just the lower bound moves.
+    {
+        const rows = try decodeMetadataSnapshotAlloc(a, activated);
+        defer freeMetadataSnapshotRows(a, rows);
+        var key_buf: [160]u8 = undefined;
+        const key = try rangeKeyForGroup(&key_buf, group, 71);
+        for (rows) |*row| {
+            if (!std.mem.eql(u8, row.key, key)) continue;
+            var shifted = record;
+            shifted.start_key = "m";
+            const bytes = try encodeRangeRecord(a, shifted);
+            a.free(row.value);
+            row.value = bytes;
+            break;
+        } else return error.MissingActivatedRange;
+        try std.testing.expectError(error.InvalidMetadataSnapshot, validateSnapshotForInstall(a, group, rows, null, null));
+    }
     {
         var target = try RaftApplyStore.init(a, .{ .root_dir = dst });
         defer target.deinit();
@@ -34954,6 +34991,37 @@ fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u6
     return validateSnapshotForInstall(alloc, group_id, rows, cancelled, null);
 }
 
+// Index only activated ranges and never retain placement credentials.
+// The membership accumulator alone cannot detect shifted key boundaries.
+const SnapshotStatementRange = struct {
+    group: u64,
+    shard: u64,
+    range: u64,
+    bounds: [32]u8,
+    start: []const u8,
+
+    fn from(record: metadata.RangeRecord) @This() {
+        return .{
+            .group = record.group_id,
+            .shard = metadata_table_manager.rangeDocIdentityShardId(record),
+            .range = metadata_table_manager.rangeDocIdentityRangeId(record),
+            .bounds = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest(record.start_key, record.end_key orelse ""),
+            .start = record.start_key,
+        };
+    }
+
+    fn less(_: void, a: @This(), b: @This()) bool {
+        return std.mem.lessThan(u8, a.start, b.start);
+    }
+
+    fn verify(routes: []@This(), group: u64, receipt: StatementActivationReceipt) !void {
+        if (routes.len == 0 or routes.len > 4096) return error.InvalidMetadataSnapshot;
+        std.mem.sort(@This(), routes, {}, less);
+        const digest = statement_activation.Intent.cutDigest(receipt.incarnation, receipt.definition, group, receipt.table, receipt.generation, receipt.baseline, routes);
+        if (!std.meta.eql(digest, receipt.digest)) return error.InvalidMetadataSnapshot;
+    }
+};
+
 fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: []const docstore.OwnedKVPair, cancelled: ?*const std.atomic.Value(bool), incoming: ?*SnapshotTimelines) !void {
     if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
     var seen = std.StringHashMapUnmanaged([]const u8).empty;
@@ -34978,6 +35046,32 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: []c
     else
         null;
     if (has_frontier and (authority == null or !authority.?.statement_frontier)) return error.InvalidMetadataSnapshot;
+    var cut_arena = std.heap.ArenaAllocator.init(alloc);
+    defer cut_arena.deinit();
+    const cut_alloc = cut_arena.allocator();
+    var cuts: std.AutoHashMapUnmanaged(u64, std.ArrayList(SnapshotStatementRange)) = .empty;
+    if (authority != null and authority.?.statement_timeline) {
+        var cut_prefix_buf: [160]u8 = undefined;
+        const cut_prefix = try rangePrefixForGroup(&cut_prefix_buf, group_id);
+        for (rows) |row| {
+            if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
+            if (!std.mem.startsWith(u8, row.key, cut_prefix)) continue;
+            var pos: usize = 0;
+            const owner = readInt(row.value, &pos, u64) catch return error.InvalidMetadataSnapshot;
+            const table_id = readInt(row.value, &pos, u64) catch return error.InvalidMetadataSnapshot;
+            var key_buf: [192]u8 = undefined;
+            const state = seen.get(try statementActivationKey(&key_buf, group_id, table_id)) orelse continue;
+            if ((StatementActivationReceipt.read(state) catch return error.InvalidMetadataSnapshot) == null) continue;
+            if (!std.mem.eql(u8, row.key, try rangeKeyForGroup(&key_buf, group_id, owner))) return error.InvalidMetadataSnapshot;
+            const bucket = try cuts.getOrPut(cut_alloc, table_id);
+            if (!bucket.found_existing) bucket.value_ptr.* = .empty;
+            if (bucket.value_ptr.items.len >= 4096) return error.InvalidMetadataSnapshot;
+            pos = 0;
+            const record = try readRangeRecordProjected(cut_alloc, row.value, &pos, true);
+            if (record.end_key) |end| if (!std.mem.lessThan(u8, record.start_key, end)) return error.InvalidMetadataSnapshot;
+            try bucket.value_ptr.append(cut_alloc, SnapshotStatementRange.from(record));
+        }
+    }
     var table_buf: [160]u8 = undefined;
     const tables_prefix = try tablePrefixForGroup(&table_buf, group_id);
     for (rows) |row| {
@@ -34996,6 +35090,8 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: []c
                 const active = borrowTableProjection(table_bytes, .identity) catch return error.InvalidMetadataSnapshot;
                 const timeline = active.statement_timeline orelse return error.InvalidMetadataSnapshot;
                 if (timeline.activation_epoch != receipt.generation + 1) return error.InvalidMetadataSnapshot;
+                const cover = cuts.get(receipt.table) orelse return error.InvalidMetadataSnapshot;
+                try SnapshotStatementRange.verify(cover.items, group_id, receipt);
                 continue;
             }
             const intent = statement_activation.decode(a, statement_activation.Intent, row.value) catch return error.InvalidMetadataSnapshot;

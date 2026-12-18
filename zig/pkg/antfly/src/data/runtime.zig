@@ -6808,18 +6808,21 @@ pub const DataServer = struct {
         if (self.background_jobs_shutdown.load(.acquire)) return;
         const catalog = self.write_source.catalog;
         const budget = catalog.budget(null);
-        const until = budget.nowNs() +| 100 * std.time.ns_per_ms;
+        // Dispatch cadence limits how many ranges we start. An admitted
+        // lookup and close each get a bounded operation budget, even if a
+        // prior lookup used the remainder of the dispatch window.
+        const operationDeadline = @import("statement_recovery.zig").operationDeadline;
         const deadline = self.dataRaftMonotonicNs() +| 100 * std.time.ns_per_ms;
         self.statement_retry_ns.store(deadline, .release);
         for (0..8) |_| {
             if (self.background_jobs_shutdown.load(.acquire) or self.dataRaftMonotonicNs() >= deadline) return;
-            const visit = try self.statement_sweep.next(self.alloc, catalog, until) orelse {
+            const visit = try self.statement_sweep.next(self.alloc, catalog, operationDeadline(budget.nowNs())) orelse {
                 self.statement_retry_ns.store(self.dataRaftMonotonicNs() +| std.time.ns_per_s, .release);
                 return;
             };
             const table = visit.table orelse continue;
             if (table.statement_timeline == null) continue;
-            self.tryCloseStatementRange(table.name, visit.range.group_id, until, deadline) catch |err| switch (err) {
+            self.tryCloseStatementRange(table.name, visit.range.group_id, operationDeadline(budget.nowNs()), operationDeadline(self.dataRaftMonotonicNs())) catch |err| switch (err) {
                 error.NotLeader, error.ReadUnavailable, error.TopologyChanged, error.StorageBusy => continue,
                 else => return err,
             };
@@ -6871,7 +6874,7 @@ pub const DataServer = struct {
             const job: *@This() = @ptrCast(@alignCast(ptr));
             const server = job.server;
             if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
-            const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+            const deadline = @import("statement_recovery.zig").operationDeadline(platform_time.monotonicNs());
             const group = job.decision.groups[0];
             const fence = try server.statementGroupFence(server.alloc, job.table, group, deadline);
             const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
@@ -6906,7 +6909,7 @@ pub const DataServer = struct {
                     .campaign_allowed = false,
                     .expired_coordinator = &job.decision,
                     .write_route_fence = fence,
-                }, deadline -| platform_time.monotonicNs());
+                }, driver.peers.deadline -| platform_time.monotonicNs());
                 return;
             }
             try @import("statement_recovery.zig").resumeDecision(&driver, job.decision, job.retry_cut);
@@ -6940,6 +6943,13 @@ pub const DataServer = struct {
         proof: antfly.raft.ReadSafetyBarrier.FrozenProof,
         peers: StatementPeers,
 
+        // Refresh only at an operation boundary. Every operation must
+        // still pass the original leader, mount and shutdown checks.
+        pub fn beginOperation(self: *@This()) !void {
+            self.peers.deadline = @import("statement_recovery.zig").operationDeadline(platform_time.monotonicNs());
+            try self.check();
+        }
+
         fn check(self: *@This()) !void {
             const server = self.job.server;
             if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
@@ -6950,19 +6960,20 @@ pub const DataServer = struct {
         }
 
         pub fn coordinator(self: *@This()) !@import("statement_entry.zig").ParticipantProbe {
-            try self.check();
+            try self.beginOperation();
             const result = try readStatementParticipant(self.job.server, self.peers.alloc, self.job.decision.groups[0], self.job.table, self.job.id, self.peers.fence, self.peers.deadline);
             try self.check();
             return result;
         }
 
         pub fn read(self: *@This(), group: u64) !@import("statement_entry.zig").ParticipantProbe {
+            const result = try self.peers.read(group, self.job.id);
             try self.check();
-            return self.peers.read(group, self.job.id);
+            return result;
         }
 
         pub fn send(self: *@This(), group: u64, action: @import("statement_recovery.zig").Action) !void {
-            try self.check();
+            try self.beginOperation();
             const job = self.job;
             const dest = try job.server.statementGroupFence(self.peers.alloc, job.table, group, self.peers.deadline);
             if (dest.table_id != self.peers.fence.table_id or dest.topology_epoch != self.peers.fence.topology_epoch or
@@ -7004,7 +7015,7 @@ pub const DataServer = struct {
             const raft = server.data_raft orelse return error.UnsupportedOperation;
             const host = raft.host.http_host.host;
             const observation = blk: {
-                lockAtomic(&server.data_raft_mutex);
+                if (!server.data_raft_mutex.tryLock()) return error.ReadUnavailable;
                 defer server.data_raft_mutex.unlock();
                 break :blk .{ .here = host.isLocalLeader(group), .node = host.cfg.local_node_id, .leader = if (host.raftStatus(group)) |st| st.soft.leader_id else @as(?u64, null) };
             };
@@ -11465,7 +11476,11 @@ pub const DataServer = struct {
         }
         const source = server.remote_metadata orelse return error.MissingMetadataApi;
         var authority = RemoteInstallation{ .source = source, .name = table, .digest = digest };
-        return server.installPreparedStatement(.{ .ptr = &authority, .load = RemoteInstallation.load }, table, table_id, group, deadline);
+        return server.installPreparedStatement(.{ .ptr = &authority, .load = RemoteInstallation.load }, table, table_id, group, deadline) catch |err| {
+            if (comptime @hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0)
+                std.log.warn("statement owner installation failed err={s}", .{@errorName(err)});
+            return err;
+        };
     }
 
     const LocalInstallation = struct {
@@ -11538,6 +11553,11 @@ pub const DataServer = struct {
     };
 
     pub fn installPreparedStatement(self: *DataServer, reader: PreparationReader, table: []const u8, table_id: u64, group: u64, deadline: u64) !ActivationControl.Ack {
+        var phase: enum { preparation, route, descriptor, encode, propose, apply, recover } = .preparation;
+        errdefer {
+            if (comptime @hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0)
+                std.log.warn("statement owner installation phase={s}", .{@tagName(phase)});
+        }
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const alloc = arena.allocator();
@@ -11548,6 +11568,7 @@ pub const DataServer = struct {
         const range = for (intent.ranges) |r| {
             if (r.group == group) break r;
         } else return error.InvalidTimelineOwner;
+        phase = .route;
         const fence = try self.projectStatementGroupFence(alloc, table, group, deadline, try intent.timeline());
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         const before = try captureFrozenReadProof(self, group);
@@ -11557,6 +11578,7 @@ pub const DataServer = struct {
         const placement = try retainedStatementPlacement(self, group, before) orelse return error.InvalidTimelineOwner;
         if (!std.meta.eql(placement, range.placement)) return error.InvalidTimelineOwner;
         const until = owner.catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
+        phase = .descriptor;
         var desc = try owner.loadDescriptorWithDeadline(alloc, group, table, until);
         defer desc.deinit(alloc);
         const target = @import("statement_entry.zig").Target{ .table = table, .fence = &fence, .descriptor = desc.view() };
@@ -11571,12 +11593,14 @@ pub const DataServer = struct {
         // the mounted native receipt. Never infer absence from an RPC error.
         const record = store.installedStatementRoute(alloc, group) catch |err| blk: {
             if (err != error.MissingTimelineBaseline) return err;
+            phase = .encode;
             const predecessor = try verifier.predecessor();
             const bytes = try @import("statement_route.zig").encodeInstall(alloc, intent, digest, target, predecessor);
             const preflight = try self.preflightStatementInstall(alloc, group, deadline);
             const local_deadline = self.dataRaftMonotonicNs() +| (deadline -| platform_time.monotonicNs());
             const current = try reader.load(reader.ptr, alloc, table_id, deadline);
             if (!std.meta.eql(try current.digest(alloc), digest)) return error.InvalidTableTransitionFence;
+            phase = .propose;
             const token = proposed: {
                 if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
                 defer self.data_raft_mutex.unlock();
@@ -11585,10 +11609,12 @@ pub const DataServer = struct {
                 break :proposed apply.registerApplyOutcomeToken(group, accepted.?, before.term) catch return error.RaftBatchWriteOutcomeUnknown;
             };
             defer apply.cancelRegisteredApplyOutcome(token);
+            phase = .apply;
             try self.waitForLocalRaftBatchApply(token, local_deadline);
             if (try self.readTransactionBarrier(group, deadline) != apply) return error.NotLeader;
             break :blk try store.installedStatementRoute(alloc, group);
         };
+        phase = .recover;
         defer record.deinit();
         if (!std.meta.eql(try record.value.target().admissionDigest(alloc), try target.admissionDigest(alloc)))
             return error.InvalidTimelineOwner;

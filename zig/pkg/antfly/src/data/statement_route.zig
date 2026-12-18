@@ -71,7 +71,10 @@ pub const Record = struct {
         } else return error.InvalidTimelineOwner;
         const ns = fence.route.identity_namespace;
         if (ns.shard_id != range.shard or ns.range_id != range.range) return error.InvalidTimelineOwner;
-        if (current.descriptor.lsm_root_generation == 0 or fence.topology_epoch == 0 or fence.catalog_revision == 0) return error.InvalidTimelineOwner;
+        // Generation zero selects the current backend root on a fresh
+        // provisioned owner. The enrolled physical root and descriptor
+        // lease prove identity. Still compare the full descriptor on replay.
+        if (fence.topology_epoch == 0 or fence.catalog_revision == 0) return error.InvalidTimelineOwner;
         if (comptime @hasField(@TypeOf(fence.route), "execution")) {
             if (fence.route.execution != .raft) return error.InvalidTimelineOwner;
         }
@@ -93,8 +96,7 @@ pub const Record = struct {
     fn validate(self: *const Record, group: u64) !void {
         if (self.version != 1 or std.mem.allEqual(u8, &self.logical_digest, 0) or self.installed.term == 0 or self.installed.index == 0 or
             self.fence.route.group_id != group or self.fence.statement_timeline == null or
-            self.fence.topology_epoch == 0 or self.fence.catalog_revision == 0 or
-            self.descriptor.lsm_root_generation == 0) return error.InvalidTimelineOwner;
+            self.fence.topology_epoch == 0 or self.fence.catalog_revision == 0) return error.InvalidTimelineOwner;
         try self.target().validate();
         if (comptime @hasField(@TypeOf(self.fence.route), "execution")) {
             if (self.fence.route.execution != .raft) return error.InvalidTimelineOwner;

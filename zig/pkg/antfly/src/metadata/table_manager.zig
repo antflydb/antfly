@@ -1962,6 +1962,11 @@ pub const TableManager = struct {
             if (std.mem.order(u8, split_key, source_range_end) != .lt)
                 return error.InvalidSplitKey;
         }
+        // Terminal records can outlive activation. Revalidate an applied
+        // split below, but never reconstruct either side on an active cut.
+        if (self.tables.get(source.table_id).?.statement_timeline != null and
+            (!optionalBytesEqual(source.end_key, split_key) or !self.ranges.contains(record.destination_group_id)))
+            return error.TransitionTopologyConflict;
         const source_already_narrowed = source.end_key != null and
             std.mem.eql(u8, source.end_key.?, split_key);
         if (!source_already_narrowed and
@@ -2047,6 +2052,7 @@ pub const TableManager = struct {
             return error.DocIdentityNamespaceMismatch;
 
         const donor = self.ranges.get(record.donor_group_id) orelse return;
+        if (self.tables.get(receiver.table_id).?.statement_timeline != null) return error.TransitionTopologyConflict;
         if (donor.table_id != record.table_contract.table_id)
             return error.TransitionTopologyConflict;
         if (!rangeMatchesTransitionIdentity(donor, record.table_contract.source_identity))

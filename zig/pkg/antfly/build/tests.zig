@@ -2439,7 +2439,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addFilteredTestRunArtifact(b, statement_worker_tests).step);
     const statement_frontier_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[8],
-        .filters = &.{ "snapshot key registry covers every durable projection class", "metadata raft apply store statement frontier" },
+        .filters = &.{ "snapshot key registry covers every durable projection class", "metadata raft apply store statement frontier", "metadata.table storage extension preserves statement timeline" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-statement-frontier-test", "Verify statement frontier CAS, placement, recovery and portable snapshots")

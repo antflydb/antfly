@@ -704,6 +704,27 @@ compare this receipt even when the derived timeline matches. Snapshot
 installation preserves it and dropping the table removes it. This is
 one record per active table, independent of queries and replay progress.
 
+The pre-release SAC2 receipt retains the original definition hash and
+baseline alongside the cut digest. On cold install, group the incoming
+ranges by activated table, sort by lower key and recompute that digest
+using the incoming group IDs, document identity namespaces and bounds.
+Reject a missing, shifted or extra range even if the activation epoch and
+voter set still match. A later schema change cannot invalidate the
+original baseline. The current membership count alone cannot prove it.
+
+Legacy range commands cannot transfer that proof. Keep the range cover
+fixed across prepare and activation until a successor protocol installs
+and verifies a replacement cut. Replaying an already materialized split
+or merge must leave the active ranges unchanged. This guard still leaves
+online splits and merges of active tables as a release dependency.
+
+Idle close dispatch has a short scheduling window. Once a lookup starts,
+give each owner operation a separate deadline. Recovery is bounded by
+the validated roster and at most three follower passes. Revalidate the
+initial leader and mount between operations, stop on cancellation or
+authority loss and resume from durable participant records. Never make
+the time to reread completed participants a single timeout for a roster.
+
 An unbound transaction must carry the same timeline as a transaction
 with explicit range guards. Resolve the route from the snapshot that
 selected each participant. If an abort reaches a participant before
