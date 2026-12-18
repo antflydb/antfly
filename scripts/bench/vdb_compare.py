@@ -4029,6 +4029,7 @@ POLICY_PARENT = {
     "record_shared_prefix": "record_shared",
     "record_handoff": "record_shared",
     "record_shared_plan": "record_shared_prefix",
+    "record_shared_logical": "record_shared_prefix",
     "planned_paired": "planned_reserved",
     "planned_elastic": "planned_paired",
     "planned_refill": "checkpoint_plan",
@@ -4103,7 +4104,13 @@ def publication_counts_match(events):
     lanes = publications.values()
     background = publications["background"]
     return (
-        sum(a["callbacks"] for a in lanes) <= events.get("record_records", 0)
+        all(
+            a["shared"] <= a["publications"] <= a["items"]
+            and a["handoffs"] <= a["publications"]
+            and a["callbacks"] >= a["publications"] + a["shared"]
+            for a in lanes
+        )
+        and sum(a["callbacks"] for a in lanes) <= events.get("record_records", 0)
         and sum(a["items"] for a in lanes) <= events.get("record_items", 0)
         and sum(a["publications"] for a in lanes) <= events.get("record_calls", 0)
         and background["shared"] <= events.get("sliced_calls", 0)
@@ -4144,6 +4151,7 @@ def comparison_arms(checkpoint_policies, policy):
             "record_shared_prefix",
             "obsolete_full_cost",
             "record_shared_plan",
+            "record_shared_logical",
         ):
             return (*comparison_arms(False, POLICY_PARENT[policy]), policy)
         if policy in POLICY_PARENT:
@@ -4676,6 +4684,37 @@ def review_checkpoint_stages(receipts, arm, report):
     return exercised
 
 
+def review_logical_wal(arm, base, control, r, m, report):
+    counters = m.get("checkpoint_work", {})
+    wal = counters.get("broad_eligible_layouts", {}).get("delta", {})
+    triggered = wal.get("logical_wal", 0)
+    prior = (
+        control.get("checkpoint_work", {})
+        .get("broad_eligible_layouts", {})
+        .get("delta", {})
+    )
+    if triggered and not wal.get("logical_captured"):
+        report["review"].append("missing_captured_costs_" + arm)
+    if not prior.get("accelerated_wal") or prior.get("logical_wal"):
+        report["review"].append("missing_accelerated_wal_control")
+    if not base.get("_ranking_proof") or not r.get("_ranking_proof"):
+        report["review"].append("missing_ordered_comparison")
+    for field in (
+        "checkpoint_bytes_per_row",
+        "guest_write_bytes_per_row",
+        "write_bytes_per_row_through_validation",
+    ):
+        if not 0 < m.get(field, 0) < control.get(field, 0):
+            report["review"].append("no_saving_" + field)
+    for field in (
+        "guest_reads_per_row",
+        "reads_per_row_through_validation",
+    ):
+        if not 0 < m.get(field, 0) < control.get(field, 0) * 1.05:
+            report["review"].append("read_amplification_" + field)
+    return triggered
+
+
 def compare(receipts, *, checkpoint_policies=False, policy=None):
     arms = comparison_arms(checkpoint_policies, policy)
     check(set(receipts) == set(arms), "unmatched comparison arms")
@@ -4861,6 +4900,15 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                             report["review"].append(
                                 f"replacement_order_vs_{reference_arm}"
                             )
+                    if arm == "record_shared_logical":
+                        if not prior_events.get(
+                            "record_background_shared"
+                        ) or not publication_counts_match(prior_events):
+                            report["review"].append("invalid_shared_reference")
+                        triggered = min(
+                            triggered,
+                            review_logical_wal(arm, prior, prior_metrics, r, m, report),
+                        )
             elif arm == "source_metadata":
                 triggered = review_source_metadata(receipts, report)
             elif policy in (
@@ -4874,32 +4922,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             ):
                 triggered = review_checkpoint_stages(receipts, arm, report)
             elif arm == "logical_wal":
-                wal = counters.get("broad_eligible_layouts", {}).get("delta", {})
-                triggered = wal.get("logical_wal", 0)
-                prior = (
-                    control.get("checkpoint_work", {})
-                    .get("broad_eligible_layouts", {})
-                    .get("delta", {})
-                )
-                if triggered and not wal.get("logical_captured"):
-                    report["review"].append("missing_captured_costs_" + arm)
-                if not prior.get("accelerated_wal") or prior.get("logical_wal"):
-                    report["review"].append("missing_accelerated_wal_control")
-                if not base.get("_ranking_proof") or not r.get("_ranking_proof"):
-                    report["review"].append("missing_ordered_comparison")
-                for field in (
-                    "checkpoint_bytes_per_row",
-                    "guest_write_bytes_per_row",
-                    "write_bytes_per_row_through_validation",
-                ):
-                    if not 0 < m.get(field, 0) < control.get(field, 0):
-                        report["review"].append("no_saving_" + field)
-                for field in (
-                    "guest_reads_per_row",
-                    "reads_per_row_through_validation",
-                ):
-                    if not 0 < m.get(field, 0) < control.get(field, 0) * 1.05:
-                        report["review"].append("read_amplification_" + field)
+                triggered = review_logical_wal(arm, base, control, r, m, report)
             elif arm in ("broad", "broad_flatten"):
                 # A launch alone gives no evidence of publication. Compare
                 # only WALs where shipping would have picked a classic delta.

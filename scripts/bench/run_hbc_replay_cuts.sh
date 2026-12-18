@@ -17,7 +17,7 @@
 # Run from zig/ after install-checkpoint-layout-bench.
 set -euo pipefail
 mode=${3:-quick}
-[[ $mode == quick || $mode == extended ]] || exit 2
+[[ $mode == quick || $mode == extended || $mode == chains ]] || exit 2
 bin=$1
 out=$2
 mkdir "$out"
@@ -27,10 +27,27 @@ run() {
   local name=$1 prefix=$2 reuse=$3 limit=$4
   ANTFLY_BENCH_CHECKPOINT_SCHEDULES=1 ANTFLY_BENCH_DB_POLICY=1 \
   ANTFLY_BENCH_SCHEDULE_REPLAY=1 ANTFLY_BENCH_SCHEDULE_BATCH=256 \
-  ANTFLY_BENCH_SYNTHETIC_ROWS=4096 ANTFLY_BENCH_RECORDS_PER_CAPTURE="$limit" \
+  ANTFLY_BENCH_SYNTHETIC_ROWS="${5:-4096}" ANTFLY_BENCH_RECORDS_PER_CAPTURE="$limit" \
   ANTFLY_EXPERIMENT_CAPTURE_SPLIT_PREFIX="$prefix" ANTFLY_HBC_SPLIT_REUSE="$reuse" \
     "$bin" --suite-filter 'segmented HBC compares checkpoint layouts' >"$out/$name.log" 2>&1
 }
+
+compare_chains() {
+  local name=$1 rows=$2 dims=$3
+  # Force eligibility on small suffixes. Keep routing and capture boundaries fixed.
+  for logical in 0 1; do
+    ANTFLY_BENCH_RECORD_DELTAS=1 ANTFLY_BENCH_FLATTEN_CHAIN=1 \
+      ANTFLY_BENCH_LOGICAL_DELTAS="$logical" ANTFLY_BENCH_SYNTHETIC_DIMS="$dims" \
+      run "$name-$logical" 1 1 1 "$rows"
+  done
+  python3 -B "$checker" "$out/$name-0.log" --logical-log "$out/$name-1.log" >"$out/$name.json"
+}
+
+if [[ $mode == chains || $mode == extended ]]; then
+  compare_chains chain 4096 64
+  compare_chains chain-wide 2048 1536
+  if [[ $mode == chains ]]; then exit 0; fi
+fi
 
 # An unrelated error or an insensitive fixture cannot prove the control.
 if run legacy 0 1 1; then

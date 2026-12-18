@@ -922,6 +922,8 @@ fn checkSchedules(comptime Layout: type, comptime Driver: type, alloc: std.mem.A
         if (!journal or value == 0) return error.BadCaptureLimit;
         break :blk value;
     } else 0;
+    const record_deltas = platform.env.getenvBool("ANTFLY_BENCH_RECORD_DELTAS");
+    if (record_deltas and cap == 0) return error.MissingCaptureLimit;
     const worker = @import("db/derived/derived_worker.zig");
     const records = (step + 127) / 128;
     const joined = if (journal) try worker.replayCutsForTest(alloc, records, regroup / 128, false) else &.{};
@@ -1001,7 +1003,8 @@ fn checkSchedules(comptime Layout: type, comptime Driver: type, alloc: std.mem.A
             if (cuts.len != 0 and cuts.len != batch) return error.InvalidReplayCut;
             const searchable_ns = now() - before;
             const layout: ?Layout = if (cut == 0 or cut == 4) .full else switch (schedule) {
-                .every, .regroup, .records => .full,
+                .every, .regroup => .full,
+                .records => if (record_deltas) .delta else .full,
                 .final_only => null,
                 .deltas => .delta,
                 .alternate => if (cut == 2) .full else .delta,
@@ -1026,13 +1029,25 @@ fn checkSchedules(comptime Layout: type, comptime Driver: type, alloc: std.mem.A
             if (schedule == .every) placement[cut] = leaves;
             const same = std.mem.eql(u8, &placement[cut], &leaves);
             var changed: usize = 0;
+            var order = std.crypto.hash.sha2.Sha256.init(.{});
+            const query_start = now();
             for (expected[cut * count ..][0..count], 0..) |*reference, q| {
                 const hits = try scheduleRank(idx, data.queries[q * data.dims ..][0..data.dims], through);
                 if (cut == 4) final[q] = hits;
+                if (record_deltas and schedule == .records) order.update(std.mem.asBytes(&hits));
                 if (schedule == .every) reference.* = hits;
                 changed += @intFromBool(!std.mem.eql(u64, reference, &hits));
             }
             std.debug.print("checkpoint_schedule schedule={s} cut={} through={} placement={} queries={} changed={}\n", .{ @tagName(schedule), cut, through, same, count, changed });
+            if (record_deltas and schedule == .records) {
+                const query_ns = now() - query_start;
+                const view = idx.postingFrontier() orelse return error.NoFrontier;
+                if (view.segments != (if (cut == 4) @as(usize, 1) else cut + 1) or
+                    view.consolidated != through or view.searchable != through) return error.UnexpectedRecordLayout;
+                std.debug.print("checkpoint_record_view cut={} through={} segments={} query_ns={} placement_hash={s} order_hash={s}\n", .{
+                    cut, through, view.segments, query_ns, std.fmt.bytesToHex(leaves, .lower), std.fmt.bytesToHex(order.finalResult(), .lower),
+                });
+            }
             // Different replay grouping is a separate diagnostic. Compare its
             // reopened results with its own live order, even when it diverges.
             if ((schedule != .regroup or cut == 0) and (!same or changed != 0)) return error.CheckpointScheduleDivergence;

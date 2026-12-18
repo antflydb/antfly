@@ -8077,3 +8077,46 @@ Compare against the immediate parent and shipping. Keep the same
 ordered-result, convergence, consolidation and recovery gates. A lower
 publication count alone cannot establish improved throughput or lower
 write amplification.
+
+### Directory deferral with fixed replay boundaries
+
+From `zig/`, with the focused benchmark installed, run
+
+```sh
+bash ../scripts/bench/run_hbc_replay_cuts.sh zig-out/bin/checkpoint-layout-bench .zig-cache/record-chains chains
+```
+
+Use a fresh output directory. The `extended` mode also runs these pairs.
+The records arm starts with one segment, adds three deltas and rewrites
+the full index. Each capture contains one record of up to 128 vectors.
+The treatment forces directory deferral on the tiny deltas, bypassing the
+production size threshold. The checker reconciles component sizes with
+each publication, requires the full rewrite to restore scan directories,
+and compares leaf placement and ordered top-100 digests at all five cuts.
+The Zig fixture checks the final ranking again after reopening. The
+`regroup` negative control must change rankings.
+
+Local Debug runs on both branches produced the following segment totals
+for the suffix, including the final rewrite and excluding the common base.
+
+| Synthetic rows × dimensions | Ordinary bytes | Deferred bytes | Reduction |
+|---|---:|---:|---:|
+| 4,096 × 64 | 1,714,415 | 1,001,957 | 41.6% |
+| 2,048 × 1,536 | 9,728,731 | 4,846,058 | 50.2% |
+
+The WAL byte totals matched within each pair. At the third delta the
+1,536-dimensional batch of 16 searches took 208 to 233 ms on main
+and 207 to 240 ms on v0.3.x (ordinary to deferred). These are single
+observations after placement verification, with result checks and hashing
+included. They flag a potential cost of reading fragmented postings.
+They establish neither steady-state regression nor physical I/O savings.
+
+For the sustained test, `vdb_compare.py --policy record_shared_logical`
+takes shipping, record_replay, record_shared, record_shared_prefix and
+record_shared_logical in that order. The last pair retains shared captures
+and split-prefix reuse. Only the last arm enables logical WAL deltas.
+Require actual accelerated WAL publications on the parent, logical
+publications with captured costs on the candidate and successful shared
+background publications on both. Check physical write savings, read
+amplification through validation and ordered rankings against the immediate
+parent as well as the ordinary shipping comparison.

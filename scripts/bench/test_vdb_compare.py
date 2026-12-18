@@ -4747,6 +4747,59 @@ class CompareTests(unittest.TestCase):
                 "no_saving_guest_reads_per_row", issues("flatten_nodes", nodes, reads=2)
             )
 
+    def test_record_logical_requires_a_matched_accelerated_parent(self):
+        arm = "record_shared_logical"
+        parent = "record_shared_prefix"
+        arms = comparison_arms(False, arm)
+        self.assertEqual(
+            arms, ("shipping", "record_replay", "record_shared", parent, arm)
+        )
+        self.assertEqual(
+            arm_args(arm),
+            arm_args(parent) + ["-e", "ANTFLY_EXPERIMENT_LOGICAL_WAL_DELTAS=1"],
+        )
+        trials = {a: fixture(a) for a in arms}
+
+        def review():
+            return compare(trials, policy=arm)["arms"][arm]["review"]
+
+        self.assertIn("missing_accelerated_wal_control", review())
+        self.assertIn("invalid_shared_reference", review())
+        for name in (parent, arm):
+            stats = trials[name][1]
+            stats["checkpoint_work"] = {
+                "events": {
+                    "record_calls": 1,
+                    "record_records": 2,
+                    "record_items": 4,
+                    "record_background_shared": 1,
+                    "record_background_publications": 1,
+                    "record_background_callbacks": 2,
+                    "record_background_items": 4,
+                    "sliced_calls": 1,
+                    "capture_prefix_reports": 1,
+                },
+                "broad_eligible_layouts": {
+                    "delta": {"logical_wal": 1}
+                    if name == arm
+                    else {"accelerated_wal": 1}
+                },
+            }
+            stats["checkpoint_bytes_per_row"] = 100 if name == parent else 75
+        self.assertNotIn("missing_accelerated_wal_control", review())
+        self.assertNotIn("invalid_shared_reference", review())
+        trials[parent][1]["checkpoint_work"]["events"][
+            "record_background_publications"
+        ] = 0
+        self.assertIn("invalid_shared_reference", review())
+        trials[parent][1]["checkpoint_work"]["events"][
+            "record_background_publications"
+        ] = 1
+        self.assertIn("missing_captured_costs_" + arm, review())
+        self.assertNotIn("no_saving_checkpoint_bytes_per_row", review())
+        trials[parent][1]["checkpoint_bytes_per_row"] = 50
+        self.assertIn("no_saving_checkpoint_bytes_per_row", review())
+
     def test_record_sharing_needs_successful_background_publication(self):
         arms = (
             "shipping",

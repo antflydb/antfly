@@ -927,6 +927,10 @@ POLICY_FLAGS["record_shared_prefix"] = (
     *POLICY_FLAGS["record_shared"],
     "CAPTURE_SPLIT_PREFIX",
 )
+POLICY_FLAGS["record_shared_logical"] = (
+    *POLICY_FLAGS["record_shared_prefix"],
+    *POLICY_FLAGS["logical_wal"],
+)
 POLICY_FLAGS["record_shared_plan"] = (
     *POLICY_FLAGS["record_shared_prefix"],
     "CHECKPOINT_PAGE_PLAN",

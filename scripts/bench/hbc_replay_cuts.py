@@ -163,13 +163,111 @@ def check_schedule(log, *, require_costs=False):
     }
 
 
+def compare_record_deltas(control, logical):
+    """Require matching replay boundaries and inspect actual serialized components."""
+    arms = []
+    for log in (control, logical):
+        summary = check_schedule(log, require_costs=True)
+        records = checkpoint_records(log)
+        fixture = next(r for k, r in records if k == "fixture")
+        require(
+            fixture.get("query_hash") and fixture.get("dims"),
+            "missing fixture identity",
+        )
+        views = [r for k, r in records if k == "record_view"]
+        require(len(views) == 5, "missing record views")
+        # The records schedule is last. Each publication emits component
+        # sizes before its cost and live-view checks.
+        costs = [
+            r for k, r in records if k == "record_cost" and r["schedule"] == "records"
+        ]
+        start = next(i for i, (k, r) in enumerate(records) if k == "record_view")
+        components = {}
+        scans = 0
+        for k, r in records[start + 1 :]:
+            if k == "component":
+                key = (r["through"], r["kind"])
+                require(key not in components, "duplicate segment component")
+                components[key] = r
+        identity = [tuple(int(c["wal"]) for c in costs)]
+        for i, view in enumerate(views):
+            step = int(costs[0]["inserted"])
+            through = summary["rows"] - (4 - i) * step
+            require(
+                int(view["through"]) == through
+                and int(view["cut"]) == i
+                and int(view["segments"]) == (1 if i == 4 else i + 1)
+                and int(view["query_ns"]) > 0,
+                "unexpected record layout",
+            )
+            hashes = (view["placement_hash"], view["order_hash"])
+            require(
+                all(
+                    len(h) == 64 and all(c in "0123456789abcdef" for c in h)
+                    for h in hashes
+                ),
+                "invalid record digest",
+            )
+            identity.append(hashes)
+            if not i:
+                continue
+            parts = {
+                kind: r for (seq, kind), r in components.items() if seq == str(through)
+            }
+            require(
+                "framing" in parts
+                and all(
+                    r["layout"] == ("full" if i == 4 else "delta")
+                    and int(r["bytes"]) >= 0
+                    for r in parts.values()
+                )
+                and sum(int(r["bytes"]) for r in parts.values())
+                == int(costs[i - 1]["segment"]),
+                "segment accounting mismatch",
+            )
+            scan = int(parts.get("quantized_directory", {}).get("bytes", 0))
+            require((scan > 0) == (not arms or i == 4), "unexpected directory coverage")
+            if i < 4:
+                scans += scan
+        totals = summary["costs"]["records"]
+        require(totals["cap"] > 0, "missing capture limit")
+        arms.append(
+            (
+                fixture,
+                identity,
+                dict(
+                    totals,
+                    delta_scan_bytes=scans,
+                    query_ns=[int(v["query_ns"]) for v in views],
+                ),
+            )
+        )
+    require(
+        arms[0][0] == arms[1][0] and arms[0][1] == arms[1][1],
+        "fixture, WAL boundary, placement or order changed",
+    )
+    before, after = [a[2] for a in arms]
+    require(
+        all(before[k] == after[k] for k in ("inserted", "cap", "batches", "captures")),
+        "replay boundaries changed",
+    )
+    return {
+        "control": before,
+        "logical": after,
+        "saved_bytes": before["segment"] - after["segment"],
+    }
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     parser.add_argument("--require-costs", action="store_true")
+    parser.add_argument("--logical-log", type=Path)
     args = parser.parse_args()
     print(
         json.dumps(
-            check_schedule(args.log.read_text(), require_costs=args.require_costs)
+            compare_record_deltas(args.log.read_text(), args.logical_log.read_text())
+            if args.logical_log
+            else check_schedule(args.log.read_text(), require_costs=args.require_costs)
         )
     )
