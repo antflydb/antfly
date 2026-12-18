@@ -6628,6 +6628,56 @@ const PostingPagePlan = struct {
     }
 };
 
+// Full rewrites visit node IDs in order. The streaming overlay already
+// contains every delta key, including tombstones. Walk base extents only
+// for unshadowed records and follow the chain only for outstanding patches.
+// Advice never supplies data to the writer or substitutes for verification.
+const FlattenPagePlan = struct {
+    plan: PostingPagePlan,
+    through: u64 = 0,
+    calls: usize = 0,
+    bytes: usize = 0,
+
+    fn collect(self: *@This(), root: *ExperimentalPostingReadState, latest: *const ExperimentalPostingLatestValues, patches: *const ExperimentalPostingDeferredPatches, first: u64, last: u64, scan: *PostingCheckpointScan) !void {
+        self.plan.ranges.clearRetainingCapacity();
+        self.plan.charge = 0;
+        for (0..@min(last - first + 1, 256)) |off| {
+            if (self.plan.charge >= PostingPagePlan.capture_budget) break;
+            const id = first + off;
+            if (scan.pacing) |worker| if (worker.stopping(scan.manager)) break;
+            if (root.patch_cache_manager) |manager| if (manager.storage_io.readPressure()) break;
+            self.through = id;
+            const key = experimentalPostingValueKey(id, .base);
+            if (patches.contains(key)) {
+                try self.plan.dependency(root, id, .base);
+            } else if (latest.get(key)) |value| {
+                if (value == null) continue;
+            } else if (try root.segments[0].latestPayloadExtent(id, .base)) |v| {
+                try self.plan.add(root, 0, v.offset, v.len);
+            } else {
+                continue;
+            }
+            for ([_]PostingPagePlan.Kind{ .node_range, .posting_state }) |kind| {
+                if (latest.contains(experimentalPostingValueKey(id, kind))) continue;
+                if (try root.segments[0].latestPayloadExtent(id, experimentalPostingSegmentKind(kind).?)) |v|
+                    try self.plan.add(root, 0, v.offset, v.len);
+            }
+        }
+    }
+
+    fn prime(self: *@This(), root: *ExperimentalPostingReadState, latest: *const ExperimentalPostingLatestValues, patches: *const ExperimentalPostingDeferredPatches, first: u64, last: u64, scan: *PostingCheckpointScan) void {
+        if (first <= self.through or !PostingPagePlan.tryBegin(root)) return;
+        defer PostingPagePlan.active.unlock();
+        self.collect(root, latest, patches, first, last, scan) catch {
+            self.through = last;
+            return;
+        };
+        const stats = PostingPagePlan.issue(root, self.plan.coalesce(), PostingPagePlan.capture_budget, scan, 0, false);
+        self.calls += stats.calls;
+        self.bytes += stats.bytes;
+    }
+};
+
 const checkpointInterruption = if (@hasDecl(@This(), "quickCheckpointInterruption")) @This().quickCheckpointInterruption else struct {
     fn mode() u8 {
         return 0;
@@ -14770,9 +14820,14 @@ pub const HBCIndex = struct {
             @backingInt(vec.DistanceMetric.cosine) => .cosine,
             else => return error.DistanceMetricMismatch,
         };
+        var pages: FlattenPagePlan = .{ .plan = .{ .worker_alloc = alloc } };
+        defer pages.plan.ranges.deinit(alloc);
+        const plan_topology = builtin.os.tag == .linux and root.retained_segments.len == root.segments.len and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_PAGE_PLAN");
         var posting_count: u64 = 0;
         var node_id: u64 = 1;
         while (node_id <= metadata.node_count) : (node_id = std.math.add(u64, node_id, 1) catch break) {
+            if (plan_topology) pages.prime(root, &latest, &deferred_patches, node_id, metadata.node_count, &scan);
             if (node_id % 256 == 0) {
                 base_reclaimer.reclaimObserved();
                 if (check) |active| try active(context.?);
@@ -15169,6 +15224,7 @@ pub const HBCIndex = struct {
         const hint_bytes = sink.retainedEdgeBytes();
         const staged = try staged_writer.finish(finish.admission_checksum);
         if (staged.bytes != finish.bytes) return error.InvalidStagedPostingSegment;
+        if (plan_topology) std.log.info("dense_flatten_plan sequence={} calls={} hint_bytes={}", .{ covered_source_sequence, pages.calls, pages.bytes });
         std.log.info("dense posting checkpoint staging sequence={} bytes={} overlay_ns={} topology_ns={} scans_ns={} directory_ns={} sync_ns={} total_ns={} deferred_patches={}", .{
             covered_source_sequence,                   staged.bytes,
             overlay_finished_ns -| stage_started_ns,   topology_finished_ns -| overlay_finished_ns,
@@ -30552,6 +30608,47 @@ test "checkpoint patch window retains only unissued hints on read pressure" {
     try std.testing.expectEqual(1, pages.resumed_calls);
     try std.testing.expectEqual(2, pages.calls);
     try std.testing.expectEqual(CheckpointPagePlan.budget - 4 * page, pages.remaining);
+}
+
+test "checkpoint patch window full rewrite plans only live base dependencies" {
+    const alloc = std.testing.allocator;
+    const base = try buildTestExperimentalPostingSegment(alloc, 1, .base, 1, &.{1});
+    defer alloc.free(base);
+    const delta = try buildTestExperimentalPostingSegment(alloc, 1, .base_patch, 2, &.{2});
+    defer alloc.free(delta);
+    const state = try createTestExperimentalPostingReadState(alloc, &.{ base, delta });
+    defer {
+        state.deinit();
+        alloc.destroy(state);
+    }
+    var scan: PostingCheckpointScan = .{};
+    var pages: FlattenPagePlan = .{ .plan = .{ .worker_alloc = alloc } };
+    defer pages.plan.ranges.deinit(alloc);
+    var latest: ExperimentalPostingLatestValues = .empty;
+    defer latest.deinit(alloc);
+    var patches: ExperimentalPostingDeferredPatches = .empty;
+    defer patches.deinit(alloc);
+    const key = experimentalPostingValueKey(1, .base);
+    try latest.put(alloc, key, null);
+    try patches.put(alloc, key, {});
+    try pages.collect(state, &latest, &patches, 1, 512, &scan);
+    try std.testing.expectEqual(256, pages.through);
+    try std.testing.expectEqual(2, pages.plan.ranges.items.len);
+    try std.testing.expectEqual(1, pages.plan.ranges.items[0].segment);
+    try std.testing.expectEqual(0, pages.plan.ranges.items[1].segment);
+    patches.clearRetainingCapacity();
+    try pages.collect(state, &latest, &patches, 1, 1, &scan);
+    try std.testing.expectEqual(0, pages.plan.ranges.items.len);
+    try latest.put(alloc, key, &.{3});
+    try pages.collect(state, &latest, &patches, 1, 1, &scan);
+    try std.testing.expectEqual(0, pages.plan.ranges.items.len);
+    latest.clearRetainingCapacity();
+    const original = state.segments;
+    state.segments = original[0..1];
+    defer state.segments = original;
+    try pages.collect(state, &latest, &patches, 1, 1, &scan);
+    try std.testing.expectEqual(1, pages.plan.ranges.items.len);
+    try std.testing.expectEqual(0, pages.plan.ranges.items[0].segment);
 }
 
 test "checkpoint patch window capture only hints unshadowed immutable values" {
