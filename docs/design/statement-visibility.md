@@ -407,6 +407,22 @@ and the participant identity when recovering it. Old time-only entries
 can resolve, but cannot issue a new reply. A coordinator-role bit alone
 cannot distinguish two followers.
 
+On resolution, move the participant ordinal into the outcome in the
+same transaction that removes its reservation. Include it in the checksum.
+The original 24-byte outcome is valid only for an unbound legacy retry.
+A 28-byte outcome includes its ordinal, including zero for the coordinator.
+An acknowledgment must match the roster, ordinal, status, timestamp and
+logical decision even when the ordered receipt covers the entry. A
+confirmation at a later log position checks the same evidence. Missing
+destination evidence cannot downgrade a routed delivery into a legacy one.
+
+To redeliver, pin the coordinator's durable authority and decision together.
+Identify the receiving group from its authenticated route and look it up
+in the recovered roster. Reject absent or repeated members, coordinator
+loopback and unrelated timelines. The owner of the receiving range has
+its own physical incarnation. It must not inherit the coordinator's local
+receipt position.
+
 At admission, the baseline drain and atomic prohibition on unstamped
 prepares allow a ranked owner to verify the oldest debt once per root.
 An activated owner must still prove its interval from the actual pin.
