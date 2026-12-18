@@ -584,6 +584,63 @@ def longest_builds(attempts, stages):
     return result
 
 
+def published_patch_costs(attempts):
+    """Join patch savings to the installed generation before dividing by cost."""
+    result = {}
+    for (_, _, kind, attempt), events in attempts.items():
+        names = ("start", "worker", "patch costs", "published", "handoff")
+        if (
+            kind != "delta"
+            or not attempt
+            or any(len(events.get(n, ())) != 1 for n in names)
+        ):
+            continue
+        start, worker, costs, pub, handoff = (events[n][0] for n in names)
+        if worker.get("success") != "true" or not start.get("trigger"):
+            continue
+        labels = ("node", "quantized")
+        fields = [
+            name + "_" + suffix
+            for name in labels
+            for suffix in ("lookup_ns", "bases", "patches", "saved")
+        ]
+        values = [costs.get(k, "") for k in fields] + [
+            pub.get(k, "")
+            for k in ("bytes", "patched_value_bytes", "encoded_patch_bytes", "patches")
+        ]
+        if not all(v.isdecimal() for v in values) or pub.get("bytes") != handoff.get(
+            "written_bytes"
+        ):
+            continue
+        written, original, encoded, patches = map(int, values[-4:])
+        if not written or encoded > original or encoded > written:
+            continue
+        counts = {k: int(costs[k]) for k in fields}
+        if (
+            sum(counts[n + "_saved"] for n in labels) != original - encoded
+            or sum(counts[n + "_patches"] for n in labels) != patches
+            or any(
+                counts[n + "_patches"] > counts[n + "_bases"]
+                or counts[n + "_saved"] < counts[n + "_patches"]
+                or (not counts[n + "_patches"] and counts[n + "_saved"])
+                for n in labels
+            )
+        ):
+            continue
+        row = result.setdefault(start["trigger"], {"count": 0, "segment_bytes": 0})
+        row["count"] += 1
+        row["segment_bytes"] += written
+        for k, v in counts.items():
+            row[k] = row.get(k, 0) + v
+    for row in result.values():
+        for name in ("node", "quantized"):
+            saved = row[name + "_saved"]
+            row[name + "_lookup_s_per_mib_saved"] = (
+                row[name + "_lookup_ns"] / 1e9 * 2**20 / saved if saved else None
+            )
+    return result
+
+
 def checkpoint_work(path):
     """Summarize worker attempts independently of published byte totals."""
     events = {
@@ -880,6 +937,7 @@ def checkpoint_work(path):
             and not events.get("handoff")
         ),
         "longest_builds_ns": longest_builds(attempts, events),
+        "published_patch_costs": published_patch_costs(attempts),
         "matched_layouts": checkpoint_layouts(attempts),
         "resumed_layouts": checkpoint_layouts(attempts, resumed_only=True),
         "matched_row_layouts": checkpoint_layouts(

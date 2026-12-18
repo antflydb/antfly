@@ -547,6 +547,39 @@ class CompareTests(unittest.TestCase):
                 checkpoint_work(path)["successful_workers_without_handoff"], 0
             )
 
+    def test_patch_tradeoffs_require_a_consistent_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+            key = " generation=2 sequence=100 kind=delta attempt=81_1 "
+            lines = [
+                "dense posting checkpoint build started" + key + "trigger=acceleration",
+                "dense checkpoint worker" + key + "success=true",
+                "dense checkpoint patch costs"
+                + key
+                + "node_bases=2 node_patches=1 node_saved=1048576 node_lookup_ns=1500000000 quantized_bases=3 quantized_patches=0 quantized_saved=0 quantized_lookup_ns=600",
+                "dense posting checkpoint published"
+                + key
+                + "bytes=4096 patched_value_bytes=1048580 encoded_patch_bytes=4 patches=1",
+                "dense checkpoint handoff" + key + "written_bytes=4096",
+            ]
+
+            def measure(data):
+                path.write_text(data)
+                return checkpoint_work(path)["published_patch_costs"]
+
+            log = "\n".join(lines)
+            m = measure(log)["acceleration"]
+            self.assertEqual(m["node_lookup_s_per_mib_saved"], 1.5)
+            self.assertIsNone(m["quantized_lookup_s_per_mib_saved"])
+            for bad in (
+                log.replace("written_bytes=4096", "written_bytes=64"),
+                log.replace("node_saved=1048576", "node_saved=1"),
+                log.replace("81_1", "81_2", 1),
+                log + "\n" + lines[2],
+                log.replace("success=true", "success=false"),
+            ):
+                self.assertEqual(measure(bad), {})
+
     def test_longest_checkpoint_only_joins_same_attempt(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "log"
