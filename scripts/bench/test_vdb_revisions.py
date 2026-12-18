@@ -154,6 +154,42 @@ class Revisions(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "same-binary"):
             rev.check_pair(self.base, self.base)
 
+    def test_short_replay_seal_never_becomes_a_timed_control(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trial = Path(tmp)
+            binary = trial / "binary"
+            driver = trial / "driver"
+            binary.write_bytes(b"binary")
+            driver.write_bytes(b"driver")
+            r = dict(
+                self.base,
+                binary_sha256=rev.digest(binary),
+                driver_sha256=rev.digest(driver),
+                diagnostic_only=True,
+                replay_probe=True,
+                rows=1016384,
+                complete=False,
+                probe_queries=32,
+                acknowledged=16384,
+                async_witness=True,
+                checkpoints={},
+            )
+            (trial / "server.log").touch()
+            (trial / "summary.json").write_text(json.dumps(r))
+            archive = trial / "sealed"
+            args = trial, archive, "a" * 40, binary, driver
+            with self.assertRaisesRegex(ValueError, "diagnostic cannot"):
+                rev.capture(*args)
+            with self.assertRaisesRegex(ValueError, "unfinished"):
+                rev.capture(*args, replay_probe=True)
+            (trial / "progress.jsonl").write_text("{}")
+            rev.capture(*args, replay_probe=True)
+            self.assertEqual(
+                rev.checked(archive)["identity"]["diagnostic"], "replay_probe"
+            )
+            with self.assertRaisesRegex(ValueError, "timed trial"):
+                rev.receipt(archive, "a" * 40)
+
     def test_archive_binds_driver_binary_and_revision(self):
         with tempfile.TemporaryDirectory() as tmp:
             trial = Path(tmp)

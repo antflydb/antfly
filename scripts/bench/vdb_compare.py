@@ -4333,6 +4333,65 @@ def read(root, device, *, replay_probe=False):
     return r, metrics
 
 
+def replay_effect(metrics, effect):
+    bounds = (
+        (metrics.get("worker_windows") or {})
+        .get("saturation", {})
+        .get("ingest_guest_ns")
+    )
+    events = metrics.get("checkpoint_work", {}).get(effect + "_ns", ())
+    return bool(bounds and any(bounds[0] < t < bounds[1] for t in events))
+
+
+def replay_probe_series(trials, device):
+    labels = comparison_arms(False, "paced_replay")
+    check(
+        tuple(r["arm"] for r, _ in trials) == labels
+        and not any(r.get("quiet_drain") for r, _ in trials),
+        "expected shipping, storage_io, query_scope and paced_replay in order",
+    )
+    # Reuse the same baseline and require an identical clock cap, seed,
+    # workload, binary, driver and serving digest for every treatment.
+    reports = [replay_probe_comparison([trials[0], t], device) for t in trials[1:]]
+    issues = list(dict.fromkeys(i for report in reports for i in report["review"]))
+    changes = {}
+    for i, (label, (_, metrics)) in enumerate(zip(labels, trials, strict=True)):
+        if i:
+            changes[label] = {
+                phase: sum(
+                    x != y
+                    for x, y in zip(
+                        trials[i - 1][0]["_ranking_proof"][phase],
+                        trials[i][0]["_ranking_proof"][phase],
+                        strict=True,
+                    )
+                )
+                for phase in ("before", "after")
+            }
+        for start, effect in enumerate(
+            ("replay_pressure", "query_gap", "replay_paced"), 1
+        ):
+            if i < start and metrics["checkpoint_work"].get(effect + "_ns"):
+                issues.append(label + "_unexpected_" + effect)
+            if i == start and not replay_effect(metrics, effect):
+                issues.append(label + "_no_ingestion_" + effect)
+    return {
+        "diagnostic_only": True,
+        "inserted": reports[0]["inserted"],
+        "queries": REPLAY_QUERIES,
+        "review": issues,
+        "changed_vs_previous": changes,
+        "changed_vs_shipping": {
+            arm: report["changed_queries"]
+            for arm, report in zip(labels[1:], reports, strict=True)
+        },
+        "phase_skip_rates": {
+            k: v for report in reports for k, v in report["phase_skip_rates"].items()
+        },
+        "arms": dict(zip(labels, (m for _, m in trials), strict=True)),
+    }
+
+
 def replay_probe_comparison(trials, device):
     """Keep short trials out of qualification and compare the complete search schedule."""
     [(base, control), (candidate, trial)] = trials
@@ -6066,19 +6125,8 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 if "_ranking_proof" not in base or "_ranking_proof" not in r:
                     report["review"].append("missing_ordered_comparison")
             elif arm in ("query_scope", "paced_replay"):
-                bounds = (
-                    (m.get("worker_windows") or {})
-                    .get("saturation", {})
-                    .get("ingest_guest_ns")
-                )
                 effect = "replay_paced" if arm == "paced_replay" else "query_gap"
-                triggered = bool(
-                    bounds
-                    and any(
-                        bounds[0] < t < bounds[1]
-                        for t in counters.get(effect + "_ns", ())
-                    )
-                )
+                triggered = replay_effect(m, effect)
                 for prior in comparison_arms(False, arm)[:-1]:
                     reference, stats = receipts[prior]
                     if stats.get("checkpoint_work", {}).get(effect + "_ns"):
@@ -6905,17 +6953,21 @@ if __name__ == "__main__":
     mode.add_argument(
         "--replay-probe",
         action="store_true",
-        help="Compare two short replay diagnostics, shipping first",
+        help="Compare two replay diagnostics or the four ordered replay scheduling arms",
     )
     args = parser.parse_args()
     if args.replay_probe:
-        if len(args.trials) != 2 or args.require_matched:
+        if len(args.trials) not in (2, 4) or args.require_matched:
             parser.error(
-                "replay probes require two diagnostic trials without a release verdict"
+                "replay probes require two or four diagnostic trials without a release verdict"
             )
         print(
             json.dumps(
-                replay_probe_comparison(
+                (
+                    replay_probe_series
+                    if len(args.trials) == 4
+                    else replay_probe_comparison
+                )(
                     [
                         read(path, args.device, replay_probe=True)
                         for path in args.trials

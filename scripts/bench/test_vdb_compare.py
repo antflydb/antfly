@@ -2302,6 +2302,41 @@ class CompareTests(unittest.TestCase):
 
         self.assertTrue(run()["diagnostic_only"])
         self.assertEqual(run()["review"], [])
+        from copy import deepcopy
+        from vdb_compare import replay_probe_series
+
+        series = []
+        for arm, effect in zip(
+            comparison_arms(False, "paced_replay"),
+            (None, "replay_pressure", "query_gap", "replay_paced"),
+            strict=True,
+        ):
+            r1, m1 = deepcopy(trials[0])
+            r1.update(
+                arm=arm,
+                flags=arm_args(arm),
+                baseline={"monotonic_ns": 1},
+                before_restart={"monotonic_ns": 500},
+            )
+            m1["worker_windows"] = {"saturation": {"ingest_guest_ns": [100, 300]}}
+            if effect:
+                m1["checkpoint_work"][effect + "_ns"] = [200]
+            series.append((r1, m1))
+        report = replay_probe_series(series, "253:16")
+        self.assertTrue(report["diagnostic_only"])
+        self.assertEqual(report["review"], [])
+        m1["checkpoint_work"]["replay_paced_ns"] = [301]
+        series[1][1]["checkpoint_work"]["query_gap_ns"] = [222]
+        r1["_ranking_proof"]["after"].reverse()
+        report = replay_probe_series(series, "253:16")
+        self.assertIn("paced_replay_no_ingestion_replay_paced", report["review"])
+        self.assertIn("storage_io_unexpected_query_gap", report["review"])
+        self.assertEqual(report["changed_vs_previous"]["paced_replay"]["after"], 2)
+        with self.assertRaisesRegex(ValueError, "in order"):
+            replay_probe_series(series[::-1], "253:16")
+        r1["binary_sha256"] = "stale"
+        with self.assertRaisesRegex(ValueError, "binary_sha256"):
+            replay_probe_series(series, "253:16")
         r["quiet_drain"] = True
         with self.assertRaisesRegex(ValueError, "same policy"):
             run()
