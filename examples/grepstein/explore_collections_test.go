@@ -84,7 +84,7 @@ func TestExplorerCollectionSearchBoundsScopeAndTiming(t *testing.T) {
 		if data, _ := json.Marshal(payload); strings.Contains(string(data), "text_regions") {
 			t.Error("eager geometry")
 		}
-		if payload["limit"] != float64(10) {
+		if payload["limit"] != float64(21) {
 			t.Error("combined source result bound changed")
 		}
 		if strings.Contains(r.URL.Path, "audio_table") {
@@ -428,5 +428,65 @@ func TestPageRegionsUnavailable(t *testing.T) {
 		if w.Code != want {
 			t.Fatal(code, w.Code)
 		}
+	}
+}
+
+func TestCollectionPagingRedistributesWithoutRepeats(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Limit, Offset int
+			Highlight     json.RawMessage
+			Fields        []string
+		}
+		if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+			t.Error(err)
+			return
+		}
+		if q.Limit != 21 && (q.Highlight != nil || len(q.Fields) != 0) {
+			t.Error("probe loaded extra fields")
+		}
+		count := 38
+		if strings.Contains(r.URL.Path, "audio") {
+			count = 2
+		}
+		hits := []map[string]any{}
+		for i := q.Offset; i < min(count, q.Offset+q.Limit); i++ {
+			hits = append(hits, map[string]any{"_id": fmt.Sprintf("%d-%d", count, i)})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"hits": map[string]any{"hits": hits}}}})
+	}))
+	defer upstream.Close()
+	h := explorerCollectionsHandler(collectionFixture(t, upstream.URL), upstream.Client(), "", nil)
+	seen := map[string]bool{}
+	for page := 1; page <= 2; page++ {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", fmt.Sprintf("/api/search?q=hello&collection=all&page=%d", page), nil))
+		var data struct {
+			More      bool `json:"has_more"`
+			Responses []struct {
+				Hits struct {
+					Hits []struct {
+						ID string `json:"_id"`
+					}
+				}
+			}
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &data) != nil || data.More != (page == 1) {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		for _, r := range data.Responses {
+			for _, hit := range r.Hits.Hits {
+				if seen[hit.ID] {
+					t.Fatal("duplicate", hit.ID)
+				}
+				seen[hit.ID] = true
+			}
+		}
+		if len(seen) != page*20 {
+			t.Fatal(len(seen))
+		}
+	}
+	if got := fmt.Sprint(allocateRanks([]int{0, 100, 100, 100}, 40)); got != "[0 14 14 12]" {
+		t.Fatal(got)
 	}
 }

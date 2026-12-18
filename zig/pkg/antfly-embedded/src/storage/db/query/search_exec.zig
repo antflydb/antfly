@@ -26348,6 +26348,192 @@ pub const HighlightQuery = struct {
     selected_field: ?[]const u8 = null,
 };
 
+// Evaluate the lowered membership tree against projected descendant text only.
+// A failed branch rolls back all marks, including partial conjunctions. An
+// unsupported predicate cannot prove membership and yields no evidence.
+const PassageEvidence = struct {
+    arena: Allocator,
+    tokens: []const analysis_mod.Token,
+    control: highlight_mod.Control,
+    remaining: usize = 2_000_000,
+    spans: std.ArrayListUnmanaged(highlight_mod.Span) = .empty,
+
+    fn step(self: *PassageEvidence) !void {
+        if (self.remaining == 0) return error.NoEvidence;
+        self.remaining -= 1;
+        if (self.remaining % 256 == 0) try self.control.check();
+    }
+
+    fn evaluate(self: *PassageEvidence, filter: query_mod.Filter) anyerror!bool {
+        try self.step();
+        const start = self.spans.items.len;
+        switch (filter) {
+            .match_none => return false,
+            .match_all => return true,
+            .bool_filter => |b| {
+                for (b.must) |child| {
+                    if (!try self.evaluate(child)) {
+                        self.spans.shrinkRetainingCapacity(start);
+                        return false;
+                    }
+                }
+                var matched: usize = 0;
+                for (b.should) |child| {
+                    if (try self.evaluate(child)) matched += 1;
+                }
+                if (b.should.len != 0 and matched < b.min_should_match) {
+                    self.spans.shrinkRetainingCapacity(start);
+                    return false;
+                }
+                for (b.must_not) |child| {
+                    if (try self.evaluate(child)) {
+                        self.spans.shrinkRetainingCapacity(start);
+                        return false;
+                    }
+                }
+                return true;
+            },
+            inline .term, .prefix, .phrase, .multi_phrase => |leaf, tag| {
+                if (!std.mem.eql(u8, leaf.field, "text")) return error.NoEvidence;
+                const phrase = tag == .phrase or tag == .multi_phrase;
+                if (phrase and (leaf.max_edits != 0 or leaf.auto_fuzzy)) return error.NoEvidence;
+                const count = switch (tag) {
+                    .phrase => leaf.terms.len,
+                    .multi_phrase => leaf.term_alternatives.len,
+                    else => 1,
+                };
+                if (count == 0) return false;
+                token: for (self.tokens, 0..) |first, i| {
+                    var end = first.end_byte;
+                    var cursor = i;
+                    for (0..count) |part| {
+                        const expected = first.position +| @as(u32, @intCast(part));
+                        const slop = if (phrase) leaf.slop else 0;
+                        if (part == 1 and slop > 0) {
+                            while (cursor > 0 and self.tokens[cursor - 1].position >= expected -| slop) {
+                                try self.step();
+                                cursor -= 1;
+                            }
+                        }
+                        while (cursor < self.tokens.len) : (cursor += 1) {
+                            try self.step();
+                            const tok = self.tokens[cursor];
+                            if (tok.position > expected +| slop or (part == 0 and cursor != i)) continue :token;
+                            if (tok.position < expected -| slop) continue;
+                            const ok = switch (tag) {
+                                .term => std.mem.eql(u8, tok.term, leaf.term),
+                                .prefix => std.mem.startsWith(u8, tok.term, leaf.prefix),
+                                .phrase => std.mem.eql(u8, tok.term, leaf.terms[part]),
+                                .multi_phrase => for (leaf.term_alternatives[part]) |term| {
+                                    try self.step();
+                                    if (std.mem.eql(u8, tok.term, term)) break true;
+                                } else false,
+                                else => unreachable,
+                            };
+                            if (ok) {
+                                if (tok.start_byte < first.start_byte) return error.NoEvidence;
+                                end = @max(end, tok.end_byte);
+                                break;
+                            }
+                        } else continue :token;
+                    }
+                    if (self.spans.items.len >= 16384) return error.NoEvidence;
+                    try self.spans.append(self.arena, .{ .start = first.start_byte, .end = end });
+                }
+            },
+            else => return error.NoEvidence,
+        }
+        return self.spans.items.len > start;
+    }
+};
+
+pub fn attachPassageHighlights(alloc: Allocator, options: types.HighlightRequest, queries: []const HighlightQuery, hits: []types.SearchHit, control: highlight_mod.Control) !void {
+    if (queries.len != 1) return;
+    const indexed = queries[0];
+    var plan = std.heap.ArenaAllocator.init(alloc);
+    defer plan.deinit();
+    const analyzer = try resolveQueryAnalyzer("text", null, indexed.text_analysis, indexed.runtime_schema) orelse &analysis_mod.default_analyzer;
+    if (queryTextAnalyzer(analyzer) != analyzer) return;
+    const lowered = textQueryToSearchQuery(plan.allocator(), indexed.query, indexed.text_analysis, indexed.runtime_schema) catch |err| switch (err) {
+        error.UnsupportedQueryRequest, error.InvalidArgument => return,
+        else => return err,
+    };
+    const filter = search_mod.searchQueryToFilterArena(plan.allocator(), lowered) catch |err| switch (err) {
+        error.InvalidArgument => return,
+        else => return err,
+    };
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    for (hits) |hit| {
+        for (hit.chunk_hits) |*chunk| {
+            try control.check();
+            if (chunk.highlights.len != 0) continue;
+            const source = chunk.stored_data orelse continue;
+            if (source.len > 1024 * 1024) continue;
+            _ = scratch.reset(.retain_capacity);
+            const a = scratch.allocator();
+            const obj = std.json.parseFromSliceLeaky(struct { text: []const u8, _start_offset: ?u32 = null, _end_offset: ?u32 = null }, a, source, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
+            const text = obj.text;
+            if (text.len > 128 * 1024) continue;
+            var proof: PassageEvidence = .{ .arena = a, .tokens = try analyzer.withControl(control).analyzeWithSourceOffsets(a, text), .control = control };
+            if (!(proof.evaluate(filter) catch |err| switch (err) {
+                error.NoEvidence => continue,
+                else => return err,
+            })) continue;
+            const found = try highlight_mod.passageFragments(a, text, &proof.spans, options.max_fragments, options.fragment_size, control);
+            var fragments: std.ArrayListUnmanaged(types.HighlightFragment) = .empty;
+            var first_span: usize = 0;
+            for (found) |frag| {
+                var from = frag.offset;
+                var to = from + @as(u32, @intCast(frag.text.len));
+                // Never trim into evidence or mark a clipped match.
+                const spans = try a.alloc(types.HighlightSpan, frag.highlights.len);
+                var n: usize = 0;
+                while (first_span < proof.spans.items.len and proof.spans.items[first_span].start < from) first_span += 1;
+                for (proof.spans.items[first_span..]) |span| {
+                    if (span.end > to) break;
+                    if (span.start < span.end) {
+                        spans[n] = .{ .start = span.start, .end = span.end };
+                        n += 1;
+                    }
+                }
+                if (n == 0) continue;
+                // Stored chunks may already be clipped at the source edges.
+                // Keep the raw passage intact and omit uncertain edge tokens
+                // only from the preview, never from a matched span.
+                if (from == 0 and (obj._start_offset orelse 0) > 0 and from < spans[0].start and !std.ascii.isWhitespace(text[from])) from += 1;
+                if (to == text.len and obj._end_offset != null and to > spans[n - 1].end and std.ascii.isAlphanumeric(text[to - 1])) to -= 1;
+                while (from > 0 and from < spans[0].start and !std.ascii.isWhitespace(text[from - 1])) from += 1;
+                while (from < spans[0].start and std.ascii.isWhitespace(text[from])) from += 1;
+                while (to < text.len and to > spans[n - 1].end and !std.ascii.isWhitespace(text[to])) to -= 1;
+                while (to > spans[n - 1].end and std.ascii.isWhitespace(text[to - 1])) to -= 1;
+                for (spans[0..n]) |*span| {
+                    span.start -= from;
+                    span.end -= from;
+                }
+                try fragments.append(a, .{ .text = @constCast(text[from..to]), .offset = from, .spans = spans[0..n] });
+            }
+            if (fragments.items.len > 0) chunk.highlights = try types.cloneHighlights(alloc, &.{.{ .field = @constCast("text"), .fragments = fragments.items }});
+        }
+    }
+}
+
+test "highlight grouped passage preserves phrase positions and UTF-8 byte offsets" {
+    const alloc = std.testing.allocator;
+    var chunks = [_]types.ChunkHit{.{ .id = @constCast("c"), .stored_data = @constCast("{\"text\":\"red fox 🦊 red bird\"}") }};
+    defer types.freeHighlights(alloc, chunks[0].highlights);
+    var hits = [_]types.SearchHit{.{ .id = @constCast("p"), .chunk_hits = &chunks }};
+    const queries = [_]HighlightQuery{.{ .text_analysis = .{}, .runtime_schema = null, .query = .{ .phrase = .{ .field = "text", .terms = &.{ "red", "bird" } } } }};
+    try attachPassageHighlights(alloc, .{}, &queries, &hits, .none);
+    try std.testing.expectEqual(@as(usize, 1), chunks[0].highlights.len);
+    const frag = chunks[0].highlights[0].fragments[0];
+    try std.testing.expectEqual(@as(usize, 1), frag.spans.len);
+    try std.testing.expectEqualStrings("red bird", frag.text[frag.spans[0].start..frag.spans[0].end]);
+}
+
 fn highlightUsesSchemaLessText(indexed: HighlightQuery) bool {
     if (indexed.selected_field != null) return true;
     return if (indexed.runtime_schema) |schema| !mapper_mod.runtimeHasSchemaDrivenText(schema) else true;
@@ -43751,4 +43937,26 @@ test "optional numeric range cold and warm measurement" {
     std.mem.sort(u64, planning[1..], {}, std.sort.asc(u64));
     std.mem.sort(u64, filtering[1..], {}, std.sort.asc(u64));
     std.debug.print("optional numeric range rows={d} fields={d} build_ns={d} wide_fields={d} wide_build_ns={d} cold_planning_ns={d} cold_filtering_ns={d} warm_median_planning_ns={d} warm_median_filtering_ns={d}\n", .{ row_count, field_count, build_ns, wide_field_count, wide_build_ns, cold_planning_ns, cold_filtering_ns, (planning[5] + planning[6]) / 2, (filtering[5] + filtering[6]) / 2 });
+}
+
+test "highlight grouped passage rolls back failed Boolean branches and trims partial words" {
+    const a = std.testing.allocator;
+    const term = query_mod.Filter{ .term = .{ .field = "text", .term = "red" } };
+    const prefix = query_mod.Filter{ .prefix = .{ .field = "text", .prefix = "bir" } };
+    const rejected = query_mod.Filter{ .bool_filter = .{ .must = &.{term}, .should = &.{}, .must_not = &.{prefix} } };
+    const input = "incomplete red bird tomorrow";
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var proof: PassageEvidence = .{ .arena = scratch, .tokens = try analysis_mod.default_analyzer.analyzeWithSourceOffsets(scratch, input), .control = .none };
+    try std.testing.expect(try proof.evaluate(.{ .bool_filter = .{ .must = &.{}, .should = &.{ rejected, prefix }, .must_not = &.{} } }));
+    try std.testing.expectEqual(@as(usize, 1), proof.spans.items.len);
+    try std.testing.expectEqualStrings("bird", input[proof.spans.items[0].start..proof.spans.items[0].end]);
+    var chunks = [_]types.ChunkHit{.{ .id = @constCast("c"), .stored_data = @constCast("{\"text\":\"incomplete red bird tomorrow\"}") }};
+    defer types.freeHighlights(a, chunks[0].highlights);
+    var hits = [_]types.SearchHit{.{ .id = @constCast("p"), .chunk_hits = &chunks }};
+    const queries = [_]HighlightQuery{.{ .text_analysis = .{}, .runtime_schema = null, .query = .{ .match = .{ .field = "text", .text = "bird" } } }};
+    try attachPassageHighlights(a, .{ .fragment_size = 16 }, &queries, &hits, .none);
+    try std.testing.expectEqual(@as(usize, 1), chunks[0].highlights.len);
+    try std.testing.expectEqualStrings("red bird", chunks[0].highlights[0].fragments[0].text);
 }

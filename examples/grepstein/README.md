@@ -1522,3 +1522,15 @@ grid checks. Sample prior successes alongside failures. Block expansion on
 any lost text, identifier mismatch, missing redaction, grid regression,
 unexpected read on a blank control or budget overrun. Record model calls,
 peak memory and latency against the serving generation before promotion.
+
+### Passage evidence and paging
+
+Text search scopes phrases, AND, OR, NOT and trailing prefix stars to one
+passage. A match may include `_highlights.text` with a UTF-8 byte offset
+in `_source.text` and half-open byte spans relative to the fragment. Render
+plain text when absent, including semantic results and older servers.
+
+Pages 1–50 share 20 results across independently ranked collections. Unused
+slots go to other collections. Follow `has_more` for the next page. Later
+multi-collection pages probe the preceding source IDs without loading their
+passages. Paging reflects current data and can shift during indexing.

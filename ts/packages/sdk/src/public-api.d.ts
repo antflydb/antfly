@@ -15261,6 +15261,10 @@ export interface components {
             _source?: {
                 [key: string]: unknown;
             };
+            /** @description Passage highlights for projected text. Offsets are UTF-8 bytes relative to the passage and spans relative to the fragment. */
+            _highlights?: {
+                [key: string]: components["schemas"]["HighlightFragment"][];
+            };
             hierarchy?: components["schemas"]["HierarchyMatchContext"];
         };
         QueryHitHierarchy: {
