@@ -718,9 +718,11 @@ fn a4bRequestReplayEligible(self: *const CudaCompute, prompt: usize, output: usi
     if (!a4bRequestReplayShape(prompt, output) or self.ctx.info.compute_major != 12 or
         self.ctx.info.compute_minor != 1) return false;
     const runtime = if (self.gemma4.a4b_runtime) |*resident| resident else return false;
-    // The qualified envelope or a larger one: the device-sized envelope
-    // grows only the KV cache, with the same resident weights.
-    const budget: u64 = 16 * 1024 * 1024 * 1024;
+    // The geometry's qualified envelope or a larger one: the device-sized
+    // envelope grows only the KV cache, with the same resident weights.
+    const qualified_mb = runtime.config.geometry.cuda_resident_budget_mb;
+    if (qualified_mb == 0) return false;
+    const budget: u64 = @as(u64, qualified_mb) * 1024 * 1024;
     return runtime.config.residency_mode == .resident and runtime.config.memory_budget_bytes >= budget and
         runtime.config.kv_budget_bytes >= backend_contracts.A4bInferenceConfig.kvBudgetBytesForBudget(budget) and
         self.kernels.value_contiguous_f16_cols4_prefetch32_warp_prefix != null;
@@ -1313,7 +1315,11 @@ pub fn loadA4bResidentFromHostStore(
     const projected_weight_bytes = try checkedAdd(self.stats.resident_weight_bytes, try checkedAdd(source_bytes, auxiliary_bytes));
     const weight_limit: usize = @intCast(config.memory_budget_bytes -| config.kv_budget_bytes -| config.safety_reserve_bytes);
     if (projected_weight_bytes > weight_limit) {
-        std.log.err("cuda_a4b: resident budget exceeded weights_bytes={d} weight_limit_bytes={d} dense_bytes={d} expert_source_bytes={d} routed_plane_bytes={d} workspace_bytes={d} kv_reserve_bytes={d} safety_reserve_bytes={d} memory_budget_bytes={d}", .{
+        std.log.err("resident experts: weights exceed the configured budget ({d} layers x {d} experts, top {d}, hidden {d}) weights_bytes={d} weight_limit_bytes={d} dense_bytes={d} expert_source_bytes={d} routed_plane_bytes={d} workspace_bytes={d} kv_reserve_bytes={d} safety_reserve_bytes={d} memory_budget_bytes={d}", .{
+            config.geometry.moe_layer_count,
+            config.geometry.expert_count,
+            config.geometry.top_k,
+            config.geometry.hidden_size,
             projected_weight_bytes,
             weight_limit,
             self.stats.resident_weight_bytes,
@@ -1324,7 +1330,7 @@ pub fn loadA4bResidentFromHostStore(
             config.safety_reserve_bytes,
             config.memory_budget_bytes,
         });
-        return error.A4bCudaResidentBudgetExceeded;
+        return error.ResidentExpertBudgetExceeded;
     }
 
     const packed_gate_up_min_rows = if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_ROUTED_Q4_GATE_UP_MIN_ROWS")) |value| rows: {

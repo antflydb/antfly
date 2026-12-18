@@ -30107,16 +30107,29 @@ fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsReque
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const k = request.top_k;
     const routes = try checkedMul(request.total, k);
-    if (request.total == 0 or k == 0 or k > 8 or (routes > 65535 and request.total < grouped_routed_min_tokens)) return null;
+    const trace = platform.env.getenvBool("ANTFLY_CUDA_TRACE_DEVICE_ROUTES");
+    if (request.total == 0 or k == 0 or k > 8 or (routes > 65535 and request.total < grouped_routed_min_tokens)) {
+        if (trace) std.debug.print("cuda_device_routes: experts declined reason=shape total={d} top_k={d}\n", .{ request.total, k });
+        return null;
+    }
     const ids = tensorFromCt(request.route_ids);
     const weights = tensorFromCt(request.route_weights);
-    if (ids.elem_count != routes or weights.elem_count != routes) return null;
+    if (ids.elem_count != routes or weights.elem_count != routes) {
+        if (trace) std.debug.print("cuda_device_routes: experts declined reason=routes ids={d} weights={d} want={d}\n", .{ ids.elem_count, weights.elem_count, routes });
+        return null;
+    }
     const gate_w = tensorFromCt(request.w1);
     const up_w = tensorFromCt(request.w3);
     const down_w = tensorFromCt(request.w2);
-    const gate_format = routedRowFormat(gate_w) orelse return null;
-    const up_format = routedRowFormat(up_w) orelse return null;
-    const down_format = routedRowFormat(down_w) orelse return null;
+    const formats = [3]?kernels_mod.KernelModule.RoutedRowFormat{ routedRowFormat(gate_w), routedRowFormat(up_w), routedRowFormat(down_w) };
+    if (formats[0] == null or formats[1] == null or formats[2] == null) {
+        if (platform.env.getenvBool("ANTFLY_CUDA_TRACE_DEVICE_ROUTES")) for ([_]*const CudaTensor{ gate_w, up_w, down_w }, [_][]const u8{ "gate", "up", "down" }) |w, name|
+            std.debug.print("cuda_device_routes: experts declined reason=format weight={s} quant={s} dtype={s} elems={d} shape={any}\n", .{ name, if (w.quant_type) |q| @tagName(q) else "none", @tagName(w.dtype), w.elem_count, w.shape });
+        return null;
+    }
+    const gate_format = formats[0].?;
+    const up_format = formats[1].?;
+    const down_format = formats[2].?;
     const input = tensorFromCt(request.input);
     try ensureF32(input);
     try ensureCount(input, try checkedMul(request.total, request.hidden_size));

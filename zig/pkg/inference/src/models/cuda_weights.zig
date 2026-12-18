@@ -106,11 +106,11 @@ pub fn resolveCudaA4bGptInferenceConfig(
     request: ?backend_contracts.A4bInferenceRequest,
     artifact_qualified: bool,
 ) !?backend_contracts.A4bInferenceConfig {
-    // Apply the CUDA defaults (16 GiB envelope, resident placement) before
+    // Apply the CUDA defaults (the qualified envelope, resident placement) before
     // the geometry pre-pass. Validating the raw request first rejects an
     // explicit `residency_mode: resident` without `memory_budget_mb` against
     // the streamed floor, so the documented default could never apply.
-    const effective = backend_contracts.effectiveCudaA4bRequest(request);
+    const effective = backend_contracts.effectiveResidentExpertRequest(request, backend_contracts.maxQualifiedCudaResidentBudgetMb());
     const detected = (try resolveA4bGptInferenceConfig(
         gpt_config,
         if (request != null) effective else null,
@@ -119,7 +119,7 @@ pub fn resolveCudaA4bGptInferenceConfig(
     // Tests resolve against the qualified envelope; the device sizing has its
     // own test in backend_contracts.
     const device_bytes: u64 = if (@import("builtin").is_test) 0 else @import("../backends/backends.zig").cudaDeviceMemoryBytes(.cuda);
-    const sized = backend_contracts.deviceSizedCudaA4bRequest(request, device_bytes);
+    const sized = backend_contracts.deviceSizedResidentExpertRequest(request, backend_contracts.qualifiedGeometry(detected.geometry) orelse detected.geometry, device_bytes);
     return try backend_contracts.buildCudaA4bInferenceConfig(sized, detected.geometry);
 }
 
