@@ -11309,6 +11309,15 @@ pub const DataServer = struct {
         try mounted.batchOwnedObserved(self.alloc, fence, table, request, route.visibility_cancellation, token, if (route.local_proposal != null) &position else null);
     }
 
+    fn checkQueuedArtifactWork(self: *DataServer, group: u64, expected: RaftLocalWork, context: antfly.public_api.operation.RequestContext) !void {
+        // Unlike storage admission, the queued worker runs outside Raft apply.
+        // Wait for the owner lock without replacing the author's fence. The
+        // batch route checks the same token again under proposal admission.
+        try self.lockDataRaftOwnerWithContext(context);
+        defer self.data_raft_mutex.unlock();
+        expected.requireCurrent(self.localRaftWorkLocked(group)) catch return error.NotLeader;
+    }
+
     fn runArtifactPublicationJobInner(ptr: *anyopaque) !void {
         const job: *ArtifactPublicationJob = @ptrCast(@alignCast(ptr));
         const self = job.server;
@@ -11325,8 +11334,10 @@ pub const DataServer = struct {
             job.work_token = try self.availableShardWork(mounted, job.proposal.group_id);
         }
         if (job.raft_work) |expected| {
-            const current = try self.acquireLocalRaftWork(job.proposal.group_id);
-            expected.requireCurrent(current) catch return error.NotLeader;
+            try self.checkQueuedArtifactWork(job.proposal.group_id, expected, .{
+                .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s,
+                .cancellation = .fromAtomic(&self.background_jobs_shutdown),
+            });
         } else if (job.work_token == null) {
             if (self.group_leadership_source) |leadership|
                 if (!leadership.isLocalLeader(job.proposal.group_id)) return error.NotLeader;
@@ -11657,7 +11668,7 @@ pub const DataServer = struct {
         }
         // This check runs on the deferred job, outside every native DB lease
         // and outside participant transport locks, so bounded waiting is safe.
-        try self.lockHistoryRaftOwner(context);
+        try self.lockDataRaftOwnerWithContext(context);
         defer self.data_raft_mutex.unlock();
         const expected = job.raft_work orelse return error.NotLeader;
         expected.requireCurrent(self.localRaftWorkLocked(job.observation.request.owner.group_id)) catch return error.NotLeader;
@@ -22722,7 +22733,7 @@ pub const DataServer = struct {
         if (self.quepaxa_shards) |host| {
             if (host.route(group) == .mounted) return .{ .local = true, .hosted = true };
         }
-        try self.lockHistoryRaftOwner(context);
+        try self.lockDataRaftOwnerWithContext(context);
         defer self.data_raft_mutex.unlock();
         const raft = self.data_raft orelse return .{};
         const host = raft.host.http_host.host;
@@ -23209,7 +23220,7 @@ pub const DataServer = struct {
         if (!is_leader or expected_term == 0 or expected_term != current_term or expected_membership != current_membership) return error.GroupLeaderUnavailable;
     }
 
-    fn lockHistoryRaftOwner(self: *DataServer, context: antfly.public_api.operation.RequestContext) !void {
+    fn lockDataRaftOwnerWithContext(self: *DataServer, context: antfly.public_api.operation.RequestContext) !void {
         while (!self.data_raft_mutex.tryLock()) {
             try context.ensureActive();
             try self.sleepDataRaftRetry(std.time.ns_per_ms);
@@ -23328,7 +23339,7 @@ pub const DataServer = struct {
         // Create cache ownership atomically with the hosted-group check, so
         // retirement cannot clean the group just before a stale insertion.
         const activation = blk: {
-            try self.lockHistoryRaftOwner(context);
+            try self.lockDataRaftOwnerWithContext(context);
             defer self.data_raft_mutex.unlock();
             if (!raft.host.http_host.host.isLocalLeader(group)) return error.GroupLeaderUnavailable;
             break :blk try self.dataRaftProtocolActivationEntry(group);
@@ -23341,7 +23352,7 @@ pub const DataServer = struct {
         var activation_locked = true;
         defer if (activation_locked) activation.activation_mutex.unlock();
         const authority = blk: {
-            try self.lockHistoryRaftOwner(context);
+            try self.lockDataRaftOwnerWithContext(context);
             defer self.data_raft_mutex.unlock();
             if (!raft.host.http_host.host.isLocalLeader(group)) return error.GroupLeaderUnavailable;
             const status = raft.host.http_host.host.raftStatus(group) orelse return error.GroupLeaderUnavailable;
@@ -23373,7 +23384,7 @@ pub const DataServer = struct {
         var token: ?RaftTableApplyStateMachine.ApplyOutcomeToken = null;
         defer if (token) |registered| apply_sm.cancelRegisteredApplyOutcome(registered);
         const accepted: ControlSubmission(kind) = blk: {
-            try self.lockHistoryRaftOwner(context);
+            try self.lockDataRaftOwnerWithContext(context);
             defer self.data_raft_mutex.unlock();
             try context.ensureActive();
             const status = raft.host.http_host.host.raftStatus(group) orelse return error.GroupLeaderUnavailable;
@@ -60478,7 +60489,7 @@ fn consumerTests() type {
                 defer a.free(encoded);
                 var accepted: ?u64 = null;
                 {
-                    try server.lockHistoryRaftOwner(.{ .deadline_ns = platform_time.monotonicNs() + 2 * std.time.ns_per_s });
+                    try server.lockDataRaftOwnerWithContext(.{ .deadline_ns = platform_time.monotonicNs() + 2 * std.time.ns_per_s });
                     defer server.data_raft_mutex.unlock();
                     try managed.host.http_host.proposeWithReceipt(601, encoded, &accepted);
                 }
@@ -69790,6 +69801,30 @@ fn implementationTests() type {
                 .free_admin_snapshot = CatalogProbe.free,
                 .admin_snapshot_with_budget = CatalogProbe.adminWithBudget,
             };
+            const BusyOwner = struct {
+                mutex: *std.atomic.Mutex,
+                checks: usize = 0,
+
+                fn canceled(ptr: *const anyopaque) bool {
+                    const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+                    // Release on the first contention checkpoint. The worker
+                    // must acquire the lock and recheck the now absent owner.
+                    if (self.checks == 0) self.mutex.unlock();
+                    self.checks += 1;
+                    return false;
+                }
+            };
+            var busy = BusyOwner{ .mutex = &server.data_raft_mutex };
+            const authored: RaftLocalWork = .{ .term = 1, .replica_epoch = 7 };
+            try std.testing.expect(busy.mutex.tryLock());
+            try std.testing.expectError(error.NotLeader, server.checkQueuedArtifactWork(17, authored, .{
+                .cancellation = .{ .ptr = &busy, .is_cancelled_fn = BusyOwner.canceled },
+            }));
+            try std.testing.expect(busy.checks >= 2);
+            try std.testing.expect(busy.mutex.tryLock());
+            try std.testing.expectError(error.DeadlineExceeded, server.checkQueuedArtifactWork(17, authored, .{ .deadline_ns = 1 }));
+            busy.mutex.unlock();
+
             const catalog_before = server.write_source.catalog;
             try DataServer.enqueueTrackedArtifactPublication(&server, 17, @splat(1), "owned command", &receipt);
             try std.testing.expect(!receipt.abandoned());
