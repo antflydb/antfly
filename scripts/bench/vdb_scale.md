@@ -5396,3 +5396,15 @@ publication and successor search stages as the earlier combined trial.
 The stage sum spans three cycles with concurrent readers. The separate
 eight-query OfficeQA cold-wave target measures one scheduled request
 wave through the public API.
+
+Use `layouts-quality-cold` with the same arguments to force the disputed
+paths. The ordinary quality run can encounter a fully resident working
+set and legitimately issue zero hints. The cold run drops the synced
+checkpoint files once before each checkpoint and again after a first
+search has verified the published reader. Across all three boundaries
+this yields 15 segment eviction receipts. The driver requires the same
+ordered IDs after eviction and the harness requires nonzero planning
+activity at each candidate checkpoint. Compare the resulting query
+scores with the corresponding warm quality run. This diagnostic evicts
+only disposable fixture files and leaves the system page cache intact
+for other workloads.
