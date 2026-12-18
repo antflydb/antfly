@@ -8689,12 +8689,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return .{ .ids = ids_ct, .weights = try self.ctFromOwnedMetalTensor(weights) };
     }
 
-    /// Routes for any MoE without the resident A4B bundle: the plain
-    /// selector (any expert count), weights the softmax over the selected
-    /// logits.
+    /// Routes for any MoE without the resident A4B bundle (`lib/tile`
+    /// `route_select`): softmax or biased-sigmoid scoring, any expert count,
+    /// the per-expert scale folded into the weights.
     fn selectRoutesTensorPlain(self: *MetalCompute, request: *const ops.MoeSelectRoutesTensorRequest) !?ops.MoeRoutes {
-        // A per-expert scale is applied by the routed experts' reduction.
-        if (request.top_k == 0 or request.top_k > 8 or request.top_k > request.num_experts) {
+        if (request.top_k == 0 or request.top_k > 8 or request.top_k > request.num_experts or
+            (request.scoring == .biased_sigmoid and request.route_bias == null))
+        {
             deviceRouteDecline("select", "plain-shape");
             return null;
         }
@@ -8707,6 +8708,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             deviceRouteDecline("select", "logits-shape");
             return null;
         }
+        var bias: ?MetalTensor = null;
+        defer if (bias) |*value| self.retireTemporaryWorkspaceValue(value);
+        if (request.route_bias) |bias_ct| bias = try self.ownedDeviceMetalTensorFromCt(bias_ct);
+        var scale: ?MetalTensor = null;
+        defer if (scale) |*value| self.retireTemporaryWorkspaceValue(value);
+        if (request.expert_scale) |scale_ct| scale = try self.ownedDeviceMetalTensorFromCt(scale_ct);
         const route_count = request.total * request.top_k;
         const dims = [_]i32{ @intCast(request.total), @intCast(request.top_k) };
         var ids = try MetalTensor.deviceAllocatePhysicalWithAllocator(self.allocator, @ptrCast(runtime), route_count * @sizeOf(u32), .private, &dims, false);
@@ -8717,7 +8724,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var weights_live = true;
         defer if (weights_live) self.retireTemporaryWorkspaceValue(&weights);
         const frame_owned = try self.beginDeviceRouteFrame();
-        const selected = metal_runtime.decoderRuntimeMoeRouteSelectBuffers(self.provider_impl, logits, ids, weights, request.total, request.num_experts, request.top_k, request.router_logit_scale);
+        const selected = metal_runtime.decoderRuntimeRouteSelectDevice(self.provider_impl, request.scoring, logits, bias, scale, ids, weights, request.total, request.num_experts, request.top_k, request.router_logit_scale, request.route_scale);
         try self.endDeviceRouteFrame(frame_owned);
         if (!selected) {
             deviceRouteDecline("select", "plain-selector");
@@ -8734,12 +8741,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// The routed experts of any packed Q4_0/Q4_K/Q6_K MoE, the routes read
     /// on the device: gate and up through the routed row GEMV (each token's
     /// routes against its own input row), the gated activation, down per
-    /// route, then each token's route-weighted sum with the optional
-    /// per-expert scale.
+    /// route, then each token's route-weighted sum (the weights carry any
+    /// per-expert scale).
+    const grouped_routed_min_tokens = 16;
+
     fn routedExpertsPlain(self: *MetalCompute, request: *const ops.MoeRoutedExpertsRequest) !?CT {
         const k = request.top_k;
         const route_count = request.total * k;
-        if (request.total == 0 or k == 0 or k > 8 or route_count > 65535 or
+        if (request.total == 0 or k == 0 or k > 8 or (route_count > 65535 and request.total < grouped_routed_min_tokens) or
             (request.activation != .silu and request.activation != .gelu_new))
         {
             deviceRouteDecline("experts", "plain-shape");
@@ -8760,19 +8769,28 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         };
         var input = try self.ownedDeviceMetalTensorFromCt(request.input);
         defer self.retireTemporaryWorkspaceValue(&input);
-        var scale: ?MetalTensor = null;
-        defer if (scale) |*value| self.retireTemporaryWorkspaceValue(value);
-        if (request.expert_scale) |scale_ct| scale = try self.ownedDeviceMetalTensorFromCt(scale_ct);
         const frame_owned = try self.beginDeviceRouteFrame();
         defer self.endDeviceRouteFrame(frame_owned) catch {};
         try ids.retainForActiveFrame();
         try weights.retainForActiveFrame();
+        // Few tokens: a row GEMV per route. More: the grouped matrix tiles,
+        // whose expert grouping amortizes over 64-row tiles.
+        const grouped = request.total >= grouped_routed_min_tokens;
         const token_input: metal_runtime.RouteInput = if (request.total == 1) .shared else .{ .grouped = k };
-        const gate_out = (try metal_runtime.decoderRuntimeApplyPackedMoeLinearDeviceIds(self.provider_impl, gate, input, ids, route_count, token_input, request.hidden_size, request.inter_size)) orelse return null;
+        const project = struct {
+            fn run(compute: *MetalCompute, use_grouped: bool, d: metal_runtime.PackedMoeLinearDescriptor, x: MetalTensor, route_ids: MetalTensor, routes: usize, per_input: metal_runtime.RouteInput, in_dim: usize, out_dim: usize) !?MetalTensor {
+                if (use_grouped) return metal_runtime.decoderRuntimeApplyPackedMoeLinearGrouped(compute.provider_impl, d, x, route_ids, routes, switch (per_input) {
+                    .grouped => |n| n,
+                    else => 0,
+                }, in_dim, out_dim);
+                return metal_runtime.decoderRuntimeApplyPackedMoeLinearDeviceIds(compute.provider_impl, d, x, route_ids, routes, per_input, in_dim, out_dim);
+            }
+        }.run;
+        const gate_out = (try project(self, grouped, gate, input, ids, route_count, token_input, request.hidden_size, request.inter_size)) orelse return null;
         const gate_ct = try self.takeTensor(gate_out);
         const cb = self.computeBackend();
         defer cb.free(gate_ct);
-        const up_out = (try metal_runtime.decoderRuntimeApplyPackedMoeLinearDeviceIds(self.provider_impl, up, input, ids, route_count, token_input, request.hidden_size, request.inter_size)) orelse return null;
+        const up_out = (try project(self, grouped, up, input, ids, route_count, token_input, request.hidden_size, request.inter_size)) orelse return null;
         const up_ct = try self.takeTensor(up_out);
         defer cb.free(up_ct);
         const activated_ct = (try cb.activationMultiply(gate_ct, up_ct, request.activation)) orelse blk: {
@@ -8783,9 +8801,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer cb.free(activated_ct);
         var activated = try self.ownedDeviceMetalTensorFromCt(activated_ct);
         defer self.retireTemporaryWorkspaceValue(&activated);
-        var down_out = (try metal_runtime.decoderRuntimeApplyPackedMoeLinearDeviceIds(self.provider_impl, down, activated, ids, route_count, .per_route, request.inter_size, request.hidden_size)) orelse return null;
+        var down_out = (try project(self, grouped, down, activated, ids, route_count, .per_route, request.inter_size, request.hidden_size)) orelse return null;
         defer self.retireTemporaryWorkspaceValue(&down_out);
-        const summed = (try metal_runtime.decoderRuntimeMoeRouteReduceDevice(self.provider_impl, down_out, ids, weights, scale, request.num_experts, request.total, k, request.hidden_size)) orelse return null;
+        // The selector folded any per-expert scale into the weights.
+        const summed = (try metal_runtime.decoderRuntimeMoeRouteReduceDevice(self.provider_impl, down_out, weights, request.total, k, request.hidden_size)) orelse return null;
         return self.takeTensor(summed);
     }
 

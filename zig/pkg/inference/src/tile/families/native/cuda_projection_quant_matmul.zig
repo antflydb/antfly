@@ -1,0 +1,31 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Many-row quantized projections on WMMA (`lib/tile` `quant_matmul`):
+//! dense Q4_0/Q4_K/Q6_K entries, the grouped routed experts and the expert
+//! grouping they read.
+
+const quant_matmul = @import("antfly_tile").quant_matmul;
+
+pub const entries = [_]quant_matmul.Matmul{
+    .{ .name = "antfly_q4_0_quant_mm", .format = .q4_0 },
+    .{ .name = "antfly_q4_k_quant_mm", .format = .q4_k },
+    .{ .name = "antfly_q6_k_quant_mm", .format = .q6_k },
+    .{ .name = "antfly_q4_0_grouped_mm", .format = .q4_0, .grouped = true },
+    .{ .name = "antfly_q4_k_grouped_mm", .format = .q4_k, .grouped = true },
+    .{ .name = "antfly_q6_k_grouped_mm", .format = .q6_k, .grouped = true },
+};
+
+pub const source_0 = quant_matmul.renderCudaFamily(&entries);

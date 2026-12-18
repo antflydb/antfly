@@ -18,4 +18,4 @@
 
 const rms_q8_1 = @import("antfly_tile").rms_q8_1;
 
-pub const source_0 = rms_q8_1.renderCuda(&rms_q8_1.gemma4);
+pub const source_0 = rms_q8_1.renderCuda(&rms_q8_1.instances);

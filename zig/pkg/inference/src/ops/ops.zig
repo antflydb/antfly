@@ -1051,6 +1051,15 @@ pub const DebertaEmbeddingsRequest = struct {
 
 /// Fused MoE forward: route selection + expert compute + scatter-add,
 /// entirely on GPU with no CPU round-trips for routing.
+/// How router logits choose and weight experts (`lib/tile` `route_select`).
+pub const RouteScoring = enum(u8) {
+    /// Top-k of `scale * logit`, weighted by the softmax over the selection.
+    softmax,
+    /// Top-k of `sigmoid(logit) + bias`, weighted by the selected sigmoids
+    /// normalized to `route_scale`.
+    biased_sigmoid,
+};
+
 pub const MoeForwardFusedRequest = struct {
     layer_index: usize,
     input: CT, // [total, hidden_size]
@@ -1066,6 +1075,10 @@ pub const MoeForwardFusedRequest = struct {
     top_k: usize,
     router_logit_scale: f32 = 1.0,
     activation: DecoderRuntimeActivationKind,
+    scoring: RouteScoring = .softmax,
+    /// Per-expert selection bias (`biased_sigmoid`).
+    route_bias: ?CT = null,
+    route_scale: f32 = 1.0,
 };
 
 pub const RunMoeBlockRequest = MoeForwardFusedRequest;
@@ -1087,9 +1100,12 @@ pub const MoeSelectRoutesTensorRequest = struct {
     top_k: usize,
     router_logit_scale: f32 = 1.0,
     /// Per-expert output scale. Both halves receive it and a backend applies
-    /// it exactly once, where its kernels always have: CUDA folds it into the
-    /// route weights, Metal into the routed sum.
+    /// it exactly once: the generic selector folds it into the route weights;
+    /// a model's own schedule may apply it in its routed sum instead.
     expert_scale: ?CT = null,
+    scoring: RouteScoring = .softmax,
+    route_bias: ?CT = null,
+    route_scale: f32 = 1.0,
 };
 
 /// The routed experts of `MoeForwardFusedRequest` reading routes chosen by
@@ -7976,6 +7992,9 @@ pub const ComputeBackend = struct {
             .top_k = request.top_k,
             .router_logit_scale = request.router_logit_scale,
             .expert_scale = request.expert_scale,
+            .scoring = request.scoring,
+            .route_bias = request.route_bias,
+            .route_scale = request.route_scale,
         })) orelse return null;
         defer self.free(routes.ids);
         defer self.free(routes.weights);

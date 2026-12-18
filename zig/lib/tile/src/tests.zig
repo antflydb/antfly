@@ -330,6 +330,10 @@ test {
     _ = @import("native_math.zig");
     _ = @import("decode_attention.zig");
     _ = @import("row_gemv.zig");
+    _ = @import("kquant_q8_1_gemv.zig");
+    _ = @import("route_select.zig");
+    _ = @import("quant_matmul.zig");
+    _ = @import("prefill_attention.zig");
     _ = @import("qkv_heads.zig");
     _ = @import("routed_gemv.zig");
     _ = @import("q4_q8_projection.zig");

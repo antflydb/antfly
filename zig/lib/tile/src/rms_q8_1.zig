@@ -61,8 +61,9 @@ pub const RmsQ8_1 = struct {
     reduction: Reduction = .shared256_shuffle,
 };
 
-/// The Gemma 4 E2B (1536) and E4B (2560) shapes.
-pub const gemma4 = [_]RmsQ8_1{
+/// Instantiated widths: 2560 and 1536 (qualified, with untiled 2560
+/// variants), 1024 and 2048 (any model whose projections take q8_1).
+pub const instances = [_]RmsQ8_1{
     .{ .name = "antfly_rms_q8_1_2560", .op = .rms, .width = 2560, .tiled = false },
     .{ .name = "antfly_rms_add_q8_1_2560", .op = .rms_add, .width = 2560, .tiled = false },
     .{ .name = "antfly_rms_add_scale_q8_1_2560", .op = .rms_add_scale, .width = 2560, .tiled = false },
@@ -72,6 +73,10 @@ pub const gemma4 = [_]RmsQ8_1{
     .{ .name = "antfly_rms_q8_1_1536_tile256", .op = .rms, .width = 1536, .tiled = true },
     .{ .name = "antfly_rms_add_q8_1_1536_tile256", .op = .rms_add, .width = 1536, .tiled = true },
     .{ .name = "antfly_rms_add_scale_q8_1_1536_tile256", .op = .rms_add_scale, .width = 1536, .tiled = true },
+    .{ .name = "antfly_rms_q8_1_1024_tile256", .op = .rms, .width = 1024, .tiled = true },
+    .{ .name = "antfly_rms_add_q8_1_1024_tile256", .op = .rms_add, .width = 1024, .tiled = true },
+    .{ .name = "antfly_rms_q8_1_2048_tile256", .op = .rms, .width = 2048, .tiled = true },
+    .{ .name = "antfly_rms_add_q8_1_2048_tile256", .op = .rms_add, .width = 2048, .tiled = true },
 };
 
 const license =
@@ -226,7 +231,7 @@ pub fn reference(op: Op, x: []const f32, w: []const f32, residual: []const f32, 
 }
 
 test "rms q8_1 renders the Gemma 4 entries" {
-    const source = comptime renderCuda(&gemma4);
+    const source = comptime renderCuda(&instances);
     try std.testing.expect(std.mem.indexOf(u8, source, "RMS_Q8_ENTRY(antfly_rms_add_scale_q8_1_1536_tile256, 2u, true, 6u)") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "antfly_rms_shared256_shuffle_sum") != null);
     try std.testing.expect(std.mem.endsWith(u8, source, "#undef RMS_Q8_ENTRY\n"));

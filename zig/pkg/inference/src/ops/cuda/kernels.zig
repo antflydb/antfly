@@ -2691,8 +2691,16 @@ pub const KernelModule = struct {
     rms_add_q8_1_2560: driver_mod.CUfunction = null,
     rms_add_scale_q8_1_2560: driver_mod.CUfunction = null,
     rms_q8_1_1536: driver_mod.CUfunction = null,
+    rms_q8_1_1024: driver_mod.CUfunction = null,
+    rms_add_q8_1_1024: driver_mod.CUfunction = null,
+    rms_q8_1_2048: driver_mod.CUfunction = null,
+    rms_add_q8_1_2048: driver_mod.CUfunction = null,
     gated_delta_step_d128_k4: driver_mod.CUfunction = null,
     q4_0_routed_row_gemv_rows2: driver_mod.CUfunction = null,
+    q4_k_q8_1_gemv: driver_mod.CUfunction = null,
+    q6_k_q8_1_gemv: driver_mod.CUfunction = null,
+    q4_k_q8_1_routed_gemv: driver_mod.CUfunction = null,
+    q6_k_q8_1_routed_gemv: driver_mod.CUfunction = null,
     q4_k_routed_row_gemv_rows2: driver_mod.CUfunction = null,
     q6_k_routed_row_gemv_rows2: driver_mod.CUfunction = null,
     rms_add_q8_1_1536: driver_mod.CUfunction = null,
@@ -2742,6 +2750,18 @@ pub const KernelModule = struct {
     routed_down_q4_0_q8_1_f32_tile2_w2: driver_mod.CUfunction = null,
     gemma4_a4b_q4_0_down_rows_q8_1_f32_compact: driver_mod.CUfunction = null,
     moe_combine_rows_f32: driver_mod.CUfunction = null,
+    route_select_softmax: driver_mod.CUfunction = null,
+    route_select_biased_sigmoid: driver_mod.CUfunction = null,
+    route_reduce: driver_mod.CUfunction = null,
+    route_group_count: driver_mod.CUfunction = null,
+    route_group_layout: driver_mod.CUfunction = null,
+    route_group_scatter: driver_mod.CUfunction = null,
+    q4_0_quant_mm: driver_mod.CUfunction = null,
+    q4_k_quant_mm: driver_mod.CUfunction = null,
+    q6_k_quant_mm: driver_mod.CUfunction = null,
+    q4_0_grouped_mm: driver_mod.CUfunction = null,
+    q4_k_grouped_mm: driver_mod.CUfunction = null,
+    q6_k_grouped_mm: driver_mod.CUfunction = null,
     gliner_gather_concat_relu_f32: driver_mod.CUfunction = null,
     gliner_word_embeddings_f32: driver_mod.CUfunction = null,
     repeat_first_row_f32: driver_mod.CUfunction = null,
@@ -3187,7 +3207,8 @@ pub const KernelModule = struct {
         }) |program| if (comptime std.mem.eql(u8, field, program)) return "antfly_" ++ field ++ "_kernel";
         if (std.mem.eql(u8, field, "row_softmax_f32_vec4_block1024")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "gated_delta_step_d128_k4")) return "antfly_" ++ field;
-        if (std.mem.endsWith(u8, field, "_routed_row_gemv_rows2")) return "antfly_" ++ field;
+        if (std.mem.endsWith(u8, field, "_routed_row_gemv_rows2") or std.mem.endsWith(u8, field, "_q8_1_gemv") or
+            std.mem.endsWith(u8, field, "_q8_1_routed_gemv")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "categorical_entropy_bf16_rows_256")) return "antfly_" ++ field;
         if (isRoutedPlaneSymbol(field) or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_f32_tile2_w2")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "linear_f32_tree_k2816") or std.mem.eql(u8, field, "linear_f32_m32n32k32_k2816_n128")) return "antfly_" ++ field;
@@ -3224,6 +3245,8 @@ pub const KernelModule = struct {
         if (std.mem.eql(u8, field, "rms_add_q8_1_2560")) return "antfly_rms_add_q8_1_2560_tile256";
         if (std.mem.eql(u8, field, "rms_add_scale_q8_1_2560")) return "antfly_rms_add_scale_q8_1_2560_tile256";
         if (std.mem.eql(u8, field, "rms_q8_1_1536")) return "antfly_rms_q8_1_1536_tile256";
+        if (std.mem.eql(u8, field, "rms_q8_1_1024") or std.mem.eql(u8, field, "rms_add_q8_1_1024") or
+            std.mem.eql(u8, field, "rms_q8_1_2048") or std.mem.eql(u8, field, "rms_add_q8_1_2048")) return "antfly_" ++ field ++ "_tile256";
         if (std.mem.eql(u8, field, "rms_add_q8_1_1536")) return "antfly_rms_add_q8_1_1536_tile256";
         if (std.mem.eql(u8, field, "rms_add_scale_q8_1_1536")) return "antfly_rms_add_scale_q8_1_1536_tile256";
         if (std.mem.eql(u8, field, "gqa_repeat_hd256")) return "antfly_gqa_repeat_prefill_exact_hd256_f32";
@@ -6884,7 +6907,7 @@ pub const KernelModule = struct {
     /// The widths with a fused single-row RMS and q8_1 kernel: E4B's 2560
     /// and E2B's 1536 hidden rows.
     pub fn rmsQ8MirrorWidth(dim: usize) bool {
-        return dim == 2560 or dim == 1536;
+        return dim == 2560 or dim == 1536 or dim == 1024 or dim == 2048;
     }
 
     fn rmsQ8MirrorFunction(self: *const KernelModule, operation: RmsQ8Operation, dim: usize) driver_mod.CUfunction {
@@ -6898,6 +6921,16 @@ pub const KernelModule = struct {
                 .norm => self.rms_q8_1_1536,
                 .add => self.rms_add_q8_1_1536,
                 .add_scale => self.rms_add_scale_q8_1_1536,
+            },
+            1024 => switch (operation) {
+                .norm => self.rms_q8_1_1024,
+                .add => self.rms_add_q8_1_1024,
+                .add_scale => null,
+            },
+            2048 => switch (operation) {
+                .norm => self.rms_q8_1_2048,
+                .add => self.rms_add_q8_1_2048,
+                .add_scale => null,
             },
             else => null,
         };
@@ -7037,6 +7070,228 @@ pub const KernelModule = struct {
     }
 
     pub const RoutedRowFormat = enum { q4_0, q4_k, q6_k };
+
+    /// Top-k routes per logits row (`lib/tile` `route_select`), one warp a
+    /// row; the optional per-expert scale folds into the weights.
+    pub fn launchRouteSelect(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        biased_sigmoid: bool,
+        ids: buffer_mod.DeviceBuffer,
+        weights: buffer_mod.DeviceBuffer,
+        logits: buffer_mod.DeviceBuffer,
+        bias: buffer_mod.DeviceBuffer,
+        expert_scale: buffer_mod.DeviceBuffer,
+        rows: usize,
+        experts: usize,
+        top_k: usize,
+        logit_scale: f32,
+        route_scale: f32,
+    ) driver_mod.Error!void {
+        const function = (if (biased_sigmoid) self.route_select_biased_sigmoid else self.route_select_softmax) orelse return error.CudaKernelUnavailable;
+        if (rows == 0 or experts == 0 or top_k == 0 or top_k > 8 or top_k > experts or (biased_sigmoid and bias.ptr == 0)) return error.InvalidCudaState;
+        try checkRawBytes(ids, try checkedTensorElements(rows * top_k, @sizeOf(u32)));
+        try checkRawBytes(weights, try checkedTensorElements(rows * top_k, @sizeOf(f32)));
+        try checkBytes(logits, try checkedTensorElements(rows, experts));
+        var logits_ptr = logits.ptr;
+        var bias_ptr = bias.ptr;
+        var scale_ptr = expert_scale.ptr;
+        var ids_ptr = ids.ptr;
+        var weights_ptr = weights.ptr;
+        var rows_u32 = try toU32(rows);
+        var experts_u32 = try toU32(experts);
+        var top_k_u32 = try toU32(top_k);
+        var logit_scale_v = logit_scale;
+        var route_scale_v = route_scale;
+        var params = launch_abi.addresses(.{ &logits_ptr, &bias_ptr, &scale_ptr, &ids_ptr, &weights_ptr, &rows_u32, &experts_u32, &top_k_u32, &logit_scale_v, &route_scale_v });
+        try launchBlocks(function, ctx, rows, 32, &params);
+    }
+
+    /// Groups `routes` by expert (`lib/tile` `quant_matmul` grouping):
+    /// `counts` must be zero on entry (it is left zero); `sorted` receives
+    /// route indices in expert order, `tiles`/`tile_count` the 64-row tiles.
+    pub fn launchRouteGroups(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        ids: buffer_mod.DeviceBuffer,
+        counts: buffer_mod.DeviceBuffer,
+        cursors: buffer_mod.DeviceBuffer,
+        sorted: buffer_mod.DeviceBuffer,
+        tiles: buffer_mod.DeviceBuffer,
+        tile_count: buffer_mod.DeviceBuffer,
+        routes: usize,
+        experts: usize,
+        max_tiles: usize,
+    ) driver_mod.Error!void {
+        const count = self.route_group_count orelse return error.CudaKernelUnavailable;
+        const layout = self.route_group_layout orelse return error.CudaKernelUnavailable;
+        const scatter = self.route_group_scatter orelse return error.CudaKernelUnavailable;
+        if (routes == 0 or experts == 0 or ids.len < routes * 4 or counts.len < experts * 4 or cursors.len < experts * 4 or
+            sorted.len < routes * 4 or tiles.len < max_tiles * 16 or tile_count.len < 4) return error.InvalidCudaState;
+        var ids_ptr = ids.ptr;
+        var counts_ptr = counts.ptr;
+        var cursors_ptr = cursors.ptr;
+        var sorted_ptr = sorted.ptr;
+        var tiles_ptr = tiles.ptr;
+        var tile_count_ptr = tile_count.ptr;
+        var routes_u32 = try toU32(routes);
+        var experts_u32 = try toU32(experts);
+        var max_tiles_u32 = try toU32(max_tiles);
+        var count_params = launch_abi.addresses(.{ &ids_ptr, &counts_ptr, &routes_u32, &experts_u32 });
+        try launchBlocks(count, ctx, (routes + 255) / 256, 256, &count_params);
+        var layout_params = launch_abi.addresses(.{ &counts_ptr, &cursors_ptr, &tiles_ptr, &tile_count_ptr, &experts_u32, &max_tiles_u32 });
+        try launchBlocks(layout, ctx, 1, 1, &layout_params);
+        var scatter_params = launch_abi.addresses(.{ &ids_ptr, &cursors_ptr, &sorted_ptr, &routes_u32, &experts_u32 });
+        try launchBlocks(scatter, ctx, (routes + 255) / 256, 256, &scatter_params);
+    }
+
+    /// Many-row Q4_0/Q4_K/Q6_K projection (`lib/tile` `quant_matmul`, WMMA
+    /// 64x64 tiles).
+    pub fn launchQuantMm(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        format: RoutedRowFormat,
+        dst: buffer_mod.DeviceBuffer,
+        input: buffer_mod.DeviceBuffer,
+        weight: buffer_mod.DeviceBuffer,
+        rows: usize,
+        in_dim: usize,
+        out_dim: usize,
+    ) driver_mod.Error!void {
+        const function = switch (format) {
+            .q4_0 => self.q4_0_quant_mm,
+            .q4_k => self.q4_k_quant_mm,
+            .q6_k => self.q6_k_quant_mm,
+        } orelse return error.CudaKernelUnavailable;
+        const block_values: usize = if (format == .q4_0) 32 else 256;
+        if (rows == 0 or (rows + 63) / 64 > 65535 or in_dim == 0 or in_dim % block_values != 0 or out_dim == 0) return error.InvalidCudaState;
+        try checkBytes(dst, try checkedTensorElements(rows, out_dim));
+        try checkBytes(input, try checkedTensorElements(rows, in_dim));
+        var input_ptr = input.ptr;
+        var weight_ptr = weight.ptr;
+        var dst_ptr = dst.ptr;
+        var rows_u32 = try toU32(rows);
+        var in_u32 = try toU32(in_dim);
+        var out_u32 = try toU32(out_dim);
+        var params = launch_abi.addresses(.{ &input_ptr, &weight_ptr, &dst_ptr, &rows_u32, &in_u32, &out_u32 });
+        try launch2d(function, ctx, (out_dim + 63) / 64, (rows + 63) / 64, 128, &params);
+    }
+
+    /// Grouped routed projection (`lib/tile` `quant_matmul`, WMMA): tile y of
+    /// the expert grouping multiplies its gathered input rows (route /
+    /// routes_per_input) by its expert's rows into output row `route`.
+    pub fn launchGroupedQuantMm(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        format: RoutedRowFormat,
+        dst: buffer_mod.DeviceBuffer,
+        input: buffer_mod.DeviceBuffer,
+        weight: buffer_mod.DeviceBuffer,
+        sorted: buffer_mod.DeviceBuffer,
+        tiles: buffer_mod.DeviceBuffer,
+        tile_count: buffer_mod.DeviceBuffer,
+        max_tiles: usize,
+        routes_per_input: usize,
+        in_dim: usize,
+        out_dim: usize,
+        source_out_dim: usize,
+        row_offset: usize,
+    ) driver_mod.Error!void {
+        const function = switch (format) {
+            .q4_0 => self.q4_0_grouped_mm,
+            .q4_k => self.q4_k_grouped_mm,
+            .q6_k => self.q6_k_grouped_mm,
+        } orelse return error.CudaKernelUnavailable;
+        const block_values: usize = if (format == .q4_0) 32 else 256;
+        if (max_tiles == 0 or max_tiles > 65535 or in_dim == 0 or in_dim % block_values != 0 or out_dim == 0 or
+            row_offset > source_out_dim or out_dim > source_out_dim - row_offset) return error.InvalidCudaState;
+        var input_ptr = input.ptr;
+        var weight_ptr = weight.ptr;
+        var dst_ptr = dst.ptr;
+        var sorted_ptr = sorted.ptr;
+        var tiles_ptr = tiles.ptr;
+        var tile_count_ptr = tile_count.ptr;
+        var in_u32 = try toU32(in_dim);
+        var out_u32 = try toU32(out_dim);
+        var source_u32 = try toU32(source_out_dim);
+        var offset_u32 = try toU32(row_offset);
+        var per_input_u32 = try toU32(routes_per_input);
+        var params = launch_abi.addresses(.{ &input_ptr, &weight_ptr, &dst_ptr, &sorted_ptr, &tiles_ptr, &tile_count_ptr, &in_u32, &out_u32, &source_u32, &offset_u32, &per_input_u32 });
+        try launch2d(function, ctx, (out_dim + 63) / 64, max_tiles, 128, &params);
+    }
+
+    /// Each row's `top_k` route outputs times their weights, summed in route
+    /// order (`lib/tile` `route_select` reducer).
+    pub fn launchRouteReduce(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        dst: buffer_mod.DeviceBuffer,
+        route_output: buffer_mod.DeviceBuffer,
+        weights: buffer_mod.DeviceBuffer,
+        rows: usize,
+        top_k: usize,
+        dim: usize,
+    ) driver_mod.Error!void {
+        const function = self.route_reduce orelse return error.CudaKernelUnavailable;
+        if (rows == 0 or top_k == 0 or dim == 0) return error.InvalidCudaState;
+        try checkBytes(dst, try checkedTensorElements(rows, dim));
+        try checkBytes(route_output, try checkedTensorElements(rows * top_k, dim));
+        try checkRawBytes(weights, try checkedTensorElements(rows * top_k, @sizeOf(f32)));
+        var output_ptr = route_output.ptr;
+        var weights_ptr = weights.ptr;
+        var dst_ptr = dst.ptr;
+        var rows_u32 = try toU32(rows);
+        var top_k_u32 = try toU32(top_k);
+        var dim_u32 = try toU32(dim);
+        var params = launch_abi.addresses(.{ &output_ptr, &weights_ptr, &dst_ptr, &rows_u32, &top_k_u32, &dim_u32 });
+        try launch1d(function, ctx, try checkedTensorElements(rows, dim), &params);
+    }
+
+    /// Q4_K/Q6_K weights against q8_1 activations (`lib/tile`
+    /// `kquant_q8_1_gemv`), one output per warp. Unrouted: `ids` empty,
+    /// `routes` 1. Routed: route r through expert `ids[r]` against q8_1 row
+    /// r / routes_per_input (row r when zero).
+    pub fn launchKQuantQ8_1Gemv(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        q6: bool,
+        dst: buffer_mod.DeviceBuffer,
+        input_q8_1: buffer_mod.DeviceBuffer,
+        weight: buffer_mod.DeviceBuffer,
+        ids: buffer_mod.DeviceBuffer,
+        routes: usize,
+        routes_per_input: usize,
+        in_dim: usize,
+        out_dim: usize,
+        source_out_dim: usize,
+        row_offset: usize,
+        expert_count: usize,
+    ) driver_mod.Error!void {
+        const routed = ids.ptr != 0;
+        const function = (if (routed)
+            (if (q6) self.q6_k_q8_1_routed_gemv else self.q4_k_q8_1_routed_gemv)
+        else
+            (if (q6) self.q6_k_q8_1_gemv else self.q4_k_q8_1_gemv)) orelse return error.CudaKernelUnavailable;
+        const block_bytes: usize = if (q6) 210 else 144;
+        if (routes == 0 or routes > 65535 or in_dim == 0 or in_dim % 256 != 0 or out_dim == 0 or expert_count == 0 or
+            row_offset > source_out_dim or out_dim > source_out_dim - row_offset) return error.InvalidCudaState;
+        const input_rows = if (!routed) 1 else if (routes_per_input == 0) routes else (routes + routes_per_input - 1) / routes_per_input;
+        if (dst.len < routes * out_dim * @sizeOf(f32) or input_q8_1.len < input_rows * (in_dim / 32) * 36 or
+            (routed and ids.len < routes * @sizeOf(u32)) or
+            weight.len < expert_count * source_out_dim * (in_dim / 256) * block_bytes) return error.InvalidCudaState;
+        var input_ptr = input_q8_1.ptr;
+        var weight_ptr = weight.ptr;
+        var dst_ptr = dst.ptr;
+        var ids_ptr = ids.ptr;
+        var row_blocks = try toU32(in_dim / 256);
+        var out_u32 = try toU32(out_dim);
+        var source_u32 = try toU32(source_out_dim);
+        var offset_u32 = try toU32(row_offset);
+        var experts_u32 = try toU32(expert_count);
+        var per_input_u32 = try toU32(routes_per_input);
+        var params = launch_abi.addresses(.{ &input_ptr, &weight_ptr, &dst_ptr, &ids_ptr, &row_blocks, &out_u32, &source_u32, &offset_u32, &experts_u32, &per_input_u32 });
+        try launch2d(function, ctx, (out_dim + 3) / 4, routes, 128, &params);
+    }
 
     pub fn launchRmsNormF32(
         self: *KernelModule,

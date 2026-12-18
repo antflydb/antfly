@@ -14232,9 +14232,9 @@ test "metal Q6_K high-row matrix route is shape-gated, rollback-gated, and count
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "kernel void antfly_q6_k_high_row_mm_matrix_m64_n64"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_Q6_K_HIGH_ROW_MM"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_Q6_K_HIGH_ROW_MM"));
-    // Q6 retains F32 staging/MMA while Q4 instantiates the shared tile in F16.
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_k_mm_matrix_m64_n64<float, float, true>"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "simdgroup_matrix<Tile, 8, 8> mw[8]; simdgroup_matrix<Tile, 8, 8> mx"));
+    // Q6 keeps F32 tiles; Q4 stages the 32x32 simdgroup tiles in F16.
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_q6_k_mm_sg32(input, weight"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "inline void antfly_q6_k_mm_sg32("));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "runtime->q6_k_high_row_mm_matrix_dispatches += 1"));
 }
 
@@ -14405,7 +14405,7 @@ test "metal prefill direct KV is selected-only, bounded, rollback-safe, and coun
         source,
         "if (use_prefill_direct_kv) {\n        params.contiguous_base_token = block_table[0];\n        params.contiguous_blocks = 1u;",
     ));
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, source, "antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv)"));
+    try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, source, "antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv)"));
 
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "[device supportsFamily:MTLGPUFamilyApple7]"));
     try std.testing.expect(std.mem.indexOf(u8, source, "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD").? <
@@ -22568,18 +22568,50 @@ pub extern fn antfly_metal_decode_runtime_moe_route_reduce_device(
     runtime: ?*RawMetalDecodeRuntime,
     updates_handle: ?*anyopaque,
     updates_offset: usize,
-    ids_handle: ?*anyopaque,
-    ids_offset: usize,
     weights_handle: ?*anyopaque,
     weights_offset: usize,
-    scale_handle: ?*anyopaque,
-    scale_offset: usize,
-    expert_count: usize,
     rows: usize,
     top_k: usize,
     dim: usize,
     output_handle: ?*anyopaque,
     output_offset: usize,
+) c_int;
+pub extern fn antfly_metal_decode_runtime_grouped_routed_projection(
+    runtime: ?*RawMetalDecodeRuntime,
+    format: u32,
+    slot: usize,
+    input_handle: ?*anyopaque,
+    input_offset: usize,
+    ids_handle: ?*anyopaque,
+    ids_offset: usize,
+    routes: usize,
+    routes_per_input: usize,
+    in_dim: usize,
+    out_dim: usize,
+    source_out_dim: usize,
+    row_offset: usize,
+    expert_count: usize,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+) c_int;
+pub extern fn antfly_metal_decode_runtime_route_select_device(
+    runtime: ?*RawMetalDecodeRuntime,
+    biased_sigmoid: c_int,
+    logits_handle: ?*anyopaque,
+    logits_offset: usize,
+    bias_handle: ?*anyopaque,
+    bias_offset: usize,
+    scale_handle: ?*anyopaque,
+    scale_offset: usize,
+    ids_handle: ?*anyopaque,
+    ids_offset: usize,
+    weights_handle: ?*anyopaque,
+    weights_offset: usize,
+    rows: usize,
+    experts: usize,
+    top_k: usize,
+    logit_scale: f32,
+    route_scale: f32,
 ) c_int;
 pub extern fn antfly_metal_decode_runtime_moe_scatter_add_device_weights(
     runtime: ?*RawMetalDecodeRuntime,
@@ -27599,24 +27631,60 @@ pub fn decoderRuntimeMoeRouteSumDeviceWeights(
     return finishDeviceOutput(&output, rc);
 }
 
-/// Each of `rows` tokens' `top_k` route outputs times its route weight (and
-/// `expert_scale[id]` when given), summed into one row per token.
+/// Many routes through a packed Q4_0/Q4_K/Q6_K slot, grouped by expert
+/// (`lib/tile` `quant_matmul`): route r reads input row r / routes_per_input
+/// (row r when zero) and writes output row r.
+pub fn decoderRuntimeApplyPackedMoeLinearGrouped(
+    self: anytype,
+    descriptor: PackedMoeLinearDescriptor,
+    input: MetalTensor,
+    ids: MetalTensor,
+    routes: usize,
+    routes_per_input: usize,
+    in_dim: usize,
+    out_dim: usize,
+) !?MetalTensor {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice() or !ids.isDevice() or ids.elemCount() != routes) return null;
+    if (descriptor.format != .q4_0 and descriptor.format != .q4_k and descriptor.format != .q6_k) return null;
+    const shape = [_]i32{ @intCast(routes), @intCast(out_dim) };
+    var output = try MetalTensor.deviceAllocate(runtime, routes * out_dim * @sizeOf(f32), .private, &shape);
+    errdefer output.deinit();
+    const rc = antfly_metal_decode_runtime_grouped_routed_projection(
+        runtime,
+        @backingInt(descriptor.format),
+        descriptor.slot,
+        input.deviceHandle(),
+        input.deviceByteOffset(),
+        ids.deviceHandle(),
+        ids.deviceByteOffset(),
+        routes,
+        routes_per_input,
+        in_dim,
+        out_dim,
+        descriptor.source_out_dim,
+        descriptor.row_offset,
+        descriptor.expert_count,
+        output.deviceHandle(),
+        output.deviceByteOffset(),
+    );
+    return finishDeviceOutput(&output, rc);
+}
+
+/// Each of `rows` tokens' `top_k` route outputs times its route weight,
+/// summed in route order into one row per token.
 pub fn decoderRuntimeMoeRouteReduceDevice(
     self: anytype,
     updates: MetalTensor,
-    ids: MetalTensor,
     weights: MetalTensor,
-    expert_scale: ?MetalTensor,
-    expert_count: usize,
     rows: usize,
     top_k: usize,
     dim: usize,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !updates.isDevice() or !ids.isDevice() or !weights.isDevice()) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !updates.isDevice() or !weights.isDevice()) return null;
     const routes = rows * top_k;
-    if (routes == 0 or updates.elemCount() != routes * dim or ids.elemCount() != routes or weights.elemCount() != routes) return null;
-    if (expert_scale) |scale| if (!scale.isDevice() or scale.elemCount() != expert_count) return null;
+    if (routes == 0 or updates.elemCount() != routes * dim or weights.elemCount() != routes) return null;
     const shape = [_]i32{ @intCast(rows), @intCast(dim) };
     var output = try MetalTensor.deviceAllocate(runtime, rows * dim * @sizeOf(f32), .private, &shape);
     errdefer output.deinit();
@@ -27624,13 +27692,8 @@ pub fn decoderRuntimeMoeRouteReduceDevice(
         runtime,
         updates.deviceHandle(),
         updates.deviceByteOffset(),
-        ids.deviceHandle(),
-        ids.deviceByteOffset(),
         weights.deviceHandle(),
         weights.deviceByteOffset(),
-        if (expert_scale) |scale| scale.deviceHandle() else null,
-        if (expert_scale) |scale| scale.deviceByteOffset() else 0,
-        expert_count,
         rows,
         top_k,
         dim,
@@ -27638,6 +27701,46 @@ pub fn decoderRuntimeMoeRouteReduceDevice(
         output.deviceByteOffset(),
     );
     return finishDeviceOutput(&output, rc);
+}
+
+/// Top `top_k` routes of each logits row into `ids` and `weights`
+/// (`lib/tile` `route_select`), with the optional per-expert scale folded
+/// into the weights.
+pub fn decoderRuntimeRouteSelectDevice(
+    self: anytype,
+    scoring: @import("../ops/ops.zig").RouteScoring,
+    logits: MetalTensor,
+    bias: ?MetalTensor,
+    expert_scale: ?MetalTensor,
+    ids: MetalTensor,
+    weights: MetalTensor,
+    rows: usize,
+    experts: usize,
+    top_k: usize,
+    logit_scale: f32,
+    route_scale: f32,
+) bool {
+    const runtime = self.raw_decode_runtime orelse return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
+    return antfly_metal_decode_runtime_route_select_device(
+        runtime,
+        @intFromBool(scoring == .biased_sigmoid),
+        logits.deviceHandle(),
+        logits.deviceByteOffset(),
+        if (bias) |b| b.deviceHandle() else null,
+        if (bias) |b| b.deviceByteOffset() else 0,
+        if (expert_scale) |sc| sc.deviceHandle() else null,
+        if (expert_scale) |sc| sc.deviceByteOffset() else 0,
+        ids.deviceHandle(),
+        ids.deviceByteOffset(),
+        weights.deviceHandle(),
+        weights.deviceByteOffset(),
+        rows,
+        experts,
+        top_k,
+        logit_scale,
+        route_scale,
+    ) == 0;
 }
 
 /// Top `top_k` of each logits row into `ids` and `weights` on the device.

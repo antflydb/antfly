@@ -127,5 +127,9 @@ RMS_Q8_ENTRY(antfly_rms_add_scale_q8_1_2560_tile256, 2u, true, 10u)
 RMS_Q8_ENTRY(antfly_rms_q8_1_1536_tile256, 0u, true, 6u)
 RMS_Q8_ENTRY(antfly_rms_add_q8_1_1536_tile256, 1u, true, 6u)
 RMS_Q8_ENTRY(antfly_rms_add_scale_q8_1_1536_tile256, 2u, true, 6u)
+RMS_Q8_ENTRY(antfly_rms_q8_1_1024_tile256, 0u, true, 4u)
+RMS_Q8_ENTRY(antfly_rms_add_q8_1_1024_tile256, 1u, true, 4u)
+RMS_Q8_ENTRY(antfly_rms_q8_1_2048_tile256, 0u, true, 8u)
+RMS_Q8_ENTRY(antfly_rms_add_q8_1_2048_tile256, 1u, true, 8u)
 #undef RMS_Q8_ENTRY
 // tile-codegen:end rms_q8_1.register_rows family

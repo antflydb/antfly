@@ -21120,7 +21120,9 @@ fn tryRmsQ8Mirror(
     // Default on: GB10, E2B 116.9 -> 126.6 tok/s and E4B 69.7 -> 70.0 at 256
     // tokens with the same tokens. ANTFLY_INFERENCE_CUDA_RMS_Q8_1_MIRROR=0
     // keeps the separate norm and quantize.
-    if (!kernels_mod.KernelModule.rmsQ8MirrorWidth(dim) or self.capability_profile != .gemma4 or
+    // Gemma 4 and causal transformers (whose Q4_K/Q6_K projections read the
+    // mirror through `kquant_q8_1_gemv`).
+    if (!kernels_mod.KernelModule.rmsQ8MirrorWidth(dim) or (self.capability_profile != .gemma4 and self.capability_profile != .causal_transformer) or
         self.ctx.info.compute_major < 8 or !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_RMS_Q8_1_MIRROR", true)) return null;
     // Prefill rows reach here first, outside capture: retain the ring then.
     if (self.rms_q8_ring.ptr == 0 and !self.rms_q8_ring_unavailable) {
@@ -26007,6 +26009,14 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
                         self.dispatch_stats.note(self.allocator, .linear_no_bias, .q4_k, .q4_simt, .none, tcFallbackReason(weight_tensor, variant, .q4_k_hmma), rows, in_dim, out_dim, 0);
                     }
                 } else {
+                    if (try launchQuantMmRows(self, .q4_k, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim)) {
+                        self.dispatch_stats.note(self.allocator, .linear_no_bias, .q4_k, .q4_simt, .none, tcUnavailableReason(), rows, in_dim, out_dim, 0);
+                        return;
+                    }
+                    if (rows == 1 and try launchKQuantQ8_1Row(self, false, device, input_tensor, weight_tensor.buffer, in_dim, out_dim)) {
+                        self.dispatch_stats.note(self.allocator, .linear_no_bias, .q4_k, .q4_simt, .none, tcUnavailableReason(), rows, in_dim, out_dim, 0);
+                        return;
+                    }
                     if (rows == 1 and cudaEnableQ4KDecodeFast()) {
                         var used_fallback = false;
                         if (cudaEnableQ4KDecodeTile8()) {
@@ -26073,6 +26083,14 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
                         }
                         self.dispatch_stats.note(self.allocator, .linear_no_bias, .q6_k, .q6_simt, .none, tcUnavailableReason(), rows, in_dim, out_dim, 0);
                         self.stats.launch_linear += 1;
+                        return;
+                    }
+                    if (try launchQuantMmRows(self, .q6_k, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim)) {
+                        self.dispatch_stats.note(self.allocator, .linear_no_bias, .q6_k, .q6_simt, .none, tcUnavailableReason(), rows, in_dim, out_dim, 0);
+                        return;
+                    }
+                    if (rows == 1 and try launchKQuantQ8_1Row(self, true, device, input_tensor, weight_tensor.buffer, in_dim, out_dim)) {
+                        self.dispatch_stats.note(self.allocator, .linear_no_bias, .q6_k, .q6_simt, .none, tcUnavailableReason(), rows, in_dim, out_dim, 0);
                         return;
                     }
                     try self.kernels.launchLinearQ6KTile4F32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim);
@@ -27244,6 +27262,8 @@ fn linearNoBiasQkv(ctx: *anyopaque, input: CT, q_weight: CT, k_weight: CT, v_wei
     const v_weight_bf16 = if (use_hybrid_bf16) v_mirror.? else v_weight_tensor.buffer;
     const use_q8 = !use_hybrid_bf16 and isKnownQuant(q_weight_tensor, .Q8_0) and isKnownQuant(k_weight_tensor, .Q8_0) and isKnownQuant(v_weight_tensor, .Q8_0);
     const use_q4_0 = !use_hybrid_bf16 and isKnownQuant(q_weight_tensor, .Q4_0) and isKnownQuant(k_weight_tensor, .Q4_0) and isKnownQuant(v_weight_tensor, .Q4_0);
+    // Single-row Q4_K projections take the q8_1 integer dots one by one.
+    if (!use_hybrid_bf16 and isKnownQuant(q_weight_tensor, .Q4_K) and kQuantQ8_1Available(self, rows, in_dim)) return null;
     const use_q4 = !use_hybrid_bf16 and isKnownQuant(q_weight_tensor, .Q4_K) and isKnownQuant(k_weight_tensor, .Q4_K) and isKnownQuant(v_weight_tensor, .Q4_K);
     const use_q4_q4_f32 = !use_hybrid_bf16 and isKnownQuant(q_weight_tensor, .Q4_K) and isKnownQuant(k_weight_tensor, .Q4_K) and
         v_weight_tensor.dtype == .f32 and v_weight_tensor.quant_type == null;
@@ -27783,7 +27803,8 @@ fn linearNoBiasPair(ctx: *anyopaque, input: CT, weight_a: CT, weight_b: CT, rows
     const weight_b_bf16 = if (use_hybrid_bf16) mirror_b.? else weight_b_tensor.buffer;
     const use_q8 = !use_hybrid_bf16 and isKnownQuant(weight_a_tensor, .Q8_0) and isKnownQuant(weight_b_tensor, .Q8_0);
     const use_q4_0 = !use_hybrid_bf16 and isKnownQuant(weight_a_tensor, .Q4_0) and isKnownQuant(weight_b_tensor, .Q4_0);
-    const use_q4 = !use_hybrid_bf16 and isKnownQuant(weight_a_tensor, .Q4_K) and isKnownQuant(weight_b_tensor, .Q4_K);
+    const use_q4 = !use_hybrid_bf16 and isKnownQuant(weight_a_tensor, .Q4_K) and isKnownQuant(weight_b_tensor, .Q4_K) and
+        !kQuantQ8_1Available(self, rows, in_dim);
     const use_f16 = isF16Weight(weight_a_tensor) and isF16Weight(weight_b_tensor);
     const use_bf16 = use_hybrid_bf16 or (isBf16Weight(weight_a_tensor) and isBf16Weight(weight_b_tensor));
     if (!use_q8 and !use_q4_0 and !use_q4 and !use_f16 and !use_bf16) {
@@ -29562,13 +29583,65 @@ fn siluMultiply(ctx: *anyopaque, gate: CT, up: CT) anyerror!?CT {
     return output.intoTensor();
 }
 
+/// Q4_K/Q6_K weights against q8_1 activations (`lib/tile`
+/// `kquant_q8_1_gemv`), about 4x the per-value tile kernels on a GB10.
+/// Routed experts always take it (ANTFLY_INFERENCE_CUDA_KQUANT_Q8_1=0 opts
+/// out). A single-row projection takes it when its input already carries a
+/// q8_1 copy, or always with =1: a separate quantize launch per projection
+/// costs more than the faster kernel saves in small-model decode (Qwen3
+/// 0.6B on a GB10: 14.3 against 12.3 ms a token).
+fn cudaKQuantQ8_1Enabled() bool {
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_KQUANT_Q8_1", true);
+}
+
+fn kQuantQ8_1RowForced() bool {
+    return std.mem.eql(u8, platform.env.getenv("ANTFLY_INFERENCE_CUDA_KQUANT_Q8_1") orelse "", "1");
+}
+
+fn kQuantQ8_1Available(self: *const CudaCompute, rows: usize, in_dim: usize) bool {
+    return rows == 1 and in_dim % 256 == 0 and kQuantQ8_1RowForced() and self.kernels.q4_k_q8_1_gemv != null;
+}
+
+/// One row through a Q4_K or Q6_K matrix via q8_1; false when the image or
+/// a capture-safe scratch is unavailable (the caller keeps its route).
+fn launchKQuantQ8_1Row(self: *CudaCompute, q6: bool, dst: buffer_mod.DeviceBuffer, input_tensor: *const CudaTensor, weight: buffer_mod.DeviceBuffer, in_dim: usize, out_dim: usize) !bool {
+    if (in_dim % 256 != 0 or !cudaKQuantQ8_1Enabled() or self.kernels.q4_k_q8_1_gemv == null) return false;
+    const input = input_tensor.buffer;
+    if (borrowRmsQ8Mirror(self, input_tensor, 1, in_dim)) |mirror| {
+        self.kernels.launchKQuantQ8_1Gemv(&self.ctx, q6, dst, mirror, weight, .{}, 1, 0, in_dim, out_dim, out_dim, 0, 1) catch |err| switch (err) {
+            error.CudaKernelUnavailable, error.InvalidCudaState => return false,
+            else => return err,
+        };
+        self.stats.launch_linear += 1;
+        return true;
+    }
+    if (!kQuantQ8_1Available(self, 1, in_dim)) return false;
+    const layout = try ProjectionArgmaxScratch.Layout.init(0, (in_dim / 32) * 36, 0);
+    var scratch = ProjectionArgmaxScratch.acquireForDecoderReplay(self, layout, &.{}) catch |err| switch (err) {
+        error.CudaGraphCaptureUnsafeTempAlloc => return false,
+        else => return err,
+    };
+    defer scratch.deinit(self);
+    self.kernels.launchQuantizeF32Q8_1Rows(&self.ctx, scratch.quantized_input, input, 1, in_dim) catch |err| switch (err) {
+        error.CudaKernelUnavailable, error.InvalidCudaState => return false,
+        else => return err,
+    };
+    self.kernels.launchKQuantQ8_1Gemv(&self.ctx, q6, dst, scratch.quantized_input, weight, .{}, 1, 0, in_dim, out_dim, out_dim, 0, 1) catch |err| switch (err) {
+        error.CudaKernelUnavailable, error.InvalidCudaState => return false,
+        else => return err,
+    };
+    self.stats.launch_linear += 1;
+    return true;
+}
+
 /// Device route selection: the qualified A4B schedule when it applies,
-/// otherwise the generic top-k (softmax over the selected logits, the
-/// per-expert scale folded into the route weights).
+/// otherwise `lib/tile` `route_select` (softmax or biased-sigmoid scoring,
+/// the per-expert scale folded into the route weights).
 fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
     if (try gemma4_family.a4bScheduleSelectRoutes(ctx, request)) |routes| return routes;
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (request.total == 0 or request.top_k == 0 or request.top_k > 8 or request.top_k > request.num_experts or request.num_experts > 1024) return null;
+    if (request.total == 0 or request.top_k == 0 or request.top_k > 8 or request.top_k > request.num_experts or
+        (request.scoring == .biased_sigmoid and request.route_bias == null)) return null;
     const logits = tensorFromCt(request.router_logits);
     try ensureF32(logits);
     try ensureCount(logits, try checkedMul(request.total, request.num_experts));
@@ -29583,7 +29656,13 @@ fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesT
     errdefer discardUnpublishedDeviceBuffer(self, &ids);
     var weights = try allocDeviceBuffer(self, try checkedMul(routes, @sizeOf(f32)));
     errdefer discardUnpublishedDeviceBuffer(self, &weights);
-    self.kernels.launchMoeTopKRowsF32(&self.ctx, ids, weights, logits.buffer, scale, request.total, request.num_experts, request.top_k, request.router_logit_scale) catch |err| switch (err) {
+    const bias: buffer_mod.DeviceBuffer = if (request.route_bias) |bias_ct| blk: {
+        const tensor = tensorFromCt(bias_ct);
+        try ensureF32(tensor);
+        if (tensor.elem_count < request.num_experts) return error.InvalidShape;
+        break :blk tensor.buffer;
+    } else .{};
+    self.kernels.launchRouteSelect(&self.ctx, request.scoring == .biased_sigmoid, ids, weights, logits.buffer, bias, scale orelse .{}, request.total, request.num_experts, request.top_k, request.router_logit_scale, request.route_scale) catch |err| switch (err) {
         error.CudaKernelUnavailable => return null,
         else => return err,
     };
@@ -29595,6 +29674,75 @@ fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesT
     errdefer freeTensor(ctx, ids_ct);
     return .{ .ids = ids_ct, .weights = try createTensor(self, weights, weights_shape, routes) };
 }
+
+const grouped_routed_min_tokens = 16;
+
+/// Prompt-sized Q4_K/Q6_K projections through the WMMA tiles
+/// (`quant_matmul`) instead of the per-value tile kernels.
+/// ANTFLY_INFERENCE_CUDA_QUANT_MM=0 keeps the tile kernels.
+fn launchQuantMmRows(self: *CudaCompute, format: kernels_mod.KernelModule.RoutedRowFormat, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, rows: usize, in_dim: usize, out_dim: usize) !bool {
+    if (rows < grouped_routed_min_tokens or !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_QUANT_MM", true)) return false;
+    self.kernels.launchQuantMm(&self.ctx, format, dst, input, weight, rows, in_dim, out_dim) catch |err| switch (err) {
+        error.CudaKernelUnavailable, error.InvalidCudaState => return false,
+        else => return err,
+    };
+    self.stats.launch_linear += 1;
+    return true;
+}
+
+/// A routed call's routes grouped by expert for the WMMA tiles.
+const RouteGrouping = struct {
+    scratch: buffer_mod.DeviceBuffer,
+    counts: buffer_mod.DeviceBuffer,
+    cursors: buffer_mod.DeviceBuffer,
+    sorted: buffer_mod.DeviceBuffer,
+    tiles: buffer_mod.DeviceBuffer,
+    tile_count: buffer_mod.DeviceBuffer,
+    max_tiles: usize,
+
+    fn build(compute: *CudaCompute, ids: buffer_mod.DeviceBuffer, routes: usize, experts: usize) !?RouteGrouping {
+        if (compute.kernels.route_group_count == null or compute.kernels.q4_0_grouped_mm == null) return null;
+        const max_tiles = routes / 64 + @min(routes, experts);
+        if (max_tiles > 65535) return null;
+        const counts_bytes = experts * 4;
+        const total = counts_bytes * 2 + routes * 4 + max_tiles * 16 + 16;
+        var scratch = try allocDeviceBuffer(compute, total);
+        errdefer releaseDeviceBuffer(compute, &scratch);
+        const counts = buffer_mod.DeviceBuffer{ .ptr = scratch.ptr, .len = counts_bytes };
+        // 0.0f is all-zero bits: the counts start at zero.
+        try compute.kernels.launchFillF32(&compute.ctx, counts, experts, 0.0);
+        var self: RouteGrouping = .{
+            .scratch = scratch,
+            .counts = counts,
+            .cursors = .{ .ptr = scratch.ptr + counts_bytes, .len = counts_bytes },
+            .sorted = .{ .ptr = scratch.ptr + 2 * counts_bytes, .len = routes * 4 },
+            .tile_count = .{ .ptr = scratch.ptr + 2 * counts_bytes + routes * 4, .len = 16 },
+            .tiles = .{ .ptr = scratch.ptr + 2 * counts_bytes + routes * 4 + 16, .len = max_tiles * 16 },
+            .max_tiles = max_tiles,
+        };
+        compute.kernels.launchRouteGroups(&compute.ctx, ids, self.counts, self.cursors, self.sorted, self.tiles, self.tile_count, routes, experts, max_tiles) catch |err| switch (err) {
+            error.CudaKernelUnavailable, error.InvalidCudaState => {
+                self.deinit(compute);
+                return null;
+            },
+            else => return err,
+        };
+        return self;
+    }
+
+    fn project(self: *const RouteGrouping, compute: *CudaCompute, format: kernels_mod.KernelModule.RoutedRowFormat, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, w: *const CudaTensor, routes_per_input: usize, in_dim: usize, out_dim: usize) !bool {
+        compute.kernels.launchGroupedQuantMm(&compute.ctx, format, dst, input, w.buffer, self.sorted, self.tiles, self.tile_count, self.max_tiles, routes_per_input, in_dim, out_dim, out_dim, 0) catch |err| switch (err) {
+            error.CudaKernelUnavailable, error.InvalidCudaState => return false,
+            else => return err,
+        };
+        compute.stats.launch_linear += 1;
+        return true;
+    }
+
+    fn deinit(self: *RouteGrouping, compute: *CudaCompute) void {
+        releaseDeviceBuffer(compute, &self.scratch);
+    }
+};
 
 /// The routed-row format of a packed expert tensor, or null.
 fn routedRowFormat(tensor: *const CudaTensor) ?kernels_mod.KernelModule.RoutedRowFormat {
@@ -29614,7 +29762,7 @@ fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsReque
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const k = request.top_k;
     const routes = try checkedMul(request.total, k);
-    if (request.total == 0 or k == 0 or k > 8 or routes > 65535) return null;
+    if (request.total == 0 or k == 0 or k > 8 or (routes > 65535 and request.total < grouped_routed_min_tokens)) return null;
     const ids = tensorFromCt(request.route_ids);
     const weights = tensorFromCt(request.route_weights);
     if (ids.elem_count != routes or weights.elem_count != routes) return null;
@@ -29632,7 +29780,23 @@ fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsReque
     var up = try OwnedF32Output.alloc2(self, routes, request.inter_size, try checkedMul(routes, request.inter_size));
     defer up.deinit();
     const project = struct {
-        fn run(compute: *CudaCompute, format: kernels_mod.KernelModule.RoutedRowFormat, dst: buffer_mod.DeviceBuffer, x: buffer_mod.DeviceBuffer, w: *const CudaTensor, route_ids: buffer_mod.DeviceBuffer, route_count: usize, per_input: usize, in_dim: usize, out_dim: usize, experts: usize) !bool {
+        // K-quants take the q8_1 integer dots over a quantized copy of the
+        // input rows; Q4_0 the F32 routed row GEMV.
+        fn run(compute: *CudaCompute, format: kernels_mod.KernelModule.RoutedRowFormat, dst: buffer_mod.DeviceBuffer, x: buffer_mod.DeviceBuffer, x_rows: usize, w: *const CudaTensor, route_ids: buffer_mod.DeviceBuffer, route_count: usize, per_input: usize, in_dim: usize, out_dim: usize, experts: usize) !bool {
+            if (format != .q4_0 and in_dim % 256 == 0 and cudaKQuantQ8_1Enabled() and compute.kernels.q4_k_q8_1_routed_gemv != null) q8: {
+                var quantized = try allocDeviceBuffer(compute, try checkedMul(x_rows, (in_dim / 32) * 36));
+                defer releaseDeviceBuffer(compute, &quantized);
+                compute.kernels.launchQuantizeF32Q8_1Rows(&compute.ctx, quantized, x, x_rows, in_dim) catch |err| switch (err) {
+                    error.CudaKernelUnavailable, error.InvalidCudaState => break :q8,
+                    else => return err,
+                };
+                compute.kernels.launchKQuantQ8_1Gemv(&compute.ctx, format == .q6_k, dst, quantized, w.buffer, route_ids, route_count, per_input, in_dim, out_dim, out_dim, 0, experts) catch |err| switch (err) {
+                    error.CudaKernelUnavailable, error.InvalidCudaState => break :q8,
+                    else => return err,
+                };
+                compute.stats.launch_linear += 1;
+                return true;
+            }
             compute.kernels.launchRoutedRowGemv(&compute.ctx, format, dst, x, w.buffer, route_ids, route_count, per_input, in_dim, out_dim, out_dim, 0, experts) catch |err| switch (err) {
                 error.CudaKernelUnavailable, error.InvalidCudaState => return false,
                 else => return err,
@@ -29641,17 +29805,29 @@ fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsReque
             return true;
         }
     }.run;
-    if (!try project(self, gate_format, gate.buffer, input.buffer, gate_w, ids.buffer, routes, k, request.hidden_size, request.inter_size, request.num_experts)) return null;
-    if (!try project(self, up_format, up.buffer, input.buffer, up_w, ids.buffer, routes, k, request.hidden_size, request.inter_size, request.num_experts)) return null;
+    // Prompts: group routes by expert once and run the WMMA tiles over each
+    // expert's gathered rows (`quant_matmul`); decode: a row GEMV per route.
+    var grouping: ?RouteGrouping = if (request.total >= grouped_routed_min_tokens) try RouteGrouping.build(self, ids.buffer, routes, request.num_experts) else null;
+    defer if (grouping) |*g| g.deinit(self);
+    if (grouping) |*g| {
+        if (try g.project(self, gate_format, gate.buffer, input.buffer, gate_w, k, request.hidden_size, request.inter_size) and
+            try g.project(self, up_format, up.buffer, input.buffer, up_w, k, request.hidden_size, request.inter_size))
+        {} else return null;
+    } else {
+        if (!try project(self, gate_format, gate.buffer, input.buffer, request.total, gate_w, ids.buffer, routes, k, request.hidden_size, request.inter_size, request.num_experts)) return null;
+        if (!try project(self, up_format, up.buffer, input.buffer, request.total, up_w, ids.buffer, routes, k, request.hidden_size, request.inter_size, request.num_experts)) return null;
+    }
     var activated = try OwnedF32Output.alloc2(self, routes, request.inter_size, try checkedMul(routes, request.inter_size));
     defer activated.deinit();
     try self.kernels.launchActivationMultiplyF32(&self.ctx, activated.buffer, gate.buffer, up.buffer, try checkedMul(routes, request.inter_size), @backingInt(request.activation));
     var down = try OwnedF32Output.alloc2(self, routes, request.hidden_size, try checkedMul(routes, request.hidden_size));
     defer down.deinit();
-    if (!try project(self, down_format, down.buffer, activated.buffer, down_w, ids.buffer, routes, 0, request.inter_size, request.hidden_size, request.num_experts)) return null;
+    if (grouping) |*g| {
+        if (!try g.project(self, down_format, down.buffer, activated.buffer, down_w, 0, request.inter_size, request.hidden_size)) return null;
+    } else if (!try project(self, down_format, down.buffer, activated.buffer, routes, down_w, ids.buffer, routes, 0, request.inter_size, request.hidden_size, request.num_experts)) return null;
     var output = try OwnedF32Output.alloc2(self, request.total, request.hidden_size, try checkedMul(request.total, request.hidden_size));
     defer output.deinit();
-    try self.kernels.launchMoeCombineRowsF32(&self.ctx, output.buffer, down.buffer, weights.buffer, request.total, k, request.hidden_size);
+    try self.kernels.launchRouteReduce(&self.ctx, output.buffer, down.buffer, weights.buffer, request.total, k, request.hidden_size);
     return output.intoTensor();
 }
 

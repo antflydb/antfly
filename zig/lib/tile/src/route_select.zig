@@ -1,0 +1,247 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Mixture-of-experts route selection and the per-token route reduction,
+//! one schedule for Metal and CUDA.
+//!
+//! Selection: one 32-lane group per token row. Lane `l` scans experts
+//! `l, l + 32, ...` for its best not-yet-chosen candidate (higher score,
+//! ties to the lower id), the group takes the best of the 32 by an xor
+//! butterfly on (score, id), and that repeats `top_k` times. Then lane 0
+//! writes the ids in selection order and their weights:
+//!
+//! - `softmax`: score `s * logit`; weight the softmax over the selected
+//!   scores (equal to the full softmax renormalized over the selection).
+//! - `biased_sigmoid`: score `sigmoid(logit) + bias[e]` (the bias steers
+//!   selection only); weight `sigmoid(logit_i) / sum_selected * route_scale`.
+//!
+//! An optional per-expert scale multiplies each weight (`scale[id]`).
+//!
+//! Reduction: output row `t` is the sum over its `top_k` routes, in route
+//! order, of `route_output[t * top_k + j] * weight[t * top_k + j]`.
+//!
+//! Launch contract: select, grid `rows`, 32 threads; reduce, one thread per
+//! output value. Arguments by value on CUDA, `constant` params on Metal
+//! (`antfly_route_select_params` / `antfly_route_reduce_params`).
+
+const std = @import("std");
+const template = @import("source_template.zig");
+
+const fmt = std.fmt.comptimePrint;
+
+pub const Lang = enum { metal, cuda };
+
+pub const Scoring = enum { softmax, biased_sigmoid };
+
+pub const Select = struct {
+    name: []const u8,
+    scoring: Scoring,
+};
+
+fn dialect(comptime lang: Lang) type {
+    return struct {
+        const dev = if (lang == .metal) "device " else "";
+        const uint = if (lang == .metal) "uint" else "unsigned int";
+        const inl = if (lang == .metal) "__attribute__((always_inline)) inline" else "static __device__ __forceinline__";
+        fn shuffleXor(comptime v: []const u8, comptime off: []const u8) []const u8 {
+            return if (lang == .metal) fmt("simd_shuffle_xor({s}, {s})", .{ v, off }) else fmt("__shfl_xor_sync(0xffffffffu, {s}, {s})", .{ v, off });
+        }
+        fn shuffle(comptime v: []const u8, comptime lane: []const u8) []const u8 {
+            return if (lang == .metal) fmt("simd_shuffle({s}, {s})", .{ v, lane }) else fmt("__shfl_sync(0xffffffffu, {s}, {s})", .{ v, lane });
+        }
+    };
+}
+
+fn body(comptime lang: Lang) []const u8 {
+    const w = dialect(lang);
+    return template.render(
+        \\// Best of (score, id) across the 32 lanes; ties to the lower id.
+        \\{{inl}} void antfly_route_best(thread_float &score, thread_uint &id) {
+        \\    for ({{uint}} off = 16u; off > 0u; off >>= 1u) {
+        \\        const float other = {{xs}}; const {{uint}} other_id = {{xi}};
+        \\        if (other > score || (other == score && other_id < id)) { score = other; id = other_id; }
+        \\    }
+        \\}
+        \\template<bool BiasedSigmoid> {{inl}} void antfly_route_select_row({{dev}}const float *logits, {{dev}}const float *bias, {{dev}}const float *expert_scale, {{dev}}{{uint}} *ids, {{dev}}float *weights, {{uint}} row, {{uint}} experts, {{uint}} top_k, float logit_scale, float route_scale, {{uint}} lane) {
+        \\    {{dev}}const float *l = logits + ({{ulong}})row * experts;
+        \\    {{uint}} chosen[8]; float chosen_score[8];
+        \\    for ({{uint}} slot = 0u; slot < top_k; ++slot) {
+        \\        float best = -3.402823466e+38f; {{uint}} best_id = 0xffffffffu;
+        \\        for ({{uint}} e = lane; e < experts; e += 32u) {
+        \\            bool taken = false;
+        \\            for ({{uint}} p = 0u; p < slot; ++p) taken = taken || chosen[p] == e;
+        \\            if (taken) continue;
+        \\            const float s = BiasedSigmoid ? 1.0f / (1.0f + exp(-l[e])) + bias[e] : l[e] * logit_scale;
+        \\            if (s > best || (s == best && e < best_id)) { best = s; best_id = e; }
+        \\        }
+        \\        antfly_route_best(best, best_id);
+        \\        chosen[slot] = best_id; chosen_score[slot] = best;
+        \\    }
+        \\    if (lane != 0u) return;
+        \\    float w[8]; float total = 0.0f;
+        \\    for ({{uint}} slot = 0u; slot < top_k; ++slot) {
+        \\        w[slot] = BiasedSigmoid ? 1.0f / (1.0f + exp(-l[chosen[slot]])) : exp(chosen_score[slot] - chosen_score[0]);
+        \\        total += w[slot];
+        \\    }
+        \\    const float norm = total > 0.0f ? (BiasedSigmoid ? route_scale : 1.0f) / total : 0.0f;
+        \\    for ({{uint}} slot = 0u; slot < top_k; ++slot) {
+        \\        const {{uint}} e = chosen[slot];
+        \\        ids[({{ulong}})row * top_k + slot] = e;
+        \\        weights[({{ulong}})row * top_k + slot] = w[slot] * norm * (expert_scale ? expert_scale[e] : 1.0f);
+        \\    }
+        \\}
+        \\{{inl}} void antfly_route_reduce_value({{dev}}const float *route_output, {{dev}}const float *weights, {{dev}}float *output, {{uint}} rows, {{uint}} top_k, {{uint}} dim, {{uint}} index) {
+        \\    if (index >= rows * dim) return;
+        \\    const {{uint}} row = index / dim; const {{uint}} col = index - row * dim;
+        \\    float value = 0.0f;
+        \\    for ({{uint}} j = 0u; j < top_k; ++j) {
+        \\        const {{uint}} route = row * top_k + j;
+        \\        value += route_output[({{ulong}})route * dim + col] * weights[route];
+        \\    }
+        \\    output[index] = value;
+        \\}
+        \\
+    , .{
+        .inl = w.inl,
+        .dev = w.dev,
+        .uint = w.uint,
+        .ulong = if (lang == .metal) "ulong" else "unsigned long long",
+        .xs = w.shuffleXor("score", "off"),
+        .xi = w.shuffleXor("id", "off"),
+    });
+}
+
+/// Helpers once per source: the shared select and reduce bodies.
+pub fn renderHelpers(comptime lang: Lang) []const u8 {
+    comptime {
+        const params = if (lang == .metal)
+            "struct antfly_route_select_params { uint rows, experts, top_k; float logit_scale, route_scale; uint has_scale; };\n" ++
+                "struct antfly_route_reduce_params { uint rows, top_k, dim; };\n"
+        else
+            "";
+        // Metal references are `thread T &`; CUDA plain references.
+        const refs = if (lang == .metal) "#define thread_float thread float\n#define thread_uint thread uint\n" else "#define thread_float float\n#define thread_uint unsigned int\n";
+        return params ++ refs ++ body(lang) ++ "#undef thread_float\n#undef thread_uint\n";
+    }
+}
+
+pub fn renderSelect(comptime desc: Select, comptime lang: Lang) []const u8 {
+    const biased = if (desc.scoring == .biased_sigmoid) "true" else "false";
+    return switch (lang) {
+        .metal => fmt(
+            \\kernel void {0s}(device const float *logits [[buffer(0)]], device const float *bias [[buffer(1)]], device const float *expert_scale [[buffer(2)]], device uint *ids [[buffer(3)]], device float *weights [[buffer(4)]], constant antfly_route_select_params &p [[buffer(5)]], uint row [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {{
+            \\    if (row >= p.rows || p.top_k == 0u || p.top_k > 8u || p.top_k > p.experts) return;
+            \\    antfly_route_select_row<{1s}>(logits, bias, p.has_scale != 0u ? expert_scale : nullptr, ids, weights, row, p.experts, p.top_k, p.logit_scale, p.route_scale, uint(lane));
+            \\}}
+            \\
+        , .{ desc.name, biased }),
+        .cuda => fmt(
+            \\extern "C" __global__ void {0s}(const float *logits, const float *bias, const float *expert_scale, unsigned int *ids, float *weights, unsigned int rows, unsigned int experts, unsigned int top_k, float logit_scale, float route_scale) {{
+            \\    if (blockIdx.x >= rows || top_k == 0u || top_k > 8u || top_k > experts) return;
+            \\    antfly_route_select_row<{1s}>(logits, bias, expert_scale, ids, weights, blockIdx.x, experts, top_k, logit_scale, route_scale, threadIdx.x & 31u);
+            \\}}
+            \\
+        , .{ desc.name, biased }),
+    };
+}
+
+pub fn renderReduce(comptime name: []const u8, comptime lang: Lang) []const u8 {
+    return switch (lang) {
+        .metal => fmt(
+            \\kernel void {0s}(device const float *route_output [[buffer(0)]], device const float *weights [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_route_reduce_params &p [[buffer(3)]], uint index [[thread_position_in_grid]]) {{
+            \\    antfly_route_reduce_value(route_output, weights, output, p.rows, p.top_k, p.dim, index);
+            \\}}
+            \\
+        , .{name}),
+        .cuda => fmt(
+            \\extern "C" __global__ void {0s}(const float *route_output, const float *weights, float *output, unsigned int rows, unsigned int top_k, unsigned int dim) {{
+            \\    antfly_route_reduce_value(route_output, weights, output, rows, top_k, dim, blockIdx.x * blockDim.x + threadIdx.x);
+            \\}}
+            \\
+        , .{name}),
+    };
+}
+
+/// The family: helpers, every selector, the reducer.
+pub fn renderFamily(comptime selects: []const Select, comptime reduce_name: []const u8, comptime lang: Lang) []const u8 {
+    comptime {
+        var out: []const u8 = renderHelpers(lang);
+        for (selects) |s| out = out ++ renderSelect(s, lang);
+        return out ++ renderReduce(reduce_name, lang);
+    }
+}
+
+pub const family_selects = [_]Select{
+    .{ .name = "antfly_route_select_softmax", .scoring = .softmax },
+    .{ .name = "antfly_route_select_biased_sigmoid", .scoring = .biased_sigmoid },
+};
+pub const family_reduce = "antfly_route_reduce";
+
+// ---------------------------------------------------------------------------
+// CPU reference.
+
+pub fn reference(scoring: Scoring, logits: []const f32, bias: []const f32, logit_scale: f32, route_scale: f32, top_k: usize, ids: []u32, weights: []f32) void {
+    var chosen: [8]u32 = undefined;
+    var score: [8]f32 = undefined;
+    for (0..top_k) |slot| {
+        var best: f32 = -std.math.floatMax(f32);
+        var best_id: u32 = std.math.maxInt(u32);
+        for (logits, 0..) |l, e| {
+            if (std.mem.indexOfScalar(u32, chosen[0..slot], @intCast(e)) != null) continue;
+            const s = if (scoring == .biased_sigmoid) 1.0 / (1.0 + @exp(-l)) + bias[e] else l * logit_scale;
+            if (s > best or (s == best and e < best_id)) {
+                best = s;
+                best_id = @intCast(e);
+            }
+        }
+        chosen[slot] = best_id;
+        score[slot] = best;
+    }
+    var total: f32 = 0;
+    for (0..top_k) |slot| {
+        weights[slot] = if (scoring == .biased_sigmoid) 1.0 / (1.0 + @exp(-logits[chosen[slot]])) else @exp(score[slot] - score[0]);
+        total += weights[slot];
+    }
+    const norm = (if (scoring == .biased_sigmoid) route_scale else 1.0) / total;
+    for (0..top_k) |slot| {
+        ids[slot] = chosen[slot];
+        weights[slot] *= norm;
+    }
+}
+
+test "route selection picks distinct top experts and normalizes" {
+    var logits: [40]f32 = undefined;
+    for (&logits, 0..) |*l, i| l.* = @as(f32, @floatFromInt((i * 17) % 40)) * 0.1 - 2.0;
+    const bias: [40]f32 = @splat(0);
+    var ids: [8]u32 = undefined;
+    var weights: [8]f32 = undefined;
+    reference(.softmax, &logits, &bias, 1.0, 1.0, 8, &ids, &weights);
+    var sum: f32 = 0;
+    for (weights) |w| sum += w;
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), sum, 1e-5);
+    for (ids[0..7], ids[1..8]) |a, b| try std.testing.expect(logits[a] >= logits[b]);
+    reference(.biased_sigmoid, &logits, &bias, 1.0, 2.5, 8, &ids, &weights);
+    sum = 0;
+    for (weights) |w| sum += w;
+    try std.testing.expectApproxEqAbs(@as(f32, 2.5), sum, 1e-5);
+}
+
+test "route selection renders both dialects" {
+    inline for (.{ Lang.metal, Lang.cuda }) |lang| {
+        const source = comptime renderFamily(&family_selects, family_reduce, lang);
+        try std.testing.expect(std.mem.indexOf(u8, source, "antfly_route_select_row<true>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, source, "antfly_route_reduce(") != null);
+    }
+}

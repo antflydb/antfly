@@ -13008,6 +13008,15 @@ fn moeFeedForwardInner(
                 if (skip_shared_expert) return routed_output;
                 return maybeAddSharedExpert(cb, allocator, config, input, routed_output, total, layer, name_buf);
             }
+            // No tuned schedule: the generic device-routed experts (any
+            // packed Q4_0/Q4_K/Q6_K geometry; grouped tiles for prompts).
+            // ANTFLY_GPT_HOST_MOE_ROUTES=1 keeps host routing.
+            if (!platform.env.getenvBool("ANTFLY_GPT_HOST_MOE_ROUTES")) {
+                if (try cb.moeDeviceRouted(&moe_request)) |routed_output| {
+                    if (skip_shared_expert) return routed_output;
+                    return maybeAddSharedExpert(cb, allocator, config, input, routed_output, total, layer, name_buf);
+                }
+            }
         }
     }
 
