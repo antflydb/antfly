@@ -3786,6 +3786,21 @@ pub const ProvisionedKernelOwnerSource = struct {
         applied.deinit(alloc);
     }
 
+    pub fn installStatementAtRaftEntry(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        install: *const @import("../data/statement_route.zig").Installation,
+        member: @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.Placement,
+    ) !void {
+        const record = &install.record;
+        const group = record.fence.route.group_id;
+        var lease = try self.acquireOrderedApplyLease(alloc, group, record.table, record.descriptor, false, record.installed);
+        defer lease.deinit();
+        const timeline = try lease.owner().timelineOwner(record.table, group);
+        _ = try install.applyReplica(alloc, member, timeline);
+        lease.entry.apply_handoff_until_ns.store(0, .release);
+    }
+
     /// Keep the validated row request alive for post-commit invalidation.
     /// The caller releases it after notifying the write source.
     pub fn applyReturningStatementAtRaftEntry(

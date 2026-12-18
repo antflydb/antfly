@@ -43,6 +43,19 @@ pub const Record = struct {
         current: Target,
         position: Position,
     ) !Record {
+        const bounds = try preparationBounds(a, intent, accepted_digest, current);
+        const record = Record{
+            .installed = position,
+            .bounds = bounds,
+            .table = current.table,
+            .descriptor = current.descriptor,
+            .fence = current.fence.*,
+        };
+        try record.validate(current.fence.route.group_id);
+        return record;
+    }
+
+    fn preparationBounds(a: std.mem.Allocator, intent: Intent, accepted_digest: [32]u8, current: Target) ![32]u8 {
         if (!std.meta.eql(try intent.digest(a), accepted_digest)) return error.InvalidTableTransitionFence;
         const fence = current.fence;
         const expected = try intent.timeline();
@@ -56,15 +69,11 @@ pub const Record = struct {
         } else return error.InvalidTimelineOwner;
         const ns = fence.route.identity_namespace;
         if (ns.shard_id != range.shard or ns.range_id != range.range) return error.InvalidTimelineOwner;
-        const record = Record{
-            .installed = position,
-            .bounds = range.bounds,
-            .table = current.table,
-            .descriptor = current.descriptor,
-            .fence = fence.*,
-        };
-        try record.validate(group);
-        return record;
+        if (current.descriptor.lsm_root_generation == 0 or fence.topology_epoch == 0 or fence.catalog_revision == 0) return error.InvalidTimelineOwner;
+        if (comptime @hasField(@TypeOf(fence.route), "execution")) {
+            if (fence.route.execution != .raft) return error.InvalidTimelineOwner;
+        }
+        return range.bounds;
     }
 
     pub fn target(self: *const Record) Target {
@@ -133,6 +142,92 @@ pub fn verifyPrimary(record: ?*const Record, group: u64, applied: u64, db: anyty
 }
 
 const max_body = 16 * 1024 * 1024;
+
+// The command carries the immutable metadata preparation so replay never
+// consults a newer catalog. No leader-supplied Raft position is accepted.
+// The leader must authorize these exact bytes against the frozen cut.
+const Intent = @import("../metadata/storage/statement_activation.zig").Intent;
+const profile = @import("../common/data_raft_protocol.zig").statement_v1_profile;
+const Install = struct {
+    statement_v1: []const u8,
+    table: []const u8,
+    batch: ?u8,
+    decoder: u16,
+    preparation: Intent,
+    predecessor: u64,
+    digest: [32]u8,
+    fence: Fence,
+    descriptor: Descriptor,
+};
+
+pub fn isInstall(bytes: []const u8) bool {
+    return std.mem.startsWith(u8, bytes, "{\"statement_v1\":\"install\",");
+}
+
+pub fn encodeInstall(a: std.mem.Allocator, intent: Intent, accepted: [32]u8, target: Target, predecessor: u64) ![]u8 {
+    try target.validate();
+    _ = try Record.preparationBounds(a, intent, accepted, target);
+    const bytes = try std.json.Stringify.valueAlloc(a, Install{
+        .statement_v1 = "install",
+        .table = target.table,
+        .batch = null,
+        .decoder = profile,
+        .preparation = intent,
+        .predecessor = predecessor,
+        .digest = accepted,
+        .fence = target.fence.*,
+        .descriptor = target.descriptor,
+    }, .{});
+    errdefer a.free(bytes);
+    if (bytes.len > max_body or !isInstall(bytes)) return error.InvalidTimelineRecord;
+    return bytes;
+}
+
+pub const Installation = struct {
+    wire: std.json.Parsed(Install),
+    record: Record,
+
+    /// The member comes from the local applied replica descriptor. Do
+    /// not copy the selected leader's physical identity into a follower.
+    /// The owner checks the supplied bounds against the mounted range.
+    pub fn applyReplica(
+        self: *const Installation,
+        a: std.mem.Allocator,
+        member: local.storage_read_consistency.ReadSafetyBarrier.Placement,
+        lease: anytype,
+    ) !local.storage_db_apply_receipts.visibility.InstalledBaseline {
+        const ns = lease.binding.namespace;
+        if (lease.group != self.record.fence.route.group_id or ns.table_id != self.record.fence.table_id or
+            !std.mem.eql(u8, lease.table, self.record.table)) return error.InvalidTimelineOwner;
+        return self.wire.value.preparation.installReplica(a, .{
+            .group = lease.group,
+            .shard = ns.shard_id,
+            .range = ns.range_id,
+            .primary_root = lease.binding.root,
+            .bounds = self.record.bounds,
+            .placement = member,
+        }, lease, self.record.installed, self.wire.value.predecessor);
+    }
+
+    pub fn deinit(self: *const Installation) void {
+        self.wire.deinit();
+    }
+};
+
+pub fn decodeInstall(a: std.mem.Allocator, group: u64, position: Position, bytes: []const u8) !Installation {
+    if (bytes.len > max_body or !isInstall(bytes)) return error.InvalidTimelineRecord;
+    var wire = try std.json.parseFromSlice(Install, a, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
+    errdefer wire.deinit();
+    const value = &wire.value;
+    if (value.predecessor >= position.index or value.batch != null or value.decoder != profile or value.fence.route.group_id != group)
+        return error.InvalidTimelineRecord;
+    const record = try Record.fromPreparation(a, value.preparation, value.digest, .{
+        .table = value.table,
+        .descriptor = value.descriptor,
+        .fence = &value.fence,
+    }, position);
+    return .{ .wire = wire, .record = record };
+}
 
 /// Own all slices after the borrowed control page is released.
 pub fn decode(a: std.mem.Allocator, group: u64, bytes: []const u8) !std.json.Parsed(Record) {

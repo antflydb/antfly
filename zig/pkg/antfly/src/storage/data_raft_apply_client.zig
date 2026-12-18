@@ -237,7 +237,12 @@ pub const RaftApplyStore = struct {
         if (response.ptr == null) return error.MissingTimelineBaseline;
         var parsed = try @import("../data/statement_route.zig").decode(alloc, group_id, response.slice());
         errdefer parsed.deinit();
-        _ = try parsed.value.forEntry(group_id, .{ .term = term, .index = index });
+        if (@import("../data/statement_route.zig").isInstall(bytes)) {
+            if (parsed.value.installed.term != term or parsed.value.installed.index != index)
+                return error.InvalidTimelinePosition;
+        } else {
+            _ = try parsed.value.forEntry(group_id, .{ .term = term, .index = index });
+        }
         return parsed;
     }
 
