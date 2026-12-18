@@ -223,6 +223,159 @@ def paired_logical_scans(records, queries):
     return result
 
 
+def compare_record_plans(control, planned):
+    """Compare installed bytes only for the identical records schedule."""
+    identities = []
+    reports = {}
+    for label, log in (("control", control), ("planned", planned)):
+        summary = check_schedule(log, require_costs=True)
+        records = checkpoint_records(log)
+        fixture = next(r for k, r in records if k == "fixture")
+        require(
+            fixture.get("query_hash") and fixture.get("dims"),
+            "missing fixture identity",
+        )
+        start = next(
+            i
+            for i, (k, r) in enumerate(records)
+            if k == "schedule" and r["schedule"] == "regroup" and r["cut"] == "4"
+        )
+        suffix = records[start + 1 :]
+        require(
+            summary["costs"]["records"]["cap"] == 1,
+            "expected individual record captures",
+        )
+        step = summary["costs"]["records"]["inserted"] // 4
+        cuts = []
+        previous = []
+        evicted = []
+        phases = []
+        io = {}
+        calls = byte_count = 0
+        pending = {}
+        for tag, r in suffix:
+            if tag == "evicted":
+                evicted.append((int(r["through"]), int(r["segment"]), int(r["bytes"])))
+            if tag == "chain":
+                if r["phase"] == "patch":
+                    require(
+                        int(r["reads"]) > 0 and int(r["read_bytes"]) > 0,
+                        "no physical patch reads",
+                    )
+                phases.append((int(r["through"]), r["phase"]))
+                totals = io.setdefault(r["phase"], {})
+                for name in ("reads", "read_bytes", "writes", "write_bytes"):
+                    value = int(r[name])
+                    require(value >= 0, "invalid device counter")
+                    totals[name] = totals.get(name, 0) + value
+            if tag in ("record_hash", "record_view", "delta_advice", "record_cost"):
+                require(tag not in pending, "duplicate checkpoint evidence")
+                pending[tag] = r
+            if tag != "record_view":
+                continue
+            i = int(r["cut"])
+            boundary = summary["rows"] - (4 - len(cuts)) * step
+            layout = "delta" if 0 < i < 4 else "full"
+            expected = {"record_hash", "record_view"}
+            if i:
+                expected.add("record_cost")
+            if layout == "delta":
+                expected.add("delta_advice")
+            require(
+                set(pending) == expected, "missing or unexpected checkpoint evidence"
+            )
+            h = pending["record_hash"]
+            require(
+                h["through"] == r["through"]
+                and h["layout"] == layout
+                and int(h["bytes"]) > 0
+                and i == len(cuts)
+                and int(r["through"]) == boundary
+                and int(r["segments"]) == (1 if i == 4 else i + 1),
+                "wrong publication boundary",
+            )
+            require(
+                evicted
+                == (
+                    [(boundary, j, size) for j, size in enumerate(previous)]
+                    if layout == "delta"
+                    else []
+                ),
+                "missing cold segment eviction",
+            )
+            require(
+                phases
+                == (
+                    [
+                        (boundary, phase)
+                        for phase in ("patch", "scan_and_seal", "readers", "publish")
+                    ]
+                    if layout == "delta"
+                    else []
+                ),
+                "missing checkpoint phase counters",
+            )
+            previous.append(int(h["bytes"]))
+            evicted.clear()
+            phases.clear()
+            digests = (h["sha256"], r["placement_hash"], r["order_hash"])
+            require(
+                all(
+                    len(d) == 64 and all(c in "0123456789abcdef" for c in d)
+                    for d in digests
+                ),
+                "invalid publication digest",
+            )
+            if layout == "delta":
+                advice = pending["delta_advice"]
+                n, size = int(advice["page_plan_calls"]), int(advice["page_plan_bytes"])
+                require(
+                    advice["through"] == r["through"]
+                    and (
+                        (n > 0 and size > 0) if label == "planned" else n == size == 0
+                    ),
+                    "missing planner contrast",
+                )
+                calls += n
+                byte_count += size
+            cost = pending.get("record_cost", {})
+            if i:
+                require(
+                    cost["schedule"] == "records"
+                    and int(cost["cut"]) == i
+                    and h["bytes"] == cost["segment"],
+                    "wrong installed size or cut",
+                )
+            cuts.append(
+                (
+                    r["through"],
+                    h["bytes"],
+                    digests,
+                    tuple(
+                        cost.get(k)
+                        for k in ("wal", "cap", "captures", "batches", "inserted")
+                    ),
+                )
+            )
+            pending.clear()
+        require(
+            len(cuts) == 5 and not pending and not evicted and not phases,
+            "incomplete publication proof",
+        )
+        identities.append((fixture, summary["queries"], cuts))
+        reports[label] = dict(
+            summary["costs"]["records"],
+            hint_calls=calls,
+            hint_bytes=byte_count,
+            delta_io=io,
+        )
+    require(
+        identities[0] == identities[1],
+        "changed fixture, segment, routing, ranking or WAL boundary",
+    )
+    return reports
+
+
 def compare_record_deltas(control, logical):
     """Require matching replay boundaries and inspect actual serialized components."""
     arms = []
@@ -325,11 +478,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     parser.add_argument("--require-costs", action="store_true")
-    parser.add_argument("--logical-log", type=Path)
+    pair = parser.add_mutually_exclusive_group()
+    pair.add_argument("--logical-log", type=Path)
+    pair.add_argument("--planned-log", type=Path)
     parser.add_argument("--require-paired-scans", action="store_true")
     args = parser.parse_args()
     report = (
-        compare_record_deltas(args.log.read_text(), args.logical_log.read_text())
+        compare_record_plans(args.log.read_text(), args.planned_log.read_text())
+        if args.planned_log
+        else compare_record_deltas(args.log.read_text(), args.logical_log.read_text())
         if args.logical_log
         else check_schedule(args.log.read_text(), require_costs=args.require_costs)
     )

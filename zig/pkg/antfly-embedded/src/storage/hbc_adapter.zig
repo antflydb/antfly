@@ -47510,6 +47510,17 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             }
             std.debug.print("checkpoint_component layout={s} through={} kind=framing entries=1 bytes={} deferred_append_repack={} repacked_leaves={}\n", .{ @tagName(layout), through, overhead, @intFromBool(result.deferred_append_repack), result.repacked_leaves });
             const patches = result.patch_stats;
+            if (platform.env.getenvBool("ANTFLY_BENCH_RECORD_HASH")) {
+                // Hash the installed extent outside checkpoint timing. Compare
+                // only equal publication cuts, including each intermediate delta.
+                const installed_bytes = gen.root.?.retained_segments[segments.len - 1].bytes();
+                if (installed_bytes.len != result.segment_len) return error.IncompleteRecordSegment;
+                var hash: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(installed_bytes, &hash, .{});
+                std.debug.print("checkpoint_record_hash through={} layout={s} bytes={} sha256={s}\n", .{
+                    through, @tagName(layout), installed_bytes.len, std.fmt.bytesToHex(hash, .lower),
+                });
+            }
             if (layout == .rows) std.debug.print("checkpoint_repack through={} retained_row_base_bytes={}\n", .{ through, patches.retained_row_base_bytes });
             if (cold_chain) {
                 std.debug.print("checkpoint_members through={} checked={} hints={} discovery_ns={} padding_bytes={} tight={}\n", .{
