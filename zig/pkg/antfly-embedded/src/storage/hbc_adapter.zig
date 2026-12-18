@@ -6468,7 +6468,10 @@ const PostingPagePlan = struct {
     const max_bytes = 64 * 1024 * 1024;
     const max_span = 1024 * 1024;
     const Range = struct {
-        segment: usize,
+        segment: u32,
+        // Last consumer relative to this bounded window. WAL recovery
+        // issues once, with no consumed keys.
+        needed: u32 = 0,
         start: usize,
         end: usize,
 
@@ -6494,7 +6497,7 @@ const PostingPagePlan = struct {
         if (plan.ranges.items.len == max_ranges) return error.PlanFull;
         plan.charge +|= std.mem.alignForward(usize, len + offset % std.heap.pageSize(), std.heap.pageSize());
         try plan.ranges.append(plan.worker_alloc orelse root.alloc, .{
-            .segment = segment,
+            .segment = std.math.cast(u32, segment) orelse return error.PlanFull,
             .start = std.mem.alignBackward(usize, offset, std.heap.pageSize()),
             .end = offset + len,
         });
@@ -6568,6 +6571,7 @@ const PostingPagePlan = struct {
                     r.end - last.start <= max_span)
                 {
                     last.end = @max(last.end, r.end);
+                    last.needed = @max(last.needed, r.needed);
                     continue;
                 }
             }
@@ -6583,21 +6587,27 @@ const PostingPagePlan = struct {
         var plan: PostingPagePlan = .{ .owners = owners };
         defer plan.ranges.deinit(root.alloc);
         const count = plan.collect(root, records) catch return records.len;
-        const stats = plan.issue(root, max_bytes, null);
+        const stats = issue(root, plan.coalesce(), max_bytes, null, 0, false);
         if (@import("dense_perf_experiments.zig").enabled("ANTFLY_DB_OPEN_PROFILE"))
             std.log.info("dense_wal_page_plan ranges={} hints={} hint_bytes={}", .{ plan.ranges.items.len, stats.calls, stats.bytes });
         return count;
     }
 
-    const Stats = struct { calls: usize = 0, bytes: usize = 0 };
+    const Stats = struct {
+        calls: usize = 0,
+        bytes: usize = 0,
+        pending: []const Range = &.{},
+    };
 
-    fn issue(plan: *@This(), root: *ExperimentalPostingReadState, budget: usize, scan: ?*PostingCheckpointScan) Stats {
+    fn issue(root: *ExperimentalPostingReadState, spans: []const Range, budget: usize, scan: ?*PostingCheckpointScan, consumed: usize, interrupt: bool) Stats {
         if (comptime builtin.os.tag != .linux) return .{};
         if (root.retained_segments.len != root.segments.len) return .{};
         var issued: usize = 0;
         var calls: usize = 0;
-        for (plan.coalesce()) |span| {
-            if (root.patch_cache_manager) |manager| if (manager.storage_io.readPressure()) break;
+        for (spans, 0..) |span, i| {
+            if (span.needed < consumed) continue;
+            if ((interrupt and calls > 0) or (root.patch_cache_manager != null and root.patch_cache_manager.?.storage_io.readPressure()))
+                return .{ .calls = calls, .bytes = issued, .pending = spans[i..] };
             if (scan) |progress| if (progress.pacing) |worker| {
                 if (worker.stopping(progress.manager)) break;
             };
@@ -6616,6 +6626,12 @@ const PostingPagePlan = struct {
     }
 };
 
+const checkpointInterruption = if (@hasDecl(@This(), "quickCheckpointInterruption")) @This().quickCheckpointInterruption else struct {
+    fn mode() u8 {
+        return 0;
+    }
+}.mode;
+
 // Plan in the same key order consumed by the streaming writer. Cap both
 // metadata work and speculative payload pages before the next yield. No
 // scratch or borrowed generation reference outlives this checkpoint.
@@ -6626,6 +6642,28 @@ const CheckpointPagePlan = struct {
     bytes: usize = 0,
     plan: PostingPagePlan,
     direct_nodes: ?*const NodePatchBudget = null,
+    // This slice borrows the coalesced range array, never file bytes.
+    // Discard it before the next window can change the array.
+    pending: []const PostingPagePlan.Range = &.{},
+    origin: usize = 0,
+    remaining: usize = 0,
+    interrupted: usize = 0,
+    resumed_calls: usize = 0,
+
+    fn record(self: *@This(), stats: PostingPagePlan.Stats, resumed: bool) void {
+        self.pending = stats.pending;
+        self.remaining -= stats.bytes;
+        self.calls += stats.calls;
+        self.bytes += stats.bytes;
+        if (resumed) self.resumed_calls += stats.calls;
+        if (stats.pending.len != 0) self.interrupted += 1;
+    }
+
+    fn resumeHints(self: *@This(), root: *ExperimentalPostingReadState, visited: usize, scan: *PostingCheckpointScan) void {
+        if (!PostingPagePlan.tryBegin(root)) return;
+        defer PostingPagePlan.active.unlock();
+        self.record(PostingPagePlan.issue(root, self.pending, self.remaining, scan, visited - self.origin, false), true);
+    }
 
     fn advance(
         self: *@This(),
@@ -6635,6 +6673,8 @@ const CheckpointPagePlan = struct {
         repacked: *const std.AutoHashMapUnmanaged(u64, void),
         scan: *PostingCheckpointScan,
     ) !void {
+        self.pending = &.{};
+        self.origin = self.through;
         const end = @min(keys.len, self.through +| 512);
         if (!PostingPagePlan.tryBegin(root)) {
             // A single demand fault can outlast the pressure that prevented
@@ -6672,15 +6712,19 @@ const CheckpointPagePlan = struct {
                 projected.charge(value.len);
                 continue;
             }
+            const first_range = self.plan.ranges.items.len;
             self.plan.dependency(root, id, kind) catch {
                 // Ordinary resolution below remains responsible for errors.
                 self.through = keys.len;
                 return;
             };
+            for (self.plan.ranges.items[first_range..]) |*span| span.needed = @intCast(self.through - self.origin);
         }
-        const stats = self.plan.issue(root, budget, scan);
-        self.calls += stats.calls;
-        self.bytes += stats.bytes;
+        self.remaining = budget;
+        // Only the standalone benchmark supplies an interruption hook.
+        const fault = checkpointInterruption();
+        self.record(PostingPagePlan.issue(root, self.plan.coalesce(), budget, scan, 0, fault != 0), false);
+        if (fault == 1) self.pending = &.{};
     }
 };
 
@@ -15766,6 +15810,7 @@ pub const HBCIndex = struct {
         };
         defer if (plan_pages) {
             pages.plan.ranges.deinit(alloc);
+            if (pages.interrupted != 0) std.log.info("dense_checkpoint_hints sequence={} interrupted={} resumed_calls={}", .{ covered_source_sequence, pages.interrupted, pages.resumed_calls });
             std.log.info("dense_checkpoint_page_plan sequence={} calls={} hint_bytes={}", .{ covered_source_sequence, pages.calls, pages.bytes });
         };
         for (keys, 1..) |key, visited| {
@@ -15779,7 +15824,13 @@ pub const HBCIndex = struct {
             } else if (pacing) |worker| {
                 if (worker.stopping(foreground_manager)) return error.Canceled;
             }
-            if (plan_pages and visited > pages.through) try pages.advance(root, keys, &latest, &repacked, &scan);
+            if (plan_pages) {
+                if (visited > pages.through) {
+                    try pages.advance(root, keys, &latest, &repacked, &scan);
+                } else if (pages.pending.len != 0 and experimentalPostingSegmentPatchKind(record_kind) != null) {
+                    pages.resumeHints(root, visited, &scan);
+                }
+            }
             if ((record_kind == .row_chunk and redirected_chunks.contains(id)) or
                 (record_kind == .quantized_checkpoint and repacked.contains(id))) continue;
             if (record_kind == .row_chunk) if (refs) |*plan| {
@@ -31438,6 +31489,34 @@ test "checkpoint patch window primes only selected delta bytes without bypassing
     defer second.deinit();
     file[0] ^= 1;
     try std.testing.expectError(error.PostingSegmentChecksumMismatch, second.getValueWithReadHint(11, .base_patch, hint));
+}
+
+test "checkpoint patch window retains only unissued hints on read pressure" {
+    const alloc = std.testing.allocator;
+    var pages = CheckpointPagePlan{ .plan = .{}, .remaining = CheckpointPagePlan.budget };
+    defer pages.plan.ranges.deinit(alloc);
+    const page = std.heap.pageSize();
+    try pages.plan.ranges.appendSlice(alloc, &.{
+        .{ .segment = 1, .needed = 4, .start = page, .end = 2 * page },
+        .{ .segment = 1, .needed = 1, .start = 0, .end = page },
+        .{ .segment = 2, .needed = 2, .start = 0, .end = 3 * page },
+        .{ .segment = 3, .needed = 3, .start = 0, .end = 2 * page },
+    });
+    const spans = pages.plan.coalesce();
+    try std.testing.expectEqual(3, spans.len);
+    try std.testing.expectEqual(4, spans[0].needed);
+    pages.record(.{ .calls = 1, .bytes = 2 * page, .pending = spans[1..] }, false);
+    try std.testing.expectEqual(2, pages.pending.len);
+    try std.testing.expectEqual(2, pages.pending[0].segment);
+    try std.testing.expectEqual(CheckpointPagePlan.budget - 2 * page, pages.remaining);
+    pages.record(.{ .pending = pages.pending[1..] }, true);
+    try std.testing.expectEqual(3, pages.pending[0].segment);
+    pages.record(.{ .calls = 1, .bytes = 2 * page }, true);
+    try std.testing.expectEqual(0, pages.pending.len);
+    try std.testing.expectEqual(2, pages.interrupted);
+    try std.testing.expectEqual(1, pages.resumed_calls);
+    try std.testing.expectEqual(2, pages.calls);
+    try std.testing.expectEqual(CheckpointPagePlan.budget - 4 * page, pages.remaining);
 }
 
 test "checkpoint patch window planner ignores deletes and repacked rows and yields on contention" {

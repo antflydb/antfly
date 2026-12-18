@@ -71,6 +71,15 @@ cat >>pkg/antfly-embedded/src/storage/hbc_adapter.zig <<'ZIG'
 
 // Force several owner handoffs on the small recovery fixture. This
 // declaration exists only in the standalone benchmark's disposable tree.
+pub fn quickCheckpointInterruption() u8 {
+    const mode = std.c.getenv("ANTFLY_BENCH_HBC_INTERRUPT") orelse return 0;
+    return switch (mode[0]) {
+        '1' => 1, // Drop the suffix as the original planner did.
+        '2' => 2, // Keep the suffix while yielding admission.
+        else => 0,
+    };
+}
+
 pub fn quickWalWaveLimit() usize {
     return if (std.c.getenv("ANTFLY_BENCH_HBC_SHORT_WAVES") != null) 256 else 65536;
 }
