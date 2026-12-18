@@ -16546,48 +16546,78 @@ pub const HBCIndex = struct {
         return requested;
     }
 
+    // A leaf may have all three scan keys in one overlay and in several
+    // ancestors. Validate only the newest owner, once, without populating
+    // the query cache. Tombstones count as keys for this election.
+    fn accelerationKeysPending(
+        self: *HBCIndex,
+        tip: *ExperimentalPostingReadGeneration,
+        layer: *ExperimentalPostingReadGeneration,
+        values: anytype,
+    ) bool {
+        var keys = values.keyIterator();
+        var visited: usize = 0;
+        while (keys.next()) |key| {
+            visited += 1;
+            if (visited % 256 == 0 and self.postingMaintenanceStopping()) return true;
+            const kind = experimentalPostingValueKeyKind(key.*) catch return true;
+            if (!experimentalPostingKindAffectsLeafScan(kind)) continue;
+            const id = experimentalPostingValueKeyId(key.*);
+            if (kind != .base and values.contains(experimentalPostingValueKey(id, .base))) continue;
+            if (kind == .quantized_checkpoint and values.contains(experimentalPostingValueKey(id, .posting_state))) continue;
+            const owner = tip.leafOwner(id).generation;
+            if (owner != layer) continue;
+            // A deleted, empty or internal node has no scan to accelerate.
+            // Trust only the winning layer's own admission record. A missing
+            // record cannot inherit a zero from an older version.
+            const cost = if (layer.root) |root| root.leaf_scan_bytes.get(id) else layer.leaf_scan_bytes.get(id);
+            if (cost) |known| if (known.bytes.unfiltered == 0 and known.vector_count == 0) continue;
+            if (self.postingMaintenanceStopping()) return true;
+            if (!(owner.validatesNativeRows(id) catch return true)) return true;
+        }
+        return false;
+    }
+
     /// Acceleration is independently retryable maintenance, not a reason to
     /// withdraw queryability or source coverage from a durable generation.
     pub fn nativePostingAccelerationPending(self: *HBCIndex) bool {
         if (!self.nativeHbcAuthoritative() or !self.metadata.use_quantization) return false;
         const generation = self.retainCurrentExperimentalPostingReadGeneration() orelse return false;
         defer generation.release();
-        const clean = &generation.acceleration_clean[@intFromBool(self.external_vector_projection_build_required)];
-        if (clean.load(.acquire)) return false;
+        return self.generationAccelerationPending(generation);
+    }
+
+    fn generationAccelerationPending(self: *HBCIndex, generation: *ExperimentalPostingReadGeneration) bool {
+        const required = self.external_vector_projection_build_required;
+        const policy = @intFromBool(required);
         var current: ?*ExperimentalPostingReadGeneration = generation;
         while (current) |item| : (current = item.parent) {
+            // Every newer shadow was validated above this point. A clean
+            // ancestor covers only untouched leaves under this same policy.
+            if (item.acceleration_clean[policy].load(.acquire)) break;
             if (self.postingMaintenanceStopping()) return true;
-            var keys = item.values.keyIterator();
-            while (keys.next()) |key| {
-                const kind = experimentalPostingValueKeyKind(key.*) catch continue;
-                if (experimentalPostingKindAffectsLeafScan(kind) and
-                    (generation.rowView(experimentalPostingValueKeyId(key.*)) catch return true) == null) return true;
-            }
+            if (self.accelerationKeysPending(generation, item, &item.values)) return true;
             if (item.root) |root| {
-                var materialized = root.materialized.keyIterator();
-                while (materialized.next()) |key| {
-                    const kind = experimentalPostingValueKeyKind(key.*) catch continue;
-                    if (experimentalPostingKindAffectsLeafScan(kind) and
-                        (generation.rowView(experimentalPostingValueKeyId(key.*)) catch return true) == null) return true;
-                }
+                if (self.accelerationKeysPending(generation, item, &root.materialized)) return true;
                 var pending = root.leaf_scan_bytes.iterator();
                 while (pending.next()) |leaf| {
                     if (self.postingMaintenanceStopping()) return true;
                     if (leaf.value_ptr.bytes.unfiltered == 0) continue;
-                    if ((generation.leafScanEntryUnmodified(leaf.key_ptr.*) catch return true) and
-                        (root.hasCurrentScan(leaf.key_ptr.*, self.external_vector_projection_build_required) catch return true)) continue;
-                    if ((generation.rowView(leaf.key_ptr.*) catch return true) != null) continue;
+                    const id = leaf.key_ptr.*;
+                    if (generation.leafOwner(id).shadowed or root.walShadowsLeafScan(id)) continue;
+                    if (root.hasCurrentScan(id, required) catch return true) continue;
+                    if (generation.validatesNativeRows(id) catch return true) continue;
                     var value = (root.resolveValueAlloc(self.alloc, leaf.key_ptr.*, .base) catch return true) orelse continue;
                     defer value.deinit(self.alloc);
                     const node = vectorindex_hbc.decodePackedNodeValue(value.bytes) catch return true;
                     if (!node.header.is_leaf or node.header.parent == 0 or node.ids_bytes.len == 0) continue;
                     const view = (root.leafScanViewIfUnmodified(leaf.key_ptr.*) catch return true) orelse return true;
-                    if (self.external_vector_projection_build_required and view.projections == null) return true;
+                    if (required and view.projections == null) return true;
                 }
             }
         }
         // Never cache failures, cancellation or a transient missing view.
-        clean.store(true, .release);
+        generation.acceleration_clean[policy].store(true, .release);
         return false;
     }
 
@@ -38351,6 +38381,12 @@ fn exerciseNativePostingRowLifecycle(trim: bool) !void {
 
             const pinned = idx.retainCurrentExperimentalPostingReadGeneration().?;
             defer pinned.release();
+            // Probing acceleration debt must not install cold decoded chunks
+            // in the serving cache. Only demand reads may warm these leaves.
+            const cold_count = pinned.row_views.count();
+            try std.testing.expect(!idx.nativePostingAccelerationPending());
+            try std.testing.expect(pinned.acceleration_clean[0].load(.acquire));
+            try std.testing.expectEqual(cold_count, pinned.row_views.count());
             // A no-op delta should not populate the row cache merely to
             // discover which leaves use native chunks.
             {
@@ -38472,13 +38508,33 @@ fn exerciseNativePostingRowLifecycle(trim: bool) !void {
                     defer shadow.release();
                     try shadow.set(leaf, .quantized_checkpoint, replacement_payload);
                     try std.testing.expect(shadow.rowManifestKnown(leaf) == false);
+                    try std.testing.expect(idx.generationAccelerationPending(shadow));
+                    try std.testing.expect(!shadow.acceleration_clean[0].load(.acquire));
                     try std.testing.expect(try shadow.readRows(leaf, &idx) == null);
                     try std.testing.expect((try pinned.readRows(leaf, &idx)).? == old_rows);
                 }
+                // An explicitly removed leaf has no acceleration debt.
+                // Restoring a non-empty node above it must not reuse that proof.
+                const removed = try ExperimentalPostingReadGeneration.createOverlay(alloc, pinned, 65, pinned.wal_generation.load(.acquire), pinned.wal_committed_bytes.load(.acquire));
+                defer removed.release();
+                try removed.set(leaf, .base, null);
+                try removed.set(leaf, .quantized_checkpoint, null);
+                try removed.observeChangedLeafAdmission(leaf, idx.metadata.dims, scanQuantizationBits(idx.metadata));
+                try std.testing.expect(!idx.generationAccelerationPending(removed));
+                const restored = try ExperimentalPostingReadGeneration.createOverlay(alloc, removed, 66, removed.wal_generation.load(.acquire), removed.wal_committed_bytes.load(.acquire));
+                defer restored.release();
+                var restored_node = (try pinned.resolveValueAlloc(alloc, leaf, .base)).?;
+                defer restored_node.deinit(alloc);
+                try restored.set(leaf, .base, restored_node.bytes);
+                try std.testing.expect(idx.generationAccelerationPending(restored));
+                try restored.observeChangedLeafAdmission(leaf, idx.metadata.dims, scanQuantizationBits(idx.metadata));
+                try std.testing.expect(idx.generationAccelerationPending(restored));
                 const manifest = try old_rows.snapshot.encode();
                 defer old_rows.snapshot.alloc.free(manifest);
                 try overlay.set(leaf, .quantized_checkpoint, manifest);
                 try std.testing.expect(try overlay.validatesNativeRows(leaf));
+                try std.testing.expect(!idx.generationAccelerationPending(overlay));
+                try std.testing.expect(overlay.acceleration_clean[0].load(.acquire));
                 try std.testing.expect(overlay.cachedRows(leaf, false) == null);
                 try std.testing.expectError(error.Canceled, overlay.readRows(leaf, &idx));
                 try std.testing.expect(overlay.cachedRows(leaf, false) == null);
@@ -38498,6 +38554,8 @@ fn exerciseNativePostingRowLifecycle(trim: bool) !void {
                 try broken.set(leaf, .quantized_checkpoint, manifest);
                 try std.testing.expect(!try broken.retainedRowManifest(leaf, false));
                 try broken.set(old_serial, .row_chunk, null);
+                try std.testing.expect(idx.generationAccelerationPending(broken));
+                try std.testing.expect(!broken.acceleration_clean[0].load(.acquire));
                 try std.testing.expectError(error.MissingPostingChunk, broken.validatesNativeRows(leaf));
                 try std.testing.expectError(error.MissingPostingChunk, broken.rowView(leaf));
             }
