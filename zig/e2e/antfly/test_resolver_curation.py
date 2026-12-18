@@ -21,7 +21,7 @@ from uuid import uuid4
 
 import pytest
 import requests
-from helpers import read_committed_document
+from helpers import read_committed_document, wait_until
 from test_backup_restore import both_replication_backends
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
 
@@ -31,9 +31,11 @@ three_by_three_backup_cluster = _cluster_fixture
 pytestmark = pytest.mark.e2e_resource("antfly_process")
 
 
-def _entity_progress(api, table, key):
+def _entity_progress(api, table, key, *, prefix=""):
     """Observe each consumer through the bounded, revision-fenced public API."""
-    initial_path = f"/tables/{table}/entities/{quote(key, safe='')}/progress?limit=1"
+    initial_path = (
+        f"{prefix}/tables/{table}/entities/{quote(key, safe='')}/progress?limit=1"
+    )
     path = initial_path
     deadline = time.monotonic() + 10.0
     results = []
@@ -279,13 +281,59 @@ def _assert_entity_curation(api, *, cluster=None):
         cluster.restart_cold_majority(metadata=True)
         cluster.restart_cold_majority(metadata=False)
         api = type(api)(api.s, cluster.data_api_urls[1], None)
+
+    def recovered_reviews(path):
+        # Catalog reads can recover before the data group assigns its worker.
+        response = api._request("GET", path + "/reviews?limit=1")
+        if response.status_code == 503:
+            assert response.json()["retryable"] is True, response.text
+            return None
+        response.raise_for_status()
+        return response.json()
+
     for prefix in ("", "/databases/default/namespaces/public"):
         route = prefix + proposals
         page = api.get(route + "?state=open&action=suppress&limit=1")
         assert [item["id"] for item in page["proposals"]] == [proposed["id"]]
+        assert api.get(f"{route}/{proposed['id']}") == proposed
+        assert "_resolver_namespaces" not in str(
+            api.get(f"{prefix}/tables/{destination}/indexes")
+        )
+        progress = _entity_progress(api, destination, "concept/alpha", prefix=prefix)
+        assert len(progress) == len(sources)
+        assert all(row["revision"] == 6 for row in progress), progress
+        recovered = api.get(prefix + entity + "/redirects")["results"]
+        assert len(recovered) == 1 and recovered[0]["revision"] == 6, recovered
+        assert recovered[0]["canonical_key"] == "concept/alpha"
+        listing = api.get(f"{prefix}/tables/{sources[0]}/resolvers")["resolvers"]
+        assert len(listing) == 1 and listing[0]["revision"] == 6, listing
+        assert api.get(prefix + resolver + "/suppressions")["revision"] == 6
+        reviews = wait_until(
+            lambda path=prefix + resolver: recovered_reviews(path),
+            timeout_s=30,
+            interval_s=0.25,
+        )
+        assert reviews is not None and reviews["reviews"] == [], reviews
+        assert api.get(prefix + resolver + "/redirects")["redirects"] == []
         assert api.get(route + "?state=accepted&limit=1")["proposals"] == []
         invalid = api._request("GET", route + "?limit=0")
         assert invalid.status_code == 400, invalid.text
+
+    # Repeat the same decision through the other table address.
+    # The decision and its namespace revision must advance together exactly once.
+    decision_path = f"{proposals}/{proposed['id']}"
+    scoped = "/databases/default/namespaces/public"
+    accepted = api.post(scoped + decision_path + ":accept", {})
+    assert accepted["changed"] and accepted["proposal"]["state"] == "accepted"
+    replayed = api.post(decision_path + ":accept", {})
+    assert not replayed["changed"] and replayed["proposal"] == accepted["proposal"]
+    rejected = api._request("POST", scoped + decision_path + ":reject", {})
+    assert rejected.status_code == 409, rejected.text
+    assert api.get(decision_path) == accepted["proposal"]
+    for source in sources:
+        path = f"{scoped}/tables/{source}/resolvers/concepts"
+        assert api.get(path)["revision"] == 7
+        assert api.post(path + ":render", mention)["suppressed"]
 
 
 @pytest.mark.parametrize("raft", [False, True], ids=["standalone", "raft"])
