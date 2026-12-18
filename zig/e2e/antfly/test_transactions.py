@@ -981,11 +981,27 @@ def test_replicated_transform_savepoint_survives_cold_majorities(
         cluster.restart_cold_majority(metadata=True)
         cluster.restart_cold_majority(metadata=False)
         survivor = type(api)(api.s, cluster.data_api_urls[1], None)
+        resource = f"/transactions/{txn_id}"
         if cluster.data_backend == "raft":
             # Raft sessions live on the original gateway's disk. A surviving
             # gateway must decline the mutation until that owner returns.
+            for suffix in ("", "/status"):
+                unavailable = api.s.get(survivor.url + resource + suffix, timeout=10)
+                assert unavailable.status_code == 503, unavailable.text
+                assert unavailable.headers["Retry-After"] == "1"
             assert _try_rollback(survivor, txn_id, savepoint_id) is None
             cluster.restart_crashed_node(metadata=False, index=0)
+
+        # Inspect before any mutation can adopt the session. The status
+        # route must identify the original owner without exposing staged data.
+        status = survivor.get(resource + "/status")
+        assert status["disposition"] == "active" and status["durable"], status
+        assert status["owner_node_id"] == cluster.data_node_ids[0]
+        assert status["savepoint_count"] == 1
+        assert {"tables", "read_snapshots", "savepoint_ids"}.isdisjoint(status)
+        details = survivor.get(resource)
+        assert details["savepoint_ids"] == [savepoint_id], details
+        assert details["owner_node_id"] == status["owner_node_id"]
         return survivor
 
     try:
@@ -998,6 +1014,10 @@ def test_replicated_transform_savepoint_survives_cold_majorities(
     status, result = other.commit_transaction_session(txn_id)
     assert_committed_response(status, result)
     assert result["tables"][table]["transformed"] == 1
+    committed = other.get(f"/transactions/{txn_id}/status")
+    assert committed["disposition"] == "committed", committed
+    expected_owner = 1 if cluster.data_backend == "quepaxa" else 0
+    assert committed["owner_node_id"] == cluster.data_node_ids[expected_owner]
     assert other.lookup_key(table, "account:alice") == {
         "name": "Alice",
         "balance": 1100,
@@ -1178,7 +1198,8 @@ def test_replicated_session_mutations_across_gateways(
     )
     first, second = _create_replicated_occ_tables(cluster, owner.s)
     _assert_session_delete_abort(owner, first, writer, finisher)
-    _assert_session_mixed_commit(owner, second, writer, finisher)
+    idle = owner.begin_transaction_session(sync_level="write")
+    _assert_session_mixed_commit(owner, second, writer, finisher, idle=idle)
 
 
 def test_session_stage_delete_abort(stateful_api):
@@ -1249,7 +1270,7 @@ def test_session_mixed_read_write_delete_commit(stateful_api):
     _assert_session_mixed_commit(stateful_api, table_name, stateful_api, stateful_api)
 
 
-def _assert_session_mixed_commit(owner, table_name, writer, finisher):
+def _assert_session_mixed_commit(owner, table_name, writer, finisher, *, idle=None):
     owner.batch_write(
         table_name,
         inserts={
@@ -1288,6 +1309,19 @@ def _assert_session_mixed_commit(owner, table_name, writer, finisher):
         key="doc:2",
     )
     assert staged_delete["status"] == "staged"
+
+    if idle is not None:
+        cutoff = session["begin_timestamp"] - 1
+        assert idle["begin_timestamp"] < cutoff
+        cleanup = owner.post(f"/transactions/cleanup?cutoff_ns={cutoff}", {})
+        assert cleanup["cutoff_ns"] == cutoff and cleanup["removed"] >= 1, cleanup
+        with pytest.raises(requests.HTTPError) as expired:
+            owner.get(f"/transactions/{idle['transaction_id']}/status")
+        assert expired.value.response.status_code == 404
+        sessions = owner.get("/transactions")["sessions"]
+        current = next(row for row in sessions if row["transaction_id"] == txn_id)
+        assert current["disposition"] == "active"
+        assert current["staged_write_count"] == current["staged_delete_count"] == 1
 
     status, result = finisher.commit_transaction_session(txn_id)
     assert_committed_response(status, result)
