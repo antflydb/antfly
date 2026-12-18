@@ -1822,6 +1822,50 @@ class CompareTests(unittest.TestCase):
                     self.assertEqual(counters["events"]["sliced_windows"], windows)
                     self.assertEqual(counters["events"]["sliced_apply_ns"], 501)
 
+    def test_packed_lifecycle_requires_publication_and_convergence(self):
+        self.assertEqual(
+            arm_args("row_packed_idle"),
+            arm_args("row_pack") + ["-e", "ANTFLY_EXPERIMENT_ADAPTIVE_ROW_IDLE=1"],
+        )
+        self.assertEqual(
+            comparison_arms(False, "row_pack"), ("shipping", "row_batch", "row_pack")
+        )
+        for policy, arm in (
+            ("packed_lifecycle", "row_pack"),
+            ("row_packed_idle", "row_packed_idle"),
+        ):
+            self.assertEqual(comparison_arms(False, policy), ("shipping", arm))
+            trials = {k: fixture(k) for k in ("shipping", arm)}
+            _, m = trials[arm]
+            review = compare(trials, policy=policy)["arms"][arm]["review"]
+            for reason in (
+                "no_faster_searchable_convergence",
+                "no_checkpoint_amplification_saving",
+                "checkpoint_policy_not_exercised",
+                "missing_pre_repack_search",
+                "missing_published_repack_search",
+            ):
+                self.assertIn(reason, review)
+            m.update(
+                rows_per_s_through_catchup=101,
+                checkpoint_bytes_per_row=480,
+                checkpoint_work={
+                    "matched_row_layouts": {"delta.row_burst.1": {"count": 1}},
+                    "events": {"wal_folded_runs": 2},
+                },
+            )
+            result = compare(trials, policy=policy)["arms"][arm]
+            self.assertEqual(
+                result["adaptive_idle"],
+                {"enabled": arm == "row_packed_idle", "published": 1},
+            )
+            self.assertEqual(
+                "unexpected_adaptive_publication" in result["review"], arm == "row_pack"
+            )
+            self.assertNotIn("checkpoint_policy_not_exercised", result["review"])
+            self.assertNotIn("no_checkpoint_amplification_saving", result["review"])
+            self.assertNotIn("no_faster_searchable_convergence", result["review"])
+
     def test_lifecycle_policy_requires_observed_rows_and_counts_only_admitted_bursts(
         self,
     ):

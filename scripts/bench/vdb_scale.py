@@ -977,6 +977,9 @@ for base, treatment in (
         "REFILL_EVICTED_POSTINGS",
     )
 POLICY_FLAGS["row_pack"] = (*POLICY_FLAGS["row_batch"], "PACK_ROW_WAL")
+# Minimal counterpart to the packed lifecycle fixture. Keep the wider
+# cache, rerank and reader experiments independent of the row layout.
+POLICY_FLAGS["row_packed_idle"] = (*POLICY_FLAGS["row_pack"], "ADAPTIVE_ROW_IDLE")
 POLICY_FLAGS["row_edges"] = (*POLICY_FLAGS["row_pack"], "SCAN_EDGES")
 POLICY_FLAGS["row_cache"] = (*POLICY_FLAGS["row_edges"], "REPACK_CACHE")
 POLICY_FLAGS["row_directory"] = (*POLICY_FLAGS["row_cache"], "DIRECTORY_CACHE")

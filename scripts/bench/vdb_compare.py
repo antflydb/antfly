@@ -4206,7 +4206,8 @@ def publication_counts_match(events):
 def comparison_arms(checkpoint_policies, policy):
     if policy is not None:
         check(
-            not checkpoint_policies and (policy in POLICY_FLAGS or policy == "layouts"),
+            not checkpoint_policies
+            and (policy in POLICY_FLAGS or policy in ("layouts", "packed_lifecycle")),
             "invalid policy selection",
         )
         if policy == "broad_defer":
@@ -4241,6 +4242,10 @@ def comparison_arms(checkpoint_policies, policy):
             return (*comparison_arms(False, POLICY_PARENT[policy]), policy)
         if policy in POLICY_PARENT:
             return ("shipping", POLICY_PARENT[policy], policy)
+        # A bundle comparison using the original driver's row_pack arm.
+        # The separate row_pack policy still requires its row_batch parent.
+        if policy == "packed_lifecycle":
+            return ("shipping", "row_pack")
         if policy == "layouts":
             return ("shipping", "broad", "rows")
         return ("shipping", policy)
@@ -4935,6 +4940,9 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             report["review"].append("diagnostic_scan_profile")
         # A combined improvement over shipping can conceal a regression
         # from the last switch. Compare against its actual parent too.
+        packed = arm == "row_packed_idle" or (
+            arm == "row_pack" and policy == "packed_lifecycle"
+        )
         parent = POLICY_PARENT.get(arm)
         if parent in receipts:
             ref = receipts[parent][1]
@@ -5219,9 +5227,20 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 ):
                     if not 0 < m.get(field, 0) < reference.get(field, 0):
                         report["review"].append("no_refill_saving_" + field)
-            elif arm in ("row_lifecycle", "row_reserved", "row_paired"):
+            elif packed or arm in ("row_lifecycle", "row_reserved", "row_paired"):
                 evidence = lifecycle_publications(counters)
                 report["lifecycle_publications"] = evidence
+                if packed:
+                    # A large base can exceed the adaptive idle size cap.
+                    # Never credit early publication based on flags alone.
+                    enabled = "ADAPTIVE_ROW_IDLE" in POLICY_FLAGS[arm]
+                    observed = evidence["adaptive_publications"]
+                    report["adaptive_idle"] = {
+                        "enabled": enabled,
+                        "published": observed,
+                    }
+                    if observed and not enabled:
+                        report["review"].append("unexpected_adaptive_publication")
                 if not m["progress"].get("peak_layout", {}).get("debt_leaves"):
                     report["review"].append("no_fragmented_generation_sample")
                 # Check both sides. A checkpoint can cover the target while
@@ -6124,11 +6143,15 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             report["review"].append("missing_shipping_rankings")
         # Isolated mechanisms can work yet still lose end to end. Screen the
         # requested candidate, leaving subsidiary controls independently usable.
-        if arm == policy and policy in (
-            "checkpoint_plan",
-            "broad",
-            "defer_wide",
-            "broad_defer",
+        if packed or (
+            arm == policy
+            and policy
+            in (
+                "checkpoint_plan",
+                "broad",
+                "defer_wide",
+                "broad_defer",
+            )
         ):
             findings = report["review"]
             if m["rows_per_s_through_catchup"] <= control["rows_per_s_through_catchup"]:
@@ -6393,8 +6416,8 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--policy",
-        choices=sorted([*POLICY_FLAGS, "layouts"]),
-        help="Compare shipping and one policy. layouts adds broad and rows. row_wal adds rows and row_wal. row_repack adds row_wal and row_repack. row_batch adds row_repack and row_batch. row_pack adds row_batch and row_pack. row_edges and row_io use row_pack as their second control. row_cache uses row_edges. row_directory uses row_cache. row_bounds uses row_directory. row_overflow uses row_bounds. row_sort uses row_overflow. row_nodes uses row_sort. row_inherit uses row_nodes.",
+        choices=sorted([*POLICY_FLAGS, "layouts", "packed_lifecycle"]),
+        help="Compare shipping and one policy. packed_lifecycle compares shipping with row_pack as a bundle. layouts adds broad and rows. row_wal adds rows and row_wal. row_repack adds row_wal and row_repack. row_batch adds row_repack and row_batch. row_pack adds row_batch and row_pack. row_edges and row_io use row_pack as their second control. row_cache uses row_edges. row_directory uses row_cache. row_bounds uses row_directory. row_overflow uses row_bounds. row_sort uses row_overflow. row_nodes uses row_sort. row_inherit uses row_nodes.",
     )
     mode.add_argument(
         "--checkpoint-policies",
