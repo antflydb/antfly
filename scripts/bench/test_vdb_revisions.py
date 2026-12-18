@@ -176,6 +176,41 @@ class Revisions(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "wrong artifact"):
                 rev.receipt(archive, "b" * 40)
 
+    def test_startup_failure_cannot_supply_a_timed_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trial = Path(tmp)
+            archive = trial / "diagnostic"
+            binary, driver = trial / "binary", trial / "driver"
+            binary.write_bytes(b"binary")
+            driver.write_bytes(b"driver")
+            args = (trial, archive, "a" * 40, binary, driver)
+            r = dict(
+                arm="shipping",
+                flags=rev.arm_args("shipping"),
+                complete=False,
+                acknowledged=0,
+                seed_sha256="b" * 64,
+                binary_sha256=rev.digest(binary),
+                driver_sha256=rev.digest(driver),
+            )
+            (trial / "summary.json").write_text(json.dumps(r))
+            log = trial / "server.log"
+            log.touch()
+            with self.assertRaisesRegex(ValueError, "missing timing preflight"):
+                rev.capture(*args)
+            with self.assertRaisesRegex(ValueError, "missing startup"):
+                rev.capture(*args, startup_failure=True)
+            log.write_text("standalone startup failed step=local_metadata_init")
+            progress = trial / "progress.jsonl"
+            progress.touch()
+            with self.assertRaisesRegex(ValueError, "before timing"):
+                rev.capture(*args, startup_failure=True)
+            progress.unlink()
+            rev.capture(*args, startup_failure=True)
+            self.assertEqual(rev.checked(archive)["identity"]["seed"], r["seed_sha256"])
+            with self.assertRaisesRegex(ValueError, "expected a timed trial"):
+                rev.receipt(archive, "a" * 40)
+
     def test_single_arm_passes_keep_early_tail_and_validate_summary(self):
         from vdb_scale import summary
 
