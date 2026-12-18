@@ -580,6 +580,7 @@ def checkpoint_layouts(
     attempts,
     *,
     broad_only=False,
+    flat_only=False,
     by_trigger=False,
     rows_only=False,
     resumed_only=False,
@@ -614,6 +615,32 @@ def checkpoint_layouts(
         prefix, build, wait, written = map(int, values)
         if not prefix:
             continue
+        if flat_only:
+            # Isolate the extra decisions a lower cutoff can actually change.
+            # Never count a full rewrite already selected by the broad policy.
+            pubs = events.get("published", ())
+            k, n = start.get("changed_scan_keys", ""), start.get("node_count", "")
+            if (
+                not attempt
+                or kind not in ("delta", "full")
+                or len(pubs) != 1
+                or not written
+                or not build
+                or pubs[0].get("bytes") != str(written)
+                or pubs[0].get("wal_prefix_bytes") != str(prefix)
+                or start.get("trigger") != "wal"
+                or prefix < 128 * 2**20
+                or start.get("chain_deltas") != "0"
+                or start.get("broad_eligible") != "false"
+                or start.get("flat_eligible") != "true"
+                or start.get("broad_rewrite") != ("true" if kind == "full" else "false")
+                or not k.isdecimal()
+                or not n.isdecimal()
+                or int(n) < 2
+                or 3 * int(k) < 2 * int(n)
+                or 4 * int(k) >= 3 * int(n)
+            ):
+                continue
         if obsolete_only:
             debt = start.get("obsolete_scan_bytes", "")
             if kind != "full" or not debt.isdecimal() or int(debt) < 64 * 2**20:
@@ -1964,6 +1991,7 @@ def checkpoint_work(path):
         ),
         "layouts_by_trigger_depth": checkpoint_layouts(attempts, by_trigger=True),
         "broad_eligible_layouts": checkpoint_layouts(attempts, broad_only=True),
+        "flat_base_layouts": checkpoint_layouts(attempts, flat_only=True),
         "work": {
             k: dict(samples=len(v), total=sum(v), **summary(v)) for k, v in work.items()
         },
@@ -4254,6 +4282,7 @@ POLICY_PARENT = {
     "flatten_centroids": "flatten_inputs",
     "flatten_window": "flatten_defer",
     "broad_flatten": "broad",
+    "flat_base": "broad",
     "broad_directory": "broad_flatten",
     "broad_refill": "broad_directory",
     "reserve_scan_edges": "scan_edges",
@@ -5242,6 +5271,24 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 triggered = review_checkpoint_stages(receipts, arm, report)
             elif arm == "logical_wal":
                 triggered = review_logical_wal(arm, base, control, r, m, report)
+            elif arm == "flat_base":
+                candidate = counters.get("flat_base_layouts", {})
+                triggered = candidate.get("full", {}).get("count", 0)
+                broad_receipt, metrics = receipts["broad"]
+                prior = metrics.get("checkpoint_work", {}).get("flat_base_layouts", {})
+                if not prior.get("delta", {}).get("count"):
+                    report["review"].append("missing_flat_delta_control")
+                if prior.get("full") or candidate.get("delta"):
+                    report["review"].append("unexpected_flat_layout")
+                if (
+                    m["rows_per_s_through_catchup"]
+                    <= metrics["rows_per_s_through_catchup"]
+                ):
+                    report["review"].append("no_faster_convergence_vs_broad")
+                if not broad_receipt.get("_ranking_proof") or broad_receipt[
+                    "_ranking_proof"
+                ] != r.get("_ranking_proof"):
+                    report["review"].append("missing_or_different_order_vs_broad")
             elif arm in ("broad", "broad_flatten"):
                 # A launch alone gives no evidence of publication. Compare
                 # only WALs where shipping would have picked a classic delta.
@@ -6305,6 +6352,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             in (
                 "checkpoint_plan",
                 "broad",
+                "flat_base",
                 "defer_wide",
                 "broad_defer",
             )

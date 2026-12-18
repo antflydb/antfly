@@ -2678,6 +2678,49 @@ class CompareTests(unittest.TestCase):
                 },
             )
 
+    def test_flat_base_requires_matched_published_transition(self):
+        trials = {a: fixture(a) for a in ("shipping", "broad", "flat_base")}
+        self.assertEqual(
+            arm_args("flat_base"),
+            [*arm_args("broad"), "-e", "ANTFLY_EXPERIMENT_FLAT_BASE_REWRITE=1"],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+
+            def sample(arm, keys=7237, depth=0, published=400):
+                full = arm == "flat_base"
+                key = f"generation=45 sequence=8600 kind={'full' if full else 'delta'} attempt=20_1"
+                path.write_text(
+                    f"dense posting checkpoint build started {key} wal_prefix_bytes=138101567 broad_rewrite={str(full).lower()} broad_eligible=false trigger=wal node_count=9697 changed_scan_keys={keys} chain_deltas={depth} flat_eligible=true\n"
+                    f"dense checkpoint worker {key} success=true build_wall_ns=123\n"
+                    f"dense posting checkpoint published {key} bytes={published} wal_prefix_bytes=138101567\n"
+                    f"dense checkpoint handoff {key} completed_wait_ns=7 written_bytes=400\n"
+                )
+                trials[arm][1]["checkpoint_work"] = checkpoint_work(path)
+
+            def review():
+                return compare(trials, policy="flat_base")["arms"]["flat_base"][
+                    "review"
+                ]
+
+            sample("flat_base")
+            self.assertIn("missing_flat_delta_control", review())
+            sample("broad")
+            self.assertIn("no_faster_convergence_vs_broad", review())
+            self.assertIn("no_checkpoint_amplification_saving", review())
+            trials["flat_base"][1].update(
+                rows_per_s_through_catchup=105, checkpoint_bytes_per_row=450
+            )
+            self.assertEqual([], review())
+            for kw in (
+                dict(depth=1),
+                dict(keys=6464),
+                dict(keys=7273),
+                dict(published=401),
+            ):
+                sample("flat_base", **kw)
+                self.assertIn("checkpoint_policy_not_exercised", review())
+
     def test_flatten_requires_plan_in_the_published_broad_rewrite(self):
         trials = {a: fixture(a) for a in ("shipping", "broad", "broad_flatten")}
         self.assertEqual(

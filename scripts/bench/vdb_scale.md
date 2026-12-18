@@ -7528,6 +7528,33 @@ latency regression or the best crossover point for sustained writes.
 The largest observed search during consolidation exceeded three seconds
 in every run. These trials do not qualify either layout for release.
 
+### Testing the first delta on a flat base
+
+Use `--policy flat_base` with `shipping`, `broad` and `flat_base` from the
+same binary and seed. The last arm adds
+`ANTFLY_EXPERIMENT_FLAT_BASE_REWRITE=1` to the broad rewrite experiment.
+It picks a sequential full checkpoint for a WAL-triggered classic delta
+with no preceding delta segments, at least 128 MiB of WAL and a changed
+key fraction from two thirds inclusive to three quarters exclusive.
+The 75% rule still handles broader mutations. No other trigger changes.
+
+The motivating 1M + 250K run at `37e6297d2a` recorded 7,237 changed
+scan keys across 9,697 nodes at generation 45. The delta wrote 1,010,043,655
+bytes in a 293.6 s worker interval. Node and quantized base lookups
+accounted for 110.1 s and 91.3 s, respectively. Reader preparation
+took 51.1 s. The previous three full workers with zero preceding deltas
+took 70.3–79.7 s and wrote 1.25–1.30 GB each on different prefixes.
+These observations motivate a comparison. They do not establish the
+time a full worker would have taken on generation 45.
+
+`checkpoint_work.flat_base_layouts` counts only confirmed publications
+inside this band. Require a delta in the broad control and a full
+rewrite in the candidate, with matching ordered results and faster
+searchable convergence. Compare bytes through shutdown to shipping,
+including completed output that was never installed. Inspect WAL tail
+growth, skipped arrivals, consolidation and cold restart separately.
+Older receipts lack the eligibility field and cannot prove exercise.
+
 ### Planning cold topology reads for full rewrites
 
 Use the same mixed sample and build the Linux driver with the full

@@ -883,6 +883,7 @@ POLICY_FLAGS = {
     "replay_handoff": ("CHECKPOINT_DURING_CAPTURE", "DENSE_CHECKPOINT_YIELD"),
     "headroom": ("REPLAY_HEADROOM",),
     "broad": ("BROAD_POSTING_REWRITE",),
+    "flat_base": ("BROAD_POSTING_REWRITE", "FLAT_BASE_REWRITE"),
     "logical_wal": ("LOGICAL_WAL_DELTAS",),
     "broad_flatten": ("BROAD_POSTING_REWRITE", "FLATTEN_PAGE_PLAN"),
     "patch_window": ("PATCH_WINDOW",),

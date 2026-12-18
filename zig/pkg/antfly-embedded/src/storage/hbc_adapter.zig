@@ -13631,12 +13631,21 @@ pub const HBCIndex = struct {
         // recovery, readiness, incremental rows and small deltas retain
         // their own policies. The full writer needs a native base directory.
         const would_append_delta = checkpoint.delta_segment_count < managedPostingMaxDeltaSegments and !compact_obsolete_scans;
-        const broad_eligible = would_append_delta and kind_override == null and
+        const layout_eligible = would_append_delta and kind_override == null and
             broadCheckpointPrefix(trigger, source_wal_bytes) and
             root != null and root.?.vector_directory != null and
-            self.resource_manager != null and !self.resource_manager.?.dense_posting_row_deltas and
-            broadPostingOverlay(source_generation);
-        const broad = broad_eligible and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE");
+            self.resource_manager != null and !self.resource_manager.?.dense_posting_row_deltas;
+        const broad_eligible = layout_eligible and broadPostingOverlay(source_generation);
+        // A flat base can stream a full rewrite without walking a patch chain.
+        // Keep the experiment independent of idle, repair and row-native work.
+        const flat_eligible = layout_eligible and trigger == .wal and RewriteWindow.flatBand(
+            source_generation.search_view.node_count,
+            source_generation.changed_scan_keys,
+            checkpoint.delta_segment_count,
+        );
+        const experiments = @import("dense_perf_experiments.zig");
+        const broad = (broad_eligible or (flat_eligible and experiments.enabled("ANTFLY_EXPERIMENT_FLAT_BASE_REWRITE"))) and
+            experiments.enabled("ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE");
         const kind = kind_override orelse if (broad)
             ExperimentalPostingCheckpointKind.full
         else if (would_append_delta)
@@ -13793,7 +13802,7 @@ pub const HBCIndex = struct {
                     build.segment_generation, build.covered_source_sequence, @tagName(build.kind), build.queued_ns, build.attempt, pending.prefix, pending.sequence, self.row_checkpoint_schedule.rewrite.extension_ns, pending.held_above_delta, pending.held_sequence,
                 });
         }
-        std.log.info("dense posting checkpoint build started generation={} sequence={} wal_prefix_bytes={} kind={s} chain_deltas={} obsolete_scan_bytes={} trigger={s} broad_rewrite={} broad_eligible={} changed_scan_keys={} node_count={} attempt={}_{}", .{
+        std.log.info("dense posting checkpoint build started generation={} sequence={} wal_prefix_bytes={} kind={s} chain_deltas={} obsolete_scan_bytes={} trigger={s} broad_rewrite={} broad_eligible={} changed_scan_keys={} node_count={} attempt={}_{} flat_eligible={}", .{
             build.segment_generation,
             build.covered_source_sequence,
             build.flattened_wal_bytes,
@@ -13807,6 +13816,7 @@ pub const HBCIndex = struct {
             source_generation.search_view.node_count,
             build.queued_ns,
             build.attempt,
+            flat_eligible,
         });
         return true;
     }
