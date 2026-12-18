@@ -1250,6 +1250,60 @@ def compare_node_budget(control, candidate):
     }
 
 
+def thread_costs(records, arm, applied):
+    """Linux submitting threads only. Overlapping probe phases are not additive."""
+    if not any(k in ("thread", "probe_io") for k, _ in records):
+        return None
+    charges = ("read_bytes", "write_bytes", "major")
+    cuts = [int(row["through"]) for row in applied]
+    phases = ("capture", "mutation", "persist")
+    operations = {phase: [] for phase in (*phases, "worker")}
+    probes = {}
+    expected = {}
+    for kind, row in records:
+        if kind not in ("thread", "probe_io", "search") or row.get("arm") != arm:
+            continue
+        phase = row["phase"]
+        if kind == "search":
+            if int(row["probes"]) > 0:
+                expected.setdefault(phase, []).append(int(row["probes"]))
+            continue
+        fields = charges + (("through", "cpu_ns") if kind == "thread" else ("probes",))
+        require(
+            all(row.get(k, "").isdecimal() for k in fields), "invalid thread counters"
+        )
+        sample = {k: int(row[k]) for k in fields}
+        require(
+            not (sample["read_bytes"] % 512 or sample["write_bytes"] % 512),
+            "invalid thread units",
+        )
+        if kind == "thread":
+            require(
+                phase in operations and 0 < sample["through"] <= cuts[-1],
+                "invalid thread boundary",
+            )
+            operations[phase].append(sample)
+        else:
+            probes.setdefault(phase, []).append(sample)
+    for phase in phases:
+        require(
+            [r["through"] for r in operations[phase]] == cuts,
+            "missing apply thread samples",
+        )
+    require(
+        {phase: [r["probes"] for r in samples] for phase, samples in probes.items()}
+        == expected,
+        "incomplete search thread samples",
+    )
+    # The caller can publish synchronously. An absent worker observation
+    # supplies no attribution, even if the device shows traffic.
+    return {
+        "apply": {k: operations[k] for k in phases},
+        "observed_workers": operations["worker"] or None,
+        "search": probes,
+    }
+
+
 def summarize(log, *, payload_only=False):
     require(
         "1 passed; 0 skipped; 0 failed; 0 leaked." in log
@@ -1720,6 +1774,7 @@ def summarize(log, *, payload_only=False):
             "window_boundaries": through,
             "window_costs": costs,
             "apply_stages": stages or None,
+            "thread_charges": thread_costs(records, arm, applied),
             "non_drain_worker_probes": outside if builds else None,
             "inserts": inserted,
             "worker_probes": int(worker["probes"]),

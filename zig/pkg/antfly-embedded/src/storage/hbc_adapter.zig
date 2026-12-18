@@ -8283,6 +8283,7 @@ const ExperimentalPostingCheckpointBuild = struct {
     attempt: u64 = 0,
     queued_ns: u64 = 0,
     admitted_test_ns: if (builtin.is_test) AtomicU64 else void = if (builtin.is_test) .init(0) else {},
+    bench_arm: if (builtin.is_test) ?[]const u8 else void = if (builtin.is_test) null else {},
     admission_pause_test_ns: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
     heated_test: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     completed_ns: u64 = 0, // published by completed's release store
@@ -8398,6 +8399,10 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.admitted_test_ns.store(admitted_ns, .release);
         }
         cpu_start = platform.time.threadCpuNs();
+        const BenchWork = if (builtin.is_test) @import("segmented_hbc_bench.zig").ServingProbe.Work else void;
+        const worker_start = if (builtin.is_test and self.bench_arm != null) BenchWork.capture() else null;
+        defer if (builtin.is_test and worker_start != null)
+            BenchWork.report(worker_start, BenchWork.capture(), self.bench_arm.?, self.covered_source_sequence, "worker");
         var budget = if (self.resource_manager) |manager|
             resource_manager_mod.BudgetedAllocator.initReclaiming(manager, .lsm_compaction_work, allocator(), 1)
         else
@@ -9155,6 +9160,7 @@ pub const HBCIndex = struct {
         disk: @import("segmented_hbc_bench.zig").IoStart = .{},
         periods: ?*@import("segmented_hbc_bench.zig").BuildPeriods = null,
     } else void = if (builtin.is_test) .{} else {},
+    bench_arm: if (builtin.is_test) ?[]const u8 else void = if (builtin.is_test) null else {},
     manual_checkpoint_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     test_row_promotion_limit: if (builtin.is_test) ?usize else void = if (builtin.is_test) null else {},
     test_row_promotions: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
@@ -13988,6 +13994,7 @@ pub const HBCIndex = struct {
         };
         build.* = .{
             .owner_alloc = self.alloc,
+            .bench_arm = self.bench_arm,
             .pacing = .{
                 .compose = if (builtin.is_test) self.compose_checkpoint_test else {},
                 .pause_for_close = if (builtin.is_test) self.pause_checkpoint_for_close_test else {},
@@ -47288,9 +47295,13 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             }
             const start = nowNs();
             if (sustained) std.debug.print("checkpoint_wait_load arm={s} sustained=1\n", .{arm});
-            const wait_times = try idx.alloc.alloc(u64, if (sustained) fixture.ServingProbe.limit else 0);
+            // Sparse polling runs one probe per budget interval. A 50 ms
+            // diagnostic cadence can exhaust the inline 256 samples before
+            // the real age threshold. Reserve the entire bounded wait.
+            const sparse_capacity = try std.math.divCeil(u64, age + RowCheckpointSchedule.quiet_ns, poll_ms * std.time.ns_per_ms);
+            const wait_times = try idx.alloc.alloc(u64, if (sustained) fixture.ServingProbe.limit else if (lifecycle) @intCast(sparse_capacity) else 0);
             defer idx.alloc.free(wait_times);
-            var waiting = fixture.ServingProbe.Summary{ .extended = if (sustained) wait_times else null };
+            var waiting = fixture.ServingProbe.Summary{ .extended = if (lifecycle) wait_times else null };
             var age_wait_ns: u64 = 0;
             var written: u64 = 0;
             var turns: usize = 0;

@@ -1126,6 +1126,39 @@ class Lifecycle(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, reason):
                 cold_chain(log.replace(old, new, 1))
 
+    def test_linux_thread_attribution_requires_complete_search_and_apply_samples(self):
+        log = receipt()
+        self.assertIsNone(summarize(log)["defaults"]["thread_charges"])
+        counters = "read_bytes=1024 write_bytes=512 major=1"
+        for arm in ("defaults", "rows"):
+            for n in (10, 12, 14, 16, 20):
+                for phase in ("capture", "mutation", "persist"):
+                    log += f"\ncheckpoint_thread arm={arm} through={n} phase={phase} cpu_ns=4 {counters}"
+        log += (
+            f"\ncheckpoint_thread arm=rows through=16 phase=worker cpu_ns=5 {counters}"
+        )
+        for line in log.splitlines():
+            if line.startswith("checkpoint_search ") and " probes=0 " not in line:
+                log += (
+                    "\ncheckpoint_probe_io "
+                    + " ".join(line.split()[1:4])
+                    + " "
+                    + counters
+                )
+        report = summarize(log)
+        self.assertIsNone(report["defaults"]["thread_charges"]["observed_workers"])
+        rows = report["rows"]["thread_charges"]
+        self.assertEqual(rows["observed_workers"][0]["through"], 16)
+        self.assertEqual(rows["apply"]["mutation"][-1]["read_bytes"], 1024)
+        self.assertEqual(rows["search"]["ingest"][0]["major"], 1)
+        for old, new, why in (
+            ("checkpoint_probe_io ", "lost ", "incomplete search"),
+            ("through=12 phase=capture", "through=10 phase=capture", "missing apply"),
+            ("read_bytes=1024", "read_bytes=1", "thread units"),
+        ):
+            with self.assertRaisesRegex(ValueError, why):
+                summarize(log.replace(old, new, 1))
+
     def test_split_indexing_and_concurrent_reader_fetches(self):
         log = receipt()
         for arm in ("defaults", "rows"):
