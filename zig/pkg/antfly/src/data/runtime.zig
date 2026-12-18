@@ -13374,6 +13374,20 @@ pub const DataServer = struct {
         try self.startLsmMaintenanceWorker();
     }
 
+    fn wakeLinkedCheckpointConsumer(ptr: *anyopaque) callconv(.c) void {
+        const manager: *resource_manager_mod.ResourceManager = @ptrCast(@alignCast(ptr));
+        manager.dense_checkpoint_ready.notify();
+    }
+
+    fn detachLinkedCheckpointConsumer(self: *DataServer) void {
+        if (comptime linked_storage) {
+            if (self.storageKernelContextHandle()) |handle| {
+                const context: StorageKernelContext = .{ .handle = handle };
+                context.detachCheckpointRelay(&self.provisioned_storage.resource_manager);
+            }
+        }
+    }
+
     fn startLsmMaintenanceWorker(self: *DataServer) !void {
         lockAtomic(&self.lsm_maintenance_mutex);
         defer self.lsm_maintenance_mutex.unlock();
@@ -13385,6 +13399,15 @@ pub const DataServer = struct {
             const signal = &self.provisioned_storage.resource_manager.dense_checkpoint_ready;
             try signal.bind(io);
             errdefer signal.unbind();
+            // The linked kernel produces completion edges on its own manager.
+            // Bind before starting the worker so a preexisting edge survives.
+            if (comptime linked_storage) {
+                if (self.storageKernelContextHandle()) |handle| {
+                    const context: StorageKernelContext = .{ .handle = handle };
+                    try context.attachCheckpointRelay(&self.provisioned_storage.resource_manager, wakeLinkedCheckpointConsumer);
+                }
+            }
+            errdefer self.detachLinkedCheckpointConsumer();
             self.dense_publication_future = try io.concurrent(densePublicationWorkerMain, .{self});
             errdefer {
                 self.lsm_maintenance_stop.store(true, .release);
@@ -13511,6 +13534,7 @@ pub const DataServer = struct {
             self.lsm_maintenance_future = null;
             self.dense_publication_future.?.cancel(io);
             self.dense_publication_future = null;
+            self.detachLinkedCheckpointConsumer();
             signal.unbind();
         }
         self.lsm_maintenance_active.store(false, .release);
