@@ -2911,6 +2911,7 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
         defer socket.close();
         try socket.setRecvTimeout(5000);
         const maximum = hosts[0].?.voter.catalog.peer.config.max_frame_bytes;
+        try std.testing.expectEqual(maximum, hosts[0].?.http.cfg.max_response_bytes);
         const headers = try std.fmt.allocPrint(tmp, "POST /quepaxa/v1/peer HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{maximum + 1});
         const before = peer.requestCount();
         try socket.sendAll(headers);
@@ -4328,11 +4329,11 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     defer retained_donor.deinit();
     var cutover_donor = retained_donor.value;
     cutover_donor.state = .cutover;
-    try std.testing.expectError(error.RestoreStagingScopeChanged, importing_donor.requireJob(cutover_donor, donor_id));
+    try std.testing.expectError(error.RestoreStagingScopeChanged, importing_donor.requireJob(tmp, cutover_donor, donor_id));
     importing_donor.handoff_plan_digest = cutover_donor.plan_digest;
-    try importing_donor.requireJob(cutover_donor, donor_id);
+    try importing_donor.requireJob(tmp, cutover_donor, donor_id);
     importing_donor.handoff_plan_digest.?[0] ^= 1;
-    try std.testing.expectError(error.RestoreStagingScopeChanged, importing_donor.requireJob(cutover_donor, donor_id));
+    try std.testing.expectError(error.RestoreStagingScopeChanged, importing_donor.requireJob(tmp, cutover_donor, donor_id));
 
     var sealing_donor = donor_authority.rewrite_donor.?;
     sealing_donor.action = .seal_handoff;
@@ -4343,9 +4344,9 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
         .retired_digest = handoff.retired_digest,
         .retired_count = handoff.retired_count,
     };
-    try sealing_donor.requireJob(cutover_donor, donor_id);
+    try sealing_donor.requireJob(tmp, cutover_donor, donor_id);
     sealing_donor.handoff_seal.?.retired_count += 1;
-    try std.testing.expectError(error.RestoreStagingScopeChanged, sealing_donor.requireJob(cutover_donor, donor_id));
+    try std.testing.expectError(error.RestoreStagingScopeChanged, sealing_donor.requireJob(tmp, cutover_donor, donor_id));
     const cancel_draft = try std.json.Stringify.valueAlloc(tmp, .{
         .id = donor_id,
         .action = "begin_cancel",

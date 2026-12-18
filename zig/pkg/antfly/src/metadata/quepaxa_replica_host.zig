@@ -103,12 +103,16 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             self.store = try storage.ApplyStore.init(a, store_cfg);
             errdefer self.store.deinit();
             if (@hasDecl(Application, "restoreProjection")) try Application.restoreProjection(self, key, target);
-            self.http = transport.StdHttpExecutor.init(a, .{ .resolve_before_connect = true });
+            const peer_frame_bytes = if (@hasDecl(Application, "max_frame_bytes")) Application.max_frame_bytes else 1 << 20;
+            self.http = transport.StdHttpExecutor.init(a, .{
+                .resolve_before_connect = true,
+                .max_response_bytes = peer_frame_bytes,
+            });
             errdefer self.http.deinit();
             try self.voter.init(a, &self.genesis, &self.log, &self.store, self.http.executor(), .{
                 .key = key,
                 .peer_resolver = self.resolver.resolver(),
-                .max_frame_bytes = if (@hasDecl(Application, "max_frame_bytes")) Application.max_frame_bytes else 1 << 20,
+                .max_frame_bytes = peer_frame_bytes,
                 .request_timeout_ms = 2000,
                 .decoder_version = if (@hasDecl(Application, "decoder_version")) Application.decoder_version else 0,
             });

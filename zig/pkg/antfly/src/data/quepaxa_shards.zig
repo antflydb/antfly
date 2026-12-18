@@ -61,6 +61,8 @@ test "QuePaxa automatic compaction backs off and wakes on apply progress" {
 }
 
 pub const Host = struct {
+    const peer_frame_bytes = 16 * 1024 * 1024;
+
     pub const Replica = replica.Replica(3);
     pub const FiveVoterReplica = replica.Replica(5);
     const HistoryArchive = union(enum) {
@@ -292,7 +294,10 @@ pub const Host = struct {
             .key = key,
             .router = .{ .alloc = a, .io = io },
             .endpoints = .init(a),
-            .executor = transport.StdHttpExecutor.init(a, .{ .resolve_before_connect = true }),
+            .executor = transport.StdHttpExecutor.init(a, .{
+                .resolve_before_connect = true,
+                .max_response_bytes = peer_frame_bytes,
+            }),
             .followers = .{ .io = io },
         };
         errdefer host.executor.deinit();
@@ -462,7 +467,7 @@ pub const Host = struct {
         return .{
             .key = self.key,
             .peer_resolver = self.endpoints.resolver(),
-            .max_frame_bytes = 16 * 1024 * 1024,
+            .max_frame_bytes = peer_frame_bytes,
             .request_timeout_ms = 1000,
             .decoder_version = table.decoder_version,
         };

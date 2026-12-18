@@ -137,6 +137,7 @@ test "data runtime commit requirements prepare seeds only where a packet is safe
 test "QuePaxa holds a returned shard route until Raft publishes it" {
     const host = try @import("data/quepaxa_shards.zig").Host.init(std.testing.allocator, std.testing.io, @splat(1));
     defer host.deinit();
+    try std.testing.expectEqual(host.peerConfig().max_frame_bytes, host.executor.cfg.max_response_bytes);
     const group = 7;
     const sibling = 8;
 

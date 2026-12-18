@@ -277,6 +277,67 @@ def test_windowed_batch_replays_through_nonvoter_after_cold_quorums(
 
 
 @backups.both_replication_backends
+def test_large_batch_repairs_a_lagging_cold_voter(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    table = "large_batch_recovery"
+    cluster._enroll_store_roots()
+    with requests.Session() as session:
+        definition = backups._create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 1}
+        )
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        seed = {"before": {"payload": "ready"}}
+        backups._batch_cluster_docs_when_writable(cluster, session, table, inserts=seed)
+        lagging = 2
+        if cluster.backend == "raft":
+            leader = cluster.wait_for_group_leader(next(iter(topology[1])))
+            if cluster.data_node_ids[lagging] == int(leader["leader_store_id"]):
+                lagging = 1
+        donor = 3 - lagging
+        cluster.data_procs[lagging].kill()
+        cluster.data_procs[lagging].wait(timeout=10)
+        # One proposal exceeds the generic HTTP client's 4 MiB response
+        # budget. Keep individual document lookups well below that limit.
+        rows = {
+            f"row-{i}": {"payload": hashlib.shake_256(bytes([i])).hexdigest(448 * 1024)}
+            for i in range(5)
+        }
+        receipt = backups._batch_cluster_docs_when_writable(
+            cluster, session, table, inserts=rows, offline_data=(lagging,), timeout_s=60
+        )
+        assert receipt is not None and receipt["status"] == "committed", receipt
+        rows.update(seed)
+        # Commit a marker on the first surviving pair. The lagging voter
+        # must supply that marker when its donor is subsequently offline.
+        for survivor in (donor, 0):
+            cluster.restart_cold_majority(metadata=False, voters=(survivor, lagging))
+            assert_workload_state(
+                session,
+                cluster.data_api_urls[lagging],
+                table,
+                int(definition["table_id"]),
+                rows=rows,
+                timeout_s=60,
+            )
+            if survivor == donor:
+                marker = {"after": {"payload": "repaired"}}
+                receipt = backups._batch_cluster_docs_when_writable(
+                    cluster,
+                    session,
+                    table,
+                    inserts=marker,
+                    offline_data=(0,),
+                    timeout_s=60,
+                )
+                assert receipt is not None and receipt["status"] == "committed", receipt
+                rows.update(marker)
+
+
+@backups.both_replication_backends
 def test_document_mutations_survive_cold_catalog_and_data_quorums(
     three_by_three_backup_cluster,
 ):
