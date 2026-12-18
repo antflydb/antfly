@@ -168,9 +168,13 @@ def _assert_entity_curation(api, *, cluster=None):
     # Generated query adapters must reach the shared pagination/filter parser
     # through both table aliases, without changing resolver policy revisions.
     proposals = f"/tables/{destination}/curation/proposals"
+    scope = "/databases/default/namespaces/public"
     proposed = {
-        api.post(proposals, {"action": "suppress", "key": key})["id"]
-        for key in ("concept/proposed-one", "concept/proposed-two")
+        api.post(prefix + proposals, {"action": "suppress", "key": key})["id"]
+        for prefix, key in (
+            ("", "concept/proposed-one"),
+            (scope, "concept/proposed-two"),
+        )
     }
     for path in (proposals, f"/databases/default/namespaces/public{proposals}"):
         query = "?state=open&action=suppress&limit=1"
@@ -186,12 +190,15 @@ def _assert_entity_curation(api, *, cluster=None):
     # Main also checks a single open proposal later in this flow. Close these
     # pagination fixtures so both checks own their expected proposal set.
     for proposal_id in proposed:
-        api.post(f"{proposals}/{proposal_id}:reject", {})
+        rejected = api.post(f"{scope}{proposals}/{proposal_id}:reject", {})
+        assert rejected["changed"] and rejected["proposal"]["state"] == "rejected"
+        replay = api.post(f"{proposals}/{proposal_id}:reject", {})
+        assert not replay["changed"] and replay["proposal"] == rejected["proposal"]
     key = quote("concept/alpha", safe="")
     entity = f"/tables/{destination}/entities/{key}"
 
-    def correct(action, revision, *, subject="concept/alpha", **options):
-        target = f"/tables/{destination}/entities/{quote(subject, safe='')}"
+    def correct(action, revision, *, subject="concept/alpha", prefix="", **options):
+        target = f"{prefix}/tables/{destination}/entities/{quote(subject, safe='')}"
         response = api._request(
             "POST", f"{target}:{action}", {"wait": {"timeout_ms": 5000}, **options}
         )
@@ -333,6 +340,18 @@ def _assert_entity_curation(api, *, cluster=None):
     for source in sources:
         path = f"{scoped}/tables/{source}/resolvers/concepts"
         assert api.get(path)["revision"] == 7
+        assert api.post(path + ":render", mention)["suppressed"]
+
+    # Exercise the recovered namespace through its qualified address and
+    # verify the same revision and effective policy via the short address.
+    correct("unsuppress", 8, prefix=scope)
+    correct("merge", 9, subject="concept/gamma", into="concept/delta", prefix=scope)
+    correct("unmerge", 10, subject="concept/gamma", prefix=scope)
+    correct("distinct", 11, subject="concept/gamma", into="concept/delta", prefix=scope)
+    correct("suppress", 12, prefix=scope)
+    for source in sources:
+        path = f"/tables/{source}/resolvers/concepts"
+        assert api.get(path)["revision"] == 12
         assert api.post(path + ":render", mention)["suppressed"]
 
 
