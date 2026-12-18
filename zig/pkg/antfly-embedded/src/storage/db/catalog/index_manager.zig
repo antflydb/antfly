@@ -12909,12 +12909,18 @@ pub const IndexManager = struct {
         if (entry.native_physical_v2 and
             (!entry.index.nativePostingBaseHasVectors() or entry.index.nativePostingAccelerationPending()))
         {
-            if (!entry.apply_mutex.tryLock()) {
-                deferred = true;
-                return .{ .published = published, .deferred = deferred };
-            }
+            // Pin CURRENT across the posting handoff and WAL seal, in
+            // the same order as the completion sweep. Never wait for a
+            // contended builder while owning either outer fence.
+            if (!self.native_backup_pin_mu.tryLock()) return .{ .deferred = true };
+            defer self.native_backup_pin_mu.unlock();
+            if (!entry.apply_mutex.tryLock()) return .{ .deferred = true };
             defer entry.apply_mutex.unlock();
-            if (try entry.index.publishReadyExperimentalPostingCheckpointForRecovery()) published += 1;
+            switch (try entry.index.tryPublishForNativeAcceleration()) {
+                .deferred => return .{ .deferred = true },
+                .published => published += 1,
+                .idle => {},
+            }
             if (try entry.index.requestNativePostingAcceleration()) published += 1;
             // Backoff means waiting for projection inputs, not ready.
             // Keep the scheduler/lifecycle obligation alive even when

@@ -14468,7 +14468,7 @@ pub const HBCIndex = struct {
     /// Caller owns the index apply mutex. Share the normal checkpoint slot,
     /// budget, and foreground-yield policy. Never wait for file construction.
     pub fn advanceServingCheckpoint(self: *HBCIndex) !bool {
-        if (!self.servingCheckpointDue()) return false;
+        if (!(self.tryServingCheckpointDue() orelse return true)) return false;
         const location = try self.experimentalPostingStoreLocation();
         if (location.read_only or postingCheckpointRunsInline(location.storage)) return false;
         if (self.write_session_depth != 0 or self.experimental_posting_capture_enabled or
@@ -14476,12 +14476,12 @@ pub const HBCIndex = struct {
         if (self.experimental_posting_write_store == null)
             self.experimental_posting_write_store = try self.openExperimentalPostingStore();
         const posting_store = &self.experimental_posting_write_store.?;
-        if (self.paceActiveServingCheckpoint()) {
-            _ = try self.publishReadyExperimentalPostingCheckpointForRecovery();
-        } else {
-            _ = try self.startPostingCheckpointFor(posting_store, null, .obsolete);
+        switch (try self.claimPostingCheckpoint(.serving)) {
+            .deferred => return true,
+            .idle => _ = try self.startPostingCheckpointFor(posting_store, null, .obsolete),
+            .published => {},
         }
-        return self.servingCheckpointDue();
+        return self.tryServingCheckpointDue() orelse true;
     }
 
     fn maintainExperimentalPostingCheckpoint(
@@ -14679,7 +14679,7 @@ pub const HBCIndex = struct {
     /// sustained foreground traffic: it performs no corpus scan and is the
     /// operation that releases a full WAL's recoverable capacity pressure.
     pub fn publishReadyExperimentalPostingCheckpointForRecovery(self: *HBCIndex) !bool {
-        return try self.claimPostingCheckpoint(false) == .published;
+        return try self.claimPostingCheckpoint(.recovery) == .published;
     }
 
     const Completion = enum { idle, deferred, published };
@@ -14687,10 +14687,20 @@ pub const HBCIndex = struct {
     /// Completion sweeps own a shared catalog lease and exclude backups.
     /// Never queue those resources behind a join, teardown or another publisher.
     pub fn tryPublishPostingCheckpoint(self: *HBCIndex) !Completion {
-        return self.claimPostingCheckpoint(true);
+        return self.claimPostingCheckpoint(.sweep);
     }
 
-    fn claimPostingCheckpoint(self: *HBCIndex, opportunistic: bool) !Completion {
+    // The first native base is required for readiness. An existing worker
+    // must inherit that priority even when we defer the handoff. Ordinary
+    // acceleration of a searchable base must not force optional compaction.
+    pub fn tryPublishForNativeAcceleration(self: *HBCIndex) !Completion {
+        return self.claimPostingCheckpoint(.acceleration);
+    }
+
+    const CheckpointClaim = enum { recovery, sweep, serving, acceleration };
+
+    fn claimPostingCheckpoint(self: *HBCIndex, claim: CheckpointClaim) !Completion {
+        const opportunistic = claim != .recovery;
         if (opportunistic) {
             if (!self.experimental_posting_checkpoint_build_mu.tryLock()) {
                 _ = self.posting_publication_lock_deferrals.fetchAdd(1, .monotonic);
@@ -14701,7 +14711,20 @@ pub const HBCIndex = struct {
         defer if (drain_legacy) self.drainLegacyLsmDetachAfterNativeActivationBestEffort();
         defer self.experimental_posting_checkpoint_build_mu.unlock();
         const build = self.experimental_posting_checkpoint_build orelse return .idle;
-        if (!build.completed.load(.acquire)) return if (self.posting_wal_rejected.load(.acquire)) .deferred else .idle;
+        if (claim == .serving) build.pacing.serving_debt.store(true, .release);
+        if (!build.completed.load(.acquire)) {
+            if (claim == .acceleration and self.nativeHbcAuthoritative() and self.publishedActiveCount() != 0) {
+                if (!self.experimental_posting_read_generation_mu.tryLock()) return .deferred;
+                defer self.experimental_posting_read_generation_mu.unlock();
+                if (!self.nativePostingBaseHasVectorsLocked()) build.pacing.forced.store(true, .release);
+            }
+            // Only a vacant slot admits a new serving/acceleration build.
+            // A normal completion sweep has no work until notification.
+            return switch (claim) {
+                .acceleration, .serving => .deferred,
+                .sweep, .recovery => if (self.posting_wal_rejected.load(.acquire)) .deferred else .idle,
+            };
+        }
         if (build.first_attempt_delay_ns == null) {
             build.first_attempt_delay_ns = nowNs() -| build.completed_ns;
             build.first_attempt_sweep = opportunistic;
@@ -18411,8 +18434,13 @@ pub const HBCIndex = struct {
     /// consolidation. An empty base plus a large WAL is durable/queryable,
     /// but has no posting-local candidate plane or bounded routing costs yet.
     pub fn nativePostingBaseHasVectors(self: *HBCIndex) bool {
-        const generation = self.retainCurrentExperimentalPostingReadGeneration() orelse return false;
-        defer generation.release();
+        lockAtomic(&self.experimental_posting_read_generation_mu);
+        defer self.experimental_posting_read_generation_mu.unlock();
+        return self.nativePostingBaseHasVectorsLocked();
+    }
+
+    fn nativePostingBaseHasVectorsLocked(self: *HBCIndex) bool {
+        const generation = self.experimental_posting_read_generation orelse return false;
         const root = experimentalPostingRootState(generation) orelse return false;
         const directory = root.vector_directory orelse return false;
         return directory.entryCount() != 0;
@@ -37333,6 +37361,21 @@ test "native posting initial acceleration is distinct from later consolidation" 
     }}, .{ .skip_vector_store = true });
     try idx.persistExperimentalPostingSidecarAtAppliedSequence(1, .{});
     try std.testing.expect(!idx.nativePostingBaseHasVectors());
+    {
+        var queued: ExperimentalPostingCheckpointBuild = undefined;
+        queued.pacing = .{};
+        queued.completed = .init(false);
+        idx.experimental_posting_checkpoint_build = &queued;
+        defer idx.experimental_posting_checkpoint_build = null;
+        {
+            try std.testing.expect(idx.experimental_posting_read_generation_mu.tryLock());
+            defer idx.experimental_posting_read_generation_mu.unlock();
+            try std.testing.expect(try idx.tryPublishForNativeAcceleration() == .deferred);
+            try std.testing.expect(!queued.pacing.forced.load(.acquire));
+        }
+        try std.testing.expect(try idx.tryPublishForNativeAcceleration() == .deferred);
+        try std.testing.expect(queued.pacing.forced.load(.acquire));
+    }
     try std.testing.expect(try idx.requestInitialNativePostingBase());
     const build = idx.experimental_posting_checkpoint_build orelse return error.TestUnexpectedResult;
     try std.testing.expect(build.pacing.forced.load(.acquire));
@@ -37393,11 +37436,20 @@ test "native posting initial acceleration is distinct from later consolidation" 
             try std.testing.expect(idx.experimental_posting_read_generation_mu.tryLock());
             defer idx.experimental_posting_read_generation_mu.unlock();
             try std.testing.expect(idx.tryServingCheckpointDue() == null);
+            try std.testing.expect(try idx.advanceServingCheckpoint());
         }
         idx.disableExperimentalPostingReads();
         try std.testing.expectEqual(false, idx.tryServingCheckpointDue().?);
         idx.experimental_posting_reads_enabled.store(true, .release);
         try std.testing.expectEqual(true, idx.tryServingCheckpointDue().?);
+        // A busy owner may be publishing or tearing down the worker.
+        // Both maintenance paths must release their outer fences immediately.
+        {
+            try std.testing.expect(idx.experimental_posting_checkpoint_build_mu.tryLock());
+            defer idx.experimental_posting_checkpoint_build_mu.unlock();
+            try std.testing.expect(try idx.advanceServingCheckpoint());
+            try std.testing.expect(try idx.tryPublishForNativeAcceleration() == .deferred);
+        }
         // A worker admitted before this WAL became overdue still owns the slot.
         {
             var queued: ExperimentalPostingCheckpointBuild = undefined;
@@ -37407,6 +37459,7 @@ test "native posting initial acceleration is distinct from later consolidation" 
             defer idx.experimental_posting_checkpoint_build = null;
             try std.testing.expect(try idx.advanceServingCheckpoint());
             try std.testing.expect(queued.pacing.serving_debt.load(.acquire));
+            try std.testing.expect(try idx.tryPublishForNativeAcceleration() == .deferred);
             try std.testing.expect(!queued.pacing.forced.load(.acquire));
         }
         const writer = idx.experimental_posting_write_store;
