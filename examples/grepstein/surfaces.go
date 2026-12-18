@@ -38,6 +38,8 @@ const platformURL = "https://platform.grepstein.io"
 const webURL = "https://grepstein.io"
 const adminURL = "https://admin.grepstein.io"
 
+const maxPublicPages = 50
+
 type publicPage struct{}
 type cacheOriginal struct{}
 
@@ -47,10 +49,10 @@ func webHandler() http.Handler {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src "+platformURL+"; img-src 'self' "+platformURL+"; media-src "+platformURL+"; frame-src "+platformURL+"; frame-ancestors 'none'; base-uri 'none'")
 		html := strings.Replace(explorerHTML, `<option value="graph">Graph evidence</option>`, "", 1)
-		html = strings.Replace(html, " and explore extracted\n    relationships", "", 1)
-		html = strings.Replace(html, "<button>Search", `<label>Page <input id="page" type="number" value="1" min="1" max="50" required></label><button>Search`, 1)
-		fmt.Fprint(w, strings.Replace(html, "<main", `<nav><a href="https://platform.grepstein.io/docs">Developer API</a> · <a href="https://platform.grepstein.io/v1/grep.json">GrepAF configuration</a></nav><main`, 1))
+		html = strings.Replace(html, `<span id="graph-note"> Extracted relationships are model outputs, not verified claims.</span>`, "", 1)
+		fmt.Fprint(w, strings.Replace(html, "<script", `<footer><a href="https://platform.grepstein.io/docs">Developer API</a> · <a href="https://platform.grepstein.io/v1/grep.json">GrepAF configuration</a></footer><script`, 1))
 	})
+	m.HandleFunc("GET /favicon.svg", serveFavicon)
 	m.HandleFunc("GET /explorer.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")
 		fmt.Fprintf(w, "globalThis.grepsteinPlatform=%q;\n%s", platformURL, explorerJS)
@@ -103,7 +105,7 @@ func publicFields(m map[string]any, keys ...string) map[string]any {
 	}
 	return out
 }
-func publicHits(raw json.RawMessage, limit int) (json.RawMessage, error) {
+func publicHits(raw json.RawMessage, limit int) (json.RawMessage, bool, error) {
 	var hits struct {
 		Hits []struct {
 			ID        string         `json:"_id"`
@@ -124,13 +126,17 @@ func publicHits(raw json.RawMessage, limit int) (json.RawMessage, error) {
 			}
 		}
 	}
-	if err := json.Unmarshal(raw, &hits); err != nil || hits.Hits == nil || len(hits.Hits) > limit {
-		return nil, errors.New("invalid hits")
+	if err := json.Unmarshal(raw, &hits); err != nil || hits.Hits == nil || len(hits.Hits) > limit+1 {
+		return nil, false, errors.New("invalid hits")
+	}
+	hasMore := len(hits.Hits) > limit
+	if hasMore {
+		hits.Hits = hits.Hits[:limit]
 	}
 	out := []any{}
 	for _, h := range hits.Hits {
 		if !validDocumentID(h.ID) || len(h.Hierarchy.Matches) > 3 {
-			return nil, errors.New("invalid public result")
+			return nil, false, errors.New("invalid public result")
 		}
 		src := publicFields(h.Source, "title", "version")
 		src["metadata"] = publicFields(object(h.Source["metadata"]), "page_start", "page_end", "original_pages")
@@ -153,7 +159,8 @@ func publicHits(raw json.RawMessage, limit int) (json.RawMessage, error) {
 		}
 		out = append(out, map[string]any{"_id": h.ID, "_source": src, "hierarchy": map[string]any{"matches": matches}})
 	}
-	return json.Marshal(map[string]any{"hits": out})
+	raw, err := json.Marshal(map[string]any{"hits": out})
+	return raw, hasMore, err
 }
 func validDocumentID(id string) bool {
 	return utf8.ValidString(id) && !strings.ContainsRune(id, utf8.RuneError) && id != "" && len(id) <= 1024 && id != "." && id != ".." && !strings.ContainsAny(id, "/\\\x00")
@@ -225,7 +232,7 @@ func platformHandler(cs []explorerCollection, client *http.Client, read http.Han
 				if q.Has("page") {
 					var e error
 					page, e = strconv.Atoi(q.Get("page"))
-					if e != nil || page < 1 || page > 50 {
+					if e != nil || page < 1 || page > maxPublicPages {
 						http.Error(w, "Page must be 1–50", 400)
 						return
 					}

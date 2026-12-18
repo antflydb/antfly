@@ -42,7 +42,7 @@ try {
  const link = cards.first().getByRole('link', {name:/Open original/});
  const href = await link.getAttribute('href');
  assert.ok(href.includes('collection=fixture'));
- if (profile === 'images') assert.equal(await link.textContent(), 'Open original image');
+ if (profile === 'images') assert.match(await link.getAttribute('aria-label'), /^Open original image, /);
  else assert.ok(href.includes(profile === 'transcription' ? '#t=' : '#page='));
  const original = await page.request.get(new URL(href, url).href);
  assert.equal(original.status(),200);
@@ -55,10 +55,31 @@ try {
   await page.waitForFunction(() => {const p=document.querySelector('audio');return p && p.readyState >= 1;});
   assert.ok(await player.evaluate(p=>Number.isFinite(p.duration) && p.duration>0));
  }
- const evidence = cards.first().locator('details').filter({has:page.locator('summary', {hasText:/^Source and /})});
- await evidence.locator('summary').click();
- assert.ok(await evidence.locator('pre').isVisible());
- await evidence.locator('summary').click();
+ // PDF record details sit in the reader with the selected page.
+ if (profile === 'pdf') await cards.first().locator('button.hit').first().click();
+ const details = (profile === 'pdf' ? page.locator('#viewer') : cards.first()).locator('details').last();
+ await details.locator('summary').click();
+ assert.ok(await details.locator('pre').isVisible());
+ await details.locator('summary').click();
+ if (profile === 'pdf') {
+  await page.setViewportSize({width:390,height:844});
+  const reader = page.getByRole('dialog', {name:'Source page'});
+  await reader.waitFor();
+  assert.ok(await page.locator('#results').evaluate(el => el.inert));
+  assert.ok(await reader.evaluate(el => el.scrollWidth <= el.clientWidth));
+  await reader.getByRole('button', {name:'Close',exact:true}).click();
+  assert.ok(await cards.first().locator('button.hit').first().evaluate(el => el === document.activeElement));
+  for (const width of [320, 390, 641, 840]) {
+   await page.setViewportSize({width,height:844});
+   assert.ok(await page.locator('#search select').evaluateAll(controls => controls.every(el => {
+    const style = getComputedStyle(el);
+    const ctx = document.createElement('canvas').getContext('2d');
+    ctx.font = style.font;
+    return ctx.measureText(el.selectedOptions[0].text).width <= el.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+   })), 'selected search controls must fit at ' + width);
+  }
+  await page.setViewportSize({width:1280,height:720});
+ }
  await page.screenshot({path:join(artifacts,'native-'+profile+'.png'),fullPage:true});
  await page.getByRole('textbox', {name:'Search records'}).fill('zzznomatchfixture');
  await page.getByRole('button', {name:'Search',exact:true}).click();
