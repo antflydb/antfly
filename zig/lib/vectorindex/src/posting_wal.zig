@@ -393,6 +393,67 @@ pub const Record = struct {
     payload: []const u8,
 };
 
+pub const BatchRecord = struct {
+    kind: RecordKind,
+    posting_id: PostingId,
+    source_sequence: u64,
+    payload: []const u8,
+};
+
+fn validateDataRecord(kind: RecordKind, posting_id: PostingId, payload_len: usize) !void {
+    if (kind == .commit) return error.InvalidPostingWalRecord;
+    if ((isTombstone(kind) or kind == .coverage) and payload_len != 0) return error.InvalidPostingWalRecord;
+    if (kind == .coverage and posting_id != 0) return error.InvalidPostingWalRecord;
+}
+
+/// Encode one store append, including its commit frame. Validate headers
+/// before checking headroom so malformed batches never trigger compaction.
+/// No payload is copied or checksummed until the entire batch fits.
+pub fn encodeBatchAlloc(
+    alloc: Allocator,
+    last_committed_batch: ?u64,
+    previous_sequence: u64,
+    batch_id: u64,
+    records: []const BatchRecord,
+    covered_source_sequence: u64,
+    remaining_bytes: u64,
+) ![]u8 {
+    if (records.len == 0) return error.EmptyPostingWalBatch;
+    var size: usize = frame_header_len;
+    var sequence = previous_sequence;
+    for (records, 0..) |record, i| {
+        if (record.source_sequence < previous_sequence) return error.PostingWalOverlapsCheckpoint;
+        if (record.source_sequence > covered_source_sequence) return error.InvalidPostingWalCommit;
+        try validateDataRecord(record.kind, record.posting_id, record.payload.len);
+        if (i == 0 and last_committed_batch != null and batch_id <= last_committed_batch.?) return error.OutOfOrderPostingWalBatch;
+        if (record.source_sequence < sequence) return error.OutOfOrderPostingWalSequence;
+        sequence = record.source_sequence;
+        size = std.math.add(usize, size, try frameLength(record.payload.len)) catch return error.PostingWalTooLarge;
+    }
+    if (size > remaining_bytes) return error.PostingWalTooLarge;
+    const bytes = try alloc.alloc(u8, size);
+    var cursor: usize = 0;
+    for (records) |record| {
+        const end = cursor + frame_header_len + record.payload.len;
+        encodeFrame(bytes[cursor..end], .{
+            .kind = record.kind,
+            .batch_id = batch_id,
+            .posting_id = record.posting_id,
+            .source_sequence = record.source_sequence,
+            .payload = record.payload,
+        });
+        cursor = end;
+    }
+    encodeFrame(bytes[cursor..], .{
+        .kind = .commit,
+        .batch_id = batch_id,
+        .posting_id = 0,
+        .source_sequence = covered_source_sequence,
+        .payload = &.{},
+    });
+    return bytes;
+}
+
 pub const Writer = struct {
     alloc: Allocator,
     out: std.ArrayListUnmanaged(u8) = .empty,
@@ -434,9 +495,7 @@ pub const Writer = struct {
         source_sequence: u64,
         payload: []const u8,
     ) !void {
-        if (kind == .commit) return error.InvalidPostingWalRecord;
-        if ((isTombstone(kind) or kind == .coverage) and payload.len != 0) return error.InvalidPostingWalRecord;
-        if (kind == .coverage and posting_id != 0) return error.InvalidPostingWalRecord;
+        try validateDataRecord(kind, posting_id, payload.len);
         const starts_batch = self.open_batch == null;
         if (self.open_batch) |open_batch| {
             if (batch_id != open_batch) return error.InterleavedPostingWalBatch;
@@ -729,12 +788,22 @@ const DecodedFrame = struct {
     frame_len: usize,
 };
 
-fn appendFrame(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), record: Record) !void {
-    const total_len = std.math.add(usize, frame_header_len, record.payload.len) catch return error.PostingWalRecordTooLarge;
+fn frameLength(payload_len: usize) !usize {
+    const total_len = std.math.add(usize, frame_header_len, payload_len) catch return error.PostingWalRecordTooLarge;
     if (total_len > max_frame_len or total_len > std.math.maxInt(u32)) return error.PostingWalRecordTooLarge;
+    return total_len;
+}
+
+fn appendFrame(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), record: Record) !void {
+    const total_len = try frameLength(record.payload.len);
     const start = out.items.len;
     try out.resize(alloc, start + total_len);
-    const frame = out.items[start .. start + total_len];
+    encodeFrame(out.items[start..], record);
+}
+
+fn encodeFrame(frame: []u8, record: Record) void {
+    const total_len = frame.len;
+    std.debug.assert(total_len == frame_header_len + record.payload.len);
     std.mem.writeInt(u32, frame[0..4], magic, .big);
     std.mem.writeInt(u16, frame[4..6], version, .big);
     std.mem.writeInt(u16, frame[6..8], frame_header_len, .big);
