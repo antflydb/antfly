@@ -37,6 +37,8 @@ class FederationTests(unittest.TestCase):
         self.partial = False
         self.fallback = False
         self.live_only = False
+        self.healthy_docs = False
+        self.chat_status = "connected"
         self.mode = "live"
         owner = self
 
@@ -60,7 +62,7 @@ class FederationTests(unittest.TestCase):
                     "name": "chat",
                     "mode": owner.mode,
                     "provider": "example",
-                    "status": "connected",
+                    "status": owner.chat_status,
                 }
                 if not second and not owner.live_only:
                     row = {
@@ -72,6 +74,8 @@ class FederationTests(unittest.TestCase):
                         "sync_state": "refreshing",
                         "unavailable_files": 3,
                     }
+                    if owner.healthy_docs:
+                        row.update(methods=["full_text"], unavailable_files=0)
                 self.reply(
                     {
                         "data": [row],
@@ -131,16 +135,20 @@ class FederationTests(unittest.TestCase):
         self.url = f"http://127.0.0.1:{server.server_port}/sources/v1"
 
     def cli(self, *args):
+        env = {
+            "PATH": os.environ["PATH"],
+            "HOME": self.temp.name,
+            "ANTFLY_SOURCES_URL": self.url,
+            "ANTFLY_SOURCES_TOKEN": "search-only",
+            "ANTFLY_TOKEN": "database-only",
+        }
+        if "doctor" in args:
+            # Catch accidental database probes in the same request log.
+            env["ANTFLY_URL"] = self.url.replace("/sources/v1", "/db/v1")
         return subprocess.run(
             [BINARY, *args],
             check=False,
-            env={
-                "PATH": os.environ["PATH"],
-                "HOME": self.temp.name,
-                "ANTFLY_SOURCES_URL": self.url,
-                "ANTFLY_SOURCES_TOKEN": "search-only",
-                "ANTFLY_TOKEN": "database-only",
-            },
+            env=env,
             capture_output=True,
             text=True,
             timeout=10,
@@ -158,6 +166,24 @@ class FederationTests(unittest.TestCase):
         result = self.cli("sources")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("searchable\trefreshing\t3\tno ranked method", result.stdout)
+
+    def test_doctor_uses_only_the_authorized_service_catalog(self):
+        self.healthy_docs = True
+        result = self.cli("doctor", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([row["id"] for row in json.loads(result.stdout)], ["a", "b"])
+        self.assertIn("2 authorized sources", result.stderr)
+        self.assertEqual(len(self.requests), 2)
+
+    def test_doctor_reports_all_failures_across_pages(self):
+        self.chat_status = "failed"
+        result = self.cli("doctor", "--json")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual([row["id"] for row in json.loads(result.stdout)], ["a", "b"])
+        self.assertIn("unavailable files=3", result.stderr)
+        self.assertIn("docs: configure a ranked search index", result.stderr)
+        self.assertIn("chat: status=failed", result.stderr)
+        self.assertEqual(len(self.requests), 2)
 
     def test_catalog_and_ranked(self):
         result = self.cli("sources", "--json")

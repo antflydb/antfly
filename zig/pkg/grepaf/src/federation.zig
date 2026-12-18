@@ -145,15 +145,6 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
         for (cursor) |c| if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '_' and c != '-') return error.InvalidSourceResponse;
     } else return error.InvalidSourceResponse;
     const rows = sources.items;
-    if (o.doctor) {
-        std.debug.print("Connected to the source service. {d} authorized sources.\n", .{rows.len});
-        for (rows) |s| if (!eq(s.mode, "live")) {
-            var db = try connection.Session.init(a, io, profile, o.table_token);
-            defer db.deinit();
-            _ = try @import("catalog.zig").discoverOutput(a, io, profile.url, o.source_table, o.table_token, o.source_principals.items, o.timeout_ms, &db, @import("catalog.zig").Output.fromOptions(o));
-            break;
-        };
-    }
     const stdout = std.Io.File.stdout();
     var output: std.Io.Writer.Allocating = .init(a);
     const writer = &output.writer;
@@ -173,10 +164,21 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
         if (output.written().len > o.max_output_bytes) return error.OutputLimitExceeded;
         try stdout.writeStreamingAll(io, output.written());
         if (o.doctor) {
+            // Diagnose the same authorized catalog used for ranked search. The
+            // exact-search database may expose different sources and credentials.
+            std.debug.print("Connected to the source service. {d} authorized sources.\n", .{rows.len});
+            var unhealthy: usize = 0;
             for (rows) |s| {
-                if (eq(s.mode, "indexed") and s.methods.len == 0) std.debug.print("{s}: configure a ranked search index and sync this source.\n", .{try clean(a, s.name)});
-                if ((!eq(s.status, "connected") and !eq(s.status, "searchable")) or (eq(s.mode, "indexed") and s.methods.len == 0) or s.unavailable_files > 0 or eq(s.sync_state, "failed") or eq(s.sync_state, "partial")) return 2;
+                const missing_method = eq(s.mode, "indexed") and s.methods.len == 0;
+                const failed_refresh = eq(s.sync_state, "failed") or eq(s.sync_state, "partial");
+                if ((eq(s.status, "connected") or eq(s.status, "searchable")) and !missing_method and s.unavailable_files == 0 and !failed_refresh) continue;
+
+                unhealthy += 1;
+                const name = try clean(a, s.name);
+                std.debug.print("{s}: status={s}, refresh={s}, unavailable files={d}\n", .{ name, try clean(a, s.status), try clean(a, s.sync_state), s.unavailable_files });
+                if (missing_method) std.debug.print("{s}: configure a ranked search index and sync this source.\n", .{name});
             }
+            if (unhealthy != 0) return 2;
         }
         return 0;
     }
