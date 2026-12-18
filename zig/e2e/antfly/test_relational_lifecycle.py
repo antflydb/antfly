@@ -20,9 +20,9 @@ import json
 import pytest
 import test_auth as auth
 from helpers import read_committed_document, wait_until
+from test_auth import AUTH_BOOTSTRAP_PASSWORD, _basic_auth
 from test_backup_restore import both_replication_backends
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
-from test_auth import AUTH_BOOTSTRAP_PASSWORD, _basic_auth
 from test_relational_sessions import _schema
 
 auth_api = auth.auth_api
@@ -38,7 +38,7 @@ def _constraint_status(api, table, prefix="/tables"):
         if hasattr(api, "request_raw")
         else api._request("GET", path)
     )
-    if response.status_code == 404 or (
+    if response.status_code in (404, 504) or (
         response.status_code == 409
         and "constraint schema or ownership changed; refresh and retry" in response.text
     ):
@@ -292,20 +292,42 @@ def _assert_check_repair(api, prefix="/tables", *, cluster=None):
     api.post(f"{prefix}/checks", {"schema": schema})
     if cluster is not None:
         read_committed_document(api, f"{prefix}/checks/documents/old", 404)
-    api.post(f"{prefix}/checks/batch", {"inserts": {"old": {"id": -1}}})
-    assert read_committed_document(api, f"{prefix}/checks/documents/old") == {"id": -1}
+    # Keep the DDL gateway free to lag the writer. Reading every replica
+    # before the PUT would mask a schema install overtaking row replay.
+    writer = type(api)(api.s, cluster.data_api_urls[1], None) if cluster else api
+    writer.post(f"{prefix}/checks/batch", {"inserts": {"old": {"id": -1}}})
+    assert read_committed_document(writer, f"{prefix}/checks/documents/old") == {
+        "id": -1
+    }
     schema["checks"] = [{"name": "positive", "column": "id", "op": "gt", "value": 0}]
     api.put(f"{prefix}/checks/schema", schema)
-    assert wait_until(
-        lambda: (
-            (_constraint_status(api, "checks", prefix) or {}).get("state") == "invalid"
-        ),
-        timeout_s=30,
-    ), (
-        _constraint_status(api, "checks", prefix),
-        api.get(f"{prefix}/checks")["schema"],
-        (cluster or api).debug_logs()[-12000:],
+
+    def constraint_invalid(client):
+        status = _constraint_status(client, "checks", prefix)
+        if not status or status.get("schema_version") != 1:
+            return False
+        assert status["state"] != "enforced", (
+            status,
+            (cluster or api).debug_logs()[-18000:],
+        )
+        return status["state"] == "invalid"
+
+    observers = (
+        [type(api)(api.s, base, None) for base in cluster.data_api_urls]
+        if cluster
+        else [api]
     )
+    for observer in observers:
+        assert wait_until(
+            lambda observer=observer: constraint_invalid(observer), timeout_s=30
+        ), (
+            _constraint_status(observer, "checks", prefix),
+            api.get(f"{prefix}/checks")["schema"],
+            (cluster or api).debug_logs()[-12000:],
+        )
+        assert read_committed_document(observer, f"{prefix}/checks/documents/old") == {
+            "id": -1
+        }
     # Repair and retry retain the caller's exact schema fence.
     stale = api._request(
         "POST", f"{prefix}/checks/constraints/retry", {"schema_version": 0}

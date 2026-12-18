@@ -1774,6 +1774,8 @@ pub const ProvisionedKernelOwnerSource = struct {
     replica_root_dir: []const u8,
     catalog: table_catalog.CatalogSource,
     read_safety_barrier: read_gate.ReadSafetyBarrier,
+    /// A hosted voter may learn a new schema before replaying older rows.
+    fence_schema_open: bool = false,
     /// True only when ordinary tables are served by a single local owner.
     standalone_snapshot_owner: bool = false,
     /// Selected once by the hosting runtime before any owner is opened.
@@ -11225,6 +11227,36 @@ pub const ProvisionedKernelOwnerSource = struct {
         residency: Residency,
         controls: ReadControls,
     ) !Lease {
+        return self.tryOpenProjectedDescriptor(group_id, table_name, path, raw_descriptor, physical, admission, residency, controls, false) catch |err| switch (err) {
+            error.SchemaReplayRequired => {
+                // No registry lock or cold slot may be held here. Replay can
+                // itself require a cold writer with the old pinned descriptor.
+                const now = platform_time.monotonicNs();
+                const budget = if (controls.execution_deadline_ns) |end| end -| now else 5 * std.time.ns_per_s;
+                try self.read_safety_barrier.waitReadSafeControlled(group_id, "schema-open", .{
+                    .timeout_ms = @intCast(@min(5000, std.math.divCeil(u64, budget, std.time.ns_per_ms) catch unreachable)),
+                    .cancellation = controls.cancellation orelse .none,
+                });
+                // Recheck identity and catalog freshness after the wait. The
+                // proof is only for this descriptor and this open attempt.
+                return self.tryOpenProjectedDescriptor(group_id, table_name, path, raw_descriptor, physical, admission, residency, controls, true);
+            },
+            else => return err,
+        };
+    }
+
+    fn tryOpenProjectedDescriptor(
+        self: *ProvisionedKernelOwnerSource,
+        group_id: u64,
+        table_name: []const u8,
+        path: []const u8,
+        raw_descriptor: descriptor_contract.Descriptor,
+        physical: *const @import("owner_catalog_projection.zig").Cache.Lease,
+        admission: LeaseAdmission,
+        residency: Residency,
+        controls: ReadControls,
+        replay_proven: bool,
+    ) !Lease {
         var descriptor = raw_descriptor;
         descriptor.indexes_json = physical.bytes;
 
@@ -11451,6 +11483,13 @@ pub const ProvisionedKernelOwnerSource = struct {
             // retry in case another caller installed its replacement.
             return error.StorageKernelOwnerTransitionRequired;
         }
+
+        // Only cold catalog-driven opens install a new schema. An ordered
+        // apply uses its own logged descriptor and must never wait on itself.
+        if (self.fence_schema_open and !replay_proven and !controls.historical_raft_apply and
+            !controls.durable_catalog and controls.catalog_observation != null and
+            OpeningLookup.ordinary(raw_descriptor) and (schemaVersionFromJson(raw_descriptor.schema_json) orelse 0) != 0)
+            return error.SchemaReplayRequired;
 
         // A queued query gets one admission attempt before background work
         // takes the registry for another cold open. Warm leases and fences
@@ -17060,6 +17099,31 @@ test "owner descriptor admission refreshes stale point captures once before exec
         try std.testing.expect(!entry.retired);
         try std.testing.expectEqual(@as(u64, 0), source.owner_cache_misses.load(.monotonic));
     }
+}
+
+test "cold schema open waits outside admission and rechecks catalog after replay" {
+    const Source = ProvisionedKernelOwnerSource;
+    const Barrier = struct {
+        fn wait(ptr: *anyopaque, group: u64, _: []const u8) !void {
+            const source: *Source = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(source.mutex.tryLock());
+            defer source.mutex.unlock();
+            try std.testing.expect(source.mutex.reservations.forGroup(group) == null);
+            // A newer observation arrived while the old rows were replayed.
+            source.catalog_observations.getPtr(group).?.revision += 1;
+        }
+    };
+    var source = Source.init(std.testing.allocator, "/unused", table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    source.fence_schema_open = true;
+    source.read_safety_barrier = .{ .ptr = &source, .vtable = &.{ .wait_read_safe = Barrier.wait } };
+    try std.testing.expectError(error.StorageKernelOwnerStaleDescriptor, source.acquireDescriptorOnce(1, "docs", "/unused", .{
+        .lsm_root_generation = 7,
+        .identity = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .schema_json = "{\"version\":1}",
+    }, .exclusive_if_idle, .resident, .{ .catalog_observation = .{ .metadata_group_id = 11, .revision = 42 } }));
+    try std.testing.expectEqual(@as(u64, 43), source.catalog_observations.get(1).?.revision);
+    try std.testing.expectEqual(@as(usize, 0), source.entries.items.len);
 }
 
 test "owner descriptor catalog watermark fences index-only regressions across owner close" {
