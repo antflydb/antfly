@@ -222,15 +222,22 @@ cannot substitute for an abort. Follow the original authenticated
 decision path through acknowledgment and retirement. Defer delivery
 if the receiving executor cannot process logical decisions.
 
-For the current primary root a conservative readable interval starts
-at its greatest assignment and ends just after the durable close.
-Every change installed in the root precedes or equals the lower endpoint.
-Once closed, no new proposal can land inside that interval. Advertise
-an empty interval if the endpoints cross or a reservation remains
-unresolved. Historical roots and individual indexes can have narrower
-or disjoint intervals. Never use this primary estimate as evidence of
-index coverage. A successful selection requires holding all corresponding
-native readers through execution.
+For the current primary root, keep the assignment clock separate from
+the greatest committed row instant. The former orders proposals. The
+latter bounds which versions the current image contains. Compute the
+half-open primary interval from the pinned head and the same transaction's
+verified debt index.
+
+    since = max(baseline, all installed row commit instants)
+    upper = min(successor(durable close), first unresolved vote or infinity)
+
+A vote at 6 after a baseline at 1 and a close at 9 allows reads in
+[1, 6). A new row at 8 empties this interval. A late decision at 7
+cannot move the lower endpoint back from 8. Aborting the vote removes
+its constraint without inventing a row change. The reader still needs
+a compatible immutable index and identity mapping. An empty interval
+requires older compatible history or bounded waiting. An ordinary
+legacy participant with no clock proof still blocks admission.
 
 ### Admission from a pinned range
 
@@ -277,10 +284,11 @@ The version-only resolver cannot represent this decision.
 An unchanged replay sequence does not prove row equality. A participant
 can resolve at its vote instant and install rows without appending to the
 ordinary replay journal. Store the last row-changing receipt in the owner
-head (STL2) in the same primary commit. Baseline, row apply and committed
+head together with the greatest row instant (STL3) in the same primary commit. Baseline, row apply and committed
 resolution advance it. Prepare, abort, ACK and idle close preserve it.
 Treat a validated older STL1 head conservatively as possibly changing
-rows through its last receipt. Enable writes of the new format only on
+rows through its last receipt. STL1 and STL2 both use their greatest
+assignment as a conservative initial row instant. Enable writes of the new format only on
 compatible owners.
 
 A fresh statement can use a later close with an immutable cached reader

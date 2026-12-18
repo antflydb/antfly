@@ -118,16 +118,21 @@ const State = struct {
     // Changed by every row-bearing effect, including a resolved vote
     // whose commit instant equals the prepare instant.
     row_position: u64,
-    const size = 132;
+    // The assignment high-water mark includes votes. A vote alone never
+    // advances the lower bound of the visible row image.
+    row_since: Time,
+    const size = 148;
+    const position_size = 132;
     const legacy_size = 124;
     fn recognizable(b: []const u8) bool {
-        return (b.len == size and std.mem.eql(u8, b[0..4], "STL2")) or
+        return (b.len == size and std.mem.eql(u8, b[0..4], "STL3")) or
+            (b.len == position_size and std.mem.eql(u8, b[0..4], "STL2")) or
             (b.len == legacy_size and std.mem.eql(u8, b[0..4], "STL1"));
     }
 
     fn encode(s: State) [size]u8 {
         var b: [size]u8 = undefined;
-        @memcpy(b[0..4], "STL2");
+        @memcpy(b[0..4], "STL3");
         @memcpy(b[4..20], &s.entry.owner.lineage);
         @memcpy(b[20..36], &s.entry.owner.incarnation);
         std.mem.writeInt(u64, b[36..44], s.entry.term, .big);
@@ -138,7 +143,8 @@ const State = struct {
         std.mem.writeInt(u64, b[92..100], s.debts, .big);
         std.mem.writeInt(u128, b[100..116], @backingInt(s.oldest), .big);
         std.mem.writeInt(u64, b[116..124], s.row_position, .big);
-        std.mem.writeInt(u64, b[124..132], std.hash.XxHash64.hash(0, b[0..124]), .big);
+        std.mem.writeInt(u128, b[124..140], @backingInt(s.row_since), .big);
+        std.mem.writeInt(u64, b[140..148], std.hash.XxHash64.hash(0, b[0..140]), .big);
         return b;
     }
 
@@ -159,6 +165,8 @@ const State = struct {
             // An older head cannot certify any earlier generation.
             .row_position = if (b.len == legacy_size) std.mem.readInt(u64, b[44..52], .big) else std.mem.readInt(u64, b[116..124], .big),
             .last = try decodeTime(b[52..68]),
+            // Neither older head distinguishes the last vote from a write.
+            .row_since = try decodeTime(if (b.len == size) b[124..140] else b[52..68]),
             .closed = try decodeTime(b[68..84]),
             .close_position = std.mem.readInt(u64, b[84..92], .big),
             .debts = std.mem.readInt(u64, b[92..100], .big),
@@ -166,6 +174,7 @@ const State = struct {
         };
         if ((s.debts == 0) != (@backingInt(s.oldest) == 0) or @backingInt(s.oldest) > @backingInt(s.last))
             return error.InvalidTimelineRecord;
+        if (!valid(s.row_since) or @backingInt(s.row_since) > @backingInt(s.last)) return error.InvalidTimelineRecord;
         if (s.row_position == 0 or s.row_position > s.entry.index or s.entry.term == 0 or s.close_position == 0 or s.close_position > s.entry.index)
             return error.InvalidTimelineRecord;
         return s;
@@ -373,6 +382,7 @@ pub const MetadataReceipt = struct {
             .explicit => |at| {
                 if (!std.meta.eql(at.entry, head.entry)) return error.InvalidTimelinePosition;
                 try head.assign(at.assignment);
+                head.row_since = head.last;
                 head.row_position = incoming.index;
             },
             .close => |proposal| {
@@ -389,6 +399,7 @@ pub const MetadataReceipt = struct {
                 const assigned = try timeline.earliest(clock.physical, clock.dependency, head.last, head.closed);
                 if (!valid(assigned)) return error.ClockExhausted;
                 head.last = assigned;
+                head.row_since = assigned;
                 head.row_position = incoming.index;
                 // Future assignments must exceed last. Existing prepares
                 // still cap visibility until their decisions are applied.
@@ -497,6 +508,7 @@ pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
             .closed = command.baseline,
             .row_position = entry.index,
             .last = command.baseline,
+            .row_since = command.baseline,
             .close_position = entry.index,
             .debts = 0,
         };
@@ -509,6 +521,7 @@ pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
         .baseline => return error.DuplicateTimelineBaseline,
         .commit => |a| {
             try s.assign(a);
+            s.row_since = s.last;
             s.row_position = entry.index;
         },
         .prepare => |p| {
@@ -535,6 +548,8 @@ pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
                 // has prevented that close from exposing a partial batch.
                 if (@backingInt(commit) < @backingInt(t) or !valid(commit)) return error.InvalidTimelineDecision;
                 if (@backingInt(commit) > @backingInt(s.last)) s.last = commit;
+                // A late decision can install behind a newer local write.
+                if (@backingInt(commit) > @backingInt(s.row_since)) s.row_since = commit;
                 s.row_position = entry.index;
             }
             if (@backingInt(t) < @backingInt(s.oldest)) return error.InvalidTimelineRecord;
@@ -605,7 +620,7 @@ pub fn admissionWindow(cached: anytype, current: anytype, binding: Binding, same
     if (now.entry.index == old.entry.index and !std.meta.eql(old, now)) return error.InvalidTimelinePosition;
     // A prepare followed by abort can change the logical clock alone.
     // A resolution can change rows without moving either replay or clock.
-    if (@backingInt(now.last) < @backingInt(old.last) or now.row_position < old.row_position)
+    if (@backingInt(now.last) < @backingInt(old.last) or now.row_position < old.row_position or @backingInt(now.row_since) < @backingInt(old.row_since))
         return error.InvalidTimelinePosition;
     if (!same_generation or old.row_position != now.row_position) return pinnedWindow(cached, binding.domain());
     const fresh = (try pinnedWindow(current, binding.domain())) orelse return error.MissingTimelineBaseline;
@@ -618,9 +633,9 @@ pub fn admissionWindow(cached: anytype, current: anytype, binding: Binding, same
     return fresh;
 }
 
-// A primary root contains every applied mutation up to its latest assignment.
-// That exact root is valid from the assignment through the durable close.
-// This conservative suffix can be empty while votes remain outstanding.
+// The pinned primary includes every committed mutation through row_since.
+// The earliest unresolved vote is an exclusive upper bound, even after
+// a later close. A subsequent visible row can make the interval empty.
 // Storage with historical versions may supply additional proven spans.
 pub fn pinnedWindow(txn: anytype, incarnation: ?Id) !?timeline.Window {
     const bytes = (try raw(txn, &state_key)) orelse return null;
@@ -659,8 +674,12 @@ fn inspect(txn: anytype, owner: Owner, applied: @import("db/types.zig").OrderedA
     }
     var spans = history;
     if (primary_span) |span| {
-        if (@backingInt(s.last) <= @backingInt(s.closed) and first == null) {
-            span[0] = .{ .since = s.last, .upper = (try timeline.Interval.point(s.closed)).upper };
+        var upper = (try timeline.Interval.point(s.closed)).upper;
+        if (first) |vote| {
+            if (@backingInt(vote) < @backingInt(upper)) upper = vote;
+        }
+        if (@backingInt(s.row_since) < @backingInt(upper)) {
+            span[0] = .{ .since = s.row_since, .upper = upper };
             spans = span[0..];
         }
     }
@@ -682,10 +701,21 @@ test "docstore statement timeline head upgrade never certifies rows before its r
         .closed = Time.tick(7),
         .close_position = 9,
         .row_position = 5,
+        .row_since = Time.tick(2),
         .debts = 0,
     };
     const encoded = state.encode();
     try std.testing.expectEqualDeep(state, try State.decode(&encoded, owner));
+    var previous: [State.position_size]u8 = undefined;
+    @memcpy(previous[0..124], encoded[0..124]);
+    @memcpy(previous[0..4], "STL2");
+    std.mem.writeInt(u64, previous[124..132], std.hash.XxHash64.hash(0, previous[0..124]), .big);
+    const upgraded = try State.decode(&previous, owner);
+    try std.testing.expectEqual(state.last, upgraded.row_since);
+    try std.testing.expectEqual(state.row_position, upgraded.row_position);
+    var future = state;
+    future.row_since = Time.tick(5);
+    try std.testing.expectError(error.InvalidTimelineRecord, State.decode(&future.encode(), owner));
     var legacy: [State.legacy_size]u8 = undefined;
     @memcpy(legacy[0..116], encoded[0..116]);
     @memcpy(legacy[0..4], "STL1");
