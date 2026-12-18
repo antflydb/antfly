@@ -288,6 +288,22 @@ pub fn highlightStored(a: Allocator, scratch: Allocator, source: @import("../sec
     defer boundaries.deinit();
     return try selectFragments(a, arena.allocator(), &spans, .{ .stored = &boundaries }, count, size, &poller);
 }
+/// Bound analyzer expansion independently of input bytes (e.g. n-grams).
+/// The caller resets the scratch arena even when analysis is abandoned.
+pub fn passageTokens(arena: Allocator, analyzer: *const analysis_mod.Analyzer, text: []const u8, control: Control) !?[]const analysis_mod.Token {
+    var poller: Poller = .{ .control = control };
+    var checked: CheckedAllocator = .{ .backing = arena, .poller = &poller, .remaining = 16 * 1024 * 1024 };
+    const tokens = analyzer.withControl(control).analyzeWithSourceOffsets(checked.allocator(), text) catch |err| {
+        if (checked.failure) |failure| if (failure == error.PassageBudgetExceeded) return null;
+        return checked.failure orelse err;
+    };
+    if (checked.failure) |err| {
+        if (err == error.PassageBudgetExceeded) return null;
+        return err;
+    }
+    return tokens;
+}
+
 /// Positional passage matches share the normal density ranking and UTF-8 windows.
 pub fn passageFragments(arena: Allocator, text: []const u8, spans: *std.ArrayListUnmanaged(Span), count: u32, size: u32, control: Control) ![]Fragment {
     var poller: Poller = .{ .control = control };
@@ -404,10 +420,18 @@ const CheckedAllocator = struct {
     backing: Allocator,
     poller: *Poller,
     failure: ?anyerror = null,
+    remaining: ?usize = null,
     fn allocator(self: *CheckedAllocator) Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
     }
-    fn active(self: *CheckedAllocator) bool {
+    fn active(self: *CheckedAllocator, growth: usize) bool {
+        if (self.remaining) |*budget| {
+            if (growth > budget.*) {
+                if (self.failure == null) self.failure = error.PassageBudgetExceeded;
+                return false;
+            }
+            budget.* -= growth;
+        }
         if (self.failure != null) return false;
         self.poller.step() catch |err| {
             self.failure = err;
@@ -417,17 +441,17 @@ const CheckedAllocator = struct {
     }
     fn alloc(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
         const self: *CheckedAllocator = @ptrCast(@alignCast(raw));
-        if (!self.active()) return null;
+        if (!self.active(len)) return null;
         return self.backing.rawAlloc(len, alignment, ra);
     }
     fn resize(raw: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
         const self: *CheckedAllocator = @ptrCast(@alignCast(raw));
-        if (!self.active()) return false;
+        if (!self.active(len -| bytes.len)) return false;
         return self.backing.rawResize(bytes, alignment, len, ra);
     }
     fn remap(raw: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
         const self: *CheckedAllocator = @ptrCast(@alignCast(raw));
-        if (!self.active()) return null;
+        if (!self.active(len -| bytes.len)) return null;
         return self.backing.rawRemap(bytes, alignment, len, ra);
     }
     fn free(raw: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
@@ -2095,4 +2119,11 @@ test "highlight source union density bounds preserve broad irregular subset frag
             }
         }
     }
+}
+
+test "highlight passage budget rejects analyzer expansion before backing allocation" {
+    var poller: Poller = .{ .control = .none };
+    var checked: CheckedAllocator = .{ .backing = std.testing.allocator, .poller = &poller, .remaining = 8 };
+    try std.testing.expectError(error.OutOfMemory, checked.allocator().alloc(u8, 9));
+    try std.testing.expect(checked.failure.? == error.PassageBudgetExceeded);
 }

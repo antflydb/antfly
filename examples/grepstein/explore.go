@@ -122,12 +122,12 @@ func (c explorerCollection) handler(client *http.Client, bucket string, storageC
 			return
 		}
 		if err := requireExplorerGraphIndex(r.Context(), client, tableURL, mode); err != nil {
-			writeExplorerSearchError(w, err)
+			writeExplorerSearchError(w, mode, err)
 			return
 		}
 		raw, err := corpusRequestWithContext(r.Context(), client, "POST", tableURL+"/query", payload)
 		if err != nil {
-			writeExplorerSearchError(w, err)
+			writeExplorerSearchError(w, mode, err)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -266,7 +266,12 @@ func requireExplorerGraphIndex(ctx context.Context, client *http.Client, tableUR
 	return err
 }
 
-func writeExplorerSearchError(w http.ResponseWriter, err error) {
+func writeExplorerSearchError(w http.ResponseWriter, mode string, err error) {
+	var upstream *corpusHTTPError
+	if (mode == "" || mode == "text") && errors.As(err, &upstream) && upstream.Method == http.MethodPost && strings.HasSuffix(upstream.Path, "/query") && upstream.StatusCode == http.StatusBadRequest && strings.TrimSpace(string(upstream.Body)) == "invalid query request" {
+		http.Error(w, "Invalid full-text search. Check quotes, parentheses and Boolean operators.", http.StatusBadRequest)
+		return
+	}
 	message := "Search unavailable; check index coverage and server logs"
 	if errors.Is(err, errExplorerGraphNotConfigured) {
 		message = errExplorerGraphNotConfigured.Error()

@@ -16,6 +16,8 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -43,5 +45,13 @@ func TestPassageSyntaxBeforeDispatch(t *testing.T) {
 		if err == nil {
 			t.Errorf("accepted %q", q)
 		}
+	}
+}
+
+func TestPassageErrorHint(t *testing.T) {
+	w := httptest.NewRecorder()
+	writeExplorerSearchError(w, "text", &corpusHTTPError{Method: "POST", Path: "/tables/pdf/query", StatusCode: 400, Body: []byte("invalid query request")})
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "Boolean") {
+		t.Fatal(w.Code, w.Body.String())
 	}
 }

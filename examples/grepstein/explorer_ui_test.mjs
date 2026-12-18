@@ -210,3 +210,22 @@ test("region requests wait for opening, use original pages and abort on close", 
   panel.ontoggle();
   assert.ok(f.calls[1].options.signal.aborted);
 });
+
+test("paging keeps the submitted search and renders server UTF-8 spans", async () => {
+  const doc = hit("clip", [{start_ms:0}]);
+  const match = doc.hierarchy.matches[0];
+  match._source.text = "📕 red bird";
+  match._highlights = {text:[{text:"red bird", offset:5, spans:[{start:0,end:3}]}]};
+  const f = fixture(async url => reply({has_more:url.includes("page=1"),responses:[{collection:collections[1], hits:{hits:[doc]}}]}));
+  await flush();
+  await f.submit();
+  const results = f.ids.get("#results");
+  const article = results.children[0];
+  const p = article.children.find(el => el.tagName === "p");
+  assert.equal(p.children.find(el => el.tagName === "mark").textContent, "red");
+  f.ids.get("#query").value = "draft";
+  await results.children.find(b=>b.textContent==="Next").onclick();
+  assert.equal(f.ids.get("#query").value, "records");
+  assert.equal(new URL(f.calls[1].url, "https://example.test").searchParams.get("page"),"2");
+  assert.ok(!results.children.some(b=>b.textContent==="Next"));
+});

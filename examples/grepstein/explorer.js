@@ -301,7 +301,7 @@ function timeLabel(seconds) {
 // units, so non-ASCII text before a match must participate in the conversion.
 function passageEvidence(text, match) {
   const fragment = match._highlights?.text?.[0];
-  if (!fragment?.spans?.length || !Number.isSafeInteger(fragment.offset) || fragment.offset < 0) return null;
+  if (!Array.isArray(fragment?.spans) || !fragment.spans.length || !Number.isSafeInteger(fragment.offset) || fragment.offset < 0) return null;
   let bytes = 0, index = 0;
   function advance(target) {
     while (bytes < target && index < text.length) {
@@ -314,7 +314,8 @@ function passageEvidence(text, match) {
   const from = advance(fragment.offset);
   if (from < 0 || typeof fragment.text !== "string" || !text.startsWith(fragment.text, from)) return null;
   const to = from + fragment.text.length, spans = [];
-  for (const {start, end} of fragment.spans) {
+  for (const span of fragment.spans) {
+    const {start, end} = span || {};
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start >= end) return null;
     const left = advance(fragment.offset + start), right = advance(fragment.offset + end);
     if (left < 0 || right < 0 || right > to) return null;
@@ -430,7 +431,7 @@ async function searchPage(submitted, page) {
             }
           }
           if (collection.profile === "pdf") pageReview(card, {...pageEvidence(match), reviewsEnabled: collection.reviews}, mediaURL,
-            Math.max(1, source.metadata?.page_start || 1) - 1, p.textContent, source.version);
+            Math.max(1, source.metadata?.page_start || 1) - 1, text, source.version);
           card.append(p);
         }
         let evidence = document.createElement("details"),
@@ -461,7 +462,12 @@ async function searchPage(submitted, page) {
       const button = document.createElement("button");
       button.textContent = label;
       button.type = "button";
-      button.onclick = () => searchPage(submitted, target);
+      button.onclick = () => {
+        document.querySelector("#query").value = submitted.q;
+        document.querySelector("#mode").value = submitted.mode;
+        collectionPicker.value = submitted.collection;
+        return searchPage(submitted, target);
+      };
       results.append(button);
     }
     status.textContent =

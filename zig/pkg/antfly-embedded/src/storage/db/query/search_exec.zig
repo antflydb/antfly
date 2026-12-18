@@ -26409,7 +26409,9 @@ const PassageEvidence = struct {
                     for (0..count) |part| {
                         const expected = first.position +| @as(u32, @intCast(part));
                         const slop = if (phrase) leaf.slop else 0;
-                        if (part == 1 and slop > 0) {
+                        // Membership checks each position independently against
+                        // the first position, including synonym alternatives.
+                        if (part != 0 and slop > 0) {
                             while (cursor > 0 and self.tokens[cursor - 1].position >= expected -| slop) {
                                 try self.step();
                                 cursor -= 1;
@@ -26472,13 +26474,26 @@ pub fn attachPassageHighlights(alloc: Allocator, options: types.HighlightRequest
             if (source.len > 1024 * 1024) continue;
             _ = scratch.reset(.retain_capacity);
             const a = scratch.allocator();
-            const obj = std.json.parseFromSliceLeaky(struct { text: []const u8, _start_offset: ?u32 = null, _end_offset: ?u32 = null }, a, source, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            // Mirror projectHierarchyMemberSource for scalar assets and
+            // chunks whose text is stored under their producer field.
+            const obj = std.json.parseFromSliceLeaky(std.json.Value, a, source, .{}) catch |err| switch (err) {
                 error.OutOfMemory => return err,
+                else => std.json.Value{ .string = source },
+            };
+            const text = switch (obj) {
+                .string => |value| value,
+                .object => |fields| if (chunk.artifact_ref != null and chunk.artifact_ref.?.kind == .chunk)
+                    @import("../../../chunking/chunk.zig").artifactText(obj, "text") orelse continue
+                else switch (fields.get("text") orelse continue) {
+                    .string => |value| value,
+                    else => continue,
+                },
                 else => continue,
             };
-            const text = obj.text;
+            if (!std.unicode.utf8ValidateSlice(text)) continue;
             if (text.len > 128 * 1024) continue;
-            var proof: PassageEvidence = .{ .arena = a, .tokens = try analyzer.withControl(control).analyzeWithSourceOffsets(a, text), .control = control };
+            const tokens = try highlight_mod.passageTokens(a, analyzer, text, control) orelse continue;
+            var proof: PassageEvidence = .{ .arena = a, .tokens = tokens, .control = control };
             if (!(proof.evaluate(filter) catch |err| switch (err) {
                 error.NoEvidence => continue,
                 else => return err,
@@ -26501,11 +26516,8 @@ pub fn attachPassageHighlights(alloc: Allocator, options: types.HighlightRequest
                     }
                 }
                 if (n == 0) continue;
-                // Stored chunks may already be clipped at the source edges.
-                // Keep the raw passage intact and omit uncertain edge tokens
-                // only from the preview, never from a matched span.
-                if (from == 0 and (obj._start_offset orelse 0) > 0 and from < spans[0].start and !std.ascii.isWhitespace(text[from])) from += 1;
-                if (to == text.len and obj._end_offset != null and to > spans[n - 1].end and std.ascii.isAlphanumeric(text[to - 1])) to -= 1;
+                // A stored offset alone does not establish that an edge
+                // word was clipped. Trim only cuts made by this window.
                 while (from > 0 and from < spans[0].start and !std.ascii.isWhitespace(text[from - 1])) from += 1;
                 while (from < spans[0].start and std.ascii.isWhitespace(text[from])) from += 1;
                 while (to < text.len and to > spans[n - 1].end and !std.ascii.isWhitespace(text[to])) to -= 1;
@@ -43959,4 +43971,23 @@ test "highlight grouped passage rolls back failed Boolean branches and trims par
     try attachPassageHighlights(a, .{ .fragment_size = 16 }, &queries, &hits, .none);
     try std.testing.expectEqual(@as(usize, 1), chunks[0].highlights.len);
     try std.testing.expectEqualStrings("red bird", chunks[0].highlights[0].fragments[0].text);
+}
+
+test "highlight grouped passage resolves producer text, scalar assets and complete edge words" {
+    const a = std.testing.allocator;
+    var chunks = [_]types.ChunkHit{
+        .{ .id = @constCast("chunk"), .artifact_ref = .{ .document_id = @constCast("d"), .name = @constCast("p"), .kind = .chunk }, .stored_data = @constCast("{\"_source_field\":\"body\",\"body\":\"red bird flying\",\"_start_offset\":20,\"_end_offset\":35}") },
+        .{ .id = @constCast("asset"), .stored_data = @constCast("red bird flying") },
+        .{ .id = @constCast("scalar"), .stored_data = @constCast("\"red bird flying\"") },
+    };
+    defer for (&chunks) |chunk| types.freeHighlights(a, chunk.highlights);
+    var hits = [_]types.SearchHit{.{ .id = @constCast("doc"), .chunk_hits = &chunks }};
+    const queries = [_]HighlightQuery{.{ .text_analysis = .{}, .runtime_schema = null, .query = .{ .match = .{ .field = "text", .text = "bird" } } }};
+    var cancelled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Canceled, attachPassageHighlights(a, .{}, &queries, &hits, types.CancellationToken.fromAtomic(&cancelled)));
+    try attachPassageHighlights(a, .{}, &queries, &hits, .none);
+    for (chunks) |chunk| {
+        try std.testing.expectEqual(@as(usize, 1), chunk.highlights.len);
+        try std.testing.expectEqualStrings("red bird flying", chunk.highlights[0].fragments[0].text);
+    }
 }

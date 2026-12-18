@@ -490,3 +490,23 @@ func TestCollectionPagingRedistributesWithoutRepeats(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestPageAndProbeRejectPartialResults(t *testing.T) {
+	for _, raw := range []string{
+		`{"status":503,"responses":[{"hits":{"hits":[]}}]}`,
+		`{"responses":[{"status":503,"hits":{"hits":[]}}]}`,
+		`{"responses":[],"hits":{"hits":[]}}`,
+		`{"responses":[{"hits":{"hits":[]}},{"hits":{"hits":[]}}]}`,
+		`{"hits":{"hits":[]},"errors":["partial"]}`,
+	} {
+		client := &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) { return response(200, raw), nil })}
+		h := explorerCollectionsHandler(collectionFixture(t, "https://native.test"), client, "", nil)
+		for _, page := range []string{"1", "2"} {
+			out := httptest.NewRecorder()
+			h.ServeHTTP(out, httptest.NewRequest("GET", "/api/search?q=hello&collection=all&page="+page, nil))
+			if out.Code != 502 {
+				t.Fatalf("page %s accepted %s: %d", page, raw, out.Code)
+			}
+		}
+	}
+}
