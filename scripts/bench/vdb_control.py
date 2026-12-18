@@ -47,6 +47,7 @@ DRIVER_FILES = (
 RECEIPTS = (
     "summary.json",
     "progress.jsonl",
+    "validation.jsonl",
     "writes_ms.json",
     "write_intervals_s.json",
     "reads.json",

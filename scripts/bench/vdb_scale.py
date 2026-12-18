@@ -1010,7 +1010,40 @@ def restart_rankings(before, after, count):
     }
 
 
-def effort_sweep(questions, search, timer=clock, *, output=None, recovered=None):
+def validation_pass(items, phase, output, timer=clock):
+    """Report only completed probes, outside the individual request timers."""
+    if output is None:
+        yield from items
+        return
+    began = timer()
+
+    def report(count, elapsed):
+        with output.open("a") as stream:
+            stream.write(
+                json.dumps(
+                    {
+                        "phase": phase,
+                        "completed": count,
+                        "planned": len(items),
+                        "elapsed_s": elapsed,
+                    }
+                )
+                + "\n"
+            )
+
+    report(0, 0)
+    previous = 0
+    for count, item in enumerate(items, 1):
+        yield item
+        elapsed = timer() - began
+        if count == len(items) or elapsed - previous >= 30:
+            report(count, elapsed)
+            previous = elapsed
+
+
+def effort_sweep(
+    questions, search, timer=clock, *, output=None, recovered=None, progress=None
+):
     """Rotate effort across three passes, with a full pass between repeats."""
     if not questions:
         raise ValueError("empty query plan")
@@ -1018,7 +1051,9 @@ def effort_sweep(questions, search, timer=clock, *, output=None, recovered=None)
         recovered.extend([""] * len(questions))
     samples = {e: [] for e in EFFORTS}
     for turn in range(len(EFFORTS)):
-        for i, (vec, truth) in enumerate(questions):
+        for i, (vec, truth) in enumerate(
+            validation_pass(questions, f"effort_pass_{turn + 1}", progress)
+        ):
             effort = EFFORTS[(turn + i) % len(EFFORTS)]
             start = timer()
             ids = search("replacement", vec, effort=effort)
@@ -1954,7 +1989,9 @@ def run(a):
             lat = []
             total = 0
             before = []
-            for vec, truth in q:
+            for vec, truth in validation_pass(
+                q, "replacement_recall", root / "validation.jsonl"
+            ):
                 t = clock()
                 ids = search("replacement", vec)
                 lat.append(1000 * (clock() - t))
@@ -2002,14 +2039,25 @@ def run(a):
             if call(f"replacement/documents/key:{key}?fields=id").get("id") != key:
                 raise ValueError("lost document")
             receipt["recovered_witnesses"] += 1
-        if any(search("serve", vec) != ids for (vec, _), ids in zip(q, expected)):
+        if any(
+            search("serve", vec) != ids
+            for (vec, _), ids in zip(
+                validation_pass(q[:32], "restart_serving", root / "validation.jsonl"),
+                expected,
+                strict=True,
+            )
+        ):
             raise ValueError("restart ranking")
         if (a.rows == N or oracle) and not a.skip_effort_sweep:
             # Only start after the original restart and ranking measurements.
             save()
             recovered = []
             receipt["effort_sweep"] = effort_sweep(
-                q, search, output=root / "effort.json", recovered=recovered
+                q,
+                search,
+                output=root / "effort.json",
+                recovered=recovered,
+                progress=root / "validation.jsonl",
             )
             (root / "restart-rankings.json").write_text(
                 json.dumps({"before": before, "after": recovered})

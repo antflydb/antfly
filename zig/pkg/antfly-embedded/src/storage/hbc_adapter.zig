@@ -6313,6 +6313,63 @@ fn collectExperimentalPostingStreamingCompactionValues(
     }
 }
 
+// Benchmark the I/O ceiling of using a current, independently verified
+// scan row as a second copy of a patch result. A result CRC cannot attest
+// to the entire retired patch chain, so do not change production replay.
+const FlattenReplica = struct {
+    attempts: usize = 0,
+    hits: usize = 0,
+    encoded: usize = 0,
+    advise: bool = false,
+    hinted: usize = 0,
+
+    fn prime(self: *@This(), state: *ExperimentalPostingReadState, segment: usize, bytes: []const u8) void {
+        if (segment >= state.retained_segments.len or !PostingPagePlan.tryBegin(state)) return;
+        defer PostingPagePlan.active.unlock();
+        const payload = state.segments[segment].payloadBytes();
+        const offset = @intFromPtr(bytes.ptr) -% @intFromPtr(payload.ptr);
+        if (offset > payload.len or bytes.len > payload.len - offset) return;
+        const span = PostingPagePlan.Range{ .segment = @intCast(segment), .start = std.mem.alignBackward(usize, offset, std.heap.pageSize()), .end = offset + bytes.len };
+        self.hinted += PostingPagePlan.issue(state, &.{span}, PostingPagePlan.max_span, null, 0, false).bytes;
+    }
+
+    fn matches(patch: []const u8, encoded: []const u8) bool {
+        return patch.len >= 32 and std.mem.eql(u8, patch[0..4], "AFPD") and
+            patch[4] == 2 and patch[5] == @backingInt(vectorindex_posting_wal.RecordKind.quantized_checkpoint) and
+            std.mem.readInt(u16, patch[6..8], .big) == 0 and std.mem.readInt(u32, patch[20..24], .big) == 0 and
+            std.mem.readInt(u32, patch[12..16], .big) == encoded.len and
+            std.mem.readInt(u32, patch[28..32], .big) == @import("antfly_hash").Crc32.hash(encoded);
+    }
+
+    fn resolve(self: *@This(), alloc: Allocator, generation: *ExperimentalPostingReadGeneration, id: u64, members: []const u8) !?ExperimentalPostingResolvedValue {
+        self.attempts += 1;
+        const owner = generation.leafOwner(id);
+        if (owner.shadowed) return null;
+        const state = owner.generation.root orelse return null;
+        if (!state.leaf_scan_shadows_ready) return null;
+        const block = try state.deltaScanBlockIfCurrent(id) orelse return null;
+        if (state.latest_leaf_delta.get(id) != block.segment_index) return null;
+        const patch = try state.segments[block.segment_index].getValue(id, .quantized_checkpoint_patch) orelse return null;
+        if (self.advise) self.prime(state, block.segment_index, block.directory.encodedBytes());
+        const view = try block.directory.get(id) orelse return null;
+        if (view.count == 0 or view.count != view.member_ids.len or members.len != view.count * 8) return null;
+        for (view.member_ids, 0..) |member, i| {
+            const original: usize = if (view.subgroup_plan) |plan| plan.rows[i] else i;
+            if (original >= view.count or std.mem.readInt(u64, members[original * 8 ..][0..8], .little) != member) return null;
+        }
+        var canonical = try view.canonical(alloc);
+        defer canonical.deinit(alloc);
+        const bytes = try canonical.value.encode(alloc);
+        if (!matches(patch, bytes)) {
+            alloc.free(bytes);
+            return null;
+        }
+        self.hits += 1;
+        self.encoded += bytes.len;
+        return .{ .bytes = bytes, .owned = bytes };
+    }
+};
+
 // The topology pass writes the root and native row manifests. Without a
 // row cursor a non-root patch is consumed exclusively by the later scan
 // pass, which still reconstructs and authenticates the entire chain.
@@ -15600,6 +15657,8 @@ pub const HBCIndex = struct {
         }
         var scan_pages = FlattenPagePlan{ .plan = .{ .worker_alloc = alloc }, .scan_root = metadata.root_node };
         defer scan_pages.plan.ranges.deinit(alloc);
+        const test_replica = builtin.is_test and @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_FLATTEN_REPLICA");
+        var replica = FlattenReplica{ .advise = test_replica and @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_REPLICA_HINT") };
         const plan_scans = scan_window == null and builtin.os.tag == .linux and pacing != null and deferred_count != 0 and
             root.retained_segments.len == root.segments.len and
             @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_SCAN_PLAN");
@@ -15670,7 +15729,11 @@ pub const HBCIndex = struct {
             else
                 &.{};
             var quantized_directory_entry_written = false;
-            const scan_value: ?ExperimentalPostingResolvedValue = if (needs_patch and scan_window != null)
+            const copy = if (test_replica and needs_patch and decoded_node.header.is_leaf)
+                try replica.resolve(alloc, generation, node_id, decoded_node.ids_bytes)
+            else
+                null;
+            const scan_value: ?ExperimentalPostingResolvedValue = if (copy != null) copy else if (needs_patch and scan_window != null)
                 (try root.resolveSegmentWindow(alloc, root.segments.len, node_id, .quantized_checkpoint, &scan_window.?)) orelse return error.PostingPatchBaseMismatch
             else
                 try experimentalPostingStreamingCheckpointValue(alloc, &latest, &deferred_patches, root, node_id, .quantized_checkpoint);
@@ -15749,6 +15812,7 @@ pub const HBCIndex = struct {
         }
         base_reclaimer.reclaimObserved();
         const quantized_finish = try quantized_directory.finish(sink);
+        if (test_replica) std.debug.print("checkpoint_replica sequence={} attempts={} hits={} encoded={} hinted={}\n", .{ covered_source_sequence, replica.attempts, replica.hits, replica.encoded, replica.hinted });
         std.log.info("dense checkpoint encoded row reuse sequence={} enabled={} reused_rows={} reused_bytes={} scan_bytes={}", .{
             covered_source_sequence, reuse_rows, reused_rows, reused_bytes, quantized_finish.len,
         });
@@ -32895,6 +32959,9 @@ test "checkpoint patch window quantized patches resolve their logical base from 
             replacement_bytes,
         );
         defer alloc.free(patch);
+        try std.testing.expect(FlattenReplica.matches(patch, replacement_bytes));
+        try std.testing.expect(!FlattenReplica.matches(patch, original_bytes));
+        try std.testing.expect(!FlattenReplica.matches(patch[0..31], replacement_bytes));
         const delta_segment = try buildTestExperimentalPostingSegment(
             alloc,
             id,
@@ -45996,6 +46063,13 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             }
             if (collapse) {
                 if (segments.len != 1) return error.IncompleteFlatten;
+                if (platform.env.getenvBool("ANTFLY_BENCH_FLATTEN_HASH")) {
+                    const bytes_on_disk = gen.root.?.retained_segments[0].bytes();
+                    if (bytes_on_disk.len != result.segment_len) return error.IncompleteFlatten;
+                    var hash: [32]u8 = undefined;
+                    std.crypto.hash.sha2.Sha256.hash(bytes_on_disk, &hash, .{});
+                    std.debug.print("checkpoint_flatten_hash through={} bytes={} sha256={s}\n", .{ through, bytes_on_disk.len, std.fmt.bytesToHex(hash, .lower) });
+                }
                 std.debug.print("checkpoint_flatten_advice through={} topology_calls={} topology_bytes={} directory_calls={} directory_bytes={}\n", .{ through, patches.page_plan_calls, patches.page_plan_bytes, patches.directory_plan_calls, patches.directory_plan_bytes });
                 std.debug.print("checkpoint_flatten through={} wal={} written={} build_ns={} publish_ns={} node_reuse_hits={} node_reuse_peak_bytes={} deferred_patches={} scan_plan_calls={} scan_plan_bytes={} window_calls={} window_entries={} window_bytes={}\n", .{ through, wal, result.segment_len, prepared - started, installed - prepared, patches.node_reuse_hits, patches.node_reuse_peak_bytes, patches.deferred_patches, patches.scan_plan_calls, patches.scan_plan_bytes, patches.window_calls, patches.window_entries, patches.window_bytes });
                 if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_NODES") and patches.node_reuse_hits == 0) return error.MissingNodeReuse;
