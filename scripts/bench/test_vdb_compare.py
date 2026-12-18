@@ -1261,6 +1261,70 @@ class CompareTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 driver_timing([rec], 15, [1000])
 
+    def test_stalled_visibility_excludes_probe_time_and_breaks_on_missing_evidence(
+        self,
+    ):
+        from vdb_compare import longest_dense_stall
+
+        def sample(t, seq, target=20):
+            return {
+                "observation_s": {"dense": [t, t + 1]},
+                "dense": {
+                    "dense_posting_frontier": {"searchable": seq},
+                    "dense_replay_target_sequence": target,
+                },
+            }
+
+        records = [sample(0, 10), sample(2, 11), sample(5, 11, 21), sample(8, 11, 22)]
+        slots = [
+            {"i": 5, "skip": True},
+            {"i": 6, "error": "timeout"},
+            {"i": 15, "skip": True},
+            {"i": 16, "skip": True},
+        ]
+        self.assertEqual(
+            longest_dense_stall(records, slots),
+            dict(begin_s=3, end_s=8, duration_s=5, scheduled=2, errors=1, skips=1),
+        )
+        missing_window = sample(5, 11)
+        del missing_window["observation_s"]
+        for broken in (
+            sample(5, None),
+            sample(5, 11, 11),
+            sample(5, 11, 19),
+            sample(5, 12),
+            sample(2.5, 11),
+            missing_window,
+        ):
+            self.assertIsNone(longest_dense_stall([records[1], broken], None))
+        records[2].pop("observation_s")
+        self.assertIsNone(longest_dense_stall(records, slots))
+
+    def test_old_replay_position_does_not_certify_searchability(self):
+        from vdb_compare import longest_dense_stall
+
+        records = [
+            dict(
+                observation_s={"dense": [t, t + 1]},
+                dense={
+                    "async_indexing": {
+                        "dense_catch_up": dict(
+                            current_sequence=8411,
+                            current_target_sequence=9774,
+                            phase="replay",
+                        )
+                    }
+                },
+            )
+            for t in (0, 30, 60)
+        ]
+        self.assertIsNone(longest_dense_stall(records, None))
+        self.assertEqual(
+            longest_dense_stall(records, None, replay=True)["duration_s"], 59
+        )
+        records[1]["dense"]["async_indexing"]["dense_catch_up"]["phase"] = "ready"
+        self.assertIsNone(longest_dense_stall(records, None, replay=True))
+
     def test_flat_count_may_hide_progress_and_slow_sampling(self):
         from vdb_compare import indexing_intervals
 
