@@ -75,6 +75,19 @@ const fmt = std.fmt.comptimePrint;
 
 pub const Storage = enum { f32, f16 };
 
+/// The softmax order of a decode attention kernel.
+///
+/// - `chunked`: the schedule above, a chunk's scores before its softmax.
+/// - `online_per_key`: one key at a time through a running softmax, with
+///   relative-position bias, sinks, an output gate, page ranges and BF16 or
+///   4-bit planes (`decode_attention_online.zig`).
+///
+/// The two round differently, so a kernel keeps the order it was
+/// qualified with.
+pub const Order = enum { chunked, online_per_key };
+
+pub const online = @import("decode_attention_online.zig");
+
 pub const DecodeAttention = struct {
     name: []const u8,
     key: Storage = .f16,

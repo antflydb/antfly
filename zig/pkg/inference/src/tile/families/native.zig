@@ -268,7 +268,7 @@ pub const regions = r.regions(&.{
     r.metalSourceFamily("projection.q4_0_tiled_f16", @embedFile("native/metal/q4_0_tiled_projection.metal")),
     r.metalSourceFamily("projection.dense_bf16", @embedFile("native/metal/dense_bf16_projection.metal")),
     r.metalSourceFamily("convolution.causal_depthwise4_bf16", @import("antfly_tile").causal_conv.metal_source),
-    r.metalSourceFamily("attention.paged_relative_bf16", @embedFile("native/metal/paged_relative_attention.metal")),
+    r.metalSourceFamily("attention.paged_relative_bf16", @import("antfly_tile").decode_attention.online.metal_source),
     r.metalSourceFamily("sequence.training", @embedFile("native/metal/sequence_training.metal")),
     r.metalSourceFamily("expert.projection.block_scaled", @embedFile("native/metal/routed_block_scaled_projection.metal")),
     r.shared(r.metalSourceFamily("kv.storage.direct", program.render(@embedFile("native/metal/kv_storage.metal"), row_statistics.metal_storage)), &.{.{ .operation = "statistics.tree", .source = "../../lib/tile/src/native_statistics.zig", .scope = .phase, .source_index = 3, .export_name = "antfly_encode_int8_per_head", .precision = "F32; retain native max/sum, masks and nonfinite behavior", .schedule = "qualified halving shared tree and scratch publication order" }}),

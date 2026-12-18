@@ -342,6 +342,7 @@ test {
     _ = @import("gated_delta_step.zig");
     _ = @import("head_norm.zig");
     _ = @import("causal_conv.zig");
+    _ = @import("decode_attention_online.zig");
     _ = @import("rms_q8_1.zig");
 }
 
