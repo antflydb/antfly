@@ -399,6 +399,56 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
             lambda: output_contains("Acme Beta", excludes="Acme Alpha"), timeout_s=90
         ), (echo_generator.inputs, echo_generator.errors, cluster.debug_logs())
 
+        artifacts = f"{base}/tables/{dependent}/artifacts"
+
+        def listed():
+            response = session.get(artifacts, timeout=10)
+            response.raise_for_status()
+            catalog = response.json()
+            assert catalog["table_name"] == dependent
+            return {item["name"]: item["kind"] for item in catalog["artifacts"]}
+
+        assert listed()["brief"] == "asset"
+        path = (
+            f"{base}/tables/{dependent}/documents/person/artifacts/brief/dependencies"
+        )
+
+        def current_dependencies():
+            response = session.get(
+                path,
+                params={"freshness": "require_current", "wait_timeout_ms": 5000},
+                timeout=10,
+            )
+            if response.status_code == 409:
+                assert response.json()["error"] == "artifact_not_current"
+                return None
+            response.raise_for_status()
+            return response.json()
+
+        current = wait_until(current_dependencies, timeout_s=60)
+        assert current is not None, cluster.debug_logs()
+        assert current["current"] is True
+        assert current["freshness"]["state"] == "current"
+        assert current["versions"]
+        assert [(item["name"], item["tracking"]) for item in current["sources"]] == [
+            ("orgs", "live")
+        ]
+        impact = session.post(
+            f"{base}/tables/{source}/dependencies/impact",
+            json={"key": "org", "limit": 50},
+            timeout=30,
+        )
+        impact.raise_for_status()
+        assert any(
+            row.get("table") == dependent
+            and row["key"] == "person"
+            and row["artifact"] == "brief"
+            for row in impact.json()["dependents"]
+        )
+        removed = session.delete(f"{artifacts}/brief/enrichment", timeout=30)
+        removed.raise_for_status()
+        assert wait_until(lambda: "brief" not in listed(), timeout_s=30)
+
 
 def test_cross_table_context_sources_follow_source_changes(
     stateful_api, echo_generator

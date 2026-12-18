@@ -20433,6 +20433,7 @@ pub const ApiHttpServer = struct {
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
         table_name: []const u8,
+        logical_name: []const u8,
         request: api_operation.RequestContext,
     ) public_table_http.TableApi.ExecuteListArtifactEnrichmentsError![]u8 {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
@@ -20440,7 +20441,7 @@ pub const ApiHttpServer = struct {
         var snapshot = (self.statusAdminSnapshot() catch return error.InternalFailure) orelse return error.NotFound;
         defer self.source.freeAdminSnapshot(&snapshot);
         const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.NotFound;
-        return indexes_api.encodeArtifactEnrichmentList(alloc, table_name, table.indexes_json) catch return error.InternalFailure;
+        return indexes_api.encodeArtifactEnrichmentList(alloc, logical_name, table.indexes_json) catch return error.InternalFailure;
     }
 
     const PendingIndexInstallation = struct {
@@ -22336,11 +22337,17 @@ pub const ApiHttpServer = struct {
         const sources = try context_host.sourceTablesAlloc(a, tables, .{ .collect_fn = collectContextEnrichments }, table, artifact);
         const dependent_identity = try context_host.identityAlloc(a, owner.table_id);
         const deadline = platform_time.monotonicNs() +| @as(u64, @min(wait_timeout_ms, 30_000)) * std.time.ns_per_ms;
+        // A freshness wait can poll hundreds of times. Keep the catalog
+        // binding above, and reuse scratch space for each dependency report.
+        var poll = std.heap.ArenaAllocator.init(alloc);
+        defer poll.deinit();
         while (true) {
-            const outcome = try self.artifactPendingAlloc(a, table, sources, dependent_identity, key, artifact);
+            _ = poll.reset(.retain_capacity);
+            const scratch = poll.allocator();
+            const outcome = try self.artifactPendingAlloc(scratch, table, sources, dependent_identity, key, artifact);
             if (outcome.pending.len == 0) {
                 var report = outcome.read.report;
-                if (report == .object) try report.object.put(a, "current", .{ .bool = true });
+                if (report == .object) try report.object.put(scratch, "current", .{ .bool = true });
                 return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, report, .{}), .json = true };
             }
             if (platform_time.monotonicNs() >= deadline) {

@@ -617,6 +617,7 @@ pub const TableApi = struct {
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
             table_name: []const u8,
+            logical_name: []const u8,
             request: operation.RequestContext,
         ) ExecuteListArtifactEnrichmentsError![]u8 = null,
         execute_document_artifact_manifest: ?*const fn (
@@ -792,10 +793,11 @@ pub const TableApi = struct {
         self: TableApi,
         alloc: std.mem.Allocator,
         table_name: []const u8,
+        logical_name: []const u8,
     ) ExecuteListArtifactEnrichmentsError![]u8 {
         const fn_ptr = self.vtable.execute_list_artifact_enrichments orelse return error.NotFound;
         try self.ensureActive();
-        return try fn_ptr(self.ptr, alloc, table_name, self.request);
+        return try fn_ptr(self.ptr, alloc, table_name, logical_name, self.request);
     }
 
     pub fn executeDocumentArtifactManifest(
@@ -2918,9 +2920,10 @@ pub fn handleDeleteArtifactEnrichment(
 pub fn handleListArtifactEnrichments(
     alloc: std.mem.Allocator,
     table_name: []const u8,
+    logical_name: []const u8,
     api: TableApi,
 ) !OwnedResponse {
-    const response_body = api.executeListArtifactEnrichments(alloc, table_name) catch |err| switch (err) {
+    const response_body = api.executeListArtifactEnrichments(alloc, table_name, logical_name) catch |err| switch (err) {
         error.Canceled, error.DeadlineExceeded => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "not found") },
         error.InternalFailure => return .{ .status = 500, .body = try alloc.dupe(u8, "artifact enrichment list failed") },
