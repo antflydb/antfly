@@ -7481,6 +7481,34 @@ and device write bytes per insert through validation, faster convergence
 and unchanged rankings against both controls. Use separate gates for
 availability, warm latency and recovery.
 
+### Optional acceleration after reopening a broad WAL
+
+The `37e6297d2a` shipping, planned and broad trials each published a
+610,859,844-byte delta at sequence 7819 for a 52,269,102-byte recovered
+WAL. That is 11.7 output bytes per prefix byte. The planner run rebuilt
+4,353 scan entries and spent 30.36 s of the 33.45 s worker interval
+preparing readers. This is an opening cost on the common seed. It does
+not measure how many of the following writes could share that checkpoint.
+
+The `coalesce_reopen` treatment sets `ANTFLY_EXPERIMENT_COALESCE_REOPEN=1`.
+It allows the first optional acceleration of an existing vector base to
+wait for writes when recovered scan keys cover at least one third of
+the node count and the initial WAL is in [32, 64) MiB. The quiet period
+is five seconds, bounded by 30 seconds from the first deferral. The
+ordinary 128 MiB delta threshold and required checkpoints retain priority.
+A read-only restart can therefore pay up to five seconds of extra delay
+before optional acceleration. Include the cold queries in the comparison.
+
+Screen with `vdb_compare.py --replay-probe` on shipping and treatment
+receipts from the same binary and 16,384-insert schedule. Require the
+control's published acceleration delta and the treatment's deferred
+prefix to match on generation, sequence and bytes. The treatment must
+then publish at a higher sequence with more WAL coverage. Repeat with
+250,000 inserts and `--require-matched --policy coalesce_reopen` only
+after a promising diagnostic. Include physical reads and writes through
+validation, checkpoint bytes, convergence, ordered results and restart.
+Reject unchanged coverage even when the optional work starts later.
+
 ### Charging an obsolete-scan rewrite at the full checkpoint threshold
 
 The matched planned-read run at `37e6297d2a` started full rewrites at

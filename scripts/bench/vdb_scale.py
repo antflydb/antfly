@@ -905,6 +905,7 @@ POLICY_FLAGS = {
         "RESERVE_SCAN_EDGES",
     ),
     "defer_wide": ("DEFER_WIDE_MAINTENANCE",),
+    "coalesce_reopen": ("COALESCE_REOPEN",),
     "defer_obsolete": ("DEFER_OBSOLETE_REWRITE",),
     "coalesce_growth": ("COALESCE_OBSOLETE_GROWTH",),
     "obsolete_full_cost": ("OBSOLETE_FULL_COST",),
