@@ -172,7 +172,7 @@ pub fn mutateOnService(svc: anytype, a: A, write: Write, caller: local.api_opera
         std.log.warn("resolver authority apply pending group={} table={} err={s}", .{ svc.metadata_group_id, write.table_id, @errorName(err) });
         return error.MetadataMutationOutcomeUnknown;
     };
-    return observeMutation(svc, a, write, receipt) catch |err| switch (err) {
+    return observeMutation(svc, a, write, receipt, context.catalog_compare_rejected) catch |err| switch (err) {
         error.CatalogGenerationChanged, error.ResolverCurationConflict => |conflict| return conflict,
         else => {
             std.log.warn("resolver authority receipt unavailable group={} table={} err={s}", .{ svc.metadata_group_id, write.table_id, @errorName(err) });
@@ -181,7 +181,7 @@ pub fn mutateOnService(svc: anytype, a: A, write: Write, caller: local.api_opera
     };
 }
 
-fn observeMutation(svc: anytype, a: A, write: Write, receipt: anytype) ![]u8 {
+fn observeMutation(svc: anytype, a: A, write: Write, receipt: anytype, rejected: ?*bool) ![]u8 {
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     const receipt_id = try write.receipt(a);
     defer a.free(receipt_id);
@@ -190,7 +190,13 @@ fn observeMutation(svc: anytype, a: A, write: Write, receipt: anytype) ![]u8 {
     const result = try std.json.parseFromSlice(View, a, bytes, .{});
     defer result.deinit();
     if (!result.value.receipt) {
-        if (try store.writeValidationRevision(svc.metadata_group_id) != write.catalog_revision.?) return error.CatalogGenerationChanged;
+        // The edit and its content-bound receipt share one transaction.
+        // A missing authority projection cannot prove a rejected comparison.
+        if (result.value.table_id != write.table_id or (!result.value.native and write.bootstrap == null))
+            return error.MetadataMutationOutcomeUnknown;
+        const revision = try store.writeValidationRevision(svc.metadata_group_id);
+        if (rejected) |proof| proof.* = true;
+        if (revision != write.catalog_revision.?) return error.CatalogGenerationChanged;
         return error.ResolverCurationConflict;
     }
     var response = result.value;
@@ -228,4 +234,53 @@ test "privacy progress preserves resolver authority fingerprints while authored 
     try std.testing.expect(!std.mem.eql(u8, &schema, &try schemaFingerprint(a, table)));
     try std.testing.expect(!std.mem.eql(u8, &query, &try queryDefinitionFingerprint(a, table)));
     try std.testing.expect(!std.mem.eql(u8, &source, &try sourceDefinitionFingerprint(a, table.indexes_json)));
+}
+
+test "resolver comparison requires an authoritative negative receipt after apply" {
+    const Owner = struct {
+        metadata_group_id: u64 = 1,
+        revision: u64 = 9,
+        view: View = .{ .native = true, .table_id = 42 },
+        unavailable: bool = false,
+
+        fn projectedStore(self: *@This()) ?*@This() {
+            return self;
+        }
+        fn resolverCatalogRead(self: *@This(), a: A, _: u64, read: @import("resolver_catalog_read.zig").Request) ![]u8 {
+            try std.testing.expect(read.authority.?.mode == .receipt);
+            if (self.unavailable) return error.MetadataSnapshotUnavailable;
+            return std.json.Stringify.valueAlloc(a, self.view, .{});
+        }
+        fn writeValidationRevision(self: *@This(), _: u64) !u64 {
+            return self.revision;
+        }
+        fn metadataIncarnation(_: *@This()) !?@FieldType(@import("api.zig").CatalogMutationStamp, "metadata_incarnation") {
+            return @splat(1);
+        }
+    };
+    const a = std.testing.allocator;
+    const edit: Write = .{ .table_id = 42, .catalog_revision = 8, .schema = @splat(2) };
+    const position = .{ .term = 3, .index = 5 };
+    var owner = Owner{};
+    var rejected = false;
+    try std.testing.expectError(error.CatalogGenerationChanged, observeMutation(&owner, a, edit, position, &rejected));
+    try std.testing.expect(rejected);
+    rejected = false;
+    owner.revision = 8;
+    try std.testing.expectError(error.ResolverCurationConflict, observeMutation(&owner, a, edit, position, &rejected));
+    try std.testing.expect(rejected);
+    rejected = false;
+    owner.view.native = false;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, observeMutation(&owner, a, edit, position, &rejected));
+    try std.testing.expect(!rejected);
+    owner.view.native = true;
+    owner.unavailable = true;
+    try std.testing.expectError(error.MetadataSnapshotUnavailable, observeMutation(&owner, a, edit, position, &rejected));
+    try std.testing.expect(!rejected);
+    owner.unavailable = false;
+    owner.view.receipt = true;
+    owner.revision += 1;
+    const response = try observeMutation(&owner, a, edit, position, &rejected);
+    defer a.free(response);
+    try std.testing.expect(!rejected);
 }

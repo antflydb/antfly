@@ -2399,6 +2399,8 @@ pub const MetadataHttpServer = struct {
             self.source.preflightTableMutationAuthority() catch |err| return metadataMutationError(ctx, err);
         var submitted = false;
         context.sql_completion_submission = &submitted;
+        var compare_rejected = false;
+        if (input == .resolver_authority_mutate) context.catalog_compare_rejected = &compare_rejected;
         var scope_supersession_ready = false;
         if (input == .sql_prepared_read) context.sql_scope_supersession_ready = &scope_supersession_ready;
         // Default to unknown before invoking an owner. Any later allocation
@@ -2407,6 +2409,10 @@ pub const MetadataHttpServer = struct {
         if (input.isMutation() and !input.tracksSQLSubmission()) context.markSQLSubmission();
         const response = callback(self.source.ptr, ctx.allocator, context, input) catch |err| {
             if (err == error.MetadataMutationNotApplied) return metadataMutationError(ctx, err);
+            if (compare_rejected and (err == error.CatalogGenerationChanged or err == error.ResolverCurationConflict)) {
+                try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_applied);
+                return ctx.status(409).text(@errorName(err));
+            }
             if (!submitted) try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
             return ctx.status(system_catalog.httpStatus(err)).text(@errorName(err));
         };

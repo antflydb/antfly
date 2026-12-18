@@ -1887,6 +1887,14 @@ pub const MetadataHttpClient = struct {
         };
         if (std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_unknown)) return error.MetadataMutationOutcomeUnknown;
         if (response.status >= 200 and response.status < 300 and std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_committed)) return self.alloc.dupe(u8, response.body);
+        if (input == .resolver_authority_mutate and response.status == 409 and std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_not_applied)) {
+            inline for (.{ error.CatalogGenerationChanged, error.ResolverCurationConflict }) |conflict| {
+                if (std.mem.eql(u8, response.body, @errorName(conflict))) {
+                    possible_submission = false;
+                    return conflict;
+                }
+            }
+        }
         if (response.status == 503 and std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_not_applied)) {
             possible_submission = false;
             return error.MetadataMutationNotApplied;
@@ -6659,6 +6667,21 @@ test "SQL pgwire native metadata RPC preserves explicit submission evidence" {
     fixture.outcome = routes.Routes.raft_mutation_outcome_not_applied;
     try std.testing.expectError(error.MetadataMutationNotApplied, client.forwardSystemCatalogObserved("http://owner", input, forwarding, false, &submitted));
     try std.testing.expect(!submitted);
+    const edit: @import("../system_catalog/server_call.zig").Call = .{ .resolver_authority_mutate = .{ .table_id = 1, .schema = @splat(0), .catalog_revision = 4 } };
+    fixture.status = 409;
+    inline for (.{ error.CatalogGenerationChanged, error.ResolverCurationConflict }) |conflict| {
+        fixture.body = @errorName(conflict);
+        fixture.outcome = routes.Routes.raft_mutation_outcome_not_applied;
+        try std.testing.expectError(conflict, client.forwardSystemCatalogObserved("http://owner", edit, forwarding, false, &submitted));
+        try std.testing.expect(!submitted);
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalogObserved("http://owner", input, forwarding, false, &submitted));
+        try std.testing.expect(submitted);
+        submitted = false;
+        fixture.outcome = routes.Routes.raft_mutation_outcome_unknown;
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalogObserved("http://owner", edit, forwarding, false, &submitted));
+        try std.testing.expect(submitted);
+        submitted = false;
+    }
     fixture.status = 500;
     fixture.body = "MetadataMutationNotApplied";
     fixture.outcome = routes.Routes.raft_mutation_outcome_not_proposed;

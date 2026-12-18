@@ -1144,6 +1144,7 @@ scenario establishes the behavior described in that row.
 
 | Area | Verified scenarios |
 | --- | --- |
+| Multi-table writes and reads | Both configurations accept a single multi-table batch and return both projections through a different gateway after cold metadata and data majority restarts. The fixture retries transient read unavailability without reissuing the batch. [Batch and query scenario](../../e2e/antfly/test_transactions.py) |
 | Public data and routing | The matched full-stack benchmark exercised indexed document updates and strong reads with Raft and QuePaxa. Cold data majorities recovered all acknowledged counters. [Workload and measurements](../../bench/consensus/README.md#mixed-reads-and-writes-through-the-public-api) |
 | Cold and rolling process recovery | Stripped ReleaseFast data and metadata servers built from `e038941a8e` on macOS arm64 passed all four shared cases. Both engines recovered document mutations through cold data and metadata majorities and preserved live writes and catalog receipts through rolling restarts. [Public recovery tests](../../e2e/antfly/test_replication_recovery.py) |
 | Catalog and index lifecycle | Both backends passed the shared SQL scope-retirement scenario. The QuePaxa data and metadata servers passed the distributed table index lifecycle. [SQL scope tests](../../e2e/antfly/test_system_catalog.py) · [Index lifecycle tests](../../e2e/antfly/test_index_lifecycle.py) |
@@ -1378,6 +1379,16 @@ it publishes the range change. Donor-owned admission requires the QuePaxa
 work assignment and matching enrollment from both owners. The receiver
 qualifies cutover against its durable activation receipt after
 rebinding the graph writers to the new owner.
+
+A resolver policy edit and its content-bound receipt are committed together.
+After local application, the owner checks the receipt for the requested table.
+A confirmed comparison failure travels as HTTP 409 with the internal
+`not-applied-v1` outcome. The gateway can refresh the catalog and rebuild the
+edit if the catalog generation changed. It preserves the caller's expected
+revision and returns a resolver revision conflict to the caller. A lost
+reply or an unavailable receipt carries no such proof.
+[Resolver authority](../../pkg/antfly/src/metadata/resolver_authority.zig) ·
+[Forwarding checks](../../pkg/antfly/src/metadata/http_client.zig)
 
 The release gates include broader shard merge and relocation coverage, production
 worker fencing across every publishing path, larger membership and
