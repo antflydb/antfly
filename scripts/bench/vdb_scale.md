@@ -8120,3 +8120,34 @@ publications with captured costs on the candidate and successful shared
 background publications on both. Check physical write savings, read
 amplification through validation and ordered rankings against the immediate
 parent as well as the ordinary shipping comparison.
+
+### Repeated searches on logical deltas
+
+Run the test-only decoded leaf experiment with the same focused binary.
+
+```sh
+ANTFLY_BENCH_HOT_LOGICAL_LEAVES=1 bash ../scripts/bench/run_hbc_replay_cuts.sh \
+  zig-out/bin/checkpoint-layout-bench .zig-cache/repeated-chains chains
+```
+
+The fixture pins membership and four-bit codes together in the immutable
+root's reclaimable patch cache on repeat access. It declines changed WAL
+or overlay rows, manifests, required projections and dirty revisions.
+The ordinary packed-node fallback stays available on memory pressure.
+The probe alternates ordinary and promoted scans in six pairs of 16
+queries against the same tree after each publication. Each request must
+return the same ordered top 100. The checker requires equal total leaf
+coverage, fewer delta fallbacks at each fragmented cut and no residual
+benefit after the full rewrite. The first access batch is separate from
+the paired timings. These local Debug observations do not measure cold
+device reads or establish a release latency bound.
+
+With 1,536 dimensions, promotion avoided 864 fallbacks across the six
+batches at the third delta. Median elapsed time for 16 searches moved
+from 206.7 to 207.7 ms on main and 203.3 to 202.6 ms on v0.3.x.
+An earlier run moved from 218.3 to 217.6 ms and 210.2 to 209.9 ms
+respectively. The additional resident copy stays confined to the fixture.
+The ordinary path now remembers when opening an immutable root proved
+that no row-chunk cursor existed. Overlay writes still check their own
+state. Quantized cache accounting includes the extended code and factor
+arrays until the last outstanding borrower releases the entry.

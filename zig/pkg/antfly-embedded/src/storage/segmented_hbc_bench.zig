@@ -897,6 +897,37 @@ fn scheduleRank(idx: *hbc.HBCIndex, query: []const f32, rows: usize) !Top {
     return ids;
 }
 
+// Alternate the scan path on the same pinned physical layout. Only this
+// single-threaded test changes the index flag, between complete queries.
+fn measureLogicalScans(idx: *hbc.HBCIndex, data: *const Data, expected: []const Top, cut: usize) !void {
+    defer idx.hot_logical_test = true;
+    for (0..6) |round| {
+        for (0..2) |lane| {
+            const hot = (round + lane) % 2 == 1;
+            idx.hot_logical_test = hot;
+            var hits: u64 = 0;
+            var misses: u64 = 0;
+            var score: u64 = 0;
+            var lookup: u64 = 0;
+            var elapsed: u64 = 0;
+            for (expected, 0..) |order, i| {
+                const start = now();
+                var answer = try idx.searchProfiledRequest(request(idx, data.queries[i * data.dims ..][0..data.dims], 0.50, k));
+                defer answer.results.deinit();
+                elapsed += now() - start;
+                const results = answer.results.getHits();
+                if (results.len != k) return error.ShortRanking;
+                for (results, order) |hit, id| if (hit.vector_id != id or !std.math.isFinite(hit.distance)) return error.ChangedRanking;
+                hits += answer.profile.native_leaf_scan_hits;
+                misses += answer.profile.native_leaf_misses.get(.delta);
+                score += answer.profile.leaf_score_ns;
+                lookup += answer.profile.native_leaf_lookup_ns;
+            }
+            std.debug.print("checkpoint_logical_scan cut={} round={} hot={} queries={} hits={} misses={} score_ns={} lookup_ns={} elapsed_ns={}\n", .{ cut, round, hot, expected.len, hits, misses, score, lookup, elapsed });
+        }
+    }
+}
+
 // Vary the consolidation schedule independently of capture boundaries.
 // A checkpoint cannot change placement, even for later insertions.
 fn checkSchedules(comptime Layout: type, comptime Driver: type, alloc: std.mem.Allocator, runtime_io: std.Io, config: hbc.HBCConfig, data: *const Data, items: []hbc.BatchInsertItem, base: usize) !void {
@@ -946,6 +977,7 @@ fn checkSchedules(comptime Layout: type, comptime Driver: type, alloc: std.mem.A
         };
         defer slot.close(alloc);
         const idx = try slot.open(alloc, config, runtime_io, false);
+        idx.hot_logical_test = record_deltas and schedule == .records and platform.env.getenvBool("ANTFLY_BENCH_HOT_LOGICAL_LEAVES");
         idx.manual_checkpoint_test = true;
         idx.setExperimentalPostingAuthorityTransitionPermitted(true);
         try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
@@ -1047,6 +1079,8 @@ fn checkSchedules(comptime Layout: type, comptime Driver: type, alloc: std.mem.A
                 std.debug.print("checkpoint_record_view cut={} through={} segments={} query_ns={} placement_hash={s} order_hash={s}\n", .{
                     cut, through, view.segments, query_ns, std.fmt.bytesToHex(leaves, .lower), std.fmt.bytesToHex(order.finalResult(), .lower),
                 });
+                if (cut != 0 and idx.hot_logical_test and platform.env.getenvBool("ANTFLY_BENCH_LOGICAL_DELTAS"))
+                    try measureLogicalScans(idx, data, expected[cut * count ..][0..count], cut);
             }
             // Different replay grouping is a separate diagnostic. Compare its
             // reopened results with its own live order, even when it diverges.

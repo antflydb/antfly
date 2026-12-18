@@ -172,6 +172,49 @@ class Lifecycle(unittest.TestCase):
             with self.assertRaises(ValueError):
                 compare_record_deltas(control, bad)
 
+    def test_paired_logical_scans_require_distinct_paths(self):
+        from hbc_replay_cuts import paired_logical_scans
+
+        def receipt():
+            events = [("logical_hits", {"count": "10"})]
+            for cut in range(1, 5):
+                for round_id in range(6):
+                    for lane in range(2):
+                        hot = (round_id + lane) % 2 == 1
+                        missed = int(not hot and cut < 4)
+                        events.append(
+                            (
+                                "logical_scan",
+                                dict(
+                                    cut=cut,
+                                    round=round_id,
+                                    hot=str(hot).lower(),
+                                    queries=16,
+                                    hits=10 - missed,
+                                    misses=missed,
+                                    score_ns=4,
+                                    lookup_ns=1,
+                                    elapsed_ns=10,
+                                ),
+                            )
+                        )
+            return events
+
+        self.assertEqual(
+            paired_logical_scans(receipt(), 16)[0]["pairs"][0]["avoided_fallbacks"], 1
+        )
+        for index, values in (
+            (0, dict(count=0)),
+            (1, dict(hot="true")),
+            (2, dict(hits=11)),
+            (-1, dict(hits=9, misses=1)),
+            (4, dict(elapsed_ns=0)),
+        ):
+            events = receipt()
+            events[index][1].update(values)
+            with self.assertRaises(ValueError):
+                paired_logical_scans(events, 16)
+
     def test_membership_compaction_keeps_centroid_pass_and_budget_fixed(self):
         from hbc_flatten import check_membership_pair
 

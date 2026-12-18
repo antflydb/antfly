@@ -163,6 +163,66 @@ def check_schedule(log, *, require_costs=False):
     }
 
 
+def paired_logical_scans(records, queries):
+    """Compare six alternating waves per cut, preserving the query order."""
+    scans = [r for kind, r in records if kind == "logical_scan"]
+    uses = [int(r["count"]) for kind, r in records if kind == "logical_hits"]
+    if not scans and not uses:
+        return None
+    require(len(uses) == 1 and uses[0] > 0, "no promoted logical scans")
+    require(len(scans) == 48, "incomplete logical scan pairs")
+    result = []
+    for cut in range(1, 5):
+        pairs = []
+        for round_id in range(6):
+            offset = 12 * (cut - 1) + 2 * round_id
+            pair = []
+            for lane in range(2):
+                row = scans[offset + lane]
+                hot = (round_id + lane) % 2 == 1
+                require(
+                    int(row["cut"]) == cut
+                    and int(row["round"]) == round_id
+                    and row["hot"] == str(hot).lower()
+                    and int(row["queries"]) == queries,
+                    "unmatched logical scan schedule",
+                )
+                stats = {
+                    name: int(row[name])
+                    for name in (
+                        "hits",
+                        "misses",
+                        "score_ns",
+                        "lookup_ns",
+                        "elapsed_ns",
+                    )
+                }
+                require(
+                    min(stats.values()) >= 0 and stats["elapsed_ns"] > 0,
+                    "invalid logical scan measurement",
+                )
+                pair.append(stats)
+            before, after = pair if round_id % 2 == 0 else pair[::-1]
+            require(
+                before["hits"] + before["misses"] == after["hits"] + after["misses"],
+                "changed leaf coverage",
+            )
+            gain = before["misses"] - after["misses"]
+            require(
+                gain >= 0 if cut < 4 else gain == 0, "unexpected logical scan reuse"
+            )
+            pairs.append(
+                {"ordinary": before, "promoted": after, "avoided_fallbacks": gain}
+            )
+        if cut < 4:
+            require(
+                any(p["avoided_fallbacks"] for p in pairs),
+                "no reduced fallback at fragmented cut",
+            )
+        result.append({"cut": cut, "pairs": pairs})
+    return result
+
+
 def compare_record_deltas(control, logical):
     """Require matching replay boundaries and inspect actual serialized components."""
     arms = []
@@ -255,6 +315,9 @@ def compare_record_deltas(control, logical):
         "control": before,
         "logical": after,
         "saved_bytes": before["segment"] - after["segment"],
+        "paired_scans": paired_logical_scans(
+            checkpoint_records(logical), summary["queries"]
+        ),
     }
 
 
@@ -263,11 +326,13 @@ if __name__ == "__main__":
     parser.add_argument("log", type=Path)
     parser.add_argument("--require-costs", action="store_true")
     parser.add_argument("--logical-log", type=Path)
+    parser.add_argument("--require-paired-scans", action="store_true")
     args = parser.parse_args()
-    print(
-        json.dumps(
-            compare_record_deltas(args.log.read_text(), args.logical_log.read_text())
-            if args.logical_log
-            else check_schedule(args.log.read_text(), require_costs=args.require_costs)
-        )
+    report = (
+        compare_record_deltas(args.log.read_text(), args.logical_log.read_text())
+        if args.logical_log
+        else check_schedule(args.log.read_text(), require_costs=args.require_costs)
     )
+    if args.require_paired_scans:
+        require(report.get("paired_scans"), "missing paired scan comparison")
+    print(json.dumps(report))

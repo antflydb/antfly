@@ -40,7 +40,9 @@ compare_chains() {
       ANTFLY_BENCH_LOGICAL_DELTAS="$logical" ANTFLY_BENCH_SYNTHETIC_DIMS="$dims" \
       run "$name-$logical" 1 1 1 "$rows"
   done
-  python3 -B "$checker" "$out/$name-0.log" --logical-log "$out/$name-1.log" >"$out/$name.json"
+  local args=("$out/$name-0.log" --logical-log "$out/$name-1.log")
+  if [[ ${ANTFLY_BENCH_HOT_LOGICAL_LEAVES:-0} == 1 ]]; then args+=(--require-paired-scans); fi
+  python3 -B "$checker" "${args[@]}" >"$out/$name.json"
 }
 
 if [[ $mode == chains || $mode == extended ]]; then
