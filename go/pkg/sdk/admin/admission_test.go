@@ -113,7 +113,7 @@ func TestInternalAdmissionSharesOriginalQueueDeadlineForEveryOperation(t *testin
 				calls.Add(1)
 				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("held")), Header: make(http.Header)}, nil
 			})}
-			shared, err := sdk.NewBoundedHTTPClient(next, &sdk.RequestAdmissionConfig{1, 1, time.Second})
+			shared, err := sdk.NewBoundedHTTPClient(next, &sdk.RequestAdmissionConfig{MaxConcurrentRequests: 1, MaxQueuedRequests: 1, MaxQueueWait: time.Second})
 			if err != nil {
 				t.Fatal(err)
 			}
