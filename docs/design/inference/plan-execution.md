@@ -1315,8 +1315,14 @@ both backends take the same request:
   `moe_combine_rows_f32` on CUDA).
 - Qwen4 runs through it on both backends with the same tokens as llama.cpp:
   "The capital of France is **Paris**." (`qwen4-ops --backend
-  metal|cuda`). On CUDA the ops step reaches 2.75 tok/s, against the
-  bespoke graph's 66, so `chat` and the server keep the graph.
+  metal|cuda`). On CUDA its Q6_K down experts (half the layers) were
+  dequantized to F32 on upload, so the op declined them and the step fell
+  back to one linear per expert at 2.9 tok/s; packed experts now stay
+  quantized and the step decodes at 13.4 tok/s, against the bespoke graph's
+  66, so `chat` and the server keep the graph. Routed K-quant experts take
+  the F32 row GEMV on CUDA: the q8_1 integer dots reach 15.6 tok/s but
+  change the text ("Paris." against "**Paris**."), so they are opt-in
+  (`ANTFLY_INFERENCE_CUDA_ROUTED_KQUANT_Q8_1=1`).
 - Block-scaled experts (NVFP4 and MXFP8, interleaved gate/up) with capped
   SwiGLU are a variant of the same request (`block_scaled`). The backends
   run Inkling 2's stages on routes from any selector: on Metal,
@@ -1439,7 +1445,8 @@ steps.
 <prompt> --backend metal|cuda` prints its greedy ids for a token-by-token
 comparison with the session. On a GB10 it gives the session's
 (`chat`) text over 32 tokens at 25.0 tok/s against the session's 28.0, one
-token per step without graph replay; uploading its 19 GB of weights from the
+token per step without graph replay; on an M4 Max it gives the Metal
+session's text on both test prompts at 20.6 to 23.9 tok/s; uploading its 19 GB of weights from the
 mapped checkpoint takes about 25 minutes cold on that host.
 
 - The residual is a stack of five BF16 blocks. The 48 visits of the
