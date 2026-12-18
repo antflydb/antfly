@@ -48,7 +48,7 @@ pub fn Group(comptime DB: type, comptime Request: type) type {
 
         fn capture(raw: *anyopaque, _: std.mem.Allocator) !?sc.Fence {
             const self = from(raw);
-            self.held = (try self.db.tryStatementReadFence()) orelse return null;
+            self.held = (try self.db.tryRankedStatementReadFence()) orelse return null;
             return .{ .ptr = raw, .validate_fn = validate, .release_fn = release };
         }
 

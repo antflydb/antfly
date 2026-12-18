@@ -508,8 +508,13 @@ pub const ResolutionExtraBatch = struct {
 /// entry without a crash window between the transaction and its replay marker.
 const prepared_enrichments_prefix = "\x00\x00__txn_prepared_enrichments__:";
 
+pub const TimelinePrepare = struct {
+    entry: range_visibility.Entry,
+    assignment: range_visibility.Assignment,
+};
+
 pub const MutationExtraBatch = struct {
-    timeline_vote: ?struct { entry: range_visibility.Entry, assignment: range_visibility.Assignment } = null,
+    timeline_vote: ?TimelinePrepare = null,
     prepared_enrichments_json: ?[]const u8 = null,
     document_revisions: ?bool = null,
     writes: []const docstore.KVPair = &.{},
@@ -1801,10 +1806,65 @@ pub const TxnManager = struct {
     /// The caller must hold primary AND replay mutation admission while using
     /// this result. A prepared participant may otherwise resolve immediately
     /// after the check, yielding different sides of one distributed commit.
+    pub fn hasReadDebtForFence(self: *TxnManager, ranked: bool) !bool {
+        if (!ranked) return self.hasUnresolvedWriteIntents();
+        var read = try self.store.beginRead();
+        defer read.abort();
+        var cursor = try read.openCursor();
+        defer cursor.close();
+        var entry = try cursor.seekAtOrAfter(intents_prefix);
+        var cohorts: usize = 0;
+        while (entry) |item| {
+            if (!std.mem.startsWith(u8, item.key, intents_prefix)) break;
+            if (cohorts == 65536 or try range_visibility.recoveryOwner(&read) == null) return true;
+            if (item.key.len < intents_prefix.len + 17 or item.key[intents_prefix.len + 16] != ':') return error.InvalidTxnRecord;
+            const id: TxnId = item.key[intents_prefix.len..][0..16].*;
+            const record = try decodeRecord(try read.get(&makeRecordKey(id)));
+            if (record.status != .pending or !record.prepared) return error.InvalidTxnRecord;
+            _ = range_visibility.reservation(&read, id) catch |err| switch (err) {
+                error.MissingTimelineVote => return true,
+                else => return err,
+            };
+            var next: [intents_prefix.len + 17]u8 = undefined;
+            @memcpy(next[0..intents_prefix.len], intents_prefix);
+            @memcpy(next[intents_prefix.len..][0..16], &id);
+            next[intents_prefix.len + 16] = ':' + 1;
+            cohorts += 1;
+            entry = try cursor.seekAtOrAfter(&next);
+        }
+        return false;
+    }
+
     pub fn hasUnresolvedWriteIntents(self: *TxnManager) !bool {
         var read = try self.store.beginRead();
         defer read.abort();
         return readHasPrefix(&read, intents_prefix);
+    }
+
+    /// Recover a lost prepare reply without issuing another vote. The
+    /// routed owner supplies its own participant name and incarnation.
+    /// The returned name borrows that argument, never the read transaction.
+    pub fn readTimelineVote(self: *TxnManager, id: TxnId, owner: RecoveryOwner, roster: []const []const u8, participant: []const u8) !TimelineVote {
+        if (participant.len == 0 or roster.len == 0) return error.InvalidTimelineVote;
+        var read = try self.store.beginRead();
+        defer read.abort();
+        const actual = try range_visibility.recoveryOwner(&read) orelse return error.MissingTimelineBaseline;
+        if (!std.meta.eql(owner, actual)) return error.InvalidTimelineOwner;
+        const record = try decodeRecord(try read.get(&makeRecordKey(id)));
+        if (record.status != .pending or !record.prepared or !record.coordinator_known or
+            record.coordinator != std.mem.eql(u8, roster[0], participant) or
+            try range_visibility.outcome(&read, id) != null) return error.InvalidTimelineVote;
+        const members = try decodeParticipantList(self.alloc, try read.get(&makeSidecarKey(participants_prefix, id)));
+        defer freeParticipantList(self.alloc, members);
+        if (!participantListsEqual(members, roster)) return error.InvalidTimelineVote;
+        var found = false;
+        for (members) |member| {
+            if (!std.mem.eql(u8, member, participant)) continue;
+            if (found) return error.InvalidTimelineVote;
+            found = true;
+        }
+        if (!found) return error.InvalidTimelineVote;
+        return .{ .id = id, .participant = participant, .at = try range_visibility.reservation(&read, id) };
     }
 
     /// Rehydrate the roster one coordinator at a time. All authority must

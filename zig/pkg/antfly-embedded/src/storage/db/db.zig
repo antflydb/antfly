@@ -27364,7 +27364,26 @@ pub const DB = struct {
         var replication_mutation = self.acquireReplicationMutationShared();
         defer if (replication_mutation) |*lease| lease.release();
         try self.enforceReplicationWriteGate();
-        try self.writeTransactionInternal(txn_id, req, null);
+        try self.writeTransactionInternal(txn_id, req, null, null);
+    }
+
+    /// Ordered phase one for literal participants with an existing BEGIN.
+    /// The Raft position identifies an immutable command. The vote and
+    /// intents share a receipt, including across recovery after phase two.
+    pub fn prepareTimelineVote(self: *DB, txn_id: types.TxnId, writes: []const types.TransactionWrite, deletes: []const []const u8, vote: transactions_mod.TimelinePrepare) !void {
+        if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
+        if (writes.len == 0 and deletes.len == 0) return error.InvalidTimelineVote;
+        if (!std.meta.eql(vote.entry.owner.incarnation, self.statementBinding().domain() orelse return error.InvalidTimelineOwner))
+            return error.InvalidTimelineOwner;
+        const identity: OrderedApplyReceipt = .{ .term = vote.entry.term, .index = vote.entry.index };
+        const probe = try self.probeTimeline(vote.entry.owner.lineage) orelse return error.RaftApplyWriterUnavailable;
+        if (!std.meta.eql(probe.progress.owner, vote.entry.owner)) return error.InvalidTimelineOwner;
+        if (try orderedApplyDisposition(probe.progress.position, identity) == .already_applied) return;
+        const req: types.TransactionIntentRequest = if (comptime @hasField(types.TransactionIntentRequest, "timestamp_ns"))
+            .{ .writes = writes, .deletes = deletes, .timestamp_ns = vote.assignment.physical }
+        else
+            .{ .writes = writes, .deletes = deletes };
+        try self.writeTransactionInternal(txn_id, req, identity, vote);
     }
 
     pub fn writeReplicatedTransactionAtOrderedReceipt(
@@ -27375,7 +27394,7 @@ pub const DB = struct {
     ) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("writeReplicatedTransactionAtOrderedReceipt", .{ self, txn_id, req, identity });
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
-        try self.writeTransactionInternal(txn_id, req, identity);
+        try self.writeTransactionInternal(txn_id, req, identity, null);
     }
 
     fn writeTransactionInternal(
@@ -27383,6 +27402,7 @@ pub const DB = struct {
         txn_id: types.TxnId,
         req: types.TransactionIntentRequest,
         ordered_receipt: ?OrderedApplyReceipt,
+        timeline_vote: ?transactions_mod.TimelinePrepare,
     ) !void {
         if (ordered_receipt == null or req.row_policy_principal_proof.len != 0)
             try self.maybeFinalizePendingRowPolicyPublication();
@@ -27417,7 +27437,7 @@ pub const DB = struct {
         const max_prepared_retries = 2;
         var retries: usize = 0;
         while (true) {
-            self.writeTransactionInternalOnce(txn_id, req, ordered_receipt, preparation.guard.allocator(), if (verified_principal) |*principal| &principal.value else null, if (row_policy_lease) |*lease| lease else null) catch |err| switch (err) {
+            self.writeTransactionInternalOnce(txn_id, req, ordered_receipt, timeline_vote, preparation.guard.allocator(), if (verified_principal) |*principal| &principal.value else null, if (row_policy_lease) |*lease| lease else null) catch |err| switch (err) {
                 error.PreparedGenerationChanged, error.PreparedReadSetChanged => {
                     if (retries >= max_prepared_retries) return err;
                     retries += 1;
@@ -27434,6 +27454,7 @@ pub const DB = struct {
         txn_id: types.TxnId,
         incoming_req: types.TransactionIntentRequest,
         ordered_receipt: ?OrderedApplyReceipt,
+        timeline_vote: ?transactions_mod.TimelinePrepare,
         preparation_alloc: Allocator,
         row_policy_principal: ?*const row_policy_authority_mod.Payload,
         row_policy_lease: ?*const row_policy_gate_mod.Gate.Lease,
@@ -27856,7 +27877,7 @@ pub const DB = struct {
                 txn_id,
                 intents.items,
                 predicates.items,
-                .{ .prepared_enrichments_json = req.prepared_enrichments_json, .writes = &.{marker}, .schema_binding = .{ .version = if (prepared_schema_view) |view| view.version() else null }, .preparation_allocator = preparation_alloc, .index_span_digests = index_spans, .graph_sources = graph_sources, .document_revisions = req.document_version_scheme == .revision_v1 or (req.document_version_scheme == .admit_current and ordered_receipt == null) },
+                .{ .prepared_enrichments_json = req.prepared_enrichments_json, .timeline_vote = timeline_vote, .writes = if (timeline_vote == null) &.{marker} else &.{}, .schema_binding = .{ .version = if (prepared_schema_view) |view| view.version() else null }, .preparation_allocator = preparation_alloc, .index_span_digests = index_spans, .graph_sources = graph_sources, .document_revisions = req.document_version_scheme == .revision_v1 or (req.document_version_scheme == .admit_current and ordered_receipt == null) },
             );
         } else {
             try self.core.writeIntentsExtraBatch(txn_id, intents.items, predicates.items, .{
@@ -44680,7 +44701,14 @@ pub const DB = struct {
             const handle = try storage_engine.call("tryStatementReadFence", .{self});
             return if (handle) |issued| try StatementReadFence.fromHandle(issued, self) else null;
         }
-        return self.tryPrimaryReadFence(false);
+        return self.tryPrimaryReadFence(.statement);
+    }
+
+    /// Only ranked statement execution validates the pinned visibility
+    /// interval before doing any work. Keep ordinary scans conservative.
+    pub fn tryRankedStatementReadFence(self: *DB) !?StatementReadFence {
+        if (comptime storage_engine.enabled) return self.tryStatementReadFence();
+        return self.tryPrimaryReadFence(.ranked);
     }
 
     /// A complete embedded backup excludes native intents and captures only
@@ -44691,10 +44719,11 @@ pub const DB = struct {
             const handle = try storage_engine.call("tryEmbeddedBackupReadFence", .{self});
             return if (handle) |issued| try StatementReadFence.fromHandle(issued, self) else null;
         }
-        return self.tryPrimaryReadFence(true);
+        return self.tryPrimaryReadFence(.backup);
     }
 
-    fn tryPrimaryReadFence(self: *DB, allow_unresolved: bool) !?StatementReadFence {
+    fn tryPrimaryReadFence(self: *DB, mode: enum { statement, ranked, backup }) !?StatementReadFence {
+        const allow_unresolved = mode == .backup;
         const admission = self.core.snapshot_admission;
         const shard = self.core.identity_namespace.shard_id;
         var primary = admission.tryAcquireCapture() orelse {
@@ -44714,7 +44743,7 @@ pub const DB = struct {
         // would incorrectly reject ordinary SQL on such tables.
         var manager = try self.core.initTxnManager();
         defer manager.deinit();
-        if (!allow_unresolved and try manager.hasUnresolvedWriteIntents()) {
+        if (!allow_unresolved and try manager.hasReadDebtForFence(mode == .ranked)) {
             replay.release();
             primary.release();
             admission.recordConflict(.transaction, shard);
