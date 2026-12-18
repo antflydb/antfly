@@ -25,7 +25,16 @@ from summarize_hbc_cycles import one, parse, verified_reader
 ORDER = ["control", "budget", "cache", "cache", "budget", "control"]
 
 
-def node_trial(text, policy, cold, *, small_delta=False, localized=False, refill=False):
+def node_trial(
+    text,
+    policy,
+    cold,
+    *,
+    small_delta=False,
+    localized=False,
+    refill=False,
+    sampled=False,
+):
     # Early standalone builds escaped the line ending on this marker.
     text = re.sub(r"(quick_evicted segment=\d+ pages=\d+ bytes=\d+)\\n", r"\1\n", text)
     full = policy == "full"
@@ -33,6 +42,12 @@ def node_trial(text, policy, cold, *, small_delta=False, localized=False, refill
     if (localized or refill) and "reader drain ms" not in metrics:
         raise ValueError("localized trials require a pinned publication reader")
     lines = text.splitlines()
+    if sampled:
+        if not refill:
+            raise ValueError("sampling requires refill")
+        one(lines, "sample_residency=1")
+    elif any(line.startswith("sample_residency=") for line in lines):
+        raise ValueError("unexpected residency sampling")
     if refill:
         one(lines, "refill_evicted=1")
     elif any(line.startswith("refill_evicted=") for line in lines):
@@ -314,6 +329,42 @@ def compare_refill(folder, reference, *, localized=False, windows=None):
     return {"control": control, "candidate": candidate, "diagnostic_only": True}
 
 
+def compare_sampling(folder, *, localized=False):
+    read = verified_reader(folder)
+    order = ["delta", "refill", "sampled", "sampled", "refill", "delta"]
+    if read("order").split() != order:
+        raise ValueError("unexpected sampling order")
+    trials = []
+    signatures = set()
+    for i, arm in enumerate(order, 1):
+        sample, ids, metrics = node_trial(
+            read(f"{i}-{arm}.log"),
+            "delta",
+            True,
+            small_delta=True,
+            localized=localized,
+            refill=arm != "delta",
+            sampled=arm == "sampled",
+        )
+        if "reader drain ms" not in metrics:
+            raise ValueError("missing pinned publication reader")
+        signatures.add(
+            (sample, tuple(ids), cycle_signature(metrics, include_output=True))
+        )
+        metrics["policy"] = arm
+        trials.append(metrics)
+    if len(signatures) != 1:
+        raise ValueError("changed input, ranking or checkpoint boundaries")
+    return {
+        "diagnostic_only": True,
+        "binary_sha256": read("binary.sha256")[:64],
+        "sample_sha256": read("sample.sha256")[:64],
+        "ordered": ids,
+        "localized": localized,
+        "trials": trials,
+    }
+
+
 if __name__ == "__main__":
     localized = "--localized" in sys.argv[1:]
     if localized:
@@ -323,8 +374,16 @@ if __name__ == "__main__":
             ["layouts-window"],
             ["layouts-refill"],
             ["layouts-combined"],
+            ["layouts-sampling"],
         ):
             sys.exit("expected a layout profile with --localized")
+    if len(sys.argv) == 3 and sys.argv[1] == "layouts-sampling":
+        print(
+            json.dumps(
+                compare_sampling(Path(sys.argv[2]), localized=localized), indent=2
+            )
+        )
+        sys.exit(0)
     if len(sys.argv) == 6 and sys.argv[1] == "layouts-combined":
         combined, baseline, refill, window = map(Path, sys.argv[2:])
         print(
