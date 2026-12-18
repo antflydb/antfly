@@ -31,7 +31,7 @@ import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 
-from recovery.kind import main, rotation_evidence, rotation_scripts
+from recovery.kind import main, rotation_evidence, rotation_inventory, rotation_scripts
 
 ZIG = Path(__file__).resolve().parents[1] / "zig"
 sys.path.insert(0, str(ZIG / "bench/consensus"))
@@ -113,6 +113,7 @@ class Drill:
         self.receipts = {}
         self.peers = {}
         self.evidence = []
+        self.restarts = []
         self.checkpoints = []
         self.binary = None
 
@@ -181,7 +182,7 @@ class Drill:
     def rotation(self, node):
         return rotation_scripts(CLI, self.catalog_stores(node), require_marker=True)
 
-    def launch(self, node, generation, *, rewrap=False):
+    def launch(self, node, generation, *, rotation_step=None):
         name = f"voter-{node}"
         mounts = [
             {"name": "disk", "mountPath": "/disk"},
@@ -253,7 +254,9 @@ class Drill:
                 }
             ],
         }
-        if rewrap:
+        if rotation_step is not None:
+            if generation != 2 or rotation_step not in ("prepare-rotation", "rotate"):
+                raise ValueError("invalid rotation step")
             volumes.append(
                 {
                     "name": "old",
@@ -261,15 +264,21 @@ class Drill:
                 }
             )
             prepare, resume = self.rotation(node)
+            # Simulate loss of the process immediately after the first durable
+            # change. Never allow the voter to start with a mixed key inventory.
+            script = (
+                prepare + "\necho rotation-interrupted\nexit 77"
+                if rotation_step == "prepare-rotation"
+                else resume
+            )
             spec["initContainers"] = [
                 {
                     **container,
-                    "name": step,
+                    "name": rotation_step,
                     "command": ["sh", "-c", script],
                     "volumeMounts": mounts
                     + [{"name": "old", "mountPath": "/old", "readOnly": True}],
                 }
-                for step, script in (("prepare-rotation", prepare), ("rotate", resume))
             ]
         self.create(
             "Pod",
@@ -405,6 +414,59 @@ class Drill:
         self.evidence.extend(receipts)
         self.checkpoints.append(dict(voter=node, **verified))
 
+    def rotation_pod(self, node, step, expected_exit):
+        name = f"voter-{node}"
+        pod = json.loads(run(self.kube + ["get", "pod", name, "-o", "json"]))
+        uid = pod["metadata"]["uid"]
+        status = pod["status"]
+        containers = status.get("initContainerStatuses", [])
+        if (
+            not uid
+            or len(containers) != 1
+            or containers[0]["name"] != step
+            or containers[0]["restartCount"] != 0
+            or containers[0]["state"].get("terminated", {}).get("exitCode")
+            != expected_exit
+            or self.pvc_uid(node) != self.claims[node]
+        ):
+            raise RuntimeError(f"unverified {step} on {name}")
+        return uid
+
+    def restart_rotation(self, node, targets):
+        name = f"voter-{node}"
+        self.launch(node, 2, rotation_step="prepare-rotation")
+        run(
+            self.kube
+            + [
+                "wait",
+                "--for=jsonpath={.status.phase}=Failed",
+                "pod/" + name,
+                "--timeout=75s",
+            ]
+        )
+        interrupted = self.rotation_pod(node, "prepare-rotation", 77)
+        before = run(self.kube + ["logs", name, "-c", "prepare-rotation"])
+        if not before.rstrip().endswith("\nrotation-interrupted"):
+            raise RuntimeError("missing interruption marker")
+        rotation_inventory(before, node, targets, 1)
+        run(self.kube + ["delete", "pod", name, "--wait=true"])
+        self.launch(node, 2, rotation_step="rotate")
+        self.connect(node)
+        resumed = self.rotation_pod(node, "rotate", 0)
+        if resumed == interrupted:
+            raise RuntimeError("rotation did not replace the interrupted pod")
+        after = run(self.kube + ["logs", name, "-c", "rotate"])
+        receipts = rotation_evidence(before, after, node, targets)
+        self.restarts.append(
+            dict(
+                voter=node,
+                pvc_uid=self.claims[node],
+                interrupted_pod_uid=interrupted,
+                resumed_pod_uid=resumed,
+            )
+        )
+        return receipts
+
     def rotate_catalog(self, *, write_during_rotation):
         for node in NODES:
             name = f"voter-{node}"
@@ -416,12 +478,7 @@ class Drill:
             self.check(offline=node)
             if write_during_rotation:
                 self.commit(next(n for n in NODES if n in self.forwards), offline=node)
-            self.launch(node, 2, rewrap=True)
-            self.connect(node)
-            # Kubernetes interleaves the CLI's stderr progress with its JSON reports.
-            before = run(self.kube + ["logs", name, "-c", "prepare-rotation"])
-            after = run(self.kube + ["logs", name, "-c", "rotate"])
-            receipts = rotation_evidence(before, after, node, self.catalog_stores(node))
+            receipts = self.restart_rotation(node, self.catalog_stores(node))
             self.check()
             if write_during_rotation:
                 self.commit(node)
@@ -474,6 +531,7 @@ class Drill:
             "backend": "quepaxa-catalog",
             "rotations": self.evidence,
             "rolling_checks": self.checkpoints,
+            "rotation_restarts": self.restarts,
             "catalog_writes": len(self.receipts),
             "cold_catalog": recovery,
         }

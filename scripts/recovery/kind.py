@@ -31,8 +31,8 @@ from verify_retained_backup_keys import audit_timestamp, unique_fields
 def rotation_scripts(cli, targets, *, require_marker):
     """Exercise a process boundary after the first durable envelope change.
 
-    Preserve the entire predecessor inventory separately. The second init
-    container can restart after any additional prefix, including publication
+    Preserve the entire predecessor inventory separately. The replacement
+    pod can resume after any additional prefix, including publication
     of an envelope before the command returns its receipt.
     """
     if not targets:
@@ -93,37 +93,40 @@ def rotation_scripts(cli, targets, *, require_marker):
     return "\n".join(prepare), "\n".join(resume)
 
 
+def rotation_inventory(log, node, targets, generation):
+    """Check receipt bindings before discarding the pod that emitted them."""
+    reports = [
+        json.loads(line, object_pairs_hook=unique_fields)
+        for line in log.splitlines()
+        if line.startswith("{")
+    ]
+    if not targets or len(reports) != len(targets):
+        raise ValueError("missing rotation reports")
+    seen = set()
+    for (role, _, owner), row in zip(targets, reports, strict=True):
+        dependency = EnvelopeDependency.read(
+            row, "directory_key", owner=owner, required=True
+        )
+        if (
+            row["format"] != "directory_key"
+            or dependency.key_reference != f"{node}-{role}-{generation}"
+            or not isinstance(row.get("store_id"), str)
+            or not re.fullmatch("[0-9a-f]{32}", row["store_id"])
+            or row["store_id"] in seen
+            or not isinstance(row.get("sha256"), str)
+            or not re.fullmatch("[0-9a-f]{64}", row["sha256"])
+        ):
+            raise ValueError("invalid directory rotation receipt")
+        seen.add(row["store_id"])
+    return reports
+
+
 def rotation_evidence(before_log, after_log, node, targets):
-    """Match independent init container logs to the expected key and owner."""
-
-    def receipts(log):
-        reports = [
-            json.loads(line, object_pairs_hook=unique_fields)
-            for line in log.splitlines()
-            if line.startswith("{")
-        ]
-        if not targets or len(reports) != len(targets):
-            raise ValueError("missing rotation reports")
-        return reports
-
-    original = receipts(before_log)
-    replacement = receipts(after_log)
+    """Match independent pod logs to the expected key and owner."""
+    original = rotation_inventory(before_log, node, targets, 1)
+    replacement = rotation_inventory(after_log, node, targets, 2)
     result = []
-    for (role, path, owner), old, new in zip(
-        targets, original, replacement, strict=True
-    ):
-        for generation, row in enumerate((old, new), 1):
-            dependency = EnvelopeDependency.read(
-                row, "directory_key", owner=owner, required=True
-            )
-            if (
-                row["format"] != "directory_key"
-                or dependency.key_reference != f"{node}-{role}-{generation}"
-                or not re.fullmatch("[0-9a-f]{32}", row["store_id"])
-                or not isinstance(row.get("sha256"), str)
-                or not re.fullmatch("[0-9a-f]{64}", row["sha256"])
-            ):
-                raise ValueError("invalid directory rotation receipt")
+    for (_, path, _), old, new in zip(targets, original, replacement, strict=True):
         if old["sha256"] == new["sha256"] or any(
             old[k] != new[k]
             for k in ("store_id", "index_format", "required_wal_cipher")
@@ -143,6 +146,44 @@ def rotation_evidence(before_log, after_log, node, targets):
     return result
 
 
+def verify_restarts(report, voters):
+    """Bind every interrupted rotation to the subsequent fleet observation."""
+    restarts = report.get("rotation_restarts", [])
+    checks = report.get("rolling_checks", [])
+    if len(restarts) != len(voters) or len(checks) != len(voters):
+        raise ValueError("incomplete restart inventory")
+    pods = set()
+    claims = {}
+    for restart, check in zip(restarts, checks, strict=True):
+        voter = restart["voter"]
+        if (
+            type(voter) is not int
+            or voter not in voters
+            or voter in claims
+            or type(check["voter"]) is not int
+            or voter != check["voter"]
+        ):
+            raise ValueError("unexpected restarted voter")
+        claim = restart["pvc_uid"]
+        if not isinstance(claim, str) or not claim or claim in claims.values():
+            raise ValueError("invalid restart PVC inventory")
+        claims[voter] = claim
+        for field in ("interrupted_pod_uid", "resumed_pod_uid"):
+            uid = restart[field]
+            if not isinstance(uid, str) or not uid or uid in pods:
+                raise ValueError("invalid restart pod UID")
+            pods.add(uid)
+    # JSON serialization converts the integer voter keys to strings.
+    expected = {str(k): v for k, v in claims.items()}
+    for check in checks:
+        observed = check["pvc_uids"]
+        if (
+            len(observed) != len(expected)
+            or {str(k): v for k, v in observed.items()} != expected
+        ):
+            raise ValueError("restart PVC inventory changed")
+
+
 def binary_digest(value):
     if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
         raise ValueError("expected a lowercase SHA-256 binary digest")
@@ -153,6 +194,11 @@ def qualify_report(report, expected):
     """Require the observed pod binary to match the external build pin."""
     if report.get("status") != "verified":
         raise ValueError("incomplete kind recovery drill")
+    audit = report.get("audit")
+    if audit == "kind-catalog-rotation":
+        verify_restarts(report, range(1, 4))
+    elif audit in ("kind-data-rotation", "kind-volume-recovery"):
+        verify_restarts(report, range(1, 7))
     observed = binary_digest(report.get("binary_sha256"))
     if expected is not None and observed != binary_digest(expected):
         raise ValueError("kind recovery ran against a different Antfly binary")

@@ -152,13 +152,19 @@ def test_cold_launch_mounts_only_replacement_key(monkeypatch):
         drill, "create", lambda kind, name, **kw: pods.append(kw["spec"])
     )
     monkeypatch.setattr(drill, "rotation", lambda node: ("prepare", "resume"))
-    drill.launch(4, 2, rewrap=True)
+    drill.launch(4, 2, rotation_step="prepare-rotation")
+    drill.launch(4, 2, rotation_step="rotate")
     drill.launch(4, 2)
-    rotation, cold = pods
-    assert [c["name"] for c in rotation["initContainers"]] == [
-        "prepare-rotation",
-        "rotate",
-    ]
+    interrupted, resumed, cold = pods
+    for pod, name in ((interrupted, "prepare-rotation"), (resumed, "rotate")):
+        assert pod["restartPolicy"] == "Never"
+        assert [c["name"] for c in pod["initContainers"]] == [name]
+        assert pod["volumes"][0] == cold["volumes"][0]
+        assert all(m["name"] != "old" for m in pod["containers"][0]["volumeMounts"])
+    assert interrupted["initContainers"][0]["command"][-1].endswith(
+        "rotation-interrupted\nexit 77"
+    )
+    assert resumed["initContainers"][0]["command"][-1] == "resume"
     assert "initContainers" not in cold
     assert [v["secret"]["secretName"] for v in cold["volumes"] if "secret" in v] == [
         "voter-4-2"
@@ -484,3 +490,138 @@ fi
         rotation_evidence("", after, 3, targets)
     with pytest.raises(ValueError):
         rotation_evidence(before, "\n".join(reversed(after.splitlines())), 3, targets)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "wrong_exit",
+        "wrong_step",
+        "restart",
+        "missing_marker",
+        "wrong_predecessor",
+        "same_pod",
+        "pvc",
+        "bad_receipt",
+    ],
+)
+def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
+    import kind_encrypted_voters as voters
+
+    drill = voters.Drill("unused", "fixture", "fixture")
+    drill.claims = {3: "claim"}
+    steps = []
+    events = []
+
+    def launch(node, generation, *, rotation_step):
+        assert (node, generation) == (3, 2)
+        steps.append(rotation_step)
+
+    def run(command):
+        args = command[len(drill.kube) :]
+        preparing = len(steps) == 1
+        events.append(args[0])
+        if args[0] == "get":
+            uid = "first" if preparing or fault == "same_pod" else "replacement"
+            return json.dumps(
+                {
+                    "metadata": {"uid": uid},
+                    "status": {
+                        "initContainerStatuses": [
+                            {
+                                "name": "wrong" if fault == "wrong_step" else steps[-1],
+                                "restartCount": int(fault == "restart"),
+                                "state": {
+                                    "terminated": {
+                                        "exitCode": 77
+                                        if preparing and fault != "wrong_exit"
+                                        else 0
+                                    }
+                                },
+                            }
+                        ]
+                    },
+                }
+            )
+        if args[0] == "logs":
+            assert args[-1] == steps[-1]
+            if preparing:
+                return json.dumps(report(2 if fault == "wrong_predecessor" else 1)) + (
+                    "" if fault == "missing_marker" else "\nrotation-interrupted\n"
+                )
+            return json.dumps(report(1 if fault == "bad_receipt" else 2))
+        assert args[0] in ("delete", "wait")
+
+    monkeypatch.setattr(voters, "run", run)
+    monkeypatch.setattr(drill, "launch", launch)
+    monkeypatch.setattr(drill, "connect", lambda node: events.append("connect"))
+    monkeypatch.setattr(
+        drill, "pvc_uid", lambda node: "other" if fault == "pvc" else "claim"
+    )
+    targets = [("wal", "wal", "journal")]
+    if fault:
+        with pytest.raises((ValueError, RuntimeError)):
+            drill.restart_rotation(3, targets)
+        assert not drill.restarts
+        if fault not in {"same_pod", "bad_receipt"}:
+            assert "delete" not in events
+        return
+    assert drill.restart_rotation(3, targets) == check(report(1), report(2))
+    assert steps == ["prepare-rotation", "rotate"]
+    assert events == ["wait", "get", "logs", "delete", "connect", "get", "logs"]
+    assert drill.restarts == [
+        dict(
+            voter=3,
+            pvc_uid="claim",
+            interrupted_pod_uid="first",
+            resumed_pod_uid="replacement",
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "audit,count",
+    [
+        ("kind-catalog-rotation", 3),
+        ("kind-data-rotation", 6),
+        ("kind-volume-recovery", 6),
+    ],
+)
+def test_restart_report_covers_rolling_inventory(audit, count):
+    voters = range(1, count + 1)
+    claims = {node: f"pvc-{node}" for node in voters}
+    report = dict(
+        status="verified",
+        audit=audit,
+        binary_sha256="ab" * 32,
+        rolling_checks=[dict(voter=node, pvc_uids=claims.copy()) for node in voters],
+        rotation_restarts=[
+            dict(
+                voter=node,
+                pvc_uid=claims[node],
+                interrupted_pod_uid=f"old-{node}",
+                resumed_pod_uid=f"new-{node}",
+            )
+            for node in voters
+        ],
+    )
+    qualify_report(report, None)
+    qualify_report(json.loads(json.dumps(report)), None)
+    for field, value in (
+        ("voter", 2),
+        ("voter", True),
+        ("resumed_pod_uid", "old-2"),
+        ("pvc_uid", "pvc-2"),
+    ):
+        changed = [
+            dict(report["rotation_restarts"][0], **{field: value}),
+            *report["rotation_restarts"][1:],
+        ]
+        with pytest.raises(ValueError):
+            qualify_report(dict(report, rotation_restarts=changed), None)
+    with pytest.raises(ValueError):
+        qualify_report(dict(report, rotation_restarts=[]), None)
+    report["rolling_checks"][-1]["pvc_uids"][1] = "unexpected"
+    with pytest.raises(ValueError, match="inventory changed"):
+        qualify_report(report, None)
