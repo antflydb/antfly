@@ -14,6 +14,10 @@ import urllib.request
 from pathlib import Path
 
 
+def server_command(binary, role):
+    return [binary, role] if Path(binary).name == "antfly" else [binary]
+
+
 class MetadataCluster:
     def __init__(self, binary, root, *, voters=3, log_dir=None):
         self.binary = binary
@@ -84,7 +88,7 @@ class MetadataCluster:
         )
         home.mkdir(exist_ok=True)
         command = [
-            binary or self.binary,
+            *server_command(binary or self.binary, "metadata"),
             "--id",
             str(node),
             "--data-dir",

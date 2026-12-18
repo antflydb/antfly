@@ -31,7 +31,8 @@ from pathlib import Path
 from threading import Barrier, BoundedSemaphore, Event, Lock, Thread
 from urllib.parse import quote, urlsplit
 
-from hosted_agent_recovery import MetadataCluster
+from hosted_agent_recovery import MetadataCluster, server_command
+from voter_resources import sample_voters
 
 
 LOST_PREPARED_REPLY = (
@@ -854,7 +855,7 @@ def summarize_latency_ns(samples):
 
 
 def measure_public_voter_crash(
-    writer, survivor_urls, writer_process, clients, iterations, *, indexed
+    writer, survivor_urls, writer_process, clients, iterations, *, indexed, voters=None
 ):
     """Measure a writer kill during public traffic without replaying unknown writes."""
     base = "/db/v1/tables/placed"
@@ -957,7 +958,10 @@ def measure_public_voter_crash(
             reads.append(time.monotonic_ns() - started)
         return receipts, reads, write_retries, read_retries
 
-    with ThreadPoolExecutor(max_workers=clients) as pool:
+    with (
+        sample_voters(voters) as resources,
+        ThreadPoolExecutor(max_workers=clients) as pool,
+    ):
         futures = [pool.submit(client, index) for index in range(clients)]
         started = time.monotonic_ns()
         barrier.wait()
@@ -980,6 +984,7 @@ def measure_public_voter_crash(
     ordered_acks = sorted(observed for _, observed, _ in acknowledgements)
     receipts = [receipt for writes, _, _, _ in results for receipt in writes]
     timings = {
+        **resources,
         "clients": clients,
         "writes_per_client": iterations,
         "default_full_text": indexed,
@@ -1038,6 +1043,7 @@ def measure_public_mixed_rows(
     catalog_concurrency=1,
     catalog_kind="sequence",
     catalog_crash=None,
+    voters=None,
 ):
     table_path = "/db/v1/tables/placed"
     batch_url = writer + table_path + "/batch"
@@ -1179,7 +1185,10 @@ def measure_public_mixed_rows(
         }
 
     first_index = quepaxa_applied_index(checkpoint) if checkpoint else None
-    with ThreadPoolExecutor(max_workers=clients + catalog_workers) as pool:
+    with (
+        sample_voters(voters) as resources,
+        ThreadPoolExecutor(max_workers=clients + catalog_workers) as pool,
+    ):
         futures = [pool.submit(run_client, key, voter) for key, voter in assignments]
         catalog_futures = [
             pool.submit(
@@ -1306,6 +1315,7 @@ def measure_public_mixed_rows(
                 "phase": "metadata_crash" if catalog_fault is not None else "steady",
                 "operations_per_s": round(operation_count * 1e9 / elapsed, 2),
                 **latencies,
+                **resources,
                 "write_admission_retries": write_retries["admission"],
                 "write_dispatch_retries": write_retries["dispatch"],
                 "write_precommit_retries": write_retries["precommit"],
@@ -4638,6 +4648,7 @@ def assert_initial_placement(
     mixed_rows=None,
     mixed_profile="custom_schema",
     mixed_voter_crash=False,
+    mixed_resources=False,
     public_read_history_writers=0,
     public_read_history_lost_replies=False,
     wal_disk_full=False,
@@ -5019,7 +5030,7 @@ def assert_initial_placement(
                 voter for voter in (1, 2, 3) if voter != metadata_seed
             )
         args = [
-            str(executable),
+            *server_command(str(executable), "data"),
             "--data-dir",
             str(home),
             "--node-id",
@@ -5681,6 +5692,10 @@ def assert_initial_placement(
             flush=True,
         )
 
+    def measured_voters():
+        if mixed_resources:
+            return {"metadata": cluster.processes, "data": processes}
+
     def assert_public_voter_crash(stores, writer_id, group):
         survivor_ids = tuple(voter for voter in ids if voter != writer_id)
         endpoints = [stores[voter]["api_url"] for voter in survivor_ids]
@@ -5690,6 +5705,7 @@ def assert_initial_placement(
             endpoints,
             processes[writer_id],
             *mixed_rows,
+            voters=measured_voters(),
             indexed=indexed,
         )
         print(
@@ -9536,6 +9552,7 @@ def assert_initial_placement(
                                 catalog_concurrency=mixed_catalog_concurrency,
                                 catalog_kind=mixed_catalog_kind,
                                 catalog_crash=mixed_catalog_crash,
+                                voters=measured_voters(),
                                 write_admission_limit=write_admission_limit,
                                 read_concurrency=read_concurrency,
                             )
@@ -9732,6 +9749,7 @@ def assert_initial_placement(
                             catalog_concurrency=mixed_catalog_concurrency,
                             catalog_kind=mixed_catalog_kind,
                             catalog_crash=mixed_catalog_crash,
+                            voters=measured_voters(),
                             write_admission_limit=write_admission_limit,
                             read_concurrency=read_concurrency,
                         )
@@ -11854,7 +11872,14 @@ if __name__ == "__main__":
         action="store_true",
         help="Kill the assigned QuePaxa partition parent voter after its ready receipt",
     )
+    parser.add_argument(
+        "--mixed-resources",
+        action="store_true",
+        help="Sample data and metadata voter CPU and RSS during --mixed-rows (requires psutil)",
+    )
     args = parser.parse_args()
+    if args.mixed_resources and not args.mixed_rows:
+        parser.error("--mixed-resources requires --mixed-rows")
     if (args.native_fk_image_loss or args.native_fk_store_loss) and not args.sql_temp:
         parser.error("native FK loss scenarios require --sql-temp")
     if args.native_fk_image_loss and args.native_fk_store_loss:
@@ -12221,6 +12246,7 @@ if __name__ == "__main__":
                 if args.voter_replacement in five_voter_modes
                 else 3,
                 mixed_voter_crash=args.mixed_voter_crash,
+                mixed_resources=args.mixed_resources,
                 public_read_history_writers=args.public_read_history_writers
                 or int(args.public_read_history),
                 public_read_history_lost_replies=args.public_read_history_lost_replies,

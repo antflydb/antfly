@@ -677,6 +677,35 @@ throughput, and the Raft pair lost data and catalog throughput. The
 experiment was reverted after these runs.
 [Per-trial results and executable digests](results/hosted-stack-http-admission-wait-2026-12-13-macos-arm64.jsonl)
 
+#### Voter CPU and memory during live traffic
+
+Use the same stripped combined `antfly` executable for both roles, or supply
+dedicated binaries as below. For the combined executable the fixture selects
+the `metadata` and `data` subcommands. Run from `zig/` with a fresh root
+for each trial.
+
+```sh
+for engine in raft quepaxa; do
+  uv run --no-project --with psutil python -u bench/consensus/hosted_catalog_recovery.py \
+    zig-out/bin/antfly --data-binary zig-out/bin/antfly \
+    --metadata-backend "$engine" --data-backend "$engine" \
+    --mixed-rows 16 25 --mixed-default-full-text --mixed-catalog-creates 16 \
+    --mixed-metadata-crash --mixed-resources --mixed-write-admission-limit 32 \
+    --mixed-read-voters 2 --mixed-read-concurrency 8 \
+    --root ".zig-cache/hosted-sampled-$engine"
+done
+```
+
+`--mixed-resources` samples the server processes at the start and end of
+the client pool and at roughly 50 ms intervals. This includes worker startup
+and the slower of the data and catalog workloads. It excludes cluster setup,
+cold verification and client CPU. `voter_resources` reports the sample count,
+elapsed nanoseconds and separate data, metadata and cluster totals. CPU is
+the sum of user and system time deltas through each voter's last observation.
+A killed voter's final interval may be missing. Peak RSS is the largest
+simultaneous sum observed, so shared pages can count more than once and
+short spikes can be missed. Use the same sampling settings for both engines.
+
 #### Indexed updates and catalog creates during a metadata crash
 
 Build both server roles with `-Dstrip=true`. From `zig/`, set `engine` to

@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Checks for sampling voters across the public workload's failure cut."""
+
+import subprocess
+import sys
+import unittest
+from importlib.util import find_spec
+from pathlib import Path
+
+from hosted_agent_recovery import server_command
+from voter_resources import VoterSamples, sample_voters
+
+
+class VoterResourceTests(unittest.TestCase):
+    def test_role_selection(self):
+        binary = Path("bin/antfly")
+        for role in ("metadata", "data"):
+            self.assertEqual(server_command(binary, role), [binary, role])
+            dedicated = f"bin/antfly-{role}"
+            self.assertEqual(server_command(dedicated, role), [dedicated])
+
+    def test_dead_voter_keeps_cpu_and_cluster_peak_is_simultaneous(self):
+        samples = VoterSamples()
+        samples.record({"data": {1: (8, 50), 2: (1, 40)}, "metadata": {3: (0, 10)}})
+        samples.record({"data": {1: (9, 10), 2: (3, 20)}, "metadata": {3: (1, 20)}})
+        samples.record({"data": {2: (4, 30)}, "metadata": {3: (3, 60)}})
+        result = samples.summary(1000)
+        self.assertEqual(result["samples"], 3)
+        self.assertEqual(result["cluster"]["sampled_peak_rss_bytes"], 100)
+        self.assertEqual(result["cluster"]["sampled_cpu_s"], 7)
+        self.assertEqual(result["data"]["sampled_cpu_s"], 4)
+        self.assertEqual(result["metadata"]["sampled_cpu_s"], 3)
+
+    def test_disabled(self):
+        with sample_voters(None) as metrics:
+            pass
+        self.assertEqual(metrics, {})
+
+    @unittest.skipUnless(find_spec("psutil"), "optional voter resource dependency")
+    def test_process_removed_during_measurement(self):
+        with subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"]
+        ) as child:
+            try:
+                group = {1: child}
+                with sample_voters({"data": group}) as metrics:
+                    group.pop(1).kill()
+                    child.wait(timeout=5)
+                result = metrics["voter_resources"]
+                self.assertGreaterEqual(result["samples"], 2)
+                self.assertGreater(result["elapsed_ns"], 0)
+            finally:
+                child.kill()
+
+
+if __name__ == "__main__":
+    unittest.main()
