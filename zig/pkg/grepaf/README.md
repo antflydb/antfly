@@ -5247,3 +5247,27 @@ search service for this operation. Only item identifiers are needed for
 provider checks. Missing grants can hide a source. Restricted files can
 leave the ranked window short or empty. Exact grep and raw scans exclude
 these sources because they cannot perform delegated item checks.
+
+## Public sources
+
+A named source saves a manifest URL in your user configuration. It fetches the
+current table bindings on each invocation. Only register hosts you trust with
+your search terms. Public sources require HTTPS except for local development
+on loopback. Use a credential-free URL ending in `/grep.json` with an optional
+collection selector. The manifest cannot redirect queries to a different host
+or API root.
+
+```sh
+grepaf source add grepstein 'https://platform.grepstein.io/v1/grep.json?collection=all'
+grepaf source list
+grepaf --source grepstein --json -F 'flight logs'
+grepaf skill --agent codex
+grepaf source remove grepstein
+```
+
+The skill installation is optional. Restart the agent session after installing
+it. Keep table credentials and private table configuration out of public
+commands. Use a shell without GREPAF_TABLE_TOKEN. Check the scan summary for
+errors and incomplete coverage before drawing conclusions. If a snapshot or
+collection changes during a scan, restart it. Use a versioned download for a
+reproducible count.

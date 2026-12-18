@@ -57,13 +57,16 @@ func exploreCmd(args []string) error {
 	endpoint := f.String("url", DefaultAntflyURL, "Antfly API")
 	table := f.String("table", "grepstein_corpus", "PDF corpus table")
 	collections := f.String("collections", os.Getenv("GREPSTEIN_COLLECTIONS"), "JSON array of named table/profile collections")
-	surface := f.String("surface", "local", "local, web, platform or admin")
+	surface := f.String("surface", "local", "local, web, platform, data or admin")
 	listen := f.String("listen", ":"+envDefault("PORT", "3000"), "Listen address")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	if *surface == "admin" && os.Getenv("GREPSTEIN_IAP_AUDIENCE") == "disabled" {
 		return serveSurface(*listen, http.NotFoundHandler())
+	}
+	if *surface == "data" {
+		return serveData(*listen)
 	}
 	if *surface == "web" {
 		return serveSurface(*listen, webHandler())
@@ -275,6 +278,9 @@ func (c explorerCollection) handler(client *http.Client, bucket string, storageC
 			}
 		}
 		w.Header().Set("Content-Type", contentType)
+		if r.URL.Query().Get("download") == "1" {
+			w.Header().Set("Content-Disposition", "attachment")
+		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "private, no-store")
 		if r.Context().Value(cacheOriginal{}) == true && u.Scheme == "gs" && reviewVersion.MatchString(r.URL.Query().Get("version")) {

@@ -17,6 +17,7 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,13 +44,37 @@ const maxPublicPages = 50
 type publicPage struct{}
 type cacheOriginal struct{}
 
+//go:embed public.html
+var publicHTML string
+
+//go:embed public.js
+var publicJS string
+
 func webHandler() http.Handler {
 	m := http.NewServeMux()
+	for _, path := range []string{"/agents", "/downloads", "/coverage"} {
+		m.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; connect-src https://data.grepstein.io; frame-ancestors 'none'; base-uri 'none'")
+			html := publicHTML
+			if path != "/agents" {
+				before, _, _ := strings.Cut(html, `<main id="research">`)
+				_, after, _ := strings.Cut(html, "</main>")
+				html = before + `<main id="research">Loading…</main>` + after
+			}
+			fmt.Fprint(w, html)
+		})
+	}
+	m.HandleFunc("GET /public.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/javascript")
+		fmt.Fprint(w, publicJS)
+	})
 	m.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src "+platformURL+"; img-src 'self' "+platformURL+"; media-src "+platformURL+"; frame-src "+platformURL+"; frame-ancestors 'none'; base-uri 'none'")
 		html := strings.Replace(explorerHTML, `<option value="graph">Graph evidence</option>`, "", 1)
 		html = strings.Replace(html, `<span id="graph-note"> Extracted relationships are model outputs, not verified claims.</span>`, "", 1)
+		html = strings.Replace(html, "</header>", `<nav class="research"><strong class="lede">Investigate with your coding agent</strong> <a href="/agents">Use with AI</a> · <a href="/downloads">Datasets</a> · <a href="/coverage">Coverage</a> · <a href="https://platform.grepstein.io/docs">API</a></nav></header>`, 1)
 		fmt.Fprint(w, strings.Replace(html, "<script", `<footer><a href="https://platform.grepstein.io/docs">Developer API</a> · <a href="https://platform.grepstein.io/v1/grep.json">GrepAF configuration</a></footer><script`, 1))
 	})
 	m.HandleFunc("GET /favicon.svg", serveFavicon)
@@ -303,6 +328,7 @@ func platformHandler(cs []explorerCollection, client *http.Client, read http.Han
 		return nil, err
 	}
 	registerDocs(mux)
+	registerReleaseMetadata(mux)
 	// Cloud Armor meters per client. This independent cap bounds each replica.
 	limiter := rate.NewLimiter(30, 60)
 	slots := make(chan struct{}, 4)

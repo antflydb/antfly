@@ -139,6 +139,8 @@ func (q *pageQualitySummary) counts(pages int) (pageQualitySummary, error) {
 }
 
 type extractionQualification struct {
+	Unverified         int                `json:"unverified_records,omitempty"`
+	Checked            int                `json:"checked_records,omitempty"`
 	Quality            pageQualitySummary `json:"page_quality"`
 	ReviewRecords      int                `json:"needs_review_records"`
 	UnknownRecords     int                `json:"unknown_quality_records"`
@@ -209,6 +211,9 @@ func qualifyCorpusWithConcurrency(ctx context.Context, client *http.Client, tabl
 	return qualifyPipeline(ctx, client, tableURL, state, concurrency, originalPipeline, true)
 }
 func qualifyPipeline(ctx context.Context, client *http.Client, tableURL, state string, concurrency int, pipeline corpusPipeline, checkIndexes bool) (q extractionQualification, resultErr error) {
+	return inspectPipeline(ctx, client, tableURL, state, concurrency, pipeline, checkIndexes, false)
+}
+func inspectPipeline(ctx context.Context, client *http.Client, tableURL, state string, concurrency int, pipeline corpusPipeline, checkIndexes, audit bool) (q extractionQualification, resultErr error) {
 	started := time.Now()
 	q = extractionQualification{UnitsArtifact: pipeline.units, At: started.UTC().Format(time.RFC3339), Concurrency: concurrency}
 	defer func() { q.Seconds = time.Since(started).Seconds() }()
@@ -290,6 +295,11 @@ func qualifyPipeline(ctx context.Context, client *http.Client, tableURL, state s
 			}
 			result, err := qualifyCorpusRecord(workerCtx, client, tableURL, record, profile, pipeline.units)
 			counts.Lock()
+			q.Checked++
+			if audit && err != nil {
+				q.Unverified++
+				err = nil
+			}
 			q.Records += result.Records
 			q.Pages += result.Pages
 			q.Units += result.Units
@@ -327,15 +337,18 @@ func qualifyPipeline(ctx context.Context, client *http.Client, tableURL, state s
 	if fmt.Sprintf("%x", seal.Sum(nil)) != publication.SHA256 {
 		return q, fmt.Errorf("publication changed during qualification")
 	}
-	if q.Records == 0 {
+	if q.Checked == 0 {
 		return q, fmt.Errorf("empty extraction inventory")
 	}
-	q.Complete = true
+	q.Complete = q.Unverified == 0
 	return q, nil
 }
 
 // Each worker proves both the current source and its native extraction evidence.
 func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, unitsArtifact string) (q extractionQualification, resultErr error) {
+	return qualifyRecordExport(ctx, client, tableURL, record, profile, unitsArtifact, nil)
+}
+func qualifyRecordExport(ctx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, unitsArtifact string, export *recordExport) (q extractionQualification, resultErr error) {
 	source, _ := record.Document["url"].(string)
 	version, _ := record.Document["version"].(string)
 	uri, parseErr := url.Parse(source)
@@ -468,7 +481,10 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 	if profile.Evidence == groundedImageEvidence && (*artifact.Units != 1 || *coverage.Attempted != 1) {
 		return q, fmt.Errorf("%s: image requires exactly one completed native reader unit", record.ID)
 	}
-	segments, err := qualifyProducerUnits(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact)
+	if export != nil {
+		export.generation = artifact.Generation
+	}
+	segments, err := walkProducerUnits(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact, export)
 	if err != nil {
 		return q, err
 	}

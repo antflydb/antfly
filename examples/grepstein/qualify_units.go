@@ -56,13 +56,16 @@ func qualifyMediaUnits(ctx context.Context, client *http.Client, tableURL, id, s
 	return qualifyProducerUnits(ctx, client, tableURL, id, source, expected, profile, corpusUnits)
 }
 func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string) (int, error) {
+	return walkProducerUnits(ctx, client, tableURL, id, source, expected, profile, unitsArtifact, nil)
+}
+func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, export *recordExport) (int, error) {
 	const pageSize = 100
 	units, evidence := 0, 0
 	var cursor []string
 	snapshot := ""
 	for {
 		body := map[string]any{"fields": []string{"text", "provenance"}, "hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": unitsArtifact, "parent": map[string]any{"level": "source", "id": id}}}, "order_by": []any{map[string]any{"field": "_hierarchy.position", "desc": false}}, "limit": pageSize}
-		if profile.Evidence == pdfPageEvidence {
+		if profile.Evidence == pdfPageEvidence && export == nil {
 			// Blank and redacted pages can legitimately have no text. Only request
 			// the source and position needed to prove complete child traversal.
 			body["fields"] = []string{"provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
@@ -94,6 +97,12 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 						Source struct {
 							Text       string `json:"text"`
 							Provenance struct {
+								Quality struct {
+									Status   string `json:"status"`
+									Verified bool   `json:"human_verified"`
+								} `json:"quality"`
+								Model           string `json:"reader_model"`
+								Revision        string `json:"reader_revision"`
 								Status          string `json:"extraction_status"`
 								Page            int    `json:"page_number"`
 								Source          string `json:"source_url"`
@@ -130,6 +139,30 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 			unit := hit.Source
 			if units >= expected || hit.ID == "" || unit.Provenance.Source != source || (profile.Evidence != pdfPageEvidence && strings.TrimSpace(unit.Text) == "") {
 				return 0, fmt.Errorf("%s: missing native unit text/source evidence", id)
+			}
+			if export != nil {
+				p := unit.Provenance
+				row := datasetUnit{ID: id, Ordinal: units + 1, Generation: export.generation, Text: unit.Text, Model: p.Model, Revision: p.Revision, Quality: p.Quality.Status, Verified: p.Quality.Verified}
+				if profile.Evidence == pdfPageEvidence {
+					row.Page = p.Page + export.first - 1
+					row.Correction = export.corrections[row.Page]
+				}
+				if profile.Evidence == transcriptEvidence && len(p.TranscriptSpans) > 0 {
+					row.Start = p.TranscriptSpans[0].Start
+					for _, span := range p.TranscriptSpans {
+						if span.End != nil && (row.End == nil || *span.End > *row.End) {
+							row.End = span.End
+						}
+					}
+					raw, err := json.Marshal(p.TranscriptSpans)
+					if err != nil {
+						return 0, err
+					}
+					row.Timing = string(raw)
+				}
+				if err := export.enc.Encode(row); err != nil {
+					return 0, err
+				}
 			}
 			if profile.Evidence == pdfPageEvidence {
 				if state := unit.Provenance.Status; strings.HasPrefix(state, "pending_") || strings.HasPrefix(state, "failed_") {

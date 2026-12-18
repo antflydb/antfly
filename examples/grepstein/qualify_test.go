@@ -39,7 +39,7 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 			if problem == "unqualified_source" {
 				source = "s3://originals/objects/sha256/" + hash + ".pdf"
 			}
-			record := corpusRecord{ID: "source:1", Document: map[string]any{"url": source, "version": version, "metadata": map[string]any{"page_start": 1, "page_end": 2}}}
+			record := corpusRecord{ID: "source:1", Document: map[string]any{"url": source, "version": version, "metadata": map[string]any{"page_start": 1.0, "page_end": 2.0}}}
 			raw, _ := json.Marshal(record)
 			raw = append(raw, '\n')
 			os.WriteFile(filepath.Join(state, "published.ndjson"), raw, 0600)
@@ -137,7 +137,7 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 					}
 					json.NewEncoder(w).Encode(artifact)
 				default:
-					doc := map[string]any{"url": source, "version": version}
+					doc := map[string]any{"url": source, "version": version, "metadata": record.Document["metadata"]}
 					if problem == "stale_source" {
 						doc["version"] = "new-version"
 					}
@@ -145,6 +145,26 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 				}
 			}))
 			defer server.Close()
+			if problem == "" || problem == "failed_child" {
+				record.Document["original_url"] = source
+				base := filepath.Join(state, "record")
+				profile, _ := processingProfile("pdf")
+				err := exportRecord(t.Context(), server.Client(), server.URL+"/tables/corpus", profile, originalPipeline, record, base)
+				_, stat := os.Stat(base + ".json")
+				if (err == nil) != (problem == "") || (stat == nil) != (problem == "") {
+					t.Fatal(err, stat)
+				}
+				if problem == "" {
+					raw, err := os.ReadFile(base + ".jsonl")
+					if err != nil || strings.Contains(string(raw), "gs://") || !strings.Contains(string(raw), `"page":2`) {
+						t.Fatal(err, string(raw))
+					}
+				}
+				q, err := inspectPipeline(t.Context(), server.Client(), server.URL+"/tables/corpus", state, 2, originalPipeline, false, true)
+				if problem == "failed_child" && (err != nil || q.Unverified != 1 || q.Complete) {
+					t.Fatal(q, err)
+				}
+			}
 			q, err := qualifyCorpus(server.Client(), server.URL+"/tables/corpus", state)
 			if problem == "publication_failed" && (err == nil || !strings.Contains(err.Error(), "document_artifact_publication_failed") || strings.Contains(err.Error(), "private")) {
 				t.Fatal(err)

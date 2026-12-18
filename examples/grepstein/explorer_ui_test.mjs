@@ -536,3 +536,18 @@ test("local and admin paging honors submitted search and latest continuation", a
     assert.ok(named(f.results, "Previous"));
   }
 });
+
+test("public evidence preserves native Unicode byte offsets and verifiable agent citations", async () => {
+  const doc = hit("source", [{page_number:2}], {page_start:10});
+  doc._source.version="pinned";
+  doc.hierarchy.matches[0]._source.text="α flight";
+  doc.hierarchy.matches[0]._highlights={text:[{offset:0,text:"α flight",spans:[{start:3,end:9}]}]};
+  let copied;
+  const f=fixture(async()=>reply({hits:[doc]}),{grepsteinPlatform:"https://platform.grepstein.io",TextEncoder,TextDecoder,navigator:{clipboard:{writeText(value){copied=value;}}}});
+  await flush();
+  await f.submit();
+  assert.equal(descendants(f.results).find(x=>x.tagName==="mark").textContent,"flight");
+  await named(f.results,"Copy for agent").onclick();
+  assert.ok(copied.includes('"page": 11'));
+  assert.ok(copied.includes("version=pinned#page=11"));
+});

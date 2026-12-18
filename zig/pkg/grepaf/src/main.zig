@@ -68,6 +68,8 @@ const help =
     \\      --all-artifacts       Search every configured text/artifact stream
     \\      --source-principal ID Additional local reader identity (repeatable)
     \\      --catalog FILE Portable source profile
+    \\      source add NAME URL    Register a public /grep.json for --source NAME
+    \\      source list | source remove NAME  Manage public registrations
     \\      sources                 List connected sources (also --json)
     \\      doctor                  Check the connection and source readiness
     \\      --search TEXT        Ranked top results from selected sources (requires a source service)
@@ -187,6 +189,10 @@ fn run(init: std.process.Init) !u8 {
         try setup.installSkill(persistent, init.io, init.environ_map, args.items[1..]);
         return 0;
     }
+    if (args.items.len > 1 and std.mem.eql(u8, args.items[0], "source") and (std.mem.eql(u8, args.items[1], "add") or std.mem.eql(u8, args.items[1], "list") or std.mem.eql(u8, args.items[1], "remove"))) {
+        try setup.publicCommand(persistent, init.io, init.environ_map, args.items[1..]);
+        return 0;
+    }
     const doctor = args.items.len > 0 and std.mem.eql(u8, args.items[0], "decision-doctor");
     if (doctor) {
         _ = args.orderedRemove(0);
@@ -231,6 +237,7 @@ fn run(init: std.process.Init) !u8 {
     } else try configured.appendSlice(a, args.items);
     try o.parse(a, configured.items);
     if (workspace_service and o.indexed()) return error.UnsupportedIndexedWorkspace;
+    try setup.resolvePublic(persistent, init.io, init.environ_map, &o);
     var source_session: ?grep.connection.Session = null;
     defer if (source_session) |*session| session.deinit();
     const catalog_output = grep.catalog.Output.fromOptions(&o);

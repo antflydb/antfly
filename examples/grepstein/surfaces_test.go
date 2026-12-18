@@ -148,7 +148,7 @@ func TestGrepAFPublicClient(t *testing.T) {
 	if binary == "" {
 		t.Skip("set GREPSTEIN_TEST_GREPAF to test the native client")
 	}
-	h := platformFixture(t, func(w http.ResponseWriter, r *http.Request) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/indexes/") {
 			fmt.Fprint(w, `{"config":{"type":"full_text","sources":[{"artifact":"document_units_v1","field":"text"}]},"status":{"readiness":{"queryable":true,"sources":[{"artifact":"document_units_v1","complete":true}],"incarnation":"abc","target_revision":1,"published_revision":1}}}`)
 			return
@@ -163,11 +163,25 @@ func TestGrepAFPublicClient(t *testing.T) {
 			hits = `[{"_id":"doc","_sort":["doc"],"_source":{"filename":"report.pdf","version":"v","indexed_at":123}}]`
 		}
 		if object(query["hierarchy"])["children"] != nil {
-			hits = `[{"_id":"member","_sort":["pos","member"],"_source":{"text":"rare phrase","provenance":{"page_number":1}},"hierarchy":{"artifact":{"name":"document_units_v1","revision":"a"},"parent_doc_key":"doc"}}]`
+			hits = `[{"_id":"member","_sort":["pos","member"],"_source":{"text":"rare phrase","provenance":{"page_number":1,"transcript_spans":[{"start_ms":3456,"end_ms":4111,"private":"hidden_span"}]}},"hierarchy":{"artifact":{"name":"document_units_v1","revision":"a"},"parent_doc_key":"doc"}}]`
 		}
 		fmt.Fprintf(w, `{"responses":[{"status":200,"remote_snapshot":"pinned","hits":{"hits":%s}}]}`, hits)
-	})
-	s := httptest.NewServer(h)
+	}))
+	defer up.Close()
+	cs := append(collectionFixture(t, up.URL), explorerCollection{ID: "images", Profile: "images", Table: "photos", tableURL: up.URL + "/tables/photos"})
+	t.Setenv("ANTFLY_API_KEY", "readonly")
+	h := http.NewServeMux()
+	if err := registerGrep(h, up.Client(), cs, ""); err != nil {
+		t.Fatal(err)
+	}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/grep.json" {
+			rec := callSurface(h, "GET", r.URL.String(), "")
+			fmt.Fprint(w, strings.ReplaceAll(rec.Body.String(), platformURL, "http://"+r.Host))
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
 	defer s.Close()
 	w := callSurface(h, "GET", "/v1/grep.json", "")
 	cfg := strings.ReplaceAll(w.Body.String(), platformURL, s.URL)
@@ -181,6 +195,15 @@ func TestGrepAFPublicClient(t *testing.T) {
 	output, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(output), "rare phrase") {
 		t.Fatalf("%v: %s", err, output)
+	}
+	dir := t.TempDir()
+	for _, args := range [][]string{{"source", "add", "fixture", s.URL + "/v1/grep.json?collection=all"}, {"--source", "fixture", "--json", "-F", "rare"}} {
+		cmd := exec.CommandContext(ctx, binary, args...)
+		cmd.Env = append(os.Environ(), "XDG_CONFIG_HOME="+dir)
+		output, err := cmd.CombinedOutput()
+		if err != nil || args[0] == "--source" && (!strings.Contains(string(output), "rare phrase") || !strings.Contains(string(output), `"files_with_matches":3`) || !strings.Contains(string(output), `"scan_complete":true`) || !strings.Contains(string(output), `"start_time_ms":3456`) || strings.Contains(string(output), "hidden_span")) {
+			t.Fatalf("%v: %v %s", args, err, output)
+		}
 	}
 }
 func TestOperatorIsolation(t *testing.T) {
@@ -584,5 +607,102 @@ func TestPublicPassageEvidence(t *testing.T) {
 		if err != nil || strings.Contains(string(got), "private") || strings.Contains(string(got), "_highlights") != tc.want {
 			t.Fatal(err, string(got))
 		}
+	}
+}
+
+func TestPublicSourceRegistry(t *testing.T) {
+	cs := collectionFixture(t, "https://db.invalid")
+	cs = append(cs, explorerCollection{ID: "images", Profile: "images", Table: "photos"})
+	m := http.NewServeMux()
+	if err := registerGrep(m, nil, cs, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Error("unexpected credential")
+		}
+		rec := httptest.NewRecorder()
+		m.ServeHTTP(rec, r)
+		w.WriteHeader(rec.Code)
+		fmt.Fprint(w, strings.ReplaceAll(rec.Body.String(), platformURL, "http://"+r.Host))
+	}))
+	defer server.Close()
+	origin := server.URL
+	for query, count := range map[string]int{"": 1, "?collection=all": 3, "?collection=audio": 1, "?collection=images": 1} {
+		rec := callSurface(m, "GET", "/v1/grep.json"+query, "")
+		if rec.Code != 200 || strings.Count(rec.Body.String(), `"table":`) != count || strings.Contains(rec.Body.String(), "audio_table") {
+			t.Fatal(rec.Body.String())
+		}
+	}
+	if rec := callSurface(m, "GET", "/v1/grep.json?collection=hidden", ""); rec.Code != 404 {
+		t.Fatal(rec.Code)
+	}
+	binary := os.Getenv("GREPSTEIN_TEST_GREPAF")
+	if binary == "" {
+		t.Skip("set GREPSTEIN_TEST_GREPAF")
+	}
+	root := t.TempDir()
+	run := func(success bool, args ...string) string {
+		cmd := exec.CommandContext(t.Context(), binary, args...)
+		cmd.Env = append(os.Environ(), "XDG_CONFIG_HOME="+root, "GREPAF_TABLE_TOKEN=fixture")
+		out, err := cmd.CombinedOutput()
+		if success != (err == nil) {
+			t.Fatalf("%v %v %s", args, err, out)
+		}
+		return string(out)
+	}
+	run(true, "source", "add", "archive", origin+"/v1/grep.json?collection=all")
+	run(false, "source", "add", "archive", origin+"/v1/grep.json")
+	redirect := httptest.NewServer(m)
+	defer redirect.Close()
+	run(false, "source", "add", "foreign", redirect.URL+"/v1/grep.json")
+	run(false, "source", "add", "../bad", origin+"/v1/grep.json")
+	if run(true, "source", "list") != "archive\n" {
+		t.Fatal("missing source")
+	}
+	run(true, "source", "remove", "archive")
+	if run(true, "source", "list") != "" {
+		t.Fatal("stale source")
+	}
+}
+
+func TestReleaseAccess(t *testing.T) {
+	id := "2026-12-18.1"
+	path := "/releases/" + id + "/objects/sha256/" + strings.Repeat("b", 64) + ".pdf"
+	enabled := false
+	transport := nativeBrowserTransport(func(r *http.Request) (*http.Response, error) {
+		result := "ok"
+		status := 200
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/releases.json"):
+			result = `{"releases":["2026-12-18.1"],"latest":"2026-12-18.1"}`
+		case r.Method == "HEAD" && strings.HasSuffix(r.URL.Path, path):
+			if !enabled {
+				status = 404
+			}
+		case strings.Contains(r.URL.Path, "/objects/sha256/") && !strings.Contains(r.URL.Path, "/releases/"):
+			if r.Header.Get("Range") != "bytes=0-1" {
+				t.Fatal("missing range")
+			}
+			status = 206
+		default:
+			t.Fatal(r.URL)
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(result)), Header: make(http.Header)}, nil
+	})
+	h := distribution(&http.Client{Transport: transport}, "example")
+	for _, p := range []string{path, strings.TrimPrefix(path, "/releases/"+id), "/releases/2026-12-18.2/manifest.json", "/private/approval.json"} {
+		if w := callSurface(h, "GET", p, ""); w.Code != 404 {
+			t.Fatal(p, w.Code)
+		}
+	}
+	enabled = true
+	r := httptest.NewRequest("GET", path, nil)
+	r.Header.Set("Range", "bytes=0-1")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 206 || w.Body.String() != "ok" {
+		t.Fatal(w.Code)
 	}
 }
