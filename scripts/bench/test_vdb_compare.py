@@ -3898,6 +3898,40 @@ class CompareTests(unittest.TestCase):
         skip["reason"] = "scheduler_late"
         self.assertFalse(report()["counts"])
 
+    def test_saturation_brackets_shared_occupancy_and_keeps_uncertain_stages(self):
+        probes = [dict(i=i, dispatch_ms=0, ms=10000) for i in range(8)]
+        missed = [
+            dict(i=i, skip=True, reason="client_limit", pending=8, lag_ms=0)
+            for i in (8, 9, 10)
+        ]
+
+        def worker_label(begin, end):
+            self.assertEqual(begin, 3.5)
+            return "building.delta.wal" if end < 5 else "transition"
+
+        def run():
+            return saturated_slots(
+                probes + missed,
+                lambda a, b: ("transition", 0, 1),
+                worker_label=worker_label,
+            )
+
+        report = run()
+        self.assertEqual(report["intervals"]["transition"]["skips"], 3)
+        buckets = report["simultaneous_by_worker"]
+        self.assertEqual(
+            buckets["building.delta.wal"],
+            dict(skips=2, max_all_busy_ms=1000, max_oldest_ms=4500, all_dense=0),
+        )
+        self.assertEqual(buckets["transition"]["skips"], 1)
+        probes[0]["lexical_start_ms"] = 4500
+        self.assertEqual(
+            run()["simultaneous_by_worker"]["building.delta.wal"]["all_dense"], 1
+        )
+        probes[0]["ms"] = 4500
+        probes[0]["lexical_start_ms"] = 4400
+        self.assertEqual(run()["counts"]["unresolved"], 2)
+
     def test_repeated_skips_count_each_occupied_request_once(self):
         probes = [{"i": i, "dispatch_ms": 1, "ms": 10000} for i in range(8)]
         missed = [

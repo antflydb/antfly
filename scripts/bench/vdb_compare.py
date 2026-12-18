@@ -2429,7 +2429,7 @@ def witness_exposure(records, ordered, ingestion_s):
     return exposure, occupied, prior
 
 
-def saturated_slots(ordered, classify, occupied=None):
+def saturated_slots(ordered, classify, occupied=None, worker_label=None):
     """Classify the full occupied interval up to each client-limit decision.
 
     Interpret occupancy only when all eight successful intervals are known.
@@ -2442,6 +2442,7 @@ def saturated_slots(ordered, classify, occupied=None):
     # Count each completed request once, even if it spans many decisions
     # or crosses checkpoint boundaries. Never weight profiles by duration.
     requests = {}
+    simultaneous = {}
     previous_skip = None
     streak = 0
     for item in ordered:
@@ -2483,6 +2484,26 @@ def saturated_slots(ordered, classify, occupied=None):
             counts["unresolved"] += 1
             continue
         starts = [row[0] for row in busy]
+        # Distinguish the full history of the oldest outstanding request
+        # from the interval when all eight lanes were actually occupied.
+        # A single straggler may predate a worker that brackets saturation.
+        if worker_label is not None:
+            newest = max(starts)
+            label = worker_label(newest, instant)
+            detail = simultaneous.setdefault(label, Counter())
+            detail["skips"] += 1
+            detail["max_all_busy_ms"] = max(
+                detail["max_all_busy_ms"], (instant - newest) * 1000
+            )
+            detail["max_oldest_ms"] = max(
+                detail["max_oldest_ms"], (instant - min(starts)) * 1000
+            )
+            detail["all_dense"] += int(
+                all(
+                    not lexical or (switch is not None and switch > instant)
+                    for _, _, switch, lexical, _ in busy
+                )
+            )
         state, _, _ = classify(min(starts), instant)
         if occupied is not None:
             occupied(due, state, min(starts), max(starts), instant)
@@ -2498,6 +2519,8 @@ def saturated_slots(ordered, classify, occupied=None):
             else:
                 bucket["dense_slot_observations"] += 1
     result = {"counts": counts, "intervals": windows}
+    if simultaneous:
+        result["simultaneous_by_worker"] = simultaneous
     if requests:
         result["occupied_requests"] = {
             "distinct": len(requests),
@@ -2870,7 +2893,16 @@ def worker_windows(
         if ingestion_s is not None
         else None
     )
-    saturation = saturated_slots(ordered, classify, exposure[1] if exposure else None)
+
+    def worker_label(begin, end):
+        state, first, last = classify(begin, end)
+        if state == "building":
+            return "building." + trigger_label(guest[first], guest[last])
+        return state
+
+    saturation = saturated_slots(
+        ordered, classify, exposure[1] if exposure else None, worker_label
+    )
     if exposure:
         saturation["vector_probe"] = exposure[0]
         saturation["probe_by_prior_success"] = exposure[2]
