@@ -2304,6 +2304,15 @@ def checkpoint_intervals(
 def witness_exposure(records, ordered, ingestion_s):
     """Bracket replacement vector probes on the driver's monotonic clock."""
     probes = []
+    proven = set()
+    kinds = []
+    exposure = {"ingestion": {}, "drain": {}}
+
+    prior = {"ingestion": {}, "drain": {}}
+
+    def bucket(due, groups=exposure):
+        return groups["ingestion" if due < ingestion_s else "drain"]
+
     for rec in records:
         if rec.get("witness_scheduled") and "witness_s" not in rec:
             return None
@@ -2317,22 +2326,56 @@ def witness_exposure(records, ordered, ingestion_s):
             0 <= start <= stop < math.inf and (not probes or probes[-1][1] <= start),
             "invalid probe timeline",
         )
+        # The witness lane is serial. A prior positive for this exact
+        # row is known before the next dispatch. A repeat can still expose
+        # a visibility regression, so retain its outcome separately.
+        p = rec.get("probe") or {}
+        row = p.get("row")
+        kind = "unknown"
+        if type(row) is int and row > 0:
+            kind = "repeat" if row in proven else "unconfirmed"
+            if p.get("rank") == 1 and p.get("term") is True:
+                proven.add(row)
+        stats = bucket(start, prior).setdefault(kind, Counter())
+        stats["started"] += 1
+        if "vector_error" in p:
+            stats["vector_errors"] += 1
+        elif "rank" in p:
+            stats[
+                "missing_from_top_ten"
+                if p["rank"] is None
+                else "rank_one"
+                if p["rank"] == 1
+                else "other_rank"
+            ] += 1
+        if "text_error" in p:
+            stats["text_errors"] += 1
+        elif p.get("term") is False:
+            stats["lexical_misses"] += 1
         if start < stop:
             probes.append((start, stop))
+            kinds.append(kind)
+            # Split elapsed time at the final acknowledgement, even when
+            # a previous ingestion sample dispatched the probe.
+            for left, right in (
+                (start, min(stop, ingestion_s)),
+                (max(start, ingestion_s), stop),
+            ):
+                if left < right:
+                    phase = bucket(left, prior).setdefault(kind, Counter())
+                    phase["vector_seconds"] += right - left
     if not probes:
         return None
     starts = [a for a, _ in probes]
     ends = [b for _, b in probes]
-    exposure = {"ingestion": {}, "drain": {}}
-
-    def bucket(due):
-        phase = "ingestion" if due < ingestion_s else "drain"
-        return exposure[phase]
-
     for item in ordered:
         due = item["i"] * 0.5
         i = bisect_right(starts, due) - 1
         key = "during" if i >= 0 and due < ends[i] else "outside"
+        if key == "during":
+            detail = bucket(due, prior)[kinds[i]]
+            detail["arrivals"] += 1
+            detail["skips"] += int("skip" in item)
         counts = bucket(due).setdefault(key, Counter())
         counts["arrivals"] += 1
         counts["skips"] += int("skip" in item)
@@ -2355,7 +2398,7 @@ def witness_exposure(records, ordered, ingestion_s):
         by_state = bucket(due).setdefault("occupied", {})
         by_state.setdefault(state, Counter())[label] += 1
 
-    return exposure, occupied
+    return exposure, occupied, prior
 
 
 def saturated_slots(ordered, classify, occupied=None):
@@ -2802,6 +2845,7 @@ def worker_windows(
     saturation = saturated_slots(ordered, classify, exposure[1] if exposure else None)
     if exposure:
         saturation["vector_probe"] = exposure[0]
+        saturation["probe_by_prior_success"] = exposure[2]
     if saturation["counts"] or exposure:
         groups["saturation"] = saturation
     return groups
