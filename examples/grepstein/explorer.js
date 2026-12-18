@@ -105,7 +105,7 @@ function reviewQueue(collection) {
     try {
       const query = new URLSearchParams({collection:collection.id, queue:"1", cursor});
       const response = await fetch("/api/reviews?" + query, {redirect:"error", cache:"no-store",
-        headers:{Authorization:"Bearer " + password.value}});
+        headers:{"X-Grepstein-Reviewer":password.value}});
       if (!response.ok) throw Error("Cannot load queue. Check reviewer access.");
       const data = await response.json();
       list.replaceChildren();
@@ -153,7 +153,7 @@ function reviewControls(side, original, page, version) {
   async function request(suffix, command) {
     const response = await fetch(endpoint + suffix, {
       method: command ? "POST" : "GET", cache: "no-store", redirect: "error",
-      headers: {Authorization: "Bearer " + token.value, "Content-Type": "application/json"},
+      headers: {"X-Grepstein-Reviewer": token.value, "Content-Type": "application/json"},
       body: command && JSON.stringify(command)
     });
     if (!response.ok) throw new Error(response.status === 409 ? "Review changed. Load the latest decision." :
@@ -212,7 +212,9 @@ function pageReview(card, info, url, offset, transcript, version) {
   title.textContent = "Review transcription · page " + page;
   panel.append(title);
   // Never load source PDFs while rendering the search results.
+  let lookup;
   panel.ontoggle = () => {
+    lookup?.abort();
     panel.replaceChildren(title);
     if (!panel.open) return;
     const compare = document.createElement("div"), frame = document.createElement("iframe");
@@ -235,6 +237,22 @@ function pageReview(card, info, url, offset, transcript, version) {
     }
     const map = regionMap(info);
     if (map) side.append(map);
+    else if (/^[a-f0-9]{64}:[1-9][0-9]*$/.test(version)) {
+      lookup = new AbortController();
+      const signal = lookup.signal;
+      const endpoint = url.replace("/original?", "/api/page-regions?") +
+        "&page=" + page + "&version=" + encodeURIComponent(version);
+      fetch(endpoint, {signal: request ? AbortSignal.any([signal, request.signal]) : signal, redirect:"error"})
+        .then(response => {
+          if (!response.ok) throw new Error("Unavailable");
+          return response.json();
+        }).then(data => {
+          const overlay = regionMap(data);
+          if (!signal.aborted && overlay) side.append(overlay);
+        }).catch(error => {
+          if (error.name !== "AbortError") side.append("Region map unavailable. Refresh the search to retry.");
+        });
+    }
     if (version && info.reviewsEnabled) reviewControls(side, url, page, version);
     compare.append(frame, side);
     panel.append(compare);
