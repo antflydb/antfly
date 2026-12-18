@@ -17,6 +17,7 @@
 
 import pytest
 import requests
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -613,17 +614,43 @@ def _create_not_admitted():
 def test_cluster_create_retries_only_proven_non_admission(
     monkeypatch, capsys, success_status, rejection_body
 ):
+    pending = success_status == 202
+    table = {"name": "docs", "table_id": 7, "shards": {"1": {}, "2": {}, "3": {}}}
+    encoded = json.dumps(table).encode()
+    body = b'{"status":"committed_visibility_pending"}' if pending else encoded
     cluster, session, calls = _seed_cluster(
         monkeypatch,
-        [(503, rejection_body, _create_not_admitted()[2]), (success_status, b"{}")],
+        [(503, rejection_body, _create_not_admitted()[2]), (success_status, body)],
     )
+    namespace = "/databases/db/namespaces/custom" if pending else ""
+    expected_url = cluster.data_api_urls[0] + namespace + "/tables/docs"
+    cluster.table_ids = {}
+    read, create = session.get, session.post
+    observations = []
+
+    def observe(url, **kwargs):
+        assert url == expected_url
+        observations.append(len(calls))
+        response = read(url, **kwargs)
+        if calls:
+            response.status_code = 200
+            response._content = encoded
+        return response
+
+    def submit(url, **kwargs):
+        assert url == expected_url
+        return create(url, **kwargs)
+
+    session.get, session.post = observe, submit
     definition = {"num_shards": 3, "description": "backup"}
     assert (
         backups._create_cluster_table_when_admitted(
-            cluster, session, "docs", definition
+            cluster, session, "docs", definition, namespace_path=namespace
         )
-        == {}
+        == table
     )
+    assert observations == ([0, 2] if pending else [0])
+    assert cluster.table_ids == ({} if pending else {"docs": 7})
     assert [call["json"] for call in calls] == [definition, definition]
     assert [call["timeout"] for call in calls] == [30.0, 29.0]
     assert "admitted after 2 attempts" in capsys.readouterr().out

@@ -103,7 +103,9 @@ def test_distributed_catalog_renames_preserve_table_identity(
 
         database_id = post(database, {}).json()["database_id"]
         namespace_id = post(namespace, {}).json()["namespace_id"]
-        created = post(source, {"num_shards": 2}).json()
+        created = _create_cluster_table_when_admitted(
+            cluster, session, "events", {"num_shards": 2}, namespace_path=namespace
+        )
         assert len(created["shards"]) == 2
 
         def write_row(path, key, row):

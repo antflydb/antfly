@@ -590,6 +590,7 @@ def _create_cluster_table_when_admitted(
     definition: dict,
     *,
     timeout_s=30.0,
+    namespace_path="",
 ) -> dict:
     # Leader observations do not reserve mutation authority. Replay only an
     # explicit pre-admission rejection; an unknown outcome may have committed.
@@ -597,10 +598,12 @@ def _create_cluster_table_when_admitted(
     attempts = 0
     last_response: requests.Response | None = None
     last_observation: requests.Response | None = None
-    table_url = f"{cluster.data_api_urls[0]}/tables/{table_name}"
+    table_url = f"{cluster.data_api_urls[0]}{namespace_path}/tables/{table_name}"
 
     def remember_table(table: dict) -> dict:
-        if hasattr(cluster, "table_ids"):
+        if attempts > 1:
+            print(f"backup table create admitted after {attempts} attempts")
+        if not namespace_path and hasattr(cluster, "table_ids"):
             cluster.table_ids[table_name] = int(table["table_id"])
         return table
 
@@ -789,8 +792,6 @@ def _create_cluster_table_when_admitted(
                 }
             if not retryable:
                 result = _check_response(last_response)
-                if attempts > 1:
-                    print(f"backup table create admitted after {attempts} attempts")
                 return remember_table(result)
             # This response advertises Retry-After: 1. Keep backoff and every
             # subsequent request within the original create request budget.

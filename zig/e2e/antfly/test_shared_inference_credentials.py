@@ -668,8 +668,17 @@ def test_distributed_inference_secret_recovery(
     assert ROTATED_API_KEY not in updated.text
     revision = updated.json()["revision"]
     cluster.restart_cold_majority(metadata=True)
-    listing = requests.get(cluster.data_api_urls[1] + "/secrets", timeout=15)
-    listing.raise_for_status()
+
+    def read_secrets():
+        # The cold listeners can be ready before the catalog quorum is.
+        response = requests.get(cluster.data_api_urls[1] + "/secrets", timeout=5)
+        if response.status_code == 503:
+            return None
+        response.raise_for_status()
+        return response
+
+    listing = wait_until(read_secrets, timeout_s=30)
+    assert listing is not None, cluster.debug_logs()
     assert ROTATED_API_KEY not in listing.text
     entry = next(row for row in listing.json()["secrets"] if row["key"] == SECRET_KEY)
     assert entry["revision"] == revision and entry["source"] == "native"
