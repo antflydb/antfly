@@ -82,6 +82,7 @@ pub fn normalizeDistributedQueryOperationalError(err: anyerror) anyerror {
         error.GroupLeaderUnavailable,
         error.LeaderUnavailable,
         error.ReadIndexTimeout,
+        error.ReadUnavailable,
         => error.DistributedQueryUnavailable,
         else => err,
     };

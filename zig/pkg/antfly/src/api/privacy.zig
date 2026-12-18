@@ -204,7 +204,7 @@ test "privacy availability errors are retryable without reclassifying validation
         error.HttpExecutorUnavailable, error.ReadIndexUnavailable,          error.DistributedQueryUnavailable,       error.ConcurrencyUnavailable,
         error.StorageBusy,             error.IndexRebuilding,               error.StorageReadTemporarilyUnavailable, error.NotLeader,
         error.ProposalDropped,         error.LeaderTransferInProgress,      error.GroupLeaderUnavailable,            error.LeaderUnavailable,
-        error.ReadIndexTimeout,        error.CatalogRoutingSnapshotTimeout,
+        error.ReadIndexTimeout,        error.CatalogRoutingSnapshotTimeout, error.ReadUnavailable,
     }) |err| {
         var response = try failureResponse(a, err);
         defer response.deinit(a);

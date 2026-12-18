@@ -25,6 +25,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 import pytest
+import requests
 from helpers import read_committed_document, start_http_server, wait_until
 
 
@@ -867,10 +868,33 @@ def _assert_empty_privacy_and_null_source(stateful_api, mode, *, hosted=False):
     preview = _empty_preview_when_owner_ready(stateful_api, path, policy)
     assert preview["sampled"] == 0 and preview["documents"] == []
     assert stateful_api.get(path)["configured"] is False
-    saved = stateful_api.put(path, policy)
+    try:
+        saved = stateful_api.put(path, policy)
+    except requests.HTTPError as error:
+        response = error.response
+        if (
+            not hosted
+            or response is None
+            or response.status_code != 409
+            or response.json().get("code") != "privacy_mutation_outcome_unknown"
+        ):
+            raise
+
+        # This test owns the new table. The policy was absent and no other
+        # request could have created a scan. Observe without replaying the PUT.
+        def observed_policy():
+            status = stateful_api.get(path)
+            return status if status["configured"] else None
+
+        saved = wait_until(observed_policy, timeout_s=30, interval_s=0.2)
+        assert saved is not None, response.text
+    assert saved["policy_version"] == preview["policy_version"]
+    assert saved["scan_id"]
 
     def completed():
         scan = stateful_api.get(f"{path}/scans/{saved['scan_id']}")
+        assert scan["scan_id"] == saved["scan_id"]
+        assert scan["policy_version"] == saved["policy_version"]
         assert scan["phase"] != "failed", json.dumps(
             {"scan": scan, "logs": stateful_api.debug_logs()}
         )
