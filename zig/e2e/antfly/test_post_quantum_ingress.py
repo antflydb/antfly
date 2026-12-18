@@ -16,6 +16,7 @@
 import json
 import os
 import secrets
+import select
 import shutil
 import signal
 import subprocess
@@ -1441,11 +1442,15 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
 
 
 @contextmanager
-def _local_tls_process(haproxy, config, env, log, ports):
+def _local_tls_process(haproxy, config, env, log, ports, *, previous=None):
+    command = [haproxy, "-db", "-f", str(config)]
+    if previous is not None:
+        assert previous.poll() is None
+        command.extend(["-sf", str(previous.pid)])
     with (
         log.open("w") as output,
         subprocess.Popen(
-            [haproxy, "-db", "-f", str(config)],
+            command,
             env=env,
             stdout=output,
             stderr=subprocess.STDOUT,
@@ -1456,7 +1461,7 @@ def _local_tls_process(haproxy, config, env, log, ports):
                 assert harness.wait_for_listener(f"tcp://127.0.0.1:{port}"), (
                     log.read_text()
                 )
-            yield
+            yield process
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -1464,6 +1469,55 @@ def _local_tls_process(haproxy, config, env, log, ports):
                     process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     process.kill()
+
+
+def _check_relay_clients(binary, psql, client, pg_env, ca, accepted, log):
+    for command, env in (
+        (
+            [binary, "sql", "--statement", "SELECT 4242"],
+            {**client, "ANTFLY_TLS_CA_FILE": str(ca)},
+        ),
+        (
+            [psql, "-XAtw", "-v", "ON_ERROR_STOP=1", "-c", "SELECT 4242"],
+            {**pg_env, "PGSSLROOTCERT": str(ca)},
+        ),
+    ):
+        result = subprocess.run(
+            command, env=env, capture_output=True, text=True, timeout=40
+        )
+        assert (result.returncode == 0) == accepted, (
+            log.name,
+            result.stderr,
+            log.read_text(),
+        )
+        assert ("4242" in result.stdout) == accepted
+
+
+@contextmanager
+def _held_pg_session(psql, env):
+    with subprocess.Popen(
+        [psql, "-XAtw", "-v", "ON_ERROR_STOP=1"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        env=env,
+        text=True,
+    ) as process:
+
+        def query():
+            process.stdin.write("SELECT 4242;\n")
+            process.stdin.flush()
+            assert select.select([process.stdout], [], [], 10)[0]
+            assert process.stdout.readline().strip() == "4242"
+
+        try:
+            yield query
+        finally:
+            process.stdin.close()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -1576,6 +1630,21 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path):
                 "ANTFLY_AGENT_MODE": "1",
             }
             client.pop("ANTFLY_TOKEN", None)
+            pg_env = {
+                **os.environ,
+                "PGHOST": "localhost",
+                "PGHOSTADDR": "127.0.0.1",
+                "PGPORT": str(pg),
+                "PGDATABASE": "default",
+                "PGUSER": "admin",
+                "PGPASSWORD": harness.AUTH_BOOTSTRAP_PASSWORD,
+                "PGCONNECT_TIMEOUT": "5",
+                "PGSSLNEGOTIATION": "direct",
+                "PGSSLMODE": "verify-full",
+                "PGSSLROOTCERT": str(edge_ca),
+                "PGGSSENCMODE": "disable",
+                "OPENSSL_CONF": str(pg_config),
+            }
             with (
                 _local_tls_process(
                     haproxy,
@@ -1586,43 +1655,11 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path):
                 ),
                 _local_tls_process(
                     haproxy, configs / "antfly-pq-relay.cfg", edge_env, log, (api, pg)
-                ),
+                ) as relay,
             ):
-                http = subprocess.run(
-                    [binary, "sql", "--statement", "SELECT 4242"],
-                    env=client,
-                    capture_output=True,
-                    text=True,
-                    timeout=40,
+                _check_relay_clients(
+                    binary, psql, client, pg_env, edge_ca, accepted, log
                 )
-                sql = subprocess.run(
-                    [psql, "-XAtw", "-v", "ON_ERROR_STOP=1", "-c", "SELECT 4242"],
-                    env={
-                        **os.environ,
-                        "PGHOST": "localhost",
-                        "PGHOSTADDR": "127.0.0.1",
-                        "PGPORT": str(pg),
-                        "PGDATABASE": "default",
-                        "PGUSER": "admin",
-                        "PGPASSWORD": harness.AUTH_BOOTSTRAP_PASSWORD,
-                        "PGCONNECT_TIMEOUT": "5",
-                        "PGSSLNEGOTIATION": "direct",
-                        "PGSSLMODE": "verify-full",
-                        "PGSSLROOTCERT": str(edge_ca),
-                        "PGGSSENCMODE": "disable",
-                        "OPENSSL_CONF": str(pg_config),
-                    },
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                )
-                for result in (http, sql):
-                    assert (result.returncode == 0) == accepted, (
-                        case,
-                        result.stderr,
-                        log.read_text(),
-                    )
-                    assert ("4242" in result.stdout) == accepted
 
                 def observed():
                     lines = log.read_text().splitlines()
@@ -1654,6 +1691,85 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path):
                     case,
                     log.read_text(),
                 )
+                if case == "valid":
+                    rotation = tmp_path / "edge-rotation"
+                    rotation.mkdir()
+                    next_ca, _, next_pem = _tls_certificate(
+                        rotation,
+                        openssl,
+                        "ML-DSA-87",
+                        issuer="Antfly successor edge CA",
+                    )
+                    both = rotation / "both.pem"
+                    both.write_bytes(
+                        edge_ca.read_bytes() + b"\n" + next_ca.read_bytes()
+                    )
+                    _check_relay_clients(binary, psql, client, pg_env, both, True, log)
+                    _check_relay_clients(
+                        binary, psql, client, pg_env, next_ca, False, log
+                    )
+                    with ExitStack() as active:
+                        with _held_pg_session(psql, pg_env) as query:
+                            query()
+                            new_log = rotation / "successor.log"
+                            replacement = active.enter_context(
+                                _local_tls_process(
+                                    haproxy,
+                                    configs / "antfly-pq-relay.cfg",
+                                    {**edge_env, "ANTFLY_PQ_CERT_PEM": str(next_pem)},
+                                    new_log,
+                                    (api, pg),
+                                    previous=relay,
+                                )
+                            )
+
+                            # A TCP connect alone may still reach the original
+                            # listener. Require a verified successor handshake.
+                            def switched():
+                                assert replacement.poll() is None, new_log.read_text()
+                                return (
+                                    subprocess.run(
+                                        [
+                                            openssl,
+                                            "s_client",
+                                            "-connect",
+                                            f"127.0.0.1:{api}",
+                                            "-alpn",
+                                            "http/1.1",
+                                            "-groups",
+                                            group,
+                                            "-tls1_3",
+                                            "-verify_return_error",
+                                            "-verify_hostname",
+                                            "localhost",
+                                            "-CAfile",
+                                            str(next_ca),
+                                        ],
+                                        input=b"",
+                                        capture_output=True,
+                                        timeout=5,
+                                    ).returncode
+                                    == 0
+                                )
+
+                            assert wait_until(switched, timeout_s=10, interval_s=0.1), (
+                                new_log.read_text()
+                            )
+                            _check_relay_clients(
+                                binary, psql, client, pg_env, both, True, new_log
+                            )
+                            _check_relay_clients(
+                                binary, psql, client, pg_env, next_ca, True, new_log
+                            )
+                            _check_relay_clients(
+                                binary, psql, client, pg_env, edge_ca, False, new_log
+                            )
+                            assert relay.poll() is None
+                            query()
+                        assert relay.wait(timeout=10) == 0
+                        _check_relay_clients(
+                            binary, psql, client, pg_env, next_ca, True, new_log
+                        )
         success = True
     finally:
         server.stop(test_failed=not success)

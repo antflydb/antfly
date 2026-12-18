@@ -2814,8 +2814,18 @@ queries succeeded through the new leaf and failed through the original
 leaf. The relay also rejected the wrong hostname, unrelated CA,
 P-384 alone, X25519MLKEM768 and a classical leaf. Successful connections
 logged TLS 1.3 and SecP384r1MLKEM1024 on both hops. Each configuration
-started fresh proxies on loopback. Live reload, existing sessions and
-deployed routes still need separate evidence.
+started fresh proxies on loopback.
+
+A second local drill changed the client-facing issuer on the same API
+and pgwire ports with HAProxy graceful reload while the upstream stayed
+fixed. The CLI and psql accepted both leaves with overlapping trust.
+Successor-only trust rejected the old leaf before reload and accepted
+the new leaf afterward. Old-only trust rejected the new leaf. An open
+pgwire session could still query over the draining relay after new
+connections had switched. Once the session closed, the original relay
+exited and both clients queried through the replacement again. Removing a CA from a new connection's trust
+bundle does not end established sessions. Track session drain separately
+before retiring an issuer. Deployed routes still need independent evidence.
 
 The [local S3 test](e2e/antfly/test_local_s3_transport.py) uses
 MinIO and the AWS CLI on PATH with disposable credentials. Point
