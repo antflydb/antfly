@@ -1046,7 +1046,17 @@ checks the same request ID and catalog cut before planning splits or merges.
 Every placed voter must report a disk observation for that request. Missing
 reports, pending transitions, or a change of ownership keep the request live.
 The [scaling suite](../../e2e/antfly/test_scaling.py) exercises an oversized
-shard and a balanced cluster with one paused voter on both engines.
+shard and a balanced cluster with one paused voter on both engines. A second
+request queued while that voter is paused survives a cold metadata restart.
+The test pauses a different voter before resuming the first and verifies
+that the promoted request needs its own observations.
+
+The same suite stops all QuePaxa data processes after the source prepares
+a split on a table with a unique constraint. It reports a required identity
+rebuild through the store status API, waits for the catalog to revoke the
+hidden destination, then kills and reopens the voters. The source must
+accept new writes and reject a duplicate. Retrying the split must use a new
+destination and preserve the unique claim across the two ranges.
 
 Automatic splits use the source's durable attempt epoch to select a fresh
 set of up to eight destination candidates after rollback. The

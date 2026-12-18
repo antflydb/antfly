@@ -1512,7 +1512,12 @@ class MultiNodeScalingCluster:
             registered_on_all_metadata_nodes, timeout_s=timeout_s, interval_s=0.5
         )
 
-    def create_table(self, table_name: str, *, num_shards: int) -> None:
+    def create_table(
+        self, table_name: str, *, num_shards: int, schema: dict[str, Any] | None = None
+    ) -> None:
+        body: dict[str, Any] = {"num_shards": num_shards}
+        if schema is not None:
+            body["schema"] = schema
         last_error: str | None = None
 
         def table_created_in_metadata() -> bool:
@@ -1528,7 +1533,7 @@ class MultiNodeScalingCluster:
                 try:
                     response = requests.post(
                         f"{api_url}/tables/{table_name}",
-                        json={"num_shards": num_shards},
+                        json=body,
                         timeout=10,
                     )
                     if response.ok:
@@ -3091,6 +3096,116 @@ def test_requested_split_preserves_rows_on_both_ranges(
     updated = {"doc:b": {"rank": 3}, "doc:y": {"rank": 4}}
     _insert_docs(cluster, table, updated, min_group_count=2)
     _assert_docs_readable(cluster, table, original | updated, consistency="read_index")
+
+
+@pytest.fixture
+def quepaxa_split_cluster(
+    request: pytest.FixtureRequest,
+) -> Iterator[MultiNodeScalingCluster]:
+    yield from _replicated_scaling_cluster(request, "quepaxa", 3)
+
+
+def test_cancel_prepared_split_with_unavailable_destination(
+    quepaxa_split_cluster: MultiNodeScalingCluster,
+) -> None:
+    from test_backup_restore import (
+        _constraint_probe_outcome,
+        _wait_for_constraints_enforced,
+    )
+    from test_relational_integrity_recovery import _schema
+
+    cluster = quepaxa_split_cluster
+    table = f"cancel_split_{time.time_ns()}"
+    cluster.create_table(table, num_shards=1, schema=_schema())
+    with requests.Session() as session:
+        assert _wait_for_constraints_enforced(session, cluster.data_api_urls[0], table)
+    docs = {"doc:a": {"id": 1}, "doc:z": {"id": 2}}
+    _insert_docs(cluster, table, docs)
+    (source,) = _wait_for_group_count(cluster, table, min_count=1)
+
+    def snapshot():
+        return cluster.metadata_snapshot_from(0, annotate_names=False)
+
+    def transition(phase):
+        return next(
+            (
+                record
+                for record in snapshot()["split_transitions"]
+                if record["source_group_id"] == source and record["phase"] == phase
+            ),
+            None,
+        )
+
+    def assert_claim_retained():
+        # An attempted duplicate on the left probes an original claim whose
+        # row belongs to the right-hand range after the successful retry.
+        response = requests.post(
+            f"{cluster.data_api_urls[0]}/tables/{table}/batch",
+            json={"inserts": {"doc:c": {"id": docs["doc:z"]["id"]}}},
+            timeout=20,
+        )
+        assert _constraint_probe_outcome(response, "UniqueConstraintViolation"), (
+            response.text
+        )
+
+    cluster.request_split(table, "doc:m")
+    prepared = wait_until(
+        lambda: transition("bootstrap_peer"), timeout_s=45, interval_s=0.1
+    )
+    assert prepared, cluster.metadata_snapshot_diagnostic()
+    destination = prepared["destination_group_id"]
+
+    # The source has frozen its unique claims. Stop every voter before the
+    # hidden destination can finish bootstrapping and inject a fresh report.
+    paused = []
+    try:
+        for process in cluster.data_procs:
+            process.send_signal(signal.SIGSTOP)
+            paused.append(process)
+        store = next(
+            store
+            for store in snapshot()["stores"]
+            if any(r["group_id"] == source for r in store["runtime_statuses"])
+        )
+        report = next(r for r in store["runtime_statuses"] if r["group_id"] == source)
+        report["doc_identity"]["rebuild_required"] = True
+        store["status_generation"] += 1
+        cluster.post_metadata(
+            f"/internal/v1/nodes/{store['node_id']}/status", json_body=store
+        )
+        rollback = wait_until(
+            lambda: transition("rolling_back"), timeout_s=40, interval_s=0.25
+        )
+        assert rollback, snapshot()["split_transitions"]
+        assert rollback["rollback_reason"] == "doc_identity_namespace_mismatch"
+        assert rollback["destination_group_id"] == destination
+        for process in paused:
+            process.kill()
+        for process in paused:
+            process.wait(timeout=10)
+    finally:
+        for process in paused:
+            if process.poll() is None:
+                process.send_signal(signal.SIGCONT)
+
+    # The old destination is no longer admitted, so recovery must unfreeze
+    # claims through the source alone. A second split needs a fresh group.
+    cluster.recover_data_nodes(set(cluster.data_proc_by_node_id))
+    assert wait_until(
+        lambda: transition("rolled_back"), timeout_s=90, interval_s=0.5
+    ), cluster.debug_logs()
+    assert _table_group_ids(cluster, table) == {source}
+    more = {"doc:b": {"id": 3}, "doc:y": {"id": 4}}
+    _insert_docs(cluster, table, more)
+    assert_claim_retained()
+    cluster.request_split(table, "doc:m")
+    final = wait_until(lambda: transition("finalized"), timeout_s=90, interval_s=0.5)
+    assert final, cluster.debug_logs()
+    assert final["attempt_epoch"] == prepared["attempt_epoch"] + 1
+    assert final["destination_group_id"] != destination
+    assert _table_group_ids(cluster, table) == {source, final["destination_group_id"]}
+    _assert_docs_readable(cluster, table, docs | more, consistency="read_index")
+    assert_claim_retained()
 
 
 @pytest.mark.parametrize("queued", [False, True], ids=["single", "queued-cold"])
