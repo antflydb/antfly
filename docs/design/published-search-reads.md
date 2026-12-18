@@ -36,6 +36,20 @@ results apply only to the tested revision. **Activation is disabled.**
 
 ## Release evidence and remaining cases
 
+- Starting from main `ebf37d1bd8` and v0.3.x `b4866b92b3`, the new
+  namespace cleanup and membership tests passed in a run of 232 and
+  219 executions respectively with no reported leaks. Run
+  `zig build antfly-data-storage-test antfly-api-native-query-repository-test -Dstrip=true -j1`
+  from `zig/`. A failed first page leaves a locked namespace charged,
+  releases the other namespace at quota one and rejects late publication.
+  This does not prove reclamation after the busy lease expires.
+  The reducer tests covered both proposal orders and retained entries.
+  Production installation remains disabled.
+- Colony `f584c7e35` passed mocked Slack live search, permission,
+  federation and failure metrics tests. From `go/pkg/colony/organizations`
+  run `GOWORK=off go test -p 1 -count=1 -run '^TestSlack(Search|Live|Rejected|Citation|Federation|Private|Failure)' .`.
+  These tests do not exercise a real Slack grant.
+
 - Open. December 17 read-only check with the Cloud CLI and grepaf.
   Engineering was authoritative. Its ranked results reported
   `unretained` with no freshness. Personal Drive and Gmail remained

@@ -315,14 +315,9 @@ pub const Repository = struct {
         if (!request.create) return error.InvalidQueryRequest;
         try request.validate(cut.nowMs());
         var marked: usize = 0;
-        errdefer {
-            // Only undo markers which this attempt created. No query has
-            // been dispatched yet and a colliding request owns its marker.
-            for (request.cover[0..marked]) |prior| {
-                const bound = request.forGroup(prior.group_id) catch continue;
-                self.finishBinding(io, bound, prior.namespace, true, cancellation) catch continue;
-            }
-        }
+        // Only unwind the prefix we created. Cancellation of the query
+        // must not cancel cleanup or remove a colliding request's marker.
+        errdefer self.finishBindings(io, request, marked, true);
         for (request.cover) |range| {
             var arena = std.heap.ArenaAllocator.init(self.a);
             defer arena.deinit();
@@ -348,14 +343,36 @@ pub const Repository = struct {
     /// until expiry. Never let cleanup replace the original query failure.
     pub fn finishFirstPage(self: *Repository, request: cut.Request, exposed: bool) void {
         const io = (self.store.opened.fs_client orelse return).io;
+        self.finishBindings(io, request, request.cover.len, exposed);
+    }
+
+    fn finishBindings(self: *Repository, io: std.Io, request: cut.Request, count: usize, exposed: bool) void {
+        // validatePartition caps covers at 4096 ranges. Never allocate a
+        // cleanup queue on a path that may be unwinding an allocation error.
+        const max_ranges = 4096;
+        if (count == 0 or count > max_ranges) return;
+        var done: std.StaticBitSet(max_ranges) = .empty;
         const deadline = @import("antfly_platform").time.monotonicNs() +| std.time.ns_per_s;
         const control: cut.Control = .{ .parent = .none, .deadline_ns = deadline };
-        for (request.cover) |range| {
-            control.token().check() catch return;
-            const selected = request.forGroup(range.group_id) catch return;
-            self.finishBinding(io, selected, range.namespace, exposed, control.token()) catch |err| {
-                std.log.warn("native first-page cleanup deferred cause={s}", .{@errorName(err)});
-            };
+        // One deadline across all shards. Only retry contention before
+        // entering the critical section. A later error can be ambiguous.
+        while (true) {
+            var busy = false;
+            for (request.cover[0..count], 0..) |range, i| {
+                if (done.isSet(i)) continue;
+                control.token().check() catch return;
+                const selected = request.forGroup(range.group_id) catch return;
+                self.finishBinding(io, selected, range.namespace, exposed, control.token()) catch |err| {
+                    if (err == error.NativeBindingLockBusy) {
+                        busy = true;
+                        continue;
+                    }
+                    std.log.warn("native first-page cleanup deferred cause={s}", .{@errorName(err)});
+                };
+                done.set(i);
+            }
+            if (!busy) return;
+            io.sleep(.fromMilliseconds(1), .awake) catch return;
         }
     }
 
@@ -363,7 +380,7 @@ pub const Repository = struct {
         var arena = std.heap.ArenaAllocator.init(self.a);
         defer arena.deinit();
         const a = arena.allocator();
-        var guard = try linkedLock(a, io, try self.linkedNamespace(a, namespace), cancellation);
+        var guard = try acquireLinkedLock(a, io, try self.linkedNamespace(a, namespace), cancellation, false);
         var held_lock = true;
         defer if (held_lock) guard.deinit();
         const root = try self.linkedRoot(a, request, namespace);
@@ -424,12 +441,17 @@ pub const Repository = struct {
     }
 
     fn linkedLock(a: A, io: std.Io, parent: []const u8, cancellation: Cancellation) !cut.Guard {
+        return acquireLinkedLock(a, io, parent, cancellation, true);
+    }
+
+    fn acquireLinkedLock(a: A, io: std.Io, parent: []const u8, cancellation: Cancellation, wait: bool) !cut.Guard {
         try fs.createDirPathPortable(io, parent);
         const path = try std.fs.path.join(a, &.{ parent, ".lock" });
         defer a.free(path);
         const file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
         errdefer file.close(io);
         while (!try file.tryLock(io, .exclusive)) {
+            if (!wait) return error.NativeBindingLockBusy;
             try cancellation.check();
             try io.sleep(.fromMilliseconds(1), .awake);
         }
@@ -3462,6 +3484,46 @@ test "external lake native durable budget spans namespaces and survives owner re
     _ = try repository.releaseReclaimedBudget(io, first.namespace, first.expires_ms + 30_001, 8, null, .none);
     try std.testing.expectEqual(@as(usize, 0), (try other.snapshot(scratch, .none)).len);
     try other.reserve(a, next, .none);
+}
+
+test "external lake native failed first page releases later reservations behind a busy namespace" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = try local.common_test_directory.TestDirectory.init("native-busy-first-page");
+    defer directory.cleanup();
+    var repository = try Repository.init(a, null, null, .standalone, directory.path());
+    defer repository.deinit();
+    repository.retained_limits.max_cuts = 1;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const busy: Namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 1 };
+    const free: Namespace = .{ .table_id = 7, .shard_id = 2, .range_id = 2 };
+    const request = try repository.beginFirstPage(.{
+        .id = &@as([64]u8, @splat('a')),
+        .table_id = 7,
+        .expires_ms = cut.nowMs() + 300000,
+        .create = true,
+        .cover = &.{
+            .{ .group_id = 1, .namespace = busy, .start_key = "", .end_key = "m" },
+            .{ .group_id = 2, .namespace = free, .start_key = "m" },
+        },
+        .recipe = .{ .schema_json = "{}", .read_schema_json = "{}", .indexes_json = "{}" },
+    }, .none);
+    const ledger = try repository.budgetStore(scratch);
+    const entry: retention_budget.Entry = .{ .id = request.id[0..64].*, .namespace = free, .expires_ms = request.expires_ms, .bytes = 1, .inventory = @splat(1), .linked = true };
+    try ledger.reserve(a, entry, .none);
+    {
+        var guard = try Repository.linkedLock(scratch, io, try repository.linkedNamespace(scratch, busy), .none);
+        defer guard.deinit();
+        repository.finishFirstPage(request, false);
+        try std.testing.expectError(error.CatalogGenerationChanged, repository.requireLive(scratch, io, try request.forGroup(2), free));
+        const root = try repository.linkedRoot(scratch, try request.forGroup(1), busy);
+        try std.testing.expect(try Repository.markerExists(io, try std.fmt.allocPrint(scratch, "{s}.pending", .{root})));
+        var next = entry;
+        next.id = @splat('b');
+        try ledger.reserve(a, next, .none);
+    }
 }
 
 test "external lake native failed first page rolls back an unlinked reservation and fences late publication" {
