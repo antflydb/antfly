@@ -365,7 +365,141 @@ def compare_sampling(folder, *, localized=False):
     }
 
 
+def wal_trial(text, arm):
+    # Earlier activation lines are from checkpoint preparation. Only count
+    # work after all three immutable mappings have been evicted.
+    lines = text.splitlines()
+    device = one(lines, r"(\d+:\d+) .*riops=300 .*")[1]
+    cpu = one(lines, r"quota=(\d+) period=(\d+)")
+    if not int(cpu[2]) or int(cpu[1]) != 4 * int(cpu[2]):
+        raise ValueError("expected four CPUs")
+    one(lines, "memory_limit=8589934592")
+    one(lines, "quick_allocator process=true")
+    one(lines, "quick_layout full=false")
+    one(lines, "delta_policy=0")
+    one(lines, "node_budget=0 node_cache=0")
+    one(lines, "oom_kill 0")
+    sample = one(
+        lines, r"quick_input rows=28672 dims=1536 queries=256 hash=([a-f0-9]+)"
+    )[1]
+    evicted = [line for line in lines if line.startswith("quick_evicted ")]
+    if len(evicted) != 3:
+        raise ValueError("expected exactly three evictions")
+    for i, line in enumerate(evicted):
+        size = one(
+            [line], rf"quick_evicted segment={i} pages=[1-9]\d* bytes=([1-9]\d*)"
+        )[1]
+        kind = "delta" if i else "full"
+        one(
+            lines,
+            rf"info: dense posting checkpoint published generation={2 + i} sequence={25600 + i * 1024} bytes={size} kind={kind} wal_tail_bytes=0 chain_deltas={i} .*",
+        )
+    replay = lines[lines.index(evicted[-1]) + 1 :]
+    activation = one(
+        replay,
+        r"info: dense_posting_activation_profile segments=3 immutable_changed=(\d+) wal_ns=([1-9]\d*) scan_blocks_ns=(\d+) admission_ns=(\d+) .*",
+    )
+    io = one(
+        replay,
+        r"quick_io stage=wal_reopen elapsed_ns=([1-9]\d*) loads=0 reads=([1-9]\d*) read_bytes=([1-9]\d*) writes=\d+ written_bytes=\d+",
+    )
+    recovered = one(
+        replay, r"quick_recovery rows=28672 queries=256 ordered_hash=([a-f0-9]+)"
+    )
+    order = recovered[1]
+    if (
+        not replay.index(activation[0])
+        < replay.index(io[0])
+        < replay.index(recovered[0])
+    ):
+        raise ValueError("wrong reopen order")
+    if sum(map(int, activation.groups()[1:])) > int(io[1]):
+        raise ValueError("activation exceeds reopen interval")
+    hints = hint_bytes = calls = private_bytes = 0
+    workers = set()
+    for line in replay[replay.index(activation[0]) + 1 :]:
+        if line.startswith(
+            ("info: dense_wal_patch_reads ", "info: dense_wal_page_plan ")
+        ):
+            raise ValueError("recovery optimization logged outside replay")
+    for line in replay[: replay.index(activation[0])]:
+        if line.startswith("info: dense_wal_patch_reads "):
+            if arm != "batched":
+                raise ValueError("unexpected patch batching")
+            lane, n, size, advice, span = map(
+                int,
+                one(
+                    [line],
+                    r"info: dense_wal_patch_reads lane=([0-3]) calls=(\d+) bytes=(\d+) warm=\d+ hints=(\d+) hint_bytes=(\d+)",
+                ).groups(),
+            )
+            if lane in workers or size > n * 1024**2 or span > advice * 256 * 1024:
+                raise ValueError("invalid recovery lane")
+            workers.add(lane)
+            calls += n
+            private_bytes += size
+            hints += advice
+            hint_bytes += span
+        if arm != "planned" and line.startswith("info: dense_wal_page_plan "):
+            raise ValueError("unexpected recovery plan")
+    if arm == "planned":
+        ranges, hints, hint_bytes = map(
+            int,
+            one(
+                replay,
+                r"info: dense_wal_page_plan ranges=(\d+) hints=(\d+) hint_bytes=(\d+)",
+            ).groups(),
+        )
+        if not 0 < hints <= ranges <= 32768 or not 0 < hint_bytes <= 64 * 1024**2:
+            raise ValueError("invalid recovery plan")
+    if arm != "control" and not (calls or hints):
+        raise ValueError("inactive recovery optimization")
+    return (device, sample, tuple(evicted), activation[1], order), {
+        "arm": arm,
+        "reopen_ms": int(io[1]) / 1e6,
+        "wal_ms": int(activation[2]) / 1e6,
+        "scan_ms": int(activation[3]) / 1e6,
+        "admission_ms": int(activation[4]) / 1e6,
+        "reads": int(io[2]),
+        "read_bytes": int(io[3]),
+        "hints": hints,
+        "hint_bytes": hint_bytes,
+        "private_reads": calls,
+        "private_bytes": private_bytes,
+        "peak_bytes": int(one(lines, r"peak_bytes=([1-9]\d*)")[1]),
+    }
+
+
+def compare_wal(folder, planned):
+    read = verified_reader(folder)
+    sample = one(read("sample.sha256").splitlines(), r"([a-f0-9]{64})  .+")[1]
+    arm = "planned" if planned else "batched"
+    order = ["control", arm, arm, "control"]
+    if read("order").split() != order:
+        raise ValueError("invalid recovery order")
+    trials = [
+        wal_trial(read(f"{i}-{name}.log"), name) for i, name in enumerate(order, 1)
+    ]
+    if len({signature for signature, _ in trials}) != 1:
+        raise ValueError("unmatched recovery input, layout or ranking")
+    return {
+        "diagnostic_only": True,
+        "binary_sha256": read("binary.sha256")[:64],
+        "sample_sha256": sample,
+        "ordered": trials[0][0][-1],
+        "trials": [r for _, r in trials],
+    }
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] in ("layouts-wal", "layouts-wal-plan"):
+        print(
+            json.dumps(
+                compare_wal(Path(sys.argv[2]), sys.argv[1] == "layouts-wal-plan"),
+                indent=2,
+            )
+        )
+        sys.exit(0)
     localized = "--localized" in sys.argv[1:]
     if localized:
         sys.argv.remove("--localized")

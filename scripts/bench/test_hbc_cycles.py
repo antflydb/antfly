@@ -67,6 +67,54 @@ def receipt():
 
 
 class TestCycles(unittest.TestCase):
+    def test_wal_recovery_uses_post_eviction_counters_and_requires_active_arm(self):
+        from summarize_hbc_nodes import wal_trial
+
+        data = [
+            "254:0 rbps=max riops=300 wiops=max",
+            "quota=400000 period=100000",
+            "memory_limit=8589934592",
+            "quick_allocator process=true",
+            "quick_layout full=false",
+            "delta_policy=0",
+            "node_budget=0 node_cache=0",
+            "quick_input rows=28672 dims=1536 queries=256 hash=d01",
+            "info: dense_posting_activation_profile segments=3 immutable_changed=11 wal_ns=1 scan_blocks_ns=2 admission_ns=3 irrelevant",
+            "info: dense_wal_patch_reads lane=0 calls=1 bytes=4096 warm=1 hints=0 hint_bytes=0",
+        ]
+        for i, kind in enumerate(("full", "delta", "delta")):
+            data.append(
+                f"info: dense posting checkpoint published generation={2 + i} sequence={25600 + i * 1024} bytes=16384 kind={kind} wal_tail_bytes=0 chain_deltas={i} patches=1"
+            )
+        data.extend(f"quick_evicted segment={i} pages=4 bytes=16384" for i in range(3))
+        data.extend(
+            [
+                "info: dense_posting_activation_profile segments=3 immutable_changed=12 wal_ns=8000000 scan_blocks_ns=8 admission_ns=99 other",
+                "quick_io stage=wal_reopen elapsed_ns=9000000 loads=0 reads=4 read_bytes=16384 writes=0 written_bytes=0",
+                "quick_recovery rows=28672 queries=256 ordered_hash=abcd",
+                "peak_bytes=100000",
+                "oom_kill 0",
+            ]
+        )
+        text = "\n".join(data)
+        self.assertEqual(wal_trial(text, "control")[1]["wal_ms"], 8)
+        with self.assertRaisesRegex(ValueError, "inactive"):
+            wal_trial(text, "batched")
+        hint = "info: dense_wal_page_plan ranges=20 hints=4 hint_bytes=16384"
+        data.insert(-5, hint)
+        planned = "\n".join(data)
+        self.assertEqual(wal_trial(planned, "planned")[1]["hints"], 4)
+        with self.assertRaisesRegex(ValueError, "unexpected recovery plan"):
+            wal_trial(planned, "control")
+        for before, after in (
+            ("hint_bytes=16384", "hint_bytes=67108865"),
+            ("segment=1", "segment=0"),
+            ("riops=300", "riops=3000"),
+            ("elapsed_ns=9000000", "elapsed_ns=99"),
+        ):
+            with self.assertRaises(ValueError):
+                wal_trial(planned.replace(before, after), "planned")
+
     def test_clustered_inserts_do_not_mutate_input(self):
         import numpy as np
         from hbc_locality import cluster

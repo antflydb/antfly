@@ -4012,26 +4012,38 @@ const ExperimentalPostingReadState = struct {
             if (mutations == 32) break;
         }
         if (mutations < 32) return self.materializeWalLane(records, 0, 1);
-        if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_WAL_PAGE_PLAN"))
-            WalPagePlan.prime(self, records);
         try self.materializePartitionedWal(records);
     }
 
     fn materializePartitionedWal(self: *ExperimentalPostingReadState, records: []const vectorindex_posting_wal.Record) !void {
+        const plan = builtin.os.tag == .linux and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_WAL_PAGE_PLAN");
+        try self.materializeWalWaves(records, if (plan) 65536 else null);
+    }
+
+    fn materializeWalWaves(self: *ExperimentalPostingReadState, records: []const vectorindex_posting_wal.Record, wave_limit: ?usize) !void {
         const recovery = @import("cold_recovery.zig");
         const Work = struct {
+            fixed_owners: bool,
             states: [recovery.max_lanes]ExperimentalPostingReadState,
             errors: [recovery.max_lanes]?anyerror = @splat(null),
             records: []const vectorindex_posting_wal.Record,
 
             pub fn runLane(work: *@This(), lane: usize, lanes: usize) void {
-                work.states[lane].materializeWalLane(work.records, lane, lanes) catch |err| {
-                    work.errors[lane] = err;
-                };
+                // The helper budget may change between waves. Keep the same
+                // logical owner for every mutation of a posting regardless
+                // of which physical worker is available this time.
+                const owners = if (work.fixed_owners) recovery.max_lanes else lanes;
+                var owner = lane;
+                while (owner < owners) : (owner += lanes) {
+                    work.states[owner].materializeWalLane(work.records, owner, owners) catch |err| {
+                        work.errors[owner] = err;
+                        return;
+                    };
+                }
             }
         };
         var locked = @import("antfly_platform").allocator.SynchronizedAllocator{ .child = self.alloc };
-        var work: Work = .{ .states = undefined, .records = records };
+        var work: Work = .{ .states = undefined, .records = records, .fixed_owners = wave_limit != null };
         // Each posting has a single owner for its entire ordered replay,
         // including cross-kind tombstones. Only immutable readers are shared;
         // their payload verification flags are atomic.
@@ -4046,10 +4058,26 @@ const ExperimentalPostingReadState = struct {
             .quantized_directory = self.quantized_directory,
         };
         defer for (&work.states) |*state| state.deinitMaterialized();
-        recovery.run(&work);
+        var remaining = records;
+        while (remaining.len != 0) {
+            var count = remaining.len;
+            // One optional read-ahead wave across concurrent opens. Contention,
+            // allocation failure and queued foreground work all fall back to
+            // ordinary replay without blocking or discarding completed work.
+            const plan = wave_limit != null and WalPagePlan.tryBegin(self);
+            defer if (plan) WalPagePlan.active.unlock();
+            if (plan) {
+                const prefix = remaining[0..@min(remaining.len, wave_limit.?)];
+                count = WalPagePlan.prime(self, prefix, &work.states);
+            } else if (builtin.is_test and wave_limit != null) count = @min(count, wave_limit.?);
+            std.debug.assert(count != 0 and count <= remaining.len);
+            work.records = remaining[0..count];
+            recovery.run(&work);
+            for (work.errors) |failure| if (failure) |err| return err;
+            remaining = remaining[count..];
+        }
         var total: u32 = 0;
-        for (&work.states, work.errors) |*state, failure| {
-            if (failure) |err| return err;
+        for (&work.states) |*state| {
             total = try std.math.add(u32, total, state.materialized.count());
         }
         try self.materialized.ensureTotalCapacity(self.alloc, total);
@@ -6415,11 +6443,20 @@ const WalPagePlan = struct {
     };
 
     ranges: std.ArrayListUnmanaged(Range) = .empty,
+    charge: usize = 0,
+    owners: []const ExperimentalPostingReadState = &.{},
+    var active: std.atomic.Mutex = .unlocked;
+
+    fn tryBegin(root: *ExperimentalPostingReadState) bool {
+        if (root.patch_cache_manager) |manager| if (manager.storage_io.readPressure()) return false;
+        return active.tryLock();
+    }
 
     fn add(plan: *@This(), root: *ExperimentalPostingReadState, segment: usize, offset: usize, len: usize) !void {
         const payload = root.segments[segment].payloadBytes();
         if (len == 0 or offset > payload.len or len > payload.len - offset) return;
         if (plan.ranges.items.len == max_ranges) return error.PlanFull;
+        plan.charge +|= std.mem.alignForward(usize, len + offset % std.heap.pageSize(), std.heap.pageSize());
         try plan.ranges.append(root.alloc, .{
             .segment = segment,
             .start = std.mem.alignBackward(usize, offset, std.heap.pageSize()),
@@ -6453,11 +6490,11 @@ const WalPagePlan = struct {
         }
     }
 
-    fn collect(plan: *@This(), root: *ExperimentalPostingReadState, records: []const vectorindex_posting_wal.Record) !void {
+    fn collect(plan: *@This(), root: *ExperimentalPostingReadState, records: []const vectorindex_posting_wal.Record) !usize {
         var seen: std.AutoHashMapUnmanaged(u128, void) = .empty;
         defer seen.deinit(root.alloc);
-        for (records) |r| {
-            if (seen.count() >= max_ranges - 1) break;
+        for (records, 0..) |r, index| {
+            if (seen.count() >= max_ranges - 1 or plan.charge >= max_bytes) return index;
             const id = r.posting_id;
             const kind: Kind = switch (r.kind) {
                 .tombstone => {
@@ -6476,8 +6513,10 @@ const WalPagePlan = struct {
             };
             const key = experimentalPostingValueKey(id, kind);
             if ((try seen.getOrPut(root.alloc, key)).found_existing or r.kind != .mutation or root.materialized.contains(key)) continue;
+            if (plan.owners.len != 0 and plan.owners[id % plan.owners.len].materialized.contains(key)) continue;
             try plan.dependency(root, id, kind);
         }
+        return records.len;
     }
 
     // Only join adjacent pages of the same immutable file. Leave singleton
@@ -6502,15 +6541,16 @@ const WalPagePlan = struct {
         return ranges[0..count];
     }
 
-    fn prime(root: *ExperimentalPostingReadState, records: []const vectorindex_posting_wal.Record) void {
-        if (comptime builtin.os.tag != .linux) return;
-        if (root.retained_segments.len != root.segments.len) return;
-        var plan: WalPagePlan = .{};
+    fn prime(root: *ExperimentalPostingReadState, records: []const vectorindex_posting_wal.Record, owners: []const ExperimentalPostingReadState) usize {
+        if (comptime builtin.os.tag != .linux) return records.len;
+        if (root.retained_segments.len != root.segments.len) return records.len;
+        var plan: WalPagePlan = .{ .owners = owners };
         defer plan.ranges.deinit(root.alloc);
-        plan.collect(root, records) catch return;
+        const count = plan.collect(root, records) catch return records.len;
         var issued: usize = 0;
         var calls: usize = 0;
         for (plan.coalesce()) |span| {
+            if (root.patch_cache_manager) |manager| if (manager.storage_io.readPressure()) break;
             const len = span.end - span.start;
             if (len <= std.heap.pageSize() or len > max_span) continue;
             const charge = std.mem.alignForward(usize, len, std.heap.pageSize());
@@ -6523,6 +6563,7 @@ const WalPagePlan = struct {
         }
         if (@import("dense_perf_experiments.zig").enabled("ANTFLY_DB_OPEN_PROFILE"))
             std.log.info("dense_wal_page_plan ranges={} hints={} hint_bytes={}", .{ plan.ranges.items.len, calls, issued });
+        return count;
     }
 };
 
@@ -30969,10 +31010,10 @@ test "partitioned posting WAL recovery plans only first-touch dependencies and c
     var first = mutation;
     for ([_]vectorindex_posting_wal.RecordKind{ .base, .base_tombstone, .tombstone }) |kind| {
         first.kind = kind;
-        try plan.collect(state, &.{ first, mutation });
+        _ = try plan.collect(state, &.{ first, mutation });
         try std.testing.expectEqual(0, plan.ranges.items.len);
     }
-    try plan.collect(state, &.{ mutation, mutation });
+    _ = try plan.collect(state, &.{ mutation, mutation });
     try std.testing.expectEqual(1, plan.ranges.items.len);
     try std.testing.expectEqual(2, plan.ranges.items[0].segment);
     plan.ranges.clearRetainingCapacity();
@@ -30980,7 +31021,7 @@ test "partitioned posting WAL recovery plans only first-touch dependencies and c
         const original = state.segments;
         state.segments = original[0..2];
         defer state.segments = original;
-        try plan.collect(state, &.{ mutation, mutation });
+        _ = try plan.collect(state, &.{ mutation, mutation });
         try std.testing.expectEqual(2, plan.ranges.items.len);
         try std.testing.expectEqual(1, plan.ranges.items[0].segment);
         try std.testing.expectEqual(0, plan.ranges.items[1].segment);
@@ -31044,8 +31085,12 @@ test "partitioned posting WAL recovery preserves patch order and fails atomicall
     patch[28] ^= 1;
     try std.testing.expectError(error.PostingPatchResultMismatch, state.materializePartitionedWal(&records));
     try std.testing.expectEqual(0, state.materialized.count());
+    // The first wave succeeds before a corrupt later mutation. Nothing
+    // from the successful prefix may escape on failure.
+    try std.testing.expectError(error.PostingPatchResultMismatch, state.materializeWalWaves(&records, 17));
+    try std.testing.expectEqual(0, state.materialized.count());
     patch[28] ^= 1;
-    try state.materializePartitionedWal(&records);
+    try state.materializeWalWaves(&records, 17);
     for (0..32) |i| {
         if (i % 3 == 1) {
             try std.testing.expectError(error.NotFound, state.value(i, .base));
