@@ -4702,6 +4702,23 @@ const DataRaftProtocolActivationEntry = struct {
     pending_term: std.atomic.Value(u64) = .init(0),
     pending_version: std.atomic.Value(u16) = .init(0),
 
+    fn observeDurable(self: *@This(), version: u16) void {
+        // A lower requirement may be satisfied while a stronger activation
+        // is still queued. The durable read cannot retire that pending floor.
+        _ = self.protocol_version.fetchMax(version, .acq_rel);
+    }
+
+    /// Called under the Raft owner lock. A probe for an even higher version
+    /// can fail, so retain all accepted evidence from this term.
+    fn pendingForLeader(self: *@This(), term: u64) u16 {
+        const pending = self.pending_term.load(.acquire);
+        if (pending == 0) return 0;
+        if (pending == term) return self.pending_version.load(.acquire);
+        self.pending_term.store(0, .release);
+        self.pending_version.store(0, .release);
+        return 0;
+    }
+
     fn retain(self: *@This()) void {
         const previous = self.ref_count.fetchAdd(1, .monotonic);
         std.debug.assert(previous > 0);
@@ -9433,7 +9450,7 @@ pub const DataServer = struct {
         var activation_locked = true;
         defer if (activation_locked) entry.activation_mutex.unlock();
         const durable = try self.durableDataRaftBatchProtocolVersion(group);
-        if (durable >= required) entry.protocol_version.store(durable, .release);
+        entry.observeDurable(durable);
         var plan: DataRaftProtocolProbePlan = capture: {
             lockAtomic(&self.data_raft_mutex);
             defer self.data_raft_mutex.unlock();
@@ -23381,7 +23398,7 @@ pub const DataServer = struct {
         const encoded = try ordered.encode(alloc, table_name, descriptor.view(), required);
         defer alloc.free(encoded);
         const durable = try self.durableDataRaftBatchProtocolVersion(group);
-        activation.protocol_version.store(durable, .release);
+        activation.observeDurable(durable);
         var token: ?RaftTableApplyStateMachine.ApplyOutcomeToken = null;
         defer if (token) |registered| apply_sm.cancelRegisteredApplyOutcome(registered);
         const accepted: ControlSubmission(kind) = blk: {
@@ -23834,11 +23851,8 @@ pub const DataServer = struct {
                             else => return err,
                         }
                     };
-                    activation_entry.protocol_version.store(@max(durable_version, activation_entry.protocol_version.load(.acquire)), .release);
+                    activation_entry.observeDurable(durable_version);
                     if (durable_version >= required_protocol_version) {
-                        activation_entry.protocol_version.store(durable_version, .release);
-                        activation_entry.pending_term.store(0, .release);
-                        activation_entry.pending_version.store(0, .release);
                         protocol_preflight.activatable_version = durable_version;
                     } else {
                         var protocol_plan: DataRaftProtocolProbePlan = preflight: {
@@ -23847,15 +23861,10 @@ pub const DataServer = struct {
                             const status = raft.host.http_host.host.raftStatus(group_id) orelse break :preflight .{};
                             // While this leader still owns the term, its
                             // accepted barrier orders every later proposal.
-                            // Until that barrier applies, concurrent requests
-                            // use legacy encoding without repeating probes.
-                            if (activation_entry.pending_term.load(.acquire) == status.hard.current_term and
-                                activation_entry.pending_version.load(.acquire) >= required_protocol_version)
-                            {
+                            // Its decoder floor remains available to requests
+                            // ordered behind it without a second peer probe.
+                            if (activation_entry.pendingForLeader(status.hard.current_term) >= required_protocol_version)
                                 break :preflight .{};
-                            }
-                            activation_entry.pending_term.store(0, .release);
-                            activation_entry.pending_version.store(0, .release);
                             break :preflight try self.dataRaftProtocolProbePlanLocked(
                                 alloc,
                                 raft,
@@ -24087,13 +24096,10 @@ pub const DataServer = struct {
                         // barrier after this request skipped its singleflight
                         // probe; in that case this entry must use the new
                         // format because it will follow the barrier.
-                        var active_protocol_version = protocol_activation_entry.?.protocol_version.load(.acquire);
-                        if (protocol_activation_entry.?.pending_term.load(.acquire) == status.hard.current_term) {
-                            active_protocol_version = @max(
-                                active_protocol_version,
-                                protocol_activation_entry.?.pending_version.load(.acquire),
-                            );
-                        }
+                        var active_protocol_version = @max(
+                            protocol_activation_entry.?.protocol_version.load(.acquire),
+                            protocol_activation_entry.?.pendingForLeader(status.hard.current_term),
+                        );
                         if (active_protocol_version < required_protocol_version and
                             protocol_preflight.activatable_version >= required_protocol_version and
                             protocol_preflight.conf_state_fingerprint == dataRaftConfStateFingerprint(status.conf_state))
@@ -59947,6 +59953,7 @@ fn consumerTests() type {
                 undefined,
                 0,
                 &.{},
+                null,
             ));
             var planning: DataServer.DagVotePlanning = .{ .server = &server, .table = "docs", .source_routes = &.{} };
             const planner = planning.planner();
@@ -62724,7 +62731,17 @@ fn consumerTests() type {
                 data_raft_batch.merge_transition_protocol_version,
             ));
 
-            entry.protocol_version.store(data_raft_batch.timestamp_protocol_version, .release);
+            // A stronger accepted barrier is not yet durable. A lower
+            // request and an unsuccessful higher probe race its application.
+            const stronger = data_raft_batch.merge_transition_protocol_version;
+            entry.pending_version.store(stronger, .release);
+            entry.observeDurable(data_raft_batch.timestamp_protocol_version);
+            try std.testing.expect(entry.pendingForLeader(7) < stronger + 1);
+            try std.testing.expectEqual(stronger, entry.pendingForLeader(7));
+            try std.testing.expect(DataServer.dataRaftProtocolUsable(&entry, 7, stronger));
+            try std.testing.expectEqual(@as(u16, 0), entry.pendingForLeader(8));
+            try std.testing.expect(!DataServer.dataRaftProtocolUsable(&entry, 8, stronger));
+            entry.observeDurable(0);
             try std.testing.expect(DataServer.dataRaftProtocolUsable(
                 &entry,
                 8,

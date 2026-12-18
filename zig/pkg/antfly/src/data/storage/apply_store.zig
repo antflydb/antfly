@@ -4003,6 +4003,21 @@ test "data raft protocol barrier persists and transfers in snapshots" {
         try source.raftBatchProtocolVersionForRequest(45),
     );
 
+    // A replacement leader can order a lower barrier before observing
+    // the old term's activation. Replay must advance without downgrading.
+    const lower = try data_raft_batch.encodeProtocolBarrier(std.testing.allocator, "docs", data_raft_batch.timestamp_protocol_version);
+    defer std.testing.allocator.free(lower);
+    try std.testing.expect(data_raft_batch.timestamp_protocol_version < data_raft_batch.merge_transition_protocol_version);
+    const later = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
+        .term = 2,
+        .index = 2,
+        .entry_type = .normal,
+        .data = lower,
+    }});
+    defer std.testing.allocator.free(later);
+    try source.snapshotBuilder().applyBatch(.{ .group_id = 45, .commit_index = 2, .entries_bytes = later });
+    try std.testing.expectEqual(data_raft_batch.merge_transition_protocol_version, try source.raftBatchProtocolVersionForRequest(45));
+
     const snapshot = try source.snapshotBuilder().buildSnapshot(std.testing.allocator, 45);
     defer std.testing.allocator.free(snapshot);
     var target_tmp = std.testing.tmpDir(.{});
@@ -4014,7 +4029,7 @@ test "data raft protocol barrier persists and transfers in snapshots" {
     try std.testing.expect(try target.snapshotBuilder().installSnapshot(
         std.testing.allocator,
         45,
-        1,
+        2,
         snapshot,
     ));
     try std.testing.expectEqual(

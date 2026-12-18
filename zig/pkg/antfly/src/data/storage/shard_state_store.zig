@@ -2864,8 +2864,10 @@ fn appendRaftBatchProtocolEffect(
     if (version == 0 or version > data_raft_protocol.batch_protocol_version)
         return error.InvalidRaftBatchProtocolVersion;
     const current = try currentRaftBatchProtocolVersion(store, alloc, group_id);
-    if (version < current) return error.RaftBatchProtocolVersionRegression;
-    if (version == current) return;
+    // A barrier activates a minimum decoder version. A leader can inherit
+    // a stronger unapplied barrier before its own probe observes the marker.
+    // Both entries are committed, so replay must keep the stronger floor.
+    if (version <= current) return;
     const key = try groupRaftBatchProtocolKeyAlloc(alloc, group_id);
     errdefer alloc.free(key);
     removeOwnedWriteByKey(alloc, writes, key);
@@ -3127,8 +3129,10 @@ pub fn appendOperationEffects(
                 if (merge_copy_allowed) if (replication) |context| if (page_progress) |progress| if (progress.value.matches(context)) return error.MergePageRequired;
             },
             .set_raft_batch_protocol => |version| {
-                if (version < raft_batch_protocol_version)
-                    return error.RaftBatchProtocolVersionRegression;
+                if (version == 0 or version > data_raft_protocol.batch_protocol_version)
+                    return error.InvalidRaftBatchProtocolVersion;
+                // Include stronger barriers staged earlier in this apply batch.
+                if (version <= raft_batch_protocol_version) continue;
                 try appendRaftBatchProtocolEffect(
                     store,
                     alloc,
@@ -4346,6 +4350,18 @@ test "data raft history control protocol guard follows ordered activation withou
         for ([_]u16{ 0, 2, data_raft_protocol.batch_protocol_version + 1 }) |minimum| try std.testing.expectError(error.UnsupportedBatchProtocolVersion, appendOperationEffects(&store, a, 601, &.{.{ .require_batch_protocol = minimum }}, &writes, &deletes));
         try std.testing.expectEqual(@as(usize, 0), writes.items.len);
         try std.testing.expectEqual(@as(usize, 0), deletes.items.len);
+        for ([_]u16{ 0, data_raft_protocol.batch_protocol_version + 1 }) |invalid| {
+            try std.testing.expectError(error.InvalidRaftBatchProtocolVersion, appendOperationEffects(&store, a, 601, &.{.{ .set_raft_batch_protocol = invalid }}, &writes, &deletes));
+            try std.testing.expectError(error.InvalidRaftBatchProtocolVersion, appendOperationEffects(&store, a, 601, &.{ .{ .set_raft_batch_protocol = invalid }, .{ .require_batch_protocol = 1 } }, &writes, &deletes));
+        }
+        try appendOperationEffects(&store, a, 601, &.{
+            .{ .set_raft_batch_protocol = 3 },
+            .{ .set_raft_batch_protocol = 2 },
+            .{ .require_batch_protocol = 3 },
+        }, &writes, &deletes);
+        try std.testing.expectEqual(@as(usize, 1), writes.items.len);
+        try putOwnedBatch(&store, a, writes.items, deletes.items);
+        try std.testing.expectEqual(@as(u16, 3), try currentRaftBatchProtocolVersion(&store, a, 601));
     }
 }
 
