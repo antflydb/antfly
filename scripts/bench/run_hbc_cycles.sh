@@ -23,7 +23,7 @@ id=${4:?expected major:minor}
 profile=${5:-screen}
 [[ -x "$bin" && "$bin" = /* && "$dev" = /dev/* && "$id" =~ ^[0-9]+:[0-9]+$ ]] || exit 2
 case "$profile" in
-  nodes|cold-nodes|small-delta-nodes|layouts|layouts-refill|layouts-quality|layouts-window|layouts-combined|layouts-sampling|layouts-wal|layouts-wal-plan)
+  nodes|cold-nodes|small-delta-nodes|layouts|layouts-refill|layouts-quality|layouts-window|layouts-combined|layouts-sampling|layouts-plan|layouts-wal|layouts-wal-plan)
     sample=${6:?expected absolute public 1536-dimensional sample path}
     [[ "$sample" = /* && -f "$sample" ]] || exit 2
     [[ $(wc -c < "$sample") -eq 177733632 ]] || exit 2
@@ -36,7 +36,9 @@ mkdir "$out"
 shasum -a 256 "$bin" >"$out/binary.sha256"
 if [[ "$profile" == *nodes || "$profile" == layouts* ]]; then
   shasum -a 256 "$sample" >"$out/sample.sha256"
-  if [[ "$profile" == layouts-sampling ]]; then
+  if [[ "$profile" == layouts-plan ]]; then
+    printf '%s\n' delta prefetch prefetch delta >"$out/order"
+  elif [[ "$profile" == layouts-sampling ]]; then
     printf '%s\n' delta refill sampled sampled refill delta >"$out/order"
   elif [[ "$profile" == layouts-wal-plan ]]; then
     printf '%s\n' control planned planned control >"$out/order"
@@ -71,6 +73,7 @@ for arm in $(cat "$out/order"); do
     case "$arm" in
       control|delta|full) ;;
       sampled|refill) [[ "$profile" == layouts-sampling ]] || exit 2 ;;
+      prefetch) [[ "$profile" == layouts-plan ]] || exit 2 ;;
       planned) [[ "$profile" == layouts-wal-plan ]] || exit 2 ;;
       batched) [[ "$profile" == layouts-wal ]] || exit 2 ;;
       window) [[ "$profile" == layouts-window || "$profile" == layouts-combined ]] || exit 2 ;;
@@ -90,6 +93,9 @@ for arm in $(cat "$out/order"); do
       extra+=(-e ANTFLY_BENCH_HBC_LIFECYCLE=1)
     elif [[ "$profile" != nodes ]]; then
       extra+=(-e ANTFLY_BENCH_HBC_EVICT_BASES=1)
+    fi
+    if [[ "$arm" == prefetch ]]; then
+      extra+=(-e ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN=1)
     fi
     if [[ "$arm" == sampled ]]; then
       extra+=(-e ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY=1)
