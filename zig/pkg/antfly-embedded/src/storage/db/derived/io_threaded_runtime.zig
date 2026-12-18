@@ -1468,7 +1468,12 @@ fn completeWorkerTruncateAttempt(runtime: *DerivedRuntime, sequence: u64, io: Io
 }
 
 fn ensureWorkerCatchUpState(runtime: *DerivedRuntime, worker: *Worker, from_sequence: u64) !void {
-    if (!catch_up_policy.deferSourceCapture(worker.kind, runtime.backlog.resource_manager))
+    // Once the index has refused this window for checkpoint work, retry
+    // admission before opening a cursor. A deferred worker would otherwise
+    // collect and discard the same records on every timer tick. Resume
+    // normal deferred collection after this window makes progress.
+    if (worker.checkpoint_wait_backoff.failures != 0 or
+        !catch_up_policy.deferSourceCapture(worker.kind, runtime.backlog.resource_manager))
         try ensureWorkerSourceCapture(runtime, worker);
     if (worker.replay_cursor == null) {
         worker.replay_cursor = try runtime.replay_source.openMatchingCursor(
@@ -1652,6 +1657,10 @@ fn scheduleRecoverableCatchUpRetry(worker: *Worker, err: anyerror) void {
 }
 
 fn waitForReplayWindow(runtime: *DerivedRuntime, worker: *Worker, from_sequence: u64, io: Io) void {
+    // The window already coalesced before the checkpoint refusal. Its
+    // scheduled retry has also backed off. Recheck admission promptly,
+    // even when new records keep arriving throughout the wait.
+    if (worker.checkpoint_wait_backoff.failures != 0) return;
     const policy = catch_up_policy.forIndex(worker.kind, runtime.backlog.resource_manager);
     const delay_ns = policy.coalesce_delay_ns;
     if (delay_ns == 0) return;
@@ -1869,6 +1878,7 @@ const TestThreadedRuntimeCapture = struct {
     notify_checkpoint: ?*resource_manager_mod.ResourceManager = null,
     require_capture_worker: ?*Worker = null,
     fail_next_begin: bool = false,
+    checkpoint_cursor_opens: usize = 0,
     missing_replay_input: bool = false,
     empty_coverage_checks: @import("antfly_platform").atomic.Value(u64) = .init(0),
     runtime: ?*DerivedRuntime = null,
@@ -3529,11 +3539,14 @@ test "io threaded dense replay slices wait for a live builder beyond the fault b
     const begin = struct {
         fn call(ctx: *anyopaque, index: index_manager_mod.ManagedIndexRef) !CatchUpSessionToken {
             const capture: *TestThreadedRuntimeCapture = @ptrCast(@alignCast(ctx));
+            if (capture.require_capture_worker.?.replay_cursor != null) capture.checkpoint_cursor_opens += 1;
             if (capture.fail_next_begin) return error.PostingCheckpointInFlight;
+            if (capture.missing_replay_input) return error.PostingRowBackpressure;
             return testThreadedRuntimeBeginCatchUp(ctx, index);
         }
     }.call;
-    for ([_]bool{ false, true }) |deferred| {
+    const Outcome = enum { resume_replay, shutdown, persistent_fault };
+    for ([_]bool{ false, true }) |deferred| for ([_]Outcome{ .resume_replay, .shutdown, .persistent_fault }) |outcome| {
         var manager = resource_manager_mod.ResourceManager.init(.{});
         defer manager.deinit(alloc);
         manager.dense_deferred_source_capture = deferred;
@@ -3543,6 +3556,7 @@ test "io threaded dense replay slices wait for a live builder beyond the fault b
         var name = "dense".*;
         var worker: Worker = .{ .runtime = &runtime, .name = &name, .kind = .{ .name = &name, .kind = .dense_vector }, .applied_sequence = 0, .persisted_sequence = 0, .target_sequence = 1 };
         defer _ = closeWorkerCatchUpState(&runtime, &worker, null, false) catch {};
+        capture.require_capture_worker = &worker;
         // Seed a real rejection and advance only the dispatch deadline.
         _ = scheduleRecoverableCatchUpRetry(&worker, error.PostingWalTooLarge);
         for (0..40) |_| {
@@ -3555,7 +3569,31 @@ test "io threaded dense replay slices wait for a live builder beyond the fault b
             try runtime.failIfUnhealthy();
         }
         try std.testing.expectEqual(0, capture.apply_calls.load(.monotonic));
+        try std.testing.expectEqual(@as(usize, @intFromBool(deferred)), capture.checkpoint_cursor_opens);
+        if (outcome == .shutdown) {
+            // Stop must bypass the outstanding timer without opening a session.
+            runtime.beginShutdown();
+            try std.testing.expect(workerStep(&worker) == null);
+            try std.testing.expect(!worker.dispatch_active and !worker.catch_up_active);
+            try std.testing.expectEqual(0, capture.begin_calls.load(.monotonic));
+            try std.testing.expectEqual(0, worker.persisted_sequence);
+            continue;
+        }
         capture.fail_next_begin = false;
+        if (outcome == .persistent_fault) {
+            // Drive the genuine failure policy without sleeping for each
+            // fresh coalescing interval after the builder finishes.
+            runtime.force_catch_up_sequence = 1;
+            capture.missing_replay_input = true;
+            // The release branch retains its existing uncapped retry policy.
+            worker.retry_not_before_ns = 0;
+            try std.testing.expect(workerStep(&worker) != null);
+            try std.testing.expectEqual(2, worker.recoverable_retry_backoff.failures);
+            try std.testing.expectEqual(0, worker.checkpoint_wait_backoff.failures);
+            try std.testing.expectEqual(0, capture.apply_calls.load(.monotonic));
+            try std.testing.expectEqual(0, worker.persisted_sequence);
+            continue;
+        }
         worker.retry_not_before_ns = 0;
         _ = workerStep(&worker);
         try runtime.failIfUnhealthy();
@@ -3563,7 +3601,7 @@ test "io threaded dense replay slices wait for a live builder beyond the fault b
         try std.testing.expectEqual(1, capture.apply_calls.load(.monotonic));
         try std.testing.expectEqual(0, worker.checkpoint_wait_backoff.failures);
         try std.testing.expectEqual(0, worker.recoverable_retry_backoff.failures);
-    }
+    };
 }
 
 test "io threaded dense replay slices preserve record boundaries across a checkpoint handoff" {
