@@ -27,8 +27,9 @@ pub const Scheduler = struct {
     pending: std.atomic.Value(bool) = .init(false),
     retry_after_ns: std.atomic.Value(u64) = .init(0),
     cursor: ?obligations.WorkCursor = null,
+    retry_authority: ?publication.Authority = null,
     producer_retry_after_ns: ?u64 = null,
-    retry_round: ?struct { authority: publication.Authority, number: u64, more: bool = false } = null,
+    retry_round: ?struct { number: u64, more: bool = false } = null,
 
     pub const Port = struct {
         ptr: *anyopaque,
@@ -75,10 +76,13 @@ pub const Scheduler = struct {
         return self.cursor;
     }
     pub fn observeAuthority(self: *Scheduler, authority: publication.Authority) void {
-        if (self.retry_round) |round| if (!std.meta.eql(round.authority, authority)) {
+        // A completed sweep drops retry_round but retains its deadline.
+        // A newly activated catalog must load its own durable retry clock.
+        if (self.retry_authority) |previous| if (!std.meta.eql(previous, authority)) {
             self.retry_round = null;
             self.producer_retry_after_ns = null;
         };
+        self.retry_authority = authority;
     }
     pub fn setRetryDelay(self: *Scheduler, now_ns: u64, delay_ns: u64) void {
         if (self.producer_retry_after_ns == null) self.producer_retry_after_ns = now_ns +| delay_ns;
@@ -107,7 +111,8 @@ pub const Scheduler = struct {
         if (self.retry_round) |*round| round.more = round.more or !complete;
     }
     pub fn startRound(self: *Scheduler, authority: publication.Authority, number: u64) void {
-        self.retry_round = .{ .authority = authority, .number = number };
+        self.retry_authority = authority;
+        self.retry_round = .{ .number = number };
     }
     pub fn commitCursor(self: *Scheduler, alloc: std.mem.Allocator, authority: publication.Authority, owned_document: []u8) void {
         self.clearCursor(alloc);
@@ -195,6 +200,23 @@ test "producer scheduler wakes an accepted completion through readiness backoff"
     // result must not suppress the next page.
     scheduler.completeWorkPage(alloc, true, false, .{ .pending = true, .progressed = false }, 101);
     try std.testing.expect(scheduler.active(101));
+}
+
+test "ordered artifact inventory catalog activation drops the completed producer sweep deadline" {
+    var scheduler: Scheduler = .{};
+    defer scheduler.deinit(std.testing.allocator);
+    var authority: publication.Authority = .{ .namespace = @splat(1), .epoch = 1, .catalog_digest = @splat(2) };
+    scheduler.observeAuthority(authority);
+    scheduler.startRound(authority, 1);
+    scheduler.completePage(std.testing.allocator, true, false, 100);
+    scheduler.observeAuthority(authority);
+    try std.testing.expect(!scheduler.needsRetryDelay());
+    try std.testing.expect(!scheduler.needsRetryRound(101, true, true));
+    authority.epoch += 1;
+    scheduler.observeAuthority(authority);
+    try std.testing.expect(scheduler.needsRetryDelay());
+    scheduler.setRetryDelay(101, 0);
+    try std.testing.expect(scheduler.needsRetryRound(101, true, true));
 }
 
 test "producer scheduler resumes partial retry sweeps and invalidates obsolete authority hints" {

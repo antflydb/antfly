@@ -2836,10 +2836,13 @@ def _assert_artifact_chunk_embeddings(
     expected_vectors = sum(manifest["chunk_count"] for manifest in manifests.values())
     assert expected_vectors > len(rows)
     started = time.monotonic()
+    high_water = (0, 0)
+    last_advance = None
     progress = []
     last_observation = {}
 
     def complete_publication():
+        nonlocal high_water, last_advance
         detail = stateful_api.get_index(table_name, index_name)
         last_observation["detail"] = detail
         status = detail.get("status", {})
@@ -2849,6 +2852,11 @@ def _assert_artifact_chunk_embeddings(
                 (status.get("coverage") or {}).get("covered"),
                 status.get("backfill_state"),
             )
+            observed = (counts[0] or 0, counts[1] or 0)
+            peaks = tuple(map(max, high_water, observed))
+            if peaks != high_water:
+                high_water = peaks
+                last_advance = time.monotonic()
             if not progress or progress[-1][1:] != counts:
                 progress.append((round(time.monotonic() - started, 1), *counts))
         if (
@@ -2860,6 +2868,15 @@ def _assert_artifact_chunk_embeddings(
         return None
 
     detail = wait_until(complete_publication, timeout_s=120.0, interval_s=0.5)
+    # Each hosted vector and final census travels through quorum apply.
+    # Allow one bounded drain only for a recent increase in real coverage.
+    # Polling, status changes and oscillating counts cannot extend a stall.
+    if (
+        detail is None
+        and last_advance is not None
+        and time.monotonic() - last_advance <= 30
+    ):
+        detail = wait_until(complete_publication, timeout_s=60.0, interval_s=0.5)
     assert detail is not None, (
         json.dumps(
             {"progress": progress, **last_observation}, indent=2, sort_keys=True

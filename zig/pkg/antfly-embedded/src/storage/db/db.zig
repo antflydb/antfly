@@ -22022,37 +22022,49 @@ pub const DB = struct {
     // An initial chunk-vector build needs a local artifact count even on
     // replicas that never run providers. Only ordered outcomes for the full
     // current range can substitute for this replica's source replay cursor.
-    fn replicaChunkVectorsComplete(self: *DB, alloc: Allocator, config: types.IndexConfig, intent: index_repair_state.IndexRepairIntent) !bool {
+    const ReplicaVectorAdmission = enum { defer_work, bootstrap, complete };
+
+    fn replicaChunkVectorAdmission(self: *DB, alloc: Allocator, config: types.IndexConfig, intent: index_repair_state.IndexRepairIntent) !ReplicaVectorAdmission {
         if (config.kind != .dense_vector or intent.kind != .dense_vector or
             intent.work_class != .initial_build or intent.trigger != .catalog_admission or
             !initialBuildCanRetireBeforeActivation(intent) or intent.candidate_relative_path != null or
             config.coverage_generation == 0 or types.indexConfigHash(config) != intent.config_hash or
-            intent.root_generation != self.core.root_generation or intent.group_id != self.localRepairGroupId()) return false;
+            intent.root_generation != self.core.root_generation or intent.group_id != self.localRepairGroupId()) return .defer_work;
         var pin = try self.core.index_manager.acquireWritePlanSnapshot();
         defer pin.release();
         const plan = pin.plan();
-        const generation = plan.coverageGeneration(intent.index_name) orelse return false;
-        if (generation != internal_keys.derivedCoverageGenerationForConfig(config.coverage_generation, config.config_json)) return false;
+        const generation = plan.coverageGeneration(intent.index_name) orelse return .defer_work;
+        if (generation != internal_keys.derivedCoverageGenerationForConfig(config.coverage_generation, config.config_json)) return .defer_work;
         var found = false;
         for (plan.generated_templates) |request| {
             if (!std.mem.eql(u8, request.index_name, intent.index_name)) continue;
             // Upstream asset and chunk templates may share the index name.
             if (request.kind != .dense_embedding and request.kind != .sparse_embedding) continue;
-            if (request.kind != .dense_embedding or request.input_kind != .materialized_chunks) return false;
+            if (request.kind != .dense_embedding or request.input_kind != .materialized_chunks) return .defer_work;
             found = true;
         }
-        if (!found) return false;
+        if (!found) return .defer_work;
         var read = try self.core.store.beginReadTxn();
         defer read.abort();
-        const authority = (try @import("artifact_publication.zig").authority(&read)) orelse return false;
+        const authority = (try @import("artifact_publication.zig").authority(&read)) orelse return .defer_work;
         const namespace = @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace);
-        if (!std.mem.eql(u8, &authority.namespace, &namespace)) return false;
-        if (!try @import("artifact_producer_readiness.zig").matchesDurableCatalog(&read, plan, authority)) return false;
+        if (!std.mem.eql(u8, &authority.namespace, &namespace)) return .defer_work;
+        if (!try @import("artifact_producer_readiness.zig").matchesDurableCatalog(&read, plan, authority)) return .defer_work;
         const counts = try DerivedCoverageCounters.load(alloc, &read, intent.index_name, generation);
-        const total = counts.source_total orelse return false;
-        const produced = counts.produced orelse return false;
-        const skipped = counts.skipped orelse return false;
-        return counts.terminal_failed == 0 and produced <= total and skipped == total - produced;
+        return vectorAdmissionFromCounters(counts);
+    }
+
+    fn vectorAdmissionFromCounters(counts: DerivedCoverageCounters) ReplicaVectorAdmission {
+        if (counts.artifact_invalid) return .defer_work;
+        // Replay can itself be waiting for the materialized target. Build
+        // that counter from a pinned snapshot plus concurrent deltas before
+        // requiring source completion. Never advance the producer cursor in
+        // this turn, even when the snapshot contains every vector.
+        if (counts.artifact_count == null) return .bootstrap;
+        const total = counts.source_total orelse return .defer_work;
+        const produced = counts.produced orelse return .defer_work;
+        const skipped = counts.skipped orelse return .defer_work;
+        return if (counts.terminal_failed == 0 and produced <= total and skipped == total - produced) .complete else .defer_work;
     }
 
     fn isReplicaLocalIndexRepair(self: *DB, alloc: Allocator, config: types.IndexConfig) !bool {
@@ -22095,12 +22107,14 @@ pub const DB = struct {
             return result;
         }
 
+        var vector_admission: ReplicaVectorAdmission = .defer_work;
         if (effective_options.replica_local_only) {
             const config = self.core.index_manager.get(entry.intent.index_name);
+            if (config) |cfg| vector_admission = try self.replicaChunkVectorAdmission(alloc, cfg.*, entry.intent);
             const local = if (config) |cfg|
                 (entry.intent.source_replay_state == .not_required and try self.isReplicaLocalIndexRepair(alloc, cfg.*)) or
                     try self.replicaGraphSourcesComplete(alloc, cfg.*, entry.intent) or
-                    try self.replicaChunkVectorsComplete(alloc, cfg.*, entry.intent)
+                    vector_admission != .defer_work
             else
                 false;
             if (!local or effective_options.activation_check == null) {
@@ -22238,7 +22252,7 @@ pub const DB = struct {
             return result;
         }
 
-        if (entry.intent.phase == .detected and entry.intent.source_replay_state == .pending) {
+        if (vector_admission != .bootstrap and entry.intent.phase == .detected and entry.intent.source_replay_state == .pending) {
             if (effective_options.replica_local_only) {
                 // The ordered completion proof above replaces producer work
                 // only on this replica. Recheck it on every subsequent turn.
@@ -22415,6 +22429,13 @@ pub const DB = struct {
             },
             else => return err,
         };
+
+        if (vector_admission == .bootstrap) {
+            result.attempted = true;
+            result.deferred = true;
+            scheduleNativeProjectionMaintenance(self.async_context);
+            return result;
+        }
 
         // Check the exact index generation before the shared enrichment
         // producer fence. Other indexes can legitimately advance that global
@@ -45764,7 +45785,13 @@ pub const DB = struct {
             more_dispatch = more_dispatch or native_progress == .progress;
             if (native_progress == .closed) {
                 _ = try self.advanceArtifactUnitReceiptPage(scratch, item.document, plan.plan());
-                try self.enqueueArtifactCompletion(scratch, item.document, plan.plan());
+                // A busy publication queue cannot discharge this obligation.
+                // Keep dispatching the local requests that make its producer
+                // proofs possible, including later documents on this page.
+                self.enqueueArtifactCompletion(scratch, item.document, plan.plan()) catch |err| switch (err) {
+                    error.ArtifactPublicationPending => {},
+                    else => return err,
+                };
             }
             if (!item.dispatch_complete and plan.plan().generated_templates.len != 0) {
                 const requests = try dispatch.prepare(plan.plan().generated_templates, item.next_template, item.document, &refs);
@@ -100315,6 +100342,29 @@ test "db graph artifact source lifecycle reuses and protects asset enrichments" 
         tmp.deinit(alloc);
     }
     try std.testing.expectEqualStrings("relations", still_present.field);
+}
+
+test "ordered artifact inventory local vector bootstrap precedes source completion" {
+    var counts = DerivedCoverageCounters{
+        .artifact_count = null,
+        .artifact_invalid = false,
+        .source_total = 8,
+        .produced = 0,
+        .skipped = 0,
+        .terminal_failed = 0,
+    };
+    try std.testing.expectEqual(.bootstrap, DB.vectorAdmissionFromCounters(counts));
+    counts.artifact_count = 120;
+    try std.testing.expectEqual(.defer_work, DB.vectorAdmissionFromCounters(counts));
+    counts.produced = 7;
+    try std.testing.expectEqual(.defer_work, DB.vectorAdmissionFromCounters(counts));
+    counts.skipped = 1;
+    try std.testing.expectEqual(.complete, DB.vectorAdmissionFromCounters(counts));
+    counts.terminal_failed = 1;
+    try std.testing.expectEqual(.defer_work, DB.vectorAdmissionFromCounters(counts));
+    counts.terminal_failed = 0;
+    counts.artifact_count = null;
+    try std.testing.expectEqual(.bootstrap, DB.vectorAdmissionFromCounters(counts));
 }
 
 test "ordered artifact inventory replica cannot substitute local vector counters for ordered source work" {

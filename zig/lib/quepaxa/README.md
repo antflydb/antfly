@@ -660,13 +660,13 @@ commit. The certificate is scoped to the physical root and projection
 lifecycle. Unjournaled rows still require separate baseline evidence.
 
 When an index is added to a populated table, each replica needs its own
-exact count of stored vectors. A chunk-vector replica can bootstrap that
-count once the ordered outcomes cover the current source range. It checks
-the group, physical root generation, active catalog, and index configuration
-before using those outcomes. The existing repair scan combines its pinned
-snapshot with concurrent artifact changes. This path cannot run a provider
-or start a shadow rebuild. The local projection worker still has to prove
-its serving generation before the admission can retire.
+exact count of stored vectors. After checking the group, physical root
+generation, active catalog, and index configuration, a chunk-vector replica
+can initialize the count from a pinned snapshot plus concurrent artifact
+changes. Replay needs this count even while producers are still running.
+The scan cannot advance the source cursor, run a provider, or start a shadow
+rebuild. Admission can retire only after ordered outcomes cover the current
+source range and the local projection worker proves its serving generation.
 
 ## Cold migration of a Raft raw shard
 
