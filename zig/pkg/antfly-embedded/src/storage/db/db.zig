@@ -77936,6 +77936,13 @@ fn denseArtifactTargetCountForIndexContext(ctx: *AsyncContext, index_name: []con
     return state.count;
 }
 
+// Primary rebuilds read document bodies and fetch any missing field by
+// exact key from the same snapshot. Resolving interleaved side rows here
+// would read every external payload, including those for unrelated indexes.
+fn rebuildScanOptions(exclusive: bool, source: enum { primary, artifacts }) docstore_mod.DocStore.ScanOptions {
+    return .{ .lower_exclusive = exclusive, .physical_payloads = source == .primary };
+}
+
 fn scanStoreForRebuildContext(
     ctx: *AsyncContext,
     lower: []const u8,
@@ -78028,7 +78035,7 @@ fn rebuildAlgebraicIndexFromSnapshotSliceContext(
             ctx,
             lower,
             upper,
-            .{ .lower_exclusive = lower_exclusive },
+            rebuildScanOptions(lower_exclusive, .primary),
             &state,
             ScanState.scanEntry,
         );
@@ -78273,7 +78280,7 @@ fn rebuildDenseIndexFromPrimaryVectorsSliceAssumeApplyLocked(
     };
     defer state.deinit();
 
-    try ctx.store.scanReadTxnWithContext(source_read, lower, "", .{ .lower_exclusive = resume_key != null }, &state, ScanState.scanEntry);
+    try ctx.store.scanReadTxnWithContext(source_read, lower, "", rebuildScanOptions(resume_key != null, .primary), &state, ScanState.scanEntry);
     if (state.writes.items.len != 0 or state.artifact_writes.items.len != 0) try state.flush();
 
     try finishDenseRepairSessionContext(ctx, index_name, resumable, source_read);
@@ -78525,7 +78532,7 @@ fn rebuildDenseIndexFromStoredEmbeddingArtifactsSliceAssumeApplyLocked(
     };
     defer state.deinit();
 
-    try ctx.store.scanReadTxnWithContext(source_read, lower, "", .{ .lower_exclusive = resume_key != null }, &state, ScanState.scanEntry);
+    try ctx.store.scanReadTxnWithContext(source_read, lower, "", rebuildScanOptions(resume_key != null, .artifacts), &state, ScanState.scanEntry);
     if (state.writes.items.len > 0) try state.flush();
 
     try finishDenseRepairSessionContext(ctx, index_name, resumable, source_read);
@@ -78758,7 +78765,7 @@ fn rebuildSparseIndexFromStoredEmbeddingArtifactsSliceContext(ctx: *AsyncContext
     };
     defer state.deinit();
 
-    try ctx.store.scanReadTxnWithContext(source_read, lower, "", .{ .lower_exclusive = resume_key != null }, &state, ScanState.scanEntry);
+    try ctx.store.scanReadTxnWithContext(source_read, lower, "", rebuildScanOptions(resume_key != null, if (state.direct) .primary else .artifacts), &state, ScanState.scanEntry);
     if (state.writes.items.len > 0) try state.flush();
     try index_entry.index.syncReplayState();
     const next_key = state.resume_key;
@@ -151103,6 +151110,22 @@ test "primary scan skips external vectors unless explicitly projected" {
         const neighbor = (try unbounded.seekAtOrAfter(absent)).?;
         try std.testing.expectEqualSlices(u8, key, neighbor.key);
         try std.testing.expectEqual(@as(usize, 1), payload.resolves);
+    }
+    payload.resolves = 0;
+    {
+        var txn = try store.beginReadTxn();
+        defer txn.abort();
+        const Observer = struct {
+            fn visit(_: ?*anyopaque, _: []const u8, _: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
+                return .@"continue";
+            }
+        };
+        try store.scanReadTxnWithContext(&txn, absent, "", rebuildScanOptions(true, .primary), null, Observer.visit);
+        try std.testing.expectEqual(@as(usize, 0), payload.resolves);
+        try std.testing.expectEqualSlices(u8, artifact, try txn.get(key));
+        try std.testing.expectEqual(@as(usize, 1), payload.resolves);
+        try store.scanReadTxnWithContext(&txn, absent, "", rebuildScanOptions(true, .artifacts), null, Observer.visit);
+        try std.testing.expectEqual(@as(usize, 2), payload.resolves);
     }
     payload.resolves = 0;
     const missing = try store.scanPrefix(alloc, absent);
