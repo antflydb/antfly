@@ -5758,6 +5758,27 @@ did not repeat. These windows predate the continuous counter. Their
 sums overlap across policies, so publication alone cannot justify a
 default change.
 
+With continuous counters, the same four-run schedule measured the
+following device operations between insertion and the reopened probes.
+Both arms used planned reads. The only difference was reservation within
+the scaled 1 MiB budget.
+
+| Reserved | Capture reads | Publication reads | Reopen reads | All reads | Checkpoint queries | Elapsed s |
+|---|---:|---:|---:|---:|---:|---:|
+| No | 1,478 | 2,626 | 724 | 4,828 | 2,164 | 41.98 |
+| Yes | 1,785 | 1,898 | 898 | 4,581 | 673 | 42.90 |
+| Yes | 1,778 | 1,897 | 900 | 4,575 | 818 | 41.68 |
+| No | 1,470 | 2,626 | 724 | 4,820 | 1,736 | 41.97 |
+
+No additional reads occurred between measured stages. Directory setup
+fell from 2.30–2.37 seconds to 3.92–4.37 ms, but about two thirds of
+the saved publication reads reappeared during capture and reopen.
+Total reads fell about 5% at essentially unchanged volume (193.86–193.88 MB).
+All four runs emitted 104,320,649 logical bytes with identical ordered
+rankings. A shorter checkpoint gives the closed-loop reader less time
+to run. The different query counts and overlapping elapsed times
+preclude a sustained throughput claim. Keep reservation opt-in.
+
 For a future sustained comparison use `--policy planned_reserved`
 with `shipping`, `checkpoint_plan` and `planned_reserved` from the same
 binary and driver. The candidate combines the checkpoint planner with
