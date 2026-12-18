@@ -992,6 +992,10 @@ POLICY_FLAGS["row_lifecycle"] = (*POLICY_FLAGS["row_inherit"], "ADAPTIVE_ROW_IDL
 POLICY_FLAGS["row_reserved"] = (*POLICY_FLAGS["row_lifecycle"], "RESERVE_SCAN_EDGES")
 POLICY_FLAGS["row_paired"] = (*POLICY_FLAGS["row_reserved"], "PAIR_SCAN_EDGES")
 POLICY_FLAGS["delta_paired"] = (*POLICY_FLAGS["delta_reserved"], "PAIR_SCAN_EDGES")
+POLICY_FLAGS["planned_prefix"] = (
+    *POLICY_FLAGS["planned_reserved"],
+    "REUSE_DELTA_PREFIX",
+)
 POLICY_FLAGS["planned_paired"] = (*POLICY_FLAGS["planned_reserved"], "PAIR_SCAN_EDGES")
 POLICY_FLAGS["planned_elastic"] = (
     *POLICY_FLAGS["planned_paired"],

@@ -5547,10 +5547,10 @@ python vdb_revisions.py capture "$pr_run" "$pr_archive" "$pr_sha" "$pr_binary" "
 python vdb_revisions.py compare "$base_archive" "$base_sha" "$pr_archive" "$pr_sha"
 ```
 
-For a single candidate against both archived shipping branches, run
+For release qualification, collect the candidate with `--recovery-audit vectors` and compare against both archived shipping branches.
 
 ```sh
-python vdb_revisions.py compare-bases "$main_archive" "$main_sha" "$release_archive" "$release_sha" "$pr_archive" "$pr_sha"
+python vdb_revisions.py compare-bases --require-vector-audit "$main_archive" "$main_sha" "$release_archive" "$release_sha" "$pr_archive" "$pr_sha"
 ```
 
 The progress report checks monotonicity for the replay target and the
@@ -8096,6 +8096,52 @@ Compare against the immediate parent and shipping. Keep the same
 ordered-result, convergence, consolidation and recovery gates. A lower
 publication count alone cannot establish improved throughput or lower
 write amplification.
+
+### Testing cold reader preparation independently
+
+From `zig/`, use the same Linux fixture and scratch volume as the planner
+comparison below. Choose a fresh output directory for each build.
+
+```sh
+bash ../scripts/bench/run_hbc_replay_cuts.sh zig-out/bin/checkpoint-layout-bench \
+  .zig-cache/record-readers readers /dev/vda 254:0
+```
+
+Keep the page planner enabled throughout. First retain the directory edges
+of new deltas within the checkpoint hint budget. Then enable
+`ANTFLY_EXPERIMENT_REUSE_DELTA_PREFIX=1` to reuse a verified prefix of
+immutable segments without borrowing scan costs from WAL capture.
+Filter-specific loads and builds lacking a compatible prefix continue
+through the existing lookup path.
+
+On broad updates every old leaf may be superseded. Count skipped segments
+separately from inherited scans. Require zero, one and two skipped prior
+deltas on successive cuts, zero captured costs, and the same number of
+current and prior directories accounted for at each cut. Check the installed
+segment hashes, replay boundaries, routing, ordered results and reopen.
+The grouped replay sensitivity control must still detect a difference.
+
+In the local Linux fixture with four CPUs, 8 GiB and a 300 read-IOPS cap,
+the three delta cuts produced the following cgroup read counts. The two
+branches ran concurrently, so use these measurements for I/O counts only.
+
+| Rows × dimensions | Planner | Add reserved edges | Also reuse prefix | Patch reads in each arm |
+| --- | ---: | ---: | ---: | ---: |
+| 4,096 × 64 | 144 | 38 | 6 | 31 |
+| 2,048 × 1,536 | 74 | 18 | 6 | 32 |
+
+The first three numeric columns cover reader preparation only. The physical
+layout and amount written stayed constant. Every earlier leaf was replaced
+in this workload, so the saving came from avoiding directory lookups even
+when no prior leaf scan was inherited.
+
+For sustained ingestion compare `shipping`, `checkpoint_plan`,
+`planned_reserved` and `planned_prefix` with the same seed and probe mode.
+Check that delta publication actually exercised the planner and edge hints.
+Compare reader preparation time per directory and physical reads per row
+through validation against the parent. Include write amplification and
+restart. A run that chose full checkpoints throughout cannot demonstrate
+prefix reuse. Keep these experiments opt-in pending the sustained gates.
 
 ### Isolating checkpoint advice from replay grouping
 

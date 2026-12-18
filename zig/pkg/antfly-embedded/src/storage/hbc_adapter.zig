@@ -3465,7 +3465,13 @@ const ExperimentalPostingReadState = struct {
         // in the segment throughout selection and admission.
         var pending: std.ArrayListUnmanaged(PendingDeltaScan) = .empty;
         defer pending.deinit(self.alloc);
-        const inherit = filters == null and self.patch_cache_manager != null and self.patch_cache_manager.?.dense_inherit_delta_scans;
+        // A broad append can replace every prior leaf. Even then the pinned
+        // mutation map avoids reopening old key directories solely to prove
+        // those rows obsolete. Keep this independent of borrowing WAL costs.
+        const inherit = filters == null and if (self.patch_cache_manager) |manager|
+            manager.dense_inherit_delta_scans or manager.dense_reuse_delta_prefix
+        else
+            false;
         const prefix = if (inherit) self.retainedPrefix() else null;
         const lower = if (prefix) |previous| previous.segments.len else 1;
         if (summary) |s| if (lower != 1) {
@@ -3540,7 +3546,10 @@ const ExperimentalPostingReadState = struct {
             try self.admitDeltaScans(pending.items, index, dims, metric);
             pending.clearRetainingCapacity();
         }
-        if (prefix) |previous| try self.inheritDeltaScans(previous, dims, metric);
+        if (prefix) |previous| {
+            try self.inheritDeltaScans(previous, dims, metric);
+            if (self.staging_build) |worker| worker.reader_prefix_segments = lower - 1;
+        }
         var segment_bytes: u64 = 0;
         for (self.retained_segments) |segment| segment_bytes +|= segment.bytes().len;
         self.compact_obsolete_scans = shouldCompactObsoletePostingScans(segment_bytes, self.obsolete_delta_scan_bytes);
@@ -8230,6 +8239,7 @@ const ExperimentalPostingCheckpointBuild = struct {
     reader_captured_costs: usize = 0,
     reader_resolved_costs: usize = 0,
     reader_inherited_scans: usize = 0,
+    reader_prefix_segments: usize = 0,
     delta_open_ns: u64 = 0,
     delta_append_ns: u64 = 0,
     delta_finish_ns: u64 = 0,
@@ -8270,8 +8280,8 @@ const ExperimentalPostingCheckpointBuild = struct {
             const cpu_ns: ?u64 = if (cpu_start != null and cpu_end != null and cpu_end.? >= cpu_start.?) cpu_end.? - cpu_start.? else null;
             // Keep the event atomic and within std.fmt's argument limit.
             var pause_buf: [320]u8 = undefined;
-            const pause_fields = std.fmt.bufPrint(&pause_buf, "write_pause_ns={} query_pause_ns={} query_quiet_pause_ns={} read_queue_pause_ns={} short_write_slices={} staged_bytes={}", .{
-                self.pacing.pause.write_ns, self.pacing.pause.query_ns, self.pacing.pause.query_quiet_ns, self.pacing.pause.read_queue_ns, self.pacing.pause.short_write_slices, if (self.staged) |segment| segment.bytes else 0,
+            const pause_fields = std.fmt.bufPrint(&pause_buf, "write_pause_ns={} query_pause_ns={} query_quiet_pause_ns={} read_queue_pause_ns={} short_write_slices={} staged_bytes={} reader_prefix_segments={}", .{
+                self.pacing.pause.write_ns, self.pacing.pause.query_ns, self.pacing.pause.query_quiet_ns, self.pacing.pause.read_queue_ns, self.pacing.pause.short_write_slices, if (self.staged) |segment| segment.bytes else 0, self.reader_prefix_segments,
             }) catch unreachable;
             std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={} attempt={}_{} reader_open_ns={?} reader_blocks_ns={?} reader_scan_ns={?} reader_debt_ns={?} reader_classic_prefix={} reader_pause_ns={?} reader_captured_costs={} reader_resolved_costs={} reader_inherited_scans={} reader_latest_ns={} reader_prior_ns={} reader_latest_rows={} reader_prior_rows={} reader_hint_bytes={} reader_blocks_start_ns={?} {s}", .{
                 self.segment_generation,      self.covered_source_sequence,                @tagName(self.kind),
@@ -36444,6 +36454,9 @@ test "native posting initial acceleration is distinct from later consolidation" 
     try std.testing.expect((try pinned.leafScanViewIfUnmodified(leaf_id)).?.projections != null);
     try std.testing.expect(!directory.needsVerificationAt(0));
 
+    // Isolate physical prefix reuse from captured WAL scan costs.
+    manager.dense_inherit_delta_scans = false;
+    manager.dense_reuse_delta_prefix = true;
     // A metadata-only checkpoint must retain the projected row without
     // carrying over the pinned reader's successful verification.
     try idx.beginExperimentalPostingMutationCapture();
@@ -36458,6 +36471,9 @@ test "native posting initial acceleration is distinct from later consolidation" 
     try next.stageReaders(idx.alloc);
     const staged = next.staged_readers.?.root.?;
     try std.testing.expect(staged.inherited_scans > 0);
+    try std.testing.expect(root.segments.len > 1);
+    try std.testing.expectEqual(root.segments.len - 1, next.reader_prefix_segments);
+    try std.testing.expectEqual(@as(usize, 0), next.reader_captured_costs);
     try expectSameDeltaScansAsReopen(staged, idx.metadata);
     const inherited = &staged.delta_scan_blocks.getPtr(leaf_id).?.directory;
     try std.testing.expectEqual(directory.encodedBytes().ptr, inherited.encodedBytes().ptr);
@@ -46352,6 +46368,12 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             const wal = build.flattened_wal_bytes;
             const readers = build.readers_stage_ns;
             const reader_open = build.reader_open_ns;
+            if (layout == .delta and platform.env.getenvBool("ANTFLY_BENCH_RECORD_HASH")) {
+                std.debug.print("checkpoint_reader_work through={} latest={} prior={} inherited={} skipped_segments={} captured={} resolved={} scan_edges={}\n", .{
+                    through,                      build.reader_latest_rows,    build.reader_prior_rows,     build.reader_inherited_scans,
+                    build.reader_prefix_segments, build.reader_captured_costs, build.reader_resolved_costs, result.patch_stats.scan_edge_bytes,
+                });
+            }
             const phase_io = build.pacing.phase_io;
             const reader_blocks = build.reader_blocks_ns;
             const reader_scan = build.reader_scan_ns;

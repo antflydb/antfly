@@ -223,11 +223,15 @@ def paired_logical_scans(records, queries):
     return result
 
 
-def compare_record_plans(control, planned):
+def compare_record_plans(control, planned, inherited=None):
     """Compare installed bytes only for the identical records schedule."""
     identities = []
     reports = {}
-    for label, log in (("control", control), ("planned", planned)):
+    coverage = None
+    trials = (("control", control), ("planned", planned))
+    if inherited is not None:
+        trials = (("planned", control), ("edges", planned), ("inherit", inherited))
+    for label, log in trials:
         summary = check_schedule(log, require_costs=True)
         records = checkpoint_records(log)
         fixture = next(r for k, r in records if k == "fixture")
@@ -252,8 +256,11 @@ def compare_record_plans(control, planned):
         phases = []
         io = {}
         calls = byte_count = 0
+        reader_work = []
         pending = {}
         for tag, r in suffix:
+            if tag == "reader_work" and inherited is not None:
+                reader_work.append(r)
             if tag == "evicted":
                 evicted.append((int(r["through"]), int(r["segment"]), int(r["bytes"])))
             if tag == "chain":
@@ -332,7 +339,7 @@ def compare_record_plans(control, planned):
                 require(
                     advice["through"] == r["through"]
                     and (
-                        (n > 0 and size > 0) if label == "planned" else n == size == 0
+                        (n > 0 and size > 0) if label != "control" else n == size == 0
                     ),
                     "missing planner contrast",
                 )
@@ -369,8 +376,60 @@ def compare_record_plans(control, planned):
             hint_bytes=byte_count,
             delta_io=io,
         )
+        if inherited is not None:
+            require(
+                [w["through"] for w in reader_work] == [c[0] for c in cuts[1:4]],
+                "missing reader work",
+            )
+            counters = {}
+            for field in (
+                "latest",
+                "prior",
+                "inherited",
+                "skipped_segments",
+                "captured",
+                "resolved",
+                "scan_edges",
+            ):
+                values = [int(w[field]) for w in reader_work]
+                require(min(values) >= 0, "invalid reader counter")
+                if field in ("latest", "scan_edges"):
+                    require(
+                        all(
+                            (v > 0) == (field == "latest" or label != "planned")
+                            for v in values
+                        ),
+                        "missing reader edge contrast",
+                    )
+                counters[field] = sum(values)
+            # All prior leaves can be superseded on a broad suffix. Even
+            # then we should skip the old key directories, with no admission
+            # cost borrowed from the WAL overlay.
+            require(not counters["captured"], "unexpected captured costs")
+            require(
+                [int(w["skipped_segments"]) for w in reader_work]
+                == ([0, 1, 2] if label == "inherit" else [0, 0, 0]),
+                "wrong retained prefix",
+            )
+            if label == "inherit":
+                require(not counters["prior"], "reopened prior directories")
+            else:
+                require(not counters["inherited"], "contaminated scan control")
+            # Equal totals can hide work shifted between replay cuts.
+            by_cut = [
+                (
+                    int(w["latest"]),
+                    int(w["prior"]) + int(w["inherited"]),
+                    int(w["resolved"]),
+                )
+                for w in reader_work
+            ]
+            if coverage is None:
+                coverage = by_cut
+            require(coverage == by_cut, "changed scan coverage")
+            reports[label]["reader_work"] = counters
     require(
-        identities[0] == identities[1],
+        all(item == identities[0] for item in identities[1:]),
         "changed fixture, segment, routing, ranking or WAL boundary",
     )
     return reports
@@ -481,15 +540,18 @@ if __name__ == "__main__":
     pair = parser.add_mutually_exclusive_group()
     pair.add_argument("--logical-log", type=Path)
     pair.add_argument("--planned-log", type=Path)
+    pair.add_argument("--reader-logs", type=Path, nargs=2)
     parser.add_argument("--require-paired-scans", action="store_true")
     args = parser.parse_args()
-    report = (
-        compare_record_plans(args.log.read_text(), args.planned_log.read_text())
-        if args.planned_log
-        else compare_record_deltas(args.log.read_text(), args.logical_log.read_text())
-        if args.logical_log
-        else check_schedule(args.log.read_text(), require_costs=args.require_costs)
-    )
+    log = args.log.read_text()
+    if args.reader_logs:
+        report = compare_record_plans(log, *(p.read_text() for p in args.reader_logs))
+    elif args.planned_log:
+        report = compare_record_plans(log, args.planned_log.read_text())
+    elif args.logical_log:
+        report = compare_record_deltas(log, args.logical_log.read_text())
+    else:
+        report = check_schedule(log, require_costs=args.require_costs)
     if args.require_paired_scans:
         require(report.get("paired_scans"), "missing paired scan comparison")
     print(json.dumps(report))

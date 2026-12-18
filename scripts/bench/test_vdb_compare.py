@@ -1521,6 +1521,66 @@ class CompareTests(unittest.TestCase):
                 ] = {"total": 8, "samples": 1}
             self.assertEqual([0, 0.5], combined()["scan_edge_share"])
             self.assertEqual([], combined()["review"])
+            prefix_trials = deepcopy(planned)
+            prefix_trials["planned_prefix"] = fixture("planned_prefix")
+            child = prefix_trials["planned_prefix"][1]
+            child.update(deepcopy(planned["planned_reserved"][1]))
+            child.update(guest_reads_per_row=1, reads_per_row_through_validation=1)
+            blocks = "worker.delta.true.reader_blocks"
+            child["checkpoint_work"]["stages_ms"][blocks]["total"] /= 2
+            for name, skip in (("planned_reserved", 0), ("planned_prefix", 3)):
+                counts = prefix_trials[name][1]["checkpoint_work"]["work"]
+                for key, value in (
+                    ("prefix_segments", skip),
+                    ("inherited_scans", 0),
+                    ("captured_costs", 0),
+                ):
+                    counts["worker.delta.true.reader_" + key] = {
+                        "samples": 1,
+                        "total": value,
+                    }
+
+            def prefix_review():
+                return compare(prefix_trials, policy="planned_prefix")["arms"][
+                    "planned_prefix"
+                ]["review"]
+
+            self.assertEqual([], prefix_review())
+            prefix_work = child["checkpoint_work"]["work"]
+            missing = prefix_work["worker.delta.true.reader_prefix_segments"].pop(
+                "total"
+            )
+            self.assertIn("incomplete_prefix_evidence_planned_prefix", prefix_review())
+            prefix_work["worker.delta.true.reader_prefix_segments"]["total"] = missing
+            for field, bad, reason in (
+                (
+                    "worker.delta.true.reader_prefix_segments",
+                    0,
+                    "checkpoint_policy_not_exercised",
+                ),
+                (
+                    "worker.delta.true.reader_captured_costs",
+                    1,
+                    "contaminated_prefix_planned_prefix",
+                ),
+                (
+                    "published.delta.page_plan_calls",
+                    0,
+                    "missing_prefix_planning_planned_prefix",
+                ),
+            ):
+                old_value = prefix_work[field]["total"]
+                prefix_work[field]["total"] = bad
+                self.assertIn(reason, prefix_review())
+                prefix_work[field]["total"] = old_value
+            child["guest_write_bytes_per_row"] = 106
+            self.assertIn(
+                "prefix_guest_write_bytes_per_row_vs_planned_reserved", prefix_review()
+            )
+            child["guest_write_bytes_per_row"] = 100
+            child["checkpoint_work"]["stages_ms"][blocks]["total"] *= 2
+            self.assertIn("no_prefix_preparation_saving", prefix_review())
+
             self.assertEqual(
                 arm_args("planned_paired"),
                 arm_args("planned_reserved")

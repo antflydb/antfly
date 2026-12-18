@@ -174,7 +174,7 @@ class Lifecycle(unittest.TestCase):
 
         from hbc_replay_cuts import compare_record_plans
 
-        def planner_log(plan):
+        def planner_log(plan, edges=0, inherit=0):
             events_before = "\n".join(e for e in events if "schedule=records" not in e)
             costs = [
                 e.replace("cap=3 captures=2", "cap=1 captures=4")
@@ -192,6 +192,9 @@ class Lifecycle(unittest.TestCase):
                 through = 2048 + i * 512
                 delta = 0 < i < 4
                 if delta:
+                    output.append(
+                        f"checkpoint_reader_work through={through} latest=5 skipped_segments={(i - 1) * inherit} prior={(i - 1) * (1 - inherit)} inherited={(i - 1) * inherit} captured=0 resolved=1 scan_edges={edges}"
+                    )
                     for j in range(i):
                         output.append(
                             f"checkpoint_evicted through={through} segment={j} bytes=1024"
@@ -215,6 +218,25 @@ class Lifecycle(unittest.TestCase):
             return "\n".join(output)
 
         base, planned = planner_log(0), planner_log(1)
+        edges = planner_log(1, 4096)
+        reuse = planner_log(1, 4096, 1)
+        result = compare_record_plans(planned, edges, reuse)
+        self.assertEqual(result["inherit"]["reader_work"]["inherited"], 3)
+        for bad in (
+            edges,
+            reuse.replace("inherited=1", "inherited=-1", 1),
+            reuse.replace("skipped_segments=2", "skipped_segments=1"),
+            reuse.replace("captured=0", "captured=1"),
+            reuse.replace("resolved=1", "resolved=2"),
+            reuse.replace("inherited=1", "inherited=0").replace(
+                "inherited=2", "inherited=3"
+            ),
+            reuse.replace("scan_edges=4096", "scan_edges=0", 1),
+            reuse.replace("checkpoint_reader_work", "missing", 1),
+            reuse.replace("sha256=f", "sha256=d", 1),
+        ):
+            with self.assertRaises(ValueError):
+                compare_record_plans(planned, edges, bad)
         report = compare_record_plans(base, planned)
         self.assertEqual(report["planned"]["hint_calls"], 3)
         self.assertEqual(report["control"]["delta_io"]["patch"]["reads"], 12)
