@@ -144,6 +144,14 @@ pub fn encode(a: std.mem.Allocator, target: Target, payload: Stamp.Payload, rows
     return out;
 }
 
+/// Fast dispatch for the canonical internal wire shape. The strict
+/// decoder still verifies every field and the independent binding.
+/// Noncanonical forms are rejected by the legacy envelope parser.
+pub fn looksLikeEntry(data: []const u8) bool {
+    return std.mem.startsWith(u8, data, "{\"table\":") and
+        std.mem.indexOf(u8, data[0..@min(data.len, 7 * 1024)], ",\"batch\":null,\"statement_v1\":") != null;
+}
+
 pub fn decode(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned {
     if (bytes.len > max_bytes) return error.InvalidReplicatedBatch;
     try target.validate();
