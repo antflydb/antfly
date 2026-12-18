@@ -2242,8 +2242,8 @@ pub const ResourceManager = struct {
     // quiet intervals. A concurrent writer never masks a waiting read.
     pub fn maintenancePressure(self: *const ResourceManager) MaintenancePressure {
         if (self.storage_io.readPressure()) return .read_queue;
-        if (self.foreground_query_sessions.load(.acquire) != 0 or
-            platform_time.monotonicNs() < self.foreground_query_quiet_until_ns.load(.acquire)) return .query;
+        if (self.foreground_query_sessions.load(.acquire) != 0) return .query;
+        if (platform_time.monotonicNs() < self.foreground_query_quiet_until_ns.load(.acquire)) return .query_quiet;
         if (self.shouldDeferPostingRefreshForForegroundWrites()) return .write;
         return .idle;
     }

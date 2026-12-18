@@ -20,12 +20,14 @@ const Pause = @This();
 const ms = std.time.ns_per_ms;
 pub const optional_ns = 50 * ms;
 pub const slice_ns = 4 * ms;
-pub const Pressure = enum { idle, read_queue, query, write };
+pub const Pressure = enum { idle, read_queue, query, query_quiet, write };
 
 short_writes: bool = false,
 short_write_slices: u64 = 0,
 write_ns: u64 = 0,
+// Preserve the aggregate for comparisons against earlier workers.
 query_ns: u64 = 0,
+query_quiet_ns: u64 = 0,
 read_queue_ns: u64 = 0,
 
 pub fn delay(self: *Pause, reason: Pressure, elapsed: u64, overdue_budget: ?u64) u64 {
@@ -41,13 +43,17 @@ pub fn record(self: *Pause, reason: Pressure, elapsed: u64) void {
     switch (reason) {
         .write => self.write_ns +|= elapsed,
         .query => self.query_ns +|= elapsed,
+        .query_quiet => {
+            self.query_ns +|= elapsed;
+            self.query_quiet_ns +|= elapsed;
+        },
         .read_queue => self.read_queue_ns +|= elapsed,
         .idle => unreachable,
     }
 }
 
 test "independent maintenance rechecks read priority at the write deadline" {
-    for ([_]Pressure{ .query, .read_queue, .write }) |next| {
+    for ([_]Pressure{ .query, .query_quiet, .read_queue, .write }) |next| {
         var policy: Pause = .{ .short_writes = true };
         var elapsed: u64 = 0;
         while (true) {
@@ -75,4 +81,18 @@ test "independent maintenance preserves control, promotion and oversleep account
     try std.testing.expectEqual(ms, policy.delay(.write, slice_ns, 3 * slice_ns));
     try std.testing.expectEqual(0, policy.delay(.query, slice_ns, slice_ns));
     try std.testing.expectEqual(0, policy.short_write_slices);
+}
+
+test "independent maintenance separates quiet time without changing pacing" {
+    var policy: Pause = .{};
+    for ([_]u64{ 0, slice_ns, optional_ns }) |elapsed| {
+        try std.testing.expectEqual(policy.delay(.query, elapsed, null), policy.delay(.query_quiet, elapsed, null));
+        try std.testing.expectEqual(policy.delay(.query, elapsed, slice_ns), policy.delay(.query_quiet, elapsed, slice_ns));
+    }
+    policy.record(.query, 3 * ms);
+    policy.record(.query_quiet, 2 * ms);
+    policy.record(.read_queue, ms);
+    try std.testing.expectEqual(5 * ms, policy.query_ns);
+    try std.testing.expectEqual(2 * ms, policy.query_quiet_ns);
+    try std.testing.expectEqual(ms, policy.read_queue_ns);
 }

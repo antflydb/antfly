@@ -267,6 +267,20 @@ class Lifecycle(unittest.TestCase):
             chain = chain.replace(f"through={cut} ", f"through={3904 + n * 64} ")
         total = lifecycle_trial(chain, "direct-logical")["checkpoint_restart_search"]
         self.assertEqual(total, dict(ns=83, reads=15, read_bytes=61440))
+        captured = chain + "".join(
+            f"\ncheckpoint_scan_costs through={cut} captured=1 resolved=0 checked=1"
+            for cut in (3904, 3968, 4032)
+        )
+        resolved = captured.replace("captured=1 resolved=0", "captured=0 resolved=1")
+        for arm, log in (("direct-capture", captured), ("direct-resolve", resolved)):
+            self.assertEqual(len(lifecycle_trial(log, arm)["scan_costs"]), 3)
+            for bad in (
+                chain,
+                log.replace("checked=1", "checked=2", 1),
+                resolved if log == captured else captured,
+            ):
+                with self.assertRaises(ValueError):
+                    lifecycle_trial(bad, arm)
         for old, new in (
             ("scan_ns=2 debt_ns=0", "scan_ns=4 debt_ns=0"),
             ("wal=90", "wal=91"),

@@ -650,6 +650,26 @@ def checkpoint_layouts(
                         and scans[0]["written_rows"] == "0"
                     ):
                         row["logical_wal"] = row.get("logical_wal", 0) + 1
+                        # Only credit reuse on the *same* staged, published
+                        # WAL prefix. Counters on other workers include failed
+                        # attempts and directory-bearing repair checkpoints.
+                        captured = worker.get("reader_captured_costs", "")
+                        resolved = worker.get("reader_resolved_costs", "")
+                        if (
+                            worker.get("readers_staged") == "true"
+                            and captured.isdecimal()
+                            and resolved.isdecimal()
+                            and int(captured) + int(resolved) > 0
+                        ):
+                            row["logical_cost_workers"] = (
+                                row.get("logical_cost_workers", 0) + 1
+                            )
+                            row["logical_captured"] = row.get(
+                                "logical_captured", 0
+                            ) + int(captured)
+                            row["logical_resolved"] = row.get(
+                                "logical_resolved", 0
+                            ) + int(resolved)
                     elif (
                         "deferred_scan_build" not in pub
                         and int(scans[0]["written_rows"]) > 0
@@ -994,6 +1014,8 @@ def checkpoint_work(path):
             "build_pause",
             "write_pause",
             "query_pause",
+            "query_quiet_pause",
+            "query_active_pause",
             "read_queue_pause",
             "delta_open",
             "delta_append",
@@ -1233,6 +1255,18 @@ def checkpoint_work(path):
             if not name:
                 continue
             fields = dict(re.findall(r"\b(\w+)=(\w+)", body))
+            if name == "worker" and "query_quiet_pause_ns" in fields:
+                total = fields.get("query_pause_ns", "")
+                quiet = fields["query_quiet_pause_ns"]
+                check(
+                    total.isdecimal()
+                    and quiet.isdecimal()
+                    and int(quiet) <= int(total),
+                    "invalid checkpoint quiet interval",
+                )
+                # Derive before grouping. A historical worker may lack the
+                # subset and independent maxima may describe different jobs.
+                fields["query_active_pause_ns"] = str(int(total) - int(quiet))
             observed[name] += 1
             if name == "direct":
                 direct_outputs.append(fields)
@@ -4177,6 +4211,9 @@ def review_checkpoint_stages(receipts, arm, report):
                         else "missing_logical_wal_control"
                     )
                     exercised = False
+                elif not wal.get("logical_captured"):
+                    findings.append("missing_captured_costs_" + label)
+                    exercised = False
             elif not wal.get("accelerated_wal") or wal.get("logical_wal"):
                 findings.append("missing_accelerated_wal_" + label)
                 exercised = False
@@ -4363,16 +4400,15 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             ):
                 triggered = review_checkpoint_stages(receipts, arm, report)
             elif arm == "logical_wal":
-                triggered = (
-                    counters.get("broad_eligible_layouts", {})
-                    .get("delta", {})
-                    .get("logical_wal", 0)
-                )
+                wal = counters.get("broad_eligible_layouts", {}).get("delta", {})
+                triggered = wal.get("logical_wal", 0)
                 prior = (
                     control.get("checkpoint_work", {})
                     .get("broad_eligible_layouts", {})
                     .get("delta", {})
                 )
+                if triggered and not wal.get("logical_captured"):
+                    report["review"].append("missing_captured_costs_" + arm)
                 if not prior.get("accelerated_wal") or prior.get("logical_wal"):
                     report["review"].append("missing_accelerated_wal_control")
                 if not base.get("_ranking_proof") or not r.get("_ranking_proof"):

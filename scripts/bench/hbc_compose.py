@@ -130,10 +130,11 @@ def validate_patches(records, result, arm, logical):
 def lifecycle_trial(log, arm):
     policy, mode = arm.split("-")
     require(
-        policy in ("direct", "plan") and mode in ("logical", "scan"),
+        policy in ("direct", "plan")
+        and mode in ("logical", "scan", "capture", "resolve"),
         "wrong lifecycle arm",
     )
-    logical = mode == "logical"
+    logical = mode != "scan"
     result = suffix_costs(log, logical)
     fixture, order, cuts, *_ = result["identity"]
     require(
@@ -157,6 +158,25 @@ def lifecycle_trial(log, arm):
         "unbalanced WAL coverage",
     )
     result["wal_by_cut"].append(int(flatten["wal"]))
+    costs = [r for k, r in records if k == "scan_costs"]
+    if mode in ("capture", "resolve") or costs:
+        require(
+            logical and [int(r["through"]) for r in costs] == result["boundaries"],
+            "missing or repeated scan cost audit",
+        )
+        result["scan_costs"] = []
+        for row in costs:
+            captured, resolved, checked = (
+                int(row[key]) for key in ("captured", "resolved", "checked")
+            )
+            require(
+                checked > 0
+                and min(captured, resolved) >= 0
+                and captured + resolved == checked
+                and (captured == 0 if mode == "resolve" else captured > 0),
+                "wrong scan cost path",
+            )
+            result["scan_costs"].append([captured, resolved, checked])
     # The final flatten has no staged delta reader. Keep it out of this
     # breakdown and in the lifecycle total. Null counters are not zeros.
     readers = [r for k, r in records if k == "reader"]
@@ -189,21 +209,39 @@ def lifecycle_trial(log, arm):
 
 def lifecycle_comparison(folder):
     runs = {}
+    paired = (folder / "1-direct-resolve.log").exists()
+    arms = (
+        ("direct-resolve", "direct-capture")
+        if paired
+        else ("plan-scan", "plan-logical", "direct-scan", "direct-logical")
+    )
     for n in (1, 2):
-        for arm in ("plan-scan", "plan-logical", "direct-scan", "direct-logical"):
+        for arm in arms:
             name = f"{n}-{arm}"
             row = lifecycle_trial((folder / (name + ".log")).read_text(), arm)
             for key in ("identity", "wal_by_cut"):
                 require(
-                    row[key] == runs.get("1-plan-scan", row)[key],
+                    row[key] == runs.get("1-" + arms[0], row)[key],
                     "unmatched " + name + " " + key,
+                )
+            if paired:
+                ref = runs.get("1-direct-resolve", row)
+                require(
+                    [c[2] for c in row["scan_costs"]]
+                    == [c[2] for c in ref["scan_costs"]]
+                    and row["totals"]["segment_bytes"]
+                    == ref["totals"]["segment_bytes"],
+                    "unmatched scan workload",
                 )
             runs[name] = row
     return {"diagnostic_only": True, "runs": runs}
 
 
 def compare(folder):
-    if (folder / "1-direct-logical.log").exists():
+    if any(
+        (folder / name).exists()
+        for name in ("1-direct-logical.log", "1-direct-resolve.log")
+    ):
         return lifecycle_comparison(folder)
     trials = {}
     for arm in ("control", "plan", "compose", "direct"):

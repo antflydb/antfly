@@ -3751,9 +3751,16 @@ const ExperimentalPostingReadState = struct {
             // Classic deltas can also contain internal nodes, tombstones and
             // dirty leaves without an accelerated directory. The writer's
             // logical scan cost for these records is independent of layout.
+            // When the writer actually omitted scan directories, resolving
+            // admission through the sealed files would replay every changed
+            // node patch. The pinned source already owns these logical costs.
+            // Keep directory inheritance independent and retain the disk path
+            // for incomplete captures, including recovered WAL shadows.
+            const logical = if (worker.result) |result| result.patch_stats.deferred_scan_build and
+                !(builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_RESOLVE_LOGICAL_COSTS")) else false;
             if (previous.segments.len + 1 != self.segments.len or
                 worker.metadata.dims != dims or scanQuantizationBits(worker.metadata) != bits or
-                !(manager.dense_posting_row_deltas or manager.dense_inherit_delta_scans))
+                !(logical or manager.dense_posting_row_deltas or manager.dense_inherit_delta_scans))
                 break :capture null;
             break :capture worker;
         } else null;
@@ -8129,9 +8136,9 @@ const ExperimentalPostingCheckpointBuild = struct {
             const cpu_end = platform.time.threadCpuNs();
             const cpu_ns: ?u64 = if (cpu_start != null and cpu_end != null and cpu_end.? >= cpu_start.?) cpu_end.? - cpu_start.? else null;
             // Keep the event atomic and within std.fmt's argument limit.
-            var pause_buf: [256]u8 = undefined;
-            const pause_fields = std.fmt.bufPrint(&pause_buf, "write_pause_ns={} query_pause_ns={} read_queue_pause_ns={} short_write_slices={} staged_bytes={}", .{
-                self.pacing.pause.write_ns, self.pacing.pause.query_ns, self.pacing.pause.read_queue_ns, self.pacing.pause.short_write_slices, if (self.staged) |segment| segment.bytes else 0,
+            var pause_buf: [320]u8 = undefined;
+            const pause_fields = std.fmt.bufPrint(&pause_buf, "write_pause_ns={} query_pause_ns={} query_quiet_pause_ns={} read_queue_pause_ns={} short_write_slices={} staged_bytes={}", .{
+                self.pacing.pause.write_ns, self.pacing.pause.query_ns, self.pacing.pause.query_quiet_ns, self.pacing.pause.read_queue_ns, self.pacing.pause.short_write_slices, if (self.staged) |segment| segment.bytes else 0,
             }) catch unreachable;
             std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={} attempt={}_{} reader_open_ns={?} reader_blocks_ns={?} reader_scan_ns={?} reader_debt_ns={?} reader_classic_prefix={} reader_pause_ns={?} reader_captured_costs={} reader_resolved_costs={} reader_inherited_scans={} reader_latest_ns={} reader_prior_ns={} reader_latest_rows={} reader_prior_rows={} reader_hint_bytes={} reader_blocks_start_ns={?} {s}", .{
                 self.segment_generation,      self.covered_source_sequence,                @tagName(self.kind),
@@ -36132,6 +36139,9 @@ test "independent maintenance short write slice preserves priority for readers a
     try yieldExperimentalCheckpointForForeground(&manager, &worker);
     try std.testing.expect(worker.pause.write_ns > 0 and worker.pause.write_ns <= worker.waited_ns);
     try std.testing.expectEqual(0, worker.pause.query_ns);
+    manager.foreground_query_quiet_until_ns.store(std.math.maxInt(u64), .release);
+    defer manager.foreground_query_quiet_until_ns.store(0, .release);
+    try std.testing.expect(manager.maintenancePressure() == .query_quiet);
     manager.foreground_query_sessions.store(1, .release);
     defer manager.foreground_query_sessions.store(0, .release);
     try std.testing.expect(manager.maintenancePressure() == .query);
@@ -46979,6 +46989,8 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             const reader_scan = build.reader_scan_ns;
             const reader_debt = build.reader_debt_ns;
             const classic_prefix = build.reader_classic_prefix;
+            const captured = build.reader_captured_costs;
+            const resolved = build.reader_resolved_costs;
             const append = build.delta_append_ns;
             const broad = broadPostingOverlay(build.source_generation);
             if (build.covered_source_sequence != through or wal == 0) return error.WrongCheckpointBoundary;
@@ -47023,6 +47035,24 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             // Account for the actual published file, outside the timed path.
             // The key directory exposes lengths without loading cold payloads.
             const segments = gen.root.?.segments;
+            if (audit and result.patch_stats.deferred_scan_build) {
+                // Outside the timed interval, rebuild from the published files
+                // without consulting the overlay. The cold suffix fixture
+                // evicts these pages again before measuring search.
+                const state = gen.root.?;
+                var latest = state.latest_leaf_delta.iterator();
+                var checked: usize = 0;
+                while (latest.next()) |entry| {
+                    if (entry.value_ptr.* != segments.len - 1) continue;
+                    const id = entry.key_ptr.*;
+                    const expected = try resolvedExperimentalPostingLeafScan(state, id, idx.metadata.dims, scanQuantizationBits(idx.metadata));
+                    const actual = state.leaf_scan_bytes.get(id) orelse return error.MissingLogicalScanCost;
+                    try std.testing.expectEqualDeep(expected, actual);
+                    checked += 1;
+                }
+                if (checked == 0 or checked < captured) return error.MissingLogicalScanAudit;
+                std.debug.print("checkpoint_scan_costs through={} captured={} resolved={} checked={}\n", .{ through, captured, resolved, checked });
+            }
             if (transition) {
                 const control = platform.env.getenvBool("ANTFLY_BENCH_RESCAN_CLASSIC_PREFIX");
                 if (segments.len != 5 or gen.root.?.row_manifests.count() == 0 or reader_debt == null or
