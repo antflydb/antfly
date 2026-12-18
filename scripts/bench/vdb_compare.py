@@ -47,6 +47,7 @@ from vdb_scale import (
     serving_counts,
     serving_phases,
     summary,
+    write_window,
 )
 
 ARMS = ("shipping", "candidate", "incremental")
@@ -1555,6 +1556,31 @@ def publication_windows(path, device, samples):
     return result
 
 
+def check_write_windows(root, r, intervals):
+    """Reconcile periodic summaries with final acknowledged requests."""
+    cursor = 0
+    final = None
+    with (root / "progress.jsonl").open() as stream:
+        for rec in map(json.loads, stream):
+            if rec["table"] != "replacement" or rec.get("phase") == "drain":
+                continue
+            rows = rec["rows"] - r.get("initial_rows", 0)
+            stop = math.ceil(rows / r["batch"])
+            check(
+                cursor < stop <= len(intervals)
+                and rows == min(stop * r["batch"], r["acknowledged"])
+                and intervals[stop - 1][1] <= rec["elapsed"],
+                "invalid write window boundary",
+            )
+            final = write_window(intervals, cursor, stop)
+            check(rec.get("write_window") == final, "changed write window")
+            cursor = stop
+    if cursor < len(intervals):
+        check("unconfirmed_batch" in r, "unobserved final writes")
+        final = write_window(intervals, cursor)
+    check(final == r["last_write_window"], "changed last write window")
+
+
 def _schedule(root, r, *, partial=False):
     def load(name):
         return json.loads((root / name).read_text())
@@ -1607,6 +1633,8 @@ def _schedule(root, r, *, partial=False):
             )
             previous = stop
         check(partial or previous == end, "wrong final acknowledgement")
+        if "last_write_window" in r:
+            check_write_windows(root, r, intervals)
         duration = r["scheduled_seconds"]
         check(
             len(samples) == math.ceil(duration * 2)
@@ -3310,6 +3338,55 @@ def absolute_latency_limits(m):
     }
 
 
+def serving_progress_review(r, m):
+    """Keep concurrent visibility and replay checks independent of final recall."""
+    flags = []
+    progress = m["source_progress"]
+    for field in (
+        "probe_errors",
+        "active_unready_samples",
+        "frontier_regressions",
+        "unknown_source_gap",
+    ):
+        if progress[field]:
+            flags.append(field)
+    if not progress["samples_with_serving_and_searchable_progress"]:
+        flags.append("no_concurrent_progress_sample")
+    if (
+        progress["final_rows"] != r["rows"]
+        or not progress["final_dense_ready"]
+        or progress["final_text_count"] != r["rows"]
+    ):
+        flags.append("incomplete_final_index")
+    post = m.get("post_drain_witness")
+    # Never replace a failed in-flight measurement with later success.
+    # A busy lane did not dispatch that measurement in the first place.
+    busy = r.get("async_witness") and progress.get("final_probe_busy")
+    if (
+        (post is not None and post["rank"] != 1)
+        or (busy and post is None)
+        or (
+            not busy
+            and (
+                progress["final_probe_row"] != r["rows"]
+                or progress["final_probe_rank"] != 1
+                or not progress["final_probe_lexical"]
+            )
+        )
+    ):
+        flags.append("missing_final_rank_one_or_text")
+    text_target = progress["final_text_target"]
+    if not text_target or (progress["final_text_applied"] or 0) < text_target:
+        flags.append("missing_text_coverage")
+    target = progress["final_target"]
+    if not target or any(
+        (progress[k] is None or progress[k] < target)
+        for k in ("final_searchable", "final_text_applied")
+    ):
+        flags.append("missing_final_coverage")
+    return flags
+
+
 def review(r, m, control):
     flags = []
     changes = {}
@@ -3389,49 +3466,7 @@ def review(r, m, control):
         flags.append("missing_restart_rankings")
     elif m["replacement_rankings"]["changed"]:
         flags.append("replacement_restart_ranking_changed")
-    progress = m["source_progress"]
-    for field in (
-        "probe_errors",
-        "active_unready_samples",
-        "frontier_regressions",
-        "unknown_source_gap",
-    ):
-        if progress[field]:
-            flags.append(field)
-    if not progress["samples_with_serving_and_searchable_progress"]:
-        flags.append("no_concurrent_progress_sample")
-    if (
-        progress["final_rows"] != r["rows"]
-        or not progress["final_dense_ready"]
-        or progress["final_text_count"] != r["rows"]
-    ):
-        flags.append("incomplete_final_index")
-    post = m.get("post_drain_witness")
-    # Never replace a failed in-flight measurement with later success.
-    # A busy lane did not dispatch that measurement in the first place.
-    busy = r.get("async_witness") and progress.get("final_probe_busy")
-    if (
-        (post is not None and post["rank"] != 1)
-        or (busy and post is None)
-        or (
-            not busy
-            and (
-                progress["final_probe_row"] != r["rows"]
-                or progress["final_probe_rank"] != 1
-                or not progress["final_probe_lexical"]
-            )
-        )
-    ):
-        flags.append("missing_final_rank_one_or_text")
-    text_target = progress["final_text_target"]
-    if not text_target or (progress["final_text_applied"] or 0) < text_target:
-        flags.append("missing_text_coverage")
-    target = progress["final_target"]
-    if not target or any(
-        (progress[k] is None or progress[k] < target)
-        for k in ("final_searchable", "final_text_applied")
-    ):
-        flags.append("missing_final_coverage")
+    flags.extend(serving_progress_review(r, m))
     return {
         "review": flags,
         "percent_vs_shipping": changes,

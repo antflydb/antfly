@@ -221,6 +221,50 @@ class DiagnosticTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "write interval|acknowledgement"):
                 diagnose(self.root, "253:16")
 
+    def test_live_write_windows_exclude_probes_and_uncertain_requests(self):
+        from vdb_compare import check_write_windows
+        from vdb_scale import write_window
+
+        path = self.root / "progress.jsonl"
+        intervals = [(0, 1), (173, 248), (248.5, 249)]
+        receipt = {"initial_rows": 1024, "batch": 128, "acknowledged": 300}
+        records = [
+            {
+                "table": "replacement",
+                "rows": 1152,
+                "elapsed": 1,
+                "write_window": write_window(intervals[:1], 0),
+            },
+            {
+                "table": "replacement",
+                "rows": 1324,
+                "elapsed": 249,
+                "write_window": write_window(intervals, 1),
+            },
+        ]
+        receipt["last_write_window"] = dict(records[-1]["write_window"])
+        self.assertEqual(receipt["last_write_window"]["request_s"], 75.5)
+        self.assertEqual(receipt["last_write_window"]["slowest_ms"], 75000)
+
+        def verify():
+            path.write_text("".join(json.dumps(rec) + "\n" for rec in records))
+            check_write_windows(self.root, receipt, intervals)
+
+        verify()
+        records[-1]["write_window"]["slowest_ms"] = 172000
+        with self.assertRaisesRegex(ValueError, "changed write window"):
+            verify()
+        records.pop()
+        with self.assertRaisesRegex(ValueError, "unobserved final"):
+            verify()
+        receipt.update(
+            acknowledged=384, unconfirmed_batch={"begin_s": 250, "end_s": 430}
+        )
+        verify()
+        receipt["last_write_window"]["batches"] += 1
+        with self.assertRaisesRegex(ValueError, "changed last"):
+            verify()
+
     def test_partial_load_keeps_uncertain_writes_out_of_success_metrics(self):
         from vdb_compare import partial_ingestion
 
