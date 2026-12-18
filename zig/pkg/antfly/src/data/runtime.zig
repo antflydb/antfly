@@ -1954,13 +1954,17 @@ const RaftTableApplyStateMachine = struct {
             return owner.installStatementAtRaftEntry(self.alloc, &install, member);
         }
         const target = record.value.target();
-        var decoded = try owner.applyReturningStatementAtRaftEntry(self.alloc, group_id, target, .{ .term = entry.term, .index = entry.index }, entry.data, struct {
+        var decoded = owner.applyReturningStatementAtRaftEntry(self.alloc, group_id, target, .{ .term = entry.term, .index = entry.index }, entry.data, struct {
             fn isTerminal(err: anyerror, batch: antfly.db.types.BatchRequest) bool {
                 return ExpectedApplyFailure.forRequest(err, batch) != null;
             }
-        }.isTerminal);
+        }.isTerminal) catch |err| {
+            if (err != error.IntentConflict) return err;
+            self.recordApplyFailure(group_id, entry.index, entry.term, .intent_conflict);
+            return;
+        };
         defer decoded.deinit(self.alloc);
-        if (decoded.rows != null) self.write_source.publishStorageOwnerDataChange(self.alloc, target.table);
+        if (decoded.rows != null or decoded.committed_participant) self.write_source.publishStorageOwnerDataChange(self.alloc, target.table);
     }
 
     fn applyDocumentBatchForEntry(
@@ -6778,20 +6782,70 @@ pub const DataServer = struct {
         }
     }
 
+    /// Both recovery traffic and live decision reads resolve the same authoritative
+    /// route. Never substitute a new route for a fence supplied by the caller.
+    fn statementGroupFence(self: *DataServer, alloc: std.mem.Allocator, table: []const u8, group: u64, deadline: u64) !antfly.metadata_api.CatalogRouteFence {
+        const catalog = self.write_source.catalog;
+        const now = platform_time.monotonicNs();
+        if (now >= deadline) return error.Timeout;
+        const until = catalog.budget(null).nowNs() +| (deadline - now);
+        var snapshot = try antfly.public_api.table_catalog.authoritativeTableRoutingSnapshot(alloc, catalog, table, until) orelse return error.TopologyChanged;
+        defer snapshot.deinit(alloc);
+        if (!snapshot.coversKeyspace()) return error.TopologyChanged;
+        return for (snapshot.ranges) |range| {
+            if (range.group_id != group) continue;
+            const route = snapshot.resolveRouteForKey(range.start_key) orelse return error.TopologyChanged;
+            if (route.group_id != group) return error.TopologyChanged;
+            break snapshot.fenceForRoute(route);
+        } else return error.TopologyChanged;
+    }
+
+    const StatementPeers = struct {
+        server: *DataServer,
+        alloc: std.mem.Allocator,
+        table: []const u8,
+        fence: antfly.metadata_api.CatalogRouteFence,
+        deadline: u64,
+
+        pub fn read(self: @This(), group: u64, id: [16]u8) !@import("statement_entry.zig").ParticipantProbe {
+            const server = self.server;
+            const peer = try server.statementGroupFence(self.alloc, self.table, group, self.deadline);
+            if (peer.table_id != self.fence.table_id or peer.topology_epoch != self.fence.topology_epoch or
+                peer.metadata_group_id != self.fence.metadata_group_id or !std.meta.eql(peer.metadata_incarnation, self.fence.metadata_incarnation) or
+                !std.meta.eql(peer.statement_timeline, self.fence.statement_timeline)) return error.TopologyChanged;
+            const raft = server.data_raft orelse return error.UnsupportedOperation;
+            const host = raft.host.http_host.host;
+            const observation = blk: {
+                lockAtomic(&server.data_raft_mutex);
+                defer server.data_raft_mutex.unlock();
+                break :blk .{ .here = host.isLocalLeader(group), .node = host.cfg.local_node_id, .leader = if (host.raftStatus(group)) |st| st.soft.leader_id else @as(?u64, null) };
+            };
+            if (observation.here) return readStatementParticipant(server, self.alloc, group, self.table, id, peer, self.deadline);
+            const remote = try server.localRaftTxnStatusTargetUri(self.alloc, group, observation.node, observation.leader, null, self.deadline) orelse return error.LeaderUnavailable;
+            defer self.alloc.free(remote.base_uri);
+            var client = antfly.public_api.ApiHttpClient.init(self.alloc, raft.host.http_host.request_executor);
+            _ = client.withInternalServiceAuth(server.api_server_cfg.internal_service_secret, server.api_server_cfg.internal_service_issuer);
+            return antfly.public_api.distributed_txn.fetchStatementParticipant(&client, remote.base_uri, group, self.table, id, peer, self.deadline);
+        }
+    };
+
     const StatementWrite = struct {
+        decision: ?@import("statement_entry.zig").DecisionPlan = null,
+        participant: ?@import("statement_entry.zig").ParticipantProbe = null,
         before: antfly.raft.ReadSafetyBarrier.FrozenProof,
         probe: @import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe,
         digest: [32]u8,
     };
 
-    fn prepareStatementWrite(self: *DataServer, alloc: std.mem.Allocator, group: u64, table: []const u8, fence: *const antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor) !StatementWrite {
+    fn prepareStatementWrite(self: *DataServer, alloc: std.mem.Allocator, group: u64, table: []const u8, fence: *const antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, id: ?[16]u8, deadline: u64) !StatementWrite {
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
         if (group != fence.route.group_id) return error.InvalidTimelineOwner;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         const before = try captureFrozenReadProof(self, group);
-        const probe = try owner.probeResidentTimeline(group, table, desc, timeline.lineage) orelse return error.ReadUnavailable;
         const target: @import("statement_entry.zig").Target = .{ .table = table, .fence = fence, .descriptor = desc.view() };
-        return .{ .before = before, .probe = probe, .digest = try target.admissionDigest(alloc) };
+        const digest = try target.admissionDigest(alloc);
+        const observed = try owner.observeStatement(group, table, desc, timeline.lineage, id, deadline);
+        return .{ .before = before, .probe = observed.progress, .participant = observed.participant, .digest = digest };
     }
 
     fn tryCloseStatementRange(self: *DataServer, table: []const u8, group: u64, until: u64, deadline: u64) !void {
@@ -6815,10 +6869,11 @@ pub const DataServer = struct {
         const owner_deadline = owner.catalog.budget(null).nowNs() +| (deadline -| self.dataRaftMonotonicNs());
         var desc = try owner.loadDescriptorWithDeadline(self.alloc, group, table, owner_deadline);
         defer desc.deinit(self.alloc);
-        const probe = try owner.probeResidentTimeline(group, table, desc, timeline.lineage) orelse return;
         const commands = @import("statement_entry.zig");
         const target: commands.Target = .{ .table = table, .fence = &fence, .descriptor = desc.view() };
         const digest = try target.admissionDigest(self.alloc);
+        const remaining = deadline -| self.dataRaftMonotonicNs();
+        const probe = (try owner.observeStatement(group, table, desc, timeline.lineage, null, platform_time.monotonicNs() +| remaining)).progress;
         // Encode and revalidate the catalog outside the Raft critical section.
         const through = probe.progress.idleClose(self.dataRaftRealtimeNs()) orelse return;
         const encoded = try commands.encode(self.alloc, target, .{ .close = through }, null);
@@ -7214,6 +7269,9 @@ pub const DataServer = struct {
         api_server_cfg.resource_manager = &self.provisioned_storage.resource_manager;
         self.configureHotStandbyPublicGateState();
         self.attachHotStandbyExecutors(&api_server_cfg);
+        if (comptime linked_storage) if (self.data_raft != null) {
+            api_server_cfg.statement_participant = .{ .ptr = self, .read = readStatementParticipant };
+        };
         if (self.backend_runtime) |runtime| {
             const io = runtime.apiIo() orelse return error.HttpRuntimeUnavailable;
             _ = self.read_source.withIoInterface(io, self.query_async_limit);
@@ -11015,6 +11073,9 @@ pub const DataServer = struct {
         const proof = try self.statementBarrierLocked(group, earlier);
         const host = self.data_raft.?.host.http_host.host;
         const status = host.raftStatus(group) orelse return error.NotLeader;
+        // The installation binds the exact next applied position. A
+        // speculative suffix would silently move it to a different slot.
+        if (status.last_index != proof.applied_index or status.hard.commit_index != proof.applied_index) return error.ReadUnavailable;
         if (!preflight.admitsStatementInstall(dataRaftConfStateFingerprint(status.conf_state)))
             return error.UnsupportedRaftBatchProtocolVersion;
         const apply = self.data_raft_apply orelse return error.NotLeader;
@@ -11034,6 +11095,7 @@ pub const DataServer = struct {
         apply.statement_permit = .{ .group = group, .completed = proof.applied_index, .bytes = bytes };
         defer apply.statement_permit = null;
         try host.proposeWithReceipt(group, bytes, accepted_index);
+        if (accepted_index.* != proof.applied_index + 1) return error.InvalidTimelinePosition;
     }
 
     fn captureFrozenReadProof(ptr: *anyopaque, group_id: u64) !antfly.raft.ReadSafetyBarrier.FrozenProof {
@@ -12807,8 +12869,15 @@ pub const DataServer = struct {
         context: antfly.public_api.distributed_txn.PreDecisionContext,
     ) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        if (context.deadline_ns == null)
-            return try localRaftBatchGroupLocalWithCancellation(ptr, alloc, group_id, table_name, req, context.cancellation);
+        if (context.deadline_ns == null) {
+            if (context.route_fence == null)
+                return try localRaftBatchGroupLocalWithCancellation(ptr, alloc, group_id, table_name, req, context.cancellation);
+            return self.proposeRaftBatchGroup(alloc, group_id, table_name, req, .{
+                .discovery = .catalog,
+                .write_route_fence = context.route_fence,
+                .visibility_cancellation = context.cancellation,
+            });
+        }
         const leader_wait_ns = preDecisionLeaderWaitNs(context) orelse return error.PreDecisionDeadlineExceeded;
         var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(context.cancellation);
         try self.proposeRaftBatchGroupWithLeaderWait(
@@ -12821,6 +12890,7 @@ pub const DataServer = struct {
                 // Use the same leader-aware catalog discovery as ordinary
                 // table writes; topology_epoch still fences the participant.
                 .discovery = .catalog,
+                .write_route_fence = context.route_fence,
                 .cancellation = if (context.cancellation.ptr != null) &cancellation else null,
                 .visibility_cancellation = context.cancellation,
             },
@@ -12854,6 +12924,16 @@ pub const DataServer = struct {
         deadline_ns: u64,
     ) !antfly.db.types.TxnStatus {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const apply_sm = try self.readTransactionBarrier(group_id, deadline_ns);
+        return (try apply_sm.write_source.source().txnStatusGroupLocal(
+            alloc,
+            group_id,
+            table_name,
+            txn_id,
+        )) orelse error.UnknownGroup;
+    }
+
+    fn readTransactionBarrier(self: *DataServer, group_id: u64, deadline_ns: u64) !*RaftTableApplyStateMachine {
         const raft = self.data_raft orelse return error.UnsupportedOperation;
         const apply_sm = self.data_raft_apply orelse return error.UnsupportedOperation;
         if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
@@ -12888,12 +12968,37 @@ pub const DataServer = struct {
             error.Timeout => error.LeaderUnavailable,
             else => err,
         };
-        return (try apply_sm.write_source.source().txnStatusGroupLocal(
-            alloc,
-            group_id,
-            table_name,
-            txn_id,
-        )) orelse error.UnknownGroup;
+        return apply_sm;
+    }
+
+    /// An internal participant reply is authoritative only for the
+    /// current leader, mounted owner and captured catalog generation.
+    fn readStatementParticipant(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, deadline_ns: u64) anyerror!@import("kernel_owner_abi").StatementParticipantResult {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
+        if (group_id != fence.route.group_id) return error.InvalidTimelineOwner;
+        if (comptime @hasField(@TypeOf(fence.route), "execution")) if (fence.route.execution != .raft) return error.InvalidTimelineOwner;
+        const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+        const routes = antfly.public_api.table_catalog;
+        const catalog = self.write_source.catalog;
+        const budget = catalog.budget(null);
+        const until = budget.nowNs() +| (deadline_ns -| platform_time.monotonicNs());
+        try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, fence, until);
+        const before = try captureFrozenReadProof(self, group_id);
+        const apply = try self.readTransactionBarrier(group_id, deadline_ns);
+        if (apply.kernel_owner_source != owner) return error.InvalidTimelineOwner;
+        const owner_deadline = owner.catalog.budget(null).nowNs() +| (deadline_ns -| platform_time.monotonicNs());
+        var desc = try owner.loadDescriptorWithDeadline(alloc, group_id, table_name, owner_deadline);
+        defer desc.deinit(alloc);
+        const target: @import("statement_entry.zig").Target = .{ .table = table_name, .fence = &fence, .descriptor = desc.view() };
+        try target.validate();
+        const result = (try owner.observeStatement(group_id, table_name, desc, timeline.lineage, txn_id, deadline_ns)).participant orelse return error.ReadUnavailable;
+        try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, fence, until);
+        if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+        defer self.data_raft_mutex.unlock();
+        if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
+        _ = try self.statementBarrierLocked(group_id, before);
+        return result;
     }
 
     fn localRaftTxnStatusTargetUri(
@@ -13718,9 +13823,10 @@ pub const DataServer = struct {
         group_id: u64,
         table_name: []const u8,
         incoming_req: antfly.db.types.BatchRequest,
-        route: DataRaftBatchRoute,
+        requested_route: DataRaftBatchRoute,
         leader_wait_ns: u64,
     ) !void {
+        var route = requested_route;
         var req = incoming_req;
         var prepared_json: ?[]u8 = null;
         defer if (prepared_json) |bytes| alloc.free(bytes);
@@ -13770,6 +13876,20 @@ pub const DataServer = struct {
             required_protocol_version = minimum_protocol_version;
             try ensureDataRaftBatchRouteActive(route);
             const preflighted_local_leader = raft.host.http_host.host.isLocalLeader(group_id);
+            if (linked_storage and @import("../common/data_raft_protocol.zig").statement_v1_ready and
+                preflighted_local_leader and route.write_route_fence == null and req.restore_staging_scope == null and
+                route.initial_child_bootstrap == null and req.transaction != null)
+            {
+                switch (req.transaction.?) {
+                    .begin, .prepare, .resolve => {
+                        const remaining = deadline_ns -| self.dataRaftMonotonicNs();
+                        const fence = try self.statementGroupFence(alloc, table_name, group_id, platform_time.monotonicNs() +| remaining);
+                        if (fence.statement_timeline != null) route.write_route_fence = fence;
+                        try ensureDataRaftBatchRouteActive(route);
+                    },
+                    else => {},
+                }
+            }
             var storage_owner_descriptor: ?antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor = null;
             defer if (storage_owner_descriptor) |*descriptor| descriptor.deinit(alloc);
             var restore_owner_descriptor: ?antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor = null;
@@ -13963,7 +14083,25 @@ pub const DataServer = struct {
                     return error.UnsupportedRaftBatchProtocolVersion;
                 if (routed_write_admission == null or restore_owner_descriptor != null or route.initial_child_bootstrap != null)
                     return error.InvalidTimelineOwner;
-                break :preflight try self.prepareStatementWrite(alloc, group_id, table_name, &fence, storage_owner_descriptor orelse return error.StorageKernelOwnerUnavailable);
+                const desc = storage_owner_descriptor orelse return error.StorageKernelOwnerUnavailable;
+                const transaction_id: ?[16]u8 = if (req.transaction) |txn| switch (txn) {
+                    .begin => |b| b.txn_id,
+                    .prepare => |p| p.txn_id,
+                    .resolve => |r| r.txn_id,
+                    else => return error.TimelineDecisionRequired,
+                } else null;
+                const probe_deadline = platform_time.monotonicNs() +| (deadline_ns -| self.dataRaftMonotonicNs());
+                var sample = try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, probe_deadline);
+                if (req.transaction) |txn| {
+                    const id = transaction_id.?;
+                    if (txn == .resolve) {
+                        const resolve = txn.resolve;
+                        if (resolve.status == .pending) return error.InvalidTimelineDecision;
+                        const peers = StatementPeers{ .server = self, .alloc = alloc, .table = table_name, .fence = fence, .deadline = platform_time.monotonicNs() +| (deadline_ns -| self.dataRaftMonotonicNs()) };
+                        sample.decision = try @import("statement_entry.zig").DecisionPlan.collect(id, resolve.status == .committed, resolve.commit_version, sample.participant.?, peers);
+                    }
+                }
+                break :preflight sample;
             };
             var target_index: ?u64 = null;
             var leader_node_id: ?u64 = null;
@@ -14072,7 +14210,7 @@ pub const DataServer = struct {
                             const timeline = fence.statement_timeline.?;
                             const commands = @import("statement_entry.zig");
                             const target: commands.Target = .{ .table = table_name, .fence = &fence, .descriptor = storage_owner_descriptor.?.view() };
-                            const bytes = try commands.proposeRows(alloc, target, input.before, input.probe, .{
+                            const bytes = try commands.proposeMutation(alloc, target, input.before, input.probe, .{
                                 .group_id = group_id,
                                 .local_leader = true,
                                 .incarnation = proof.incarnation,
@@ -14084,10 +14222,10 @@ pub const DataServer = struct {
                                 .activation = timeline,
                                 .maintenance_allowed = routed_write_admission != null,
                                 .outstanding_index = null,
-                            }, .{
+                            }, status.last_index, .{
                                 .lineage = timeline.lineage,
                                 .physical = self.dataRaftRealtimeNs(),
-                            }, proposal_req);
+                            }, proposal_req, input.participant, if (input.decision) |*plan| plan else null);
                             errdefer alloc.free(bytes);
                             try ensureDataRaftBatchRouteActive(route);
                             if (self.dataRaftMonotonicNs() >= deadline_ns) return error.DeadlineExceeded;
@@ -17478,7 +17616,7 @@ pub const DataServer = struct {
                 if (self.localDataRaftAppliedIndex(source_group_id)) |applied_index| {
                     if (applied_index < batch.last_entry_index)
                         return error.SplitSourceProjectionNotReady;
-                }
+                } else if (self.data_raft != null and batch.last_entry_index != 0) return error.SplitSourceProjectionNotReady;
             }
             switch (try self.reconcileSplitSourceApplyStoreFromAuthoritativeDb(
                 self.alloc,
@@ -17510,7 +17648,7 @@ pub const DataServer = struct {
             if (self.localDataRaftAppliedIndex(source_group_id)) |applied_index| {
                 if (applied_index < watermark.last_entry_index)
                     return error.SplitSourceProjectionNotReady;
-            }
+            } else if (self.data_raft != null and watermark.last_entry_index != 0) return error.SplitSourceProjectionNotReady;
             switch (try self.reconcileSplitSourceApplyStoreFromAuthoritativeDb(
                 work_alloc,
                 source_store,

@@ -102,6 +102,23 @@ pub const Intent = struct {
         return Timeline.derive(self.incarnation, self.table, self.generation + 1);
     }
 
+    /// Bind every logical range in order. Placement and physical roots
+    /// are checked separately against the current accepted preparation.
+    pub fn logicalDigest(self: Intent) [32]u8 {
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/statement-logical-cut/v1");
+        hash.update(&self.incarnation);
+        hash.update(&self.definition);
+        for ([_]u64{ self.metadata_group, self.table, self.generation, self.baseline, self.ranges.len }) |n| number(&hash, n);
+        for (self.ranges) |r| {
+            for ([_]u64{ r.group, r.shard, r.range }) |n| number(&hash, n);
+            hash.update(&r.bounds);
+        }
+        var out: [32]u8 = undefined;
+        hash.final(&out);
+        return out;
+    }
+
     pub fn digest(self: Intent, a: std.mem.Allocator) ![32]u8 {
         _ = try self.timeline();
         if (self.metadata_group == 0 or self.baseline == 0 or self.ranges.len == 0 or self.ranges.len > 4096)
@@ -177,6 +194,26 @@ pub const Ack = struct {
             return error.InvalidTimelineOwner;
         const installed = try intent.installReplica(a, route, db, position, predecessor);
         return sign(a, intent, i, installed, signer);
+    }
+
+    /// Reissue a lost receipt after election or log compaction. The raw
+    /// route and primary checkpoint must independently identify the cut.
+    /// This operation cannot install a baseline on a missing replica.
+    pub fn recover(a: std.mem.Allocator, intent: Intent, accepted: [32]u8, record: anytype, placement: Placement, db: anytype, signer: root_signing.State) !Ack {
+        const group = record.fence.route.group_id;
+        try record.verifyPreparation(a, intent, accepted);
+        const ordinal = for (intent.ranges, 0..) |route, i| {
+            if (route.group == group) break i;
+        } else return error.InvalidTimelineOwner;
+        const route = intent.ranges[ordinal];
+        if (!std.meta.eql(route.placement, placement) or signer.root_incarnation != placement.root) return error.InvalidTimelineOwner;
+        const installed = try db.verifyOrderedTimelineBaseline(.{
+            .owner = .{ .lineage = (try intent.timeline()).lineage, .incarnation = try route.domain(intent.table) },
+            .term = record.installed.term,
+            .index = record.installed.index,
+            .predecessor = 0,
+        }, Time.tick(intent.baseline), route.bounds);
+        return sign(a, intent, ordinal, installed, signer);
     }
 
     /// Only the ordered baseline installer supplies this result. A

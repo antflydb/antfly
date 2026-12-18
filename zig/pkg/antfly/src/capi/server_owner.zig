@@ -4751,6 +4751,51 @@ pub fn storageOwnerReplicatedBatchJson(
     return .ok;
 }
 
+pub fn storageOwnerStatementParticipant(owner: ?*anyopaque, request: *const kernel_owner_abi.StatementParticipantRequest, out: *kernel_owner_abi.StatementParticipantResult) callconv(.c) kernel_owner_abi.Status {
+    out.* = .{};
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    const handle = asHandle(owner) orelse return .invalid_argument;
+    if (request.group_id == 0 or request.group_id != handle.storage_owner_group_id or !borrowedBytesValid(request.table_name)) return .invalid_argument;
+    _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
+    const domain = handle.db.statementBinding().domain() orelse return .invalid_argument;
+    if (!std.meta.eql(domain, request.domain)) return .invalid_argument;
+    const modules = @import("antfly_local_sources");
+    const contract = modules.api_local_transaction_contract;
+    const table = request.table_name.slice();
+    const destination = contract.participantIdForGroup(handle.alloc, table, request.group_id) catch |err| return storageOwnerStatusFromError(err);
+    defer handle.alloc.free(destination);
+    var read = handle.db.core.store.beginReadTxn() catch |err| return storageOwnerStatusFromError(err);
+    defer read.abort();
+    const state = modules.storage_transactions.ParticipantState.read(handle.alloc, &read, .{ .lineage = request.lineage, .incarnation = domain }, request.id, destination) catch |err| switch (err) {
+        error.TxnNotFound => return .ok,
+        else => return storageOwnerStatusFromError(err),
+    };
+    defer state.deinit(handle.alloc);
+    var result: kernel_owner_abi.StatementParticipantResult = .{
+        .phase = switch (state.phase) {
+            .begun => .begun,
+            .prepared => .prepared,
+            .committed => .committed,
+            .aborted => .aborted,
+        },
+        .ordinal = state.ordinal,
+        .count = @intCast(state.members.len),
+        .timestamp = state.timestamp,
+        .certified = @intFromBool(state.certified),
+        .retired = @intFromBool(state.retired),
+    };
+    if (state.logical) |value| std.mem.writeInt(u128, &result.logical, @backingInt(value), .big);
+    for (state.members, 0..) |member, i| {
+        const ref = contract.parseParticipantRef(member) orelse return .invalid_argument;
+        const canonical = contract.participantIdForGroup(handle.alloc, table, ref.group_id) catch |err| return storageOwnerStatusFromError(err);
+        defer handle.alloc.free(canonical);
+        if (!std.mem.eql(u8, canonical, member)) return .invalid_argument;
+        result.groups[i] = ref.group_id;
+    }
+    out.* = result;
+    return .ok;
+}
+
 pub fn storageOwnerStatementProgress(owner: ?*anyopaque, request: *const kernel_owner_abi.StatementProgressRequest, out: *kernel_owner_abi.StatementProgressResult) callconv(.c) kernel_owner_abi.Status {
     out.* = .{};
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
@@ -4766,7 +4811,7 @@ pub fn storageOwnerStatementProgress(owner: ?*anyopaque, request: *const kernel_
     };
     std.mem.writeInt(u128, &result.root, binding.root, .big);
     const instant = std.mem.readInt(u128, &request.baseline, .big);
-    if (request.operation != .install and (!std.mem.allEqual(u8, &request.bounds, 0) or instant != 0 or request.term != 0 or request.index != 0 or request.predecessor != 0)) return .invalid_argument;
+    if (request.operation != .install and request.operation != .verify_install and (!std.mem.allEqual(u8, &request.bounds, 0) or instant != 0 or request.term != 0 or request.index != 0 or request.predecessor != 0)) return .invalid_argument;
     if (request.operation == .binding) {
         if (!std.mem.allEqual(u8, &request.domain, 0) or !std.mem.allEqual(u8, &request.lineage, 0)) return .invalid_argument;
         out.* = result;
@@ -4779,6 +4824,16 @@ pub fn storageOwnerStatementProgress(owner: ?*anyopaque, request: *const kernel_
             const observed = sample orelse return storageOwnerStatusFromError(error.StorageBusy);
             if (!std.meta.eql(observed.binding, binding)) return .invalid_argument;
             break :blk observed.progress;
+        },
+        .verify_install => blk: {
+            if (request.term == 0 or request.index == 0 or request.predecessor != 0 or instant == 0) return .invalid_argument;
+            const installed = handle.db.verifyOrderedTimelineBaseline(.{
+                .owner = .{ .lineage = request.lineage, .incarnation = domain },
+                .term = request.term,
+                .index = request.index,
+                .predecessor = 0,
+            }, @fromBackingInt(instant), request.bounds) catch |err| return storageOwnerStatusFromError(err);
+            break :blk installed.progress;
         },
         .install => blk: {
             if (request.term == 0 or request.index == 0 or request.predecessor >= request.index or instant == 0) return .invalid_argument;
@@ -4825,7 +4880,7 @@ pub fn storageOwnerStatementAtRaftEntry(owner: ?*anyopaque, request: *const kern
     }
     var rows = ordered.decodeRows(handle.alloc, payload, if (entry.request_json.len == 0) null else entry.request_json.slice()) catch |err| return storageOwnerStatusFromError(err);
     defer if (rows) |*r| r.deinit(handle.alloc);
-    Stamp.apply(&handle.db, fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, if (rows) |r| r.req else null, true) catch |err| {
+    ordered.applyMutation(&handle.db, fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, if (rows) |r| r.req else null, true) catch |err| {
         return storageOwnerStatusFromError(@import("../storage/server_db_adapter.zig").normalizeOrderedApplyError(err));
     };
     return .ok;

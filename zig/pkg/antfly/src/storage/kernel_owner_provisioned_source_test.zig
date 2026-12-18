@@ -2146,6 +2146,17 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         }
         const ack = try migration.Ack.install(a, intent, 21, range.placement, held, .{ .term = 1, .index = 1 }, 0, signer);
         try ack.verify(try intent.digest(a), range, signer.public_key);
+        const stored = try parsed.record.encode(a, 21);
+        defer a.free(stored);
+        const retained = try control.decode(a, 21, stored);
+        defer retained.deinit();
+        const accepted = try intent.digest(a);
+        const replacement_ack = try migration.Ack.recover(a, intent, accepted, &retained.value, range.placement, held, signer);
+        try replacement_ack.verify(accepted, range, signer.public_key);
+        try std.testing.expectError(error.InvalidTimelineOwner, migration.Ack.recover(a, intent, accepted, &retained.value, stale, held, signer));
+        var changed_cut = intent;
+        changed_cut.definition = @splat(8);
+        try std.testing.expectError(error.InvalidTableTransitionFence, migration.Ack.recover(a, changed_cut, try changed_cut.digest(a), &retained.value, range.placement, held, signer));
         const installed = try held.applyOrderedTimelineBaseline(entry, T.tick(4), bounds);
         try std.testing.expectError(error.IncompatibleTimeline, observe(held, @splat(6)));
         try std.testing.expectEqualDeep(installed, try held.applyOrderedTimelineBaseline(entry, T.tick(4), bounds));
@@ -2240,6 +2251,23 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
     const recovered = try reopened.timelineOwner("docs", 21);
     const probe = (try observe(recovered, timeline.lineage)) orelse return error.ExpectedTimeline;
     try std.testing.expectEqual(5, probe.progress.position.index);
+    try std.testing.expect((try recovered.participant(timeline.lineage, @splat(82))).phase == .absent);
+    const recovered_vote = try recovered.participant(timeline.lineage, @splat(81));
+    try std.testing.expect(recovered_vote.phase == .prepared and recovered_vote.certified == 0);
+    try std.testing.expectEqual(0, recovered_vote.ordinal);
+    try std.testing.expectEqualSlices(u64, &.{ 21, 34 }, recovered_vote.groups[0..recovered_vote.count]);
+    try std.testing.expectEqual(@backingInt(T.tick(13)), std.mem.readInt(u128, &recovered_vote.logical, .big));
     try std.testing.expectEqual(T.tick(11), probe.progress.closed);
     try std.testing.expectEqual(T.tick(13), probe.progress.last);
+    var collision: db_mod.types.BatchRequest = .{ .timestamp_ns = 19, .writes = &.{.{ .key = "prepared", .value = "{}" }} };
+    if (comptime @hasField(db_mod.types.BatchRequest, "source_producer")) collision.source_producer = .ordinary;
+    const rejected = try imports.api_internal_batch.encodeBatchRequest(a, collision);
+    defer a.free(rejected);
+    const conflict_stamp = try Stamp.encode(&fence, .{ .rows = .{ .lineage = timeline.lineage, .physical = 19, .dependency = T.tick(13) } });
+    for (0..2) |_| try std.testing.expectError(error.IntentConflict, reopened.statementAtRaftEntry("docs", route, conflict_stamp, rejected, 2, 6));
+    const conflict = try observe(recovered, timeline.lineage) orelse return error.ExpectedTimeline;
+    try std.testing.expectEqual(6, conflict.progress.position.index);
+    try std.testing.expectEqual(probe.progress.last, conflict.progress.last);
+    try std.testing.expectEqual(probe.progress.closed, conflict.progress.closed);
+    try std.testing.expectEqualDeep(recovered_vote, try recovered.participant(timeline.lineage, @splat(81)));
 }

@@ -651,6 +651,19 @@ pub const Owner = struct {
             } };
         }
 
+        pub fn participant(self: Timeline, lineage: [16]u8, id: [16]u8) !abi.StatementParticipantResult {
+            var result: abi.StatementParticipantResult = .{};
+            try statusToError(abi.antfly_storage_owner_statement_participant(self.owner.handle, &.{
+                .table_name = .fromSlice(self.table),
+                .group_id = self.group,
+                .lineage = lineage,
+                .domain = self.binding.domain() orelse return error.InvalidTimelineOwner,
+                .id = id,
+            }, &result));
+            try result.validate(self.group);
+            return result;
+        }
+
         pub fn probeTimeline(self: Timeline, lineage: [16]u8) !?visibility.TimelineProbe {
             return self.read(.{ .operation = .probe, .table_name = .fromSlice(self.table), .group_id = self.group, .lineage = lineage, .domain = self.binding.domain() orelse return error.InvalidTimelineOwner }) catch |err| switch (err) {
                 error.StorageBusy => null,
@@ -659,9 +672,17 @@ pub const Owner = struct {
         }
 
         pub fn applyOrderedTimelineBaseline(self: Timeline, entry: visibility.Entry, instant: Instant, bounds: [32]u8) !visibility.InstalledBaseline {
+            return self.baseline(entry, instant, bounds, false);
+        }
+
+        pub fn verifyOrderedTimelineBaseline(self: Timeline, entry: visibility.Entry, instant: Instant, bounds: [32]u8) !visibility.InstalledBaseline {
+            return self.baseline(entry, instant, bounds, true);
+        }
+
+        fn baseline(self: Timeline, entry: visibility.Entry, instant: Instant, bounds: [32]u8, verify_only: bool) !visibility.InstalledBaseline {
             if (!std.meta.eql(entry.owner.incarnation, self.binding.domain() orelse return error.InvalidTimelineOwner)) return error.InvalidTimelineOwner;
             var req: abi.StatementProgressRequest = .{
-                .operation = .install,
+                .operation = if (verify_only) .verify_install else .install,
                 .bounds = bounds,
                 .table_name = .fromSlice(self.table),
                 .group_id = self.group,

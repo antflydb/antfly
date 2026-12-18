@@ -1892,7 +1892,7 @@ fn nextPrimaryRawKeyAlloc(
 
 fn sourceContainsProjectedDocuments(
     projected: *docstore.DocStore,
-    source: *docstore.DocStore,
+    source_txn: *docstore.DocStore.Txn,
     alloc: std.mem.Allocator,
     group_id: u64,
     byte_range: AppliedDataRange,
@@ -1916,8 +1916,6 @@ fn sourceContainsProjectedDocuments(
     projected_cursor.setUpperBound(projected_upper);
     var projected_entry = try projected_cursor.seekAtOrAfter(projected_lower);
 
-    var source_txn = try source.beginReadTxn();
-    defer source_txn.abort();
     var source_cursor = try source_txn.openCursor();
     defer source_cursor.close();
     source_cursor.setUpperBound(source_upper);
@@ -2175,14 +2173,47 @@ pub fn reconcileAuthoritativeGroupDocumentsPaged(
     max_page_entries: usize,
     max_page_bytes: usize,
 ) !void {
+    var source_txn = try source.beginReadTxn();
+    defer source_txn.abort();
+    try reconcileAuthoritativeGroupDocumentsTxn(projected, &source_txn, false, alloc, group_id, byte_range, final_metadata_writes, max_page_entries, max_page_bytes);
+}
+
+pub fn reconcileAuthoritativeGroupDocumentsTxn(
+    projected: *docstore.DocStore,
+    source_txn: *docstore.DocStore.Txn,
+    exact_repair: bool,
+    alloc: std.mem.Allocator,
+    group_id: u64,
+    byte_range: AppliedDataRange,
+    final_metadata_writes: []const docstore.KVPair,
+    max_page_entries: usize,
+    max_page_bytes: usize,
+) !void {
     if (max_page_entries == 0 or max_page_bytes == 0) return error.InvalidArgument;
     if (byte_range.start.len > 0 and byte_range.end.len > 0 and
         std.mem.order(u8, byte_range.start, byte_range.end) != .lt)
     {
         return error.InvalidAppliedDataRange;
     }
-    if (!try sourceContainsProjectedDocuments(projected, source, alloc, group_id, byte_range))
-        return error.SplitSourceProjectionNotReady;
+    if (!try sourceContainsProjectedDocuments(projected, source_txn, alloc, group_id, byte_range)) {
+        if (!exact_repair) return error.SplitSourceProjectionNotReady;
+        // The raw projection cannot know which prepared keys COMMIT deleted.
+        // Rebuild only after the native receipt and owner have been verified.
+        // No handoff may observe the intermediate pages.
+        if (try currentSplitState(projected, alloc, group_id)) |state| {
+            freeSplitState(alloc, state);
+            return error.SplitSourceProjectionNotReady;
+        }
+        const logical_prefix = try groupDocumentPrefixAlloc(alloc, group_id);
+        defer alloc.free(logical_prefix);
+        const lower = try internal_keys.documentRangeLowerAlloc(alloc, logical_prefix);
+        defer alloc.free(lower);
+        const upper = (try internal_keys.documentRangeUpperAlloc(alloc, logical_prefix)) orelse return error.InvalidAppliedDataRange;
+        defer alloc.free(upper);
+        var scratch = DeletePhysicalRangeScratch{};
+        defer scratch.deinit(alloc);
+        try deleteGroupDocumentPhysicalRangePagedWithScratch(projected, alloc, logical_prefix, lower, upper, &scratch, max_page_entries, max_page_bytes);
+    }
 
     const source_lower = try internal_keys.documentRangeLowerAlloc(alloc, byte_range.start);
     defer alloc.free(source_lower);
@@ -2192,8 +2223,6 @@ pub fn reconcileAuthoritativeGroupDocumentsPaged(
         null;
     defer if (source_upper) |bound| alloc.free(bound);
 
-    var source_txn = try source.beginReadTxn();
-    defer source_txn.abort();
     // The Raft projection stores API values, never schema-bound AROW bytes.
     // Cache one immutable layout for this streaming snapshot; this is bounded
     // by one schema rather than the number of rows or historical epochs.

@@ -454,11 +454,20 @@ test "retained read client search cohort intersects native primary pins after co
         var manager = try tx.TxnManager.init(a, database.core.store);
         defer manager.deinit();
         const destination = if (i == 0) target else idle_target;
-        const begin = try ordered.encodeParticipant(a, destination, .{
-            .id = id,
-            .groups = &ids,
-            .operation = .{ .begin = .{ .timestamp = 100, .created = 100 } },
-        });
+        const before_begin = try database.probeTimeline(timeline.lineage) orelse return error.ExpectedLeaderProbe;
+        var begin_proof = if (i == 0) proof12 else idle_proof;
+        begin_proof.term = 5;
+        begin_proof.applied_index = index - 2;
+        var begin_ready = if (i == 0) admission else idle_admission;
+        begin_ready.group_id = ids[i];
+        begin_ready.term = 5;
+        begin_ready.completed = index - 2;
+        begin_ready.committed = index - 2;
+        begin_ready.current_term_barrier = .{ .term = 5, .index = index - 2 };
+        var start_request = db_mod.types.BatchRequest{ .transaction = .{ .begin = .{ .txn_id = id, .participants = &roster, .begin_timestamp = 100, .created_at_ns = 100, .topology_epoch = destination.fence.topology_epoch } } };
+        if (comptime @hasField(@TypeOf(start_request.transaction.?.begin), "ordinary_producer")) start_request.transaction.?.begin.ordinary_producer = true;
+        const start_clock = receipts.visibility.RowClock{ .lineage = timeline.lineage, .physical = 24 };
+        const begin = try ordered.proposeMutation(a, destination, begin_proof, before_begin, begin_ready, index - 2, start_clock, start_request, .{}, null);
         defer a.free(begin);
         for (0..2) |_| try ordered.apply(a, database, destination, .{ .term = 5, .index = index - 1 }, begin, false);
         var command = ordered.Participant{
@@ -483,7 +492,13 @@ test "retained read client search cohort intersects native primary pins after co
         ready.committed = index - 1;
         ready.current_term_barrier = .{ .term = 5, .index = index - 1 };
         try std.testing.expectError(error.ReadUnavailable, ordered.proposeParticipant(a, destination, prepare_proof, prepared_probe, ready, index, command));
-        const prepare = try ordered.proposeParticipant(a, destination, prepare_proof, prepared_probe, ready, index - 1, command);
+        var phase = ordered.ParticipantProbe{ .phase = .begun, .ordinal = @intCast(i), .count = 2, .timestamp = 100 };
+        @memcpy(phase.groups[0..2], &ids);
+        const vote_clock = receipts.visibility.RowClock{ .lineage = timeline.lineage, .physical = if (i == 0) 27 else 31, .dependency = T.tick(23) };
+        var prepare_request = db_mod.types.BatchRequest{ .timestamp_ns = 25, .writes = &.{.{ .key = command.operation.prepare.writes[0].key, .value = command.operation.prepare.writes[0].value }}, .transaction = .{ .prepare = .{ .txn_id = id, .topology_epoch = destination.fence.topology_epoch } } };
+        if (comptime @hasField(@TypeOf(prepare_request.transaction.?.prepare), "ordinary_producer")) prepare_request.transaction.?.prepare.ordinary_producer = true;
+        try std.testing.expectError(error.InvalidTimelineVote, ordered.proposeMutation(a, destination, prepare_proof, prepared_probe, ready, index - 1, vote_clock, prepare_request, .{}, null));
+        const prepare = try ordered.proposeMutation(a, destination, prepare_proof, prepared_probe, ready, index - 1, vote_clock, prepare_request, phase, null);
         defer a.free(prepare);
         var participant_entry = try ordered.decode(a, destination, prepare);
         defer participant_entry.deinit(a);
@@ -527,7 +542,48 @@ test "retained read client search cohort intersects native primary pins after co
     decisions[0].route = .{ .roster = &roster, .ordinal = 0 };
     decisions[0].commit = votes[1].at;
     decisions[0].votes = &votes;
-    try left.resolveTimelineDecision(id, 200, decisions[0]);
+    try std.testing.expectError(error.IncompletePrepare, ordered.encodeCoordinatorDecision(a, target, id, &ids, 200, votes[0..1]));
+    try std.testing.expectError(error.InvalidTimelineVote, ordered.encodeCoordinatorDecision(a, target, id, &ids, 200, &.{ votes[1], votes[0] }));
+    const coordinator_commit = try ordered.encodeCoordinatorDecision(a, target, id, &ids, 200, &votes);
+    defer a.free(coordinator_commit);
+    const Peer = struct {
+        sample: ordered.ParticipantProbe,
+        expected: tx.TxnId,
+        pub fn read(self: @This(), group: u64, requested: tx.TxnId) !ordered.ParticipantProbe {
+            if (!std.meta.eql(self.expected, requested) or self.sample.groups[self.sample.ordinal] != group) return error.InvalidTimelineOwner;
+            return self.sample;
+        }
+    };
+    var replies: [2]ordered.ParticipantProbe = undefined;
+    for (&replies, votes, 0..) |*reply, vote, i| {
+        reply.* = .{ .phase = .prepared, .count = 2, .ordinal = @intCast(i), .timestamp = 100 };
+        @memcpy(reply.groups[0..2], &ids);
+        std.mem.writeInt(u128, &reply.logical, @backingInt(vote.at), .big);
+    }
+    var peer = Peer{ .sample = replies[1], .expected = id };
+    const commit_plan = try ordered.DecisionPlan.collect(id, true, 200, replies[0], peer);
+    const resolve_request = db_mod.types.BatchRequest{ .transaction = .{ .resolve = .{ .txn_id = id, .status = .committed, .commit_version = 200 } } };
+    var commit_proof = proof12;
+    commit_proof.applied_index = 13;
+    commit_proof.term = 6;
+    var commit_ready = admission;
+    commit_ready.completed = 13;
+    commit_ready.committed = 13;
+    commit_ready.term = 6;
+    commit_ready.current_term_barrier = .{ .term = 6, .index = 13 };
+    const commit_probe = try left.probeTimeline(timeline.lineage) orelse return error.ExpectedLeaderProbe;
+    var changed = replies[0];
+    std.mem.writeInt(u128, &changed.logical, @backingInt(T.tick(28)), .big);
+    try std.testing.expectError(error.InvalidTimelineVote, ordered.proposeMutation(a, target, commit_proof, commit_probe, commit_ready, 13, clock12, resolve_request, changed, &commit_plan));
+    const leader_bytes = try ordered.proposeMutation(a, target, commit_proof, commit_probe, commit_ready, 13, clock12, resolve_request, replies[0], &commit_plan);
+    defer a.free(leader_bytes);
+    try std.testing.expectEqualSlices(u8, coordinator_commit, leader_bytes);
+    peer.sample.phase = .begun;
+    try std.testing.expectError(error.IncompletePrepare, ordered.DecisionPlan.collect(id, true, 200, replies[0], peer));
+    peer.sample = replies[1];
+    peer.sample.groups[0] = 99;
+    try std.testing.expectError(error.InvalidTimelineDecision, ordered.DecisionPlan.collect(id, true, 200, replies[0], peer));
+    for (0..2) |_| try ordered.apply(a, &left, target, .{ .term = 6, .index = 14 }, coordinator_commit, false);
     try std.testing.expectError(error.IndexRebuilding, sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts));
     try std.testing.expect(l.held == null and r.held == null);
     {
@@ -547,7 +603,23 @@ test "retained read client search cohort intersects native primary pins after co
         try std.testing.expectError(error.InvalidTimelineDecision, recovered.delivery(decisions[0].entry.owner, coordinator_key, decisions[1].entry));
         try std.testing.expectError(error.InvalidTimelineDecision, recovered.delivery(decisions[0].entry.owner, "absent", decisions[1].entry));
         decisions[1] = try recovered.delivery(decisions[0].entry.owner, participant_key, decisions[1].entry);
-        for (0..2) |_| try right.resolveTimelineDecision(recovered.id, recovered.resolutionTimestamp(), decisions[1]);
+        try std.testing.expectError(error.InvalidTimelineOwner, ordered.encodeDelivery(a, idle_target, decisions[1].entry.owner, recovered));
+        try std.testing.expectError(error.InvalidTimelineDecision, ordered.encodeDelivery(a, target, recovered.owner, recovered));
+        const delivery = try ordered.encodeDelivery(a, idle_target, recovered.owner, recovered);
+        defer a.free(delivery);
+        peer.sample = replies[0];
+        try std.testing.expectError(error.InvalidTimelineDecision, ordered.DecisionPlan.collect(id, true, 200, replies[1], peer));
+        peer.sample.phase = .committed;
+        peer.sample.timestamp = recovered.resolutionTimestamp();
+        std.mem.writeInt(u128, &peer.sample.logical, @backingInt(recovered.logical.?), .big);
+        const follower_plan = try ordered.DecisionPlan.collect(id, true, 200, replies[1], peer);
+        const receiver_bytes = try follower_plan.encode(a, idle_target);
+        defer a.free(receiver_bytes);
+        try std.testing.expectEqualSlices(u8, delivery, receiver_bytes);
+        var decoded = try ordered.decode(a, idle_target, delivery);
+        defer decoded.deinit(a);
+        try std.testing.expect(decoded.rows == null and decoded.committed_participant);
+        for (0..2) |_| try ordered.apply(a, &right, idle_target, .{ .term = 6, .index = 113 }, delivery, false);
         decisions[1].route = .{ .roster = &wrong, .ordinal = 1 };
         try std.testing.expectError(error.InvalidTimelineDecision, right.resolveTimelineDecision(recovered.id, recovered.resolutionTimestamp(), decisions[1]));
     }
@@ -596,6 +668,135 @@ test "retained read client search cohort intersects native primary pins after co
     try std.testing.expectError(error.InvalidTimelineDecision, right.resolveTimelineDecision(next_id, 202, abort));
     abort.route.?.ordinal = 1;
     try right.resolveTimelineDecision(next_id, 202, abort);
+
+    // A failed prepare can leave BEGIN at both owners. Recover the
+    // coordinator's actual abort time, including after a term change.
+    const aborted_id: tx.TxnId = @splat(58);
+    for ([_]*db_mod.DB{ &left, &right }, 0..) |database, i| {
+        const destination = if (i == 0) target else idle_target;
+        const start = try ordered.encodeParticipant(a, destination, .{
+            .id = aborted_id,
+            .groups = &ids,
+            .operation = .{ .begin = .{ .timestamp = 210, .created = 210 } },
+        });
+        defer a.free(start);
+        try ordered.apply(a, database, destination, .{ .term = 7, .index = if (i == 0) 15 else 118 }, start, false);
+    }
+    const aborted = try ordered.encodeCoordinatorDecision(a, target, aborted_id, &ids, 220, null);
+    defer a.free(aborted);
+    for (0..2) |_| try ordered.apply(a, &left, target, .{ .term = 7, .index = 16 }, aborted, false);
+    var durable = try left.core.store.beginReadTxn();
+    defer durable.abort();
+    const outcome = try tx.CoordinatorDecision.read(a, &durable, aborted_id);
+    defer outcome.deinit(a);
+    var completion = ordered.Completion{ .decision = outcome };
+    for (0..2) |_| try completion.observe(a, target, &left);
+    try std.testing.expectError(error.IncompleteDelivery, completion.encodeComplete(a, target));
+    try std.testing.expectError(error.InvalidTimelineOwner, completion.observe(a, idle_target, &left));
+    try std.testing.expectError(error.MissingTimelineDecision, completion.observe(a, idle_target, &right));
+    const notice = try ordered.encodeDelivery(a, idle_target, outcome.owner, outcome);
+    defer a.free(notice);
+    var decoded_abort = try ordered.decode(a, idle_target, notice);
+    defer decoded_abort.deinit(a);
+    try std.testing.expect(decoded_abort.rows == null and !decoded_abort.committed_participant);
+    for (0..2) |_| try ordered.apply(a, &right, idle_target, .{ .term = 8, .index = 119 }, notice, false);
+    try std.testing.expectEqual(tx.TxnStatus.aborted, try follower.getTransactionStatus(aborted_id));
+    // Discard the reducer as if its coordinator died after delivery but
+    // before any ack. Both outcomes must be independently recoverable.
+    const committed = try tx.CoordinatorDecision.read(a, &durable, id);
+    defer committed.deinit(a);
+    for ([_]tx.CoordinatorDecision{ outcome, committed }, 0..) |terminal, offset| {
+        var cold = ordered.Completion{ .decision = terminal };
+        try cold.observe(a, idle_target, &right);
+        try std.testing.expectError(error.IncompleteDelivery, cold.encodeComplete(a, idle_target));
+        try cold.observe(a, target, &left);
+        try std.testing.expectError(error.InvalidTimelineDecision, cold.encodeComplete(a, idle_target));
+        const seal = try cold.encodeComplete(a, target);
+        defer a.free(seal);
+        const seal_index: u64 = 17 + 2 * offset;
+        try ordered.apply(a, &left, target, .{ .term = 9, .index = seal_index }, seal, false);
+        try std.testing.expect(!try left.cleanupTransactionMetadataIfEligible(terminal.id, 1000, 1000));
+        var after_release = replies[1];
+        after_release.phase = if (terminal.logical != null) .committed else .aborted;
+        after_release.timestamp = terminal.resolutionTimestamp();
+        after_release.logical = @splat(0);
+        if (terminal.logical) |instant| std.mem.writeInt(u128, &after_release.logical, @backingInt(instant), .big);
+        for ([_]*db_mod.DB{ &right, &left }, 0..) |database, i| {
+            const destination = if (i == 0) idle_target else target;
+            // Recover the certificate independently of the follower receipt.
+            var checkpoint = try left.core.store.beginReadTxn();
+            defer checkpoint.abort();
+            const sealed = try tx.CoordinatorDecision.read(a, &checkpoint, terminal.id);
+            defer sealed.deinit(a);
+            try std.testing.expect(sealed.certified);
+            var resumed = ordered.Completion{ .decision = sealed };
+            try std.testing.expectError(error.IncompleteDelivery, resumed.encodeComplete(a, target));
+            var remote = Peer{ .expected = sealed.id, .sample = after_release };
+            remote.sample.timestamp += 1;
+            try std.testing.expectError(error.InvalidTimelineDecision, resumed.observeFollower(a, target.table, ids[1], remote));
+            remote.sample = after_release;
+            try resumed.observeFollower(a, target.table, ids[1], remote);
+            if (i == 0) try std.testing.expectError(error.IncompleteDelivery, resumed.encodeComplete(a, target));
+            const ack = try resumed.encodeComplete(a, destination);
+            defer a.free(ack);
+            const base: u64 = if (i == 0) 120 else 18 + offset;
+            for (0..2) |_| try ordered.apply(a, database, destination, .{ .term = 9, .index = base + offset }, ack, false);
+            var ledger = try tx.TxnManager.init(a, database.core.store);
+            defer ledger.deinit();
+            const pending = try ledger.getUnresolvedParticipants(a, terminal.id);
+            defer tx.freeParticipantList(a, pending);
+            try std.testing.expectEqual(0, pending.len);
+            if (i == 0) {
+                {
+                    var snapshot = try right.core.store.beginReadTxn();
+                    defer snapshot.abort();
+                    const applied = try tx.ParticipantState.read(a, &snapshot, right_owner, terminal.id, roster[1]);
+                    defer applied.deinit(a);
+                    try std.testing.expect(applied.retired);
+                    after_release.retired = @intFromBool(applied.retired);
+                }
+                try std.testing.expect(try right.cleanupTransactionMetadataIfEligible(terminal.id, 1000, 1000));
+                try ordered.apply(a, &right, idle_target, .{ .term = 9, .index = base + offset }, ack, false);
+                try std.testing.expectError(error.MissingTimelineDecision, ordered.apply(a, &right, idle_target, .{ .term = 9, .index = base + offset + 1 }, ack, false));
+            }
+        }
+    }
+    // The coordinator can lose the first follower's BEGIN entirely.
+    // Never infer success from absence or a successful proposal.
+    const missed: tx.TxnId = @splat(59);
+    const start_missed = ordered.Participant{ .id = missed, .groups = &ids, .operation = .{ .begin = .{ .timestamp = 230, .created = 230 } } };
+    const started = try ordered.encodeParticipant(a, target, start_missed);
+    defer a.free(started);
+    try ordered.apply(a, &left, target, .{ .term = 9, .index = 21 }, started, false);
+    const cancel = try ordered.encodeCoordinatorDecision(a, target, missed, &ids, 240, null);
+    defer a.free(cancel);
+    try ordered.apply(a, &left, target, .{ .term = 9, .index = 22 }, cancel, false);
+    var restarted = try left.core.store.beginReadTxn();
+    defer restarted.abort();
+    const cancelled = try tx.CoordinatorDecision.read(a, &restarted, missed);
+    defer cancelled.deinit(a);
+    const fence_bytes = try ordered.encodeDelivery(a, idle_target, cancelled.owner, cancelled);
+    defer a.free(fence_bytes);
+    for ([_]u64{ 122, 122, 123 }) |index| try ordered.apply(a, &right, idle_target, .{ .term = 10, .index = index }, fence_bytes, false);
+    try std.testing.expectEqual(tx.TxnStatus.aborted, try follower.getTransactionStatus(missed));
+    try std.testing.expect(!try follower.hasIntents(missed));
+    const late = try ordered.encodeParticipant(a, idle_target, start_missed);
+    defer a.free(late);
+    try std.testing.expectError(error.DecisionConflict, ordered.apply(a, &right, idle_target, .{ .term = 10, .index = 124 }, late, false));
+    var recovered_completion = ordered.Completion{ .decision = cancelled };
+    try recovered_completion.observe(a, target, &left);
+    try recovered_completion.observe(a, idle_target, &right);
+    const abort_seal = try recovered_completion.encodeComplete(a, target);
+    defer a.free(abort_seal);
+    try ordered.apply(a, &left, target, .{ .term = 10, .index = 23 }, abort_seal, false);
+    var read_seal = try left.core.store.beginReadTxn();
+    defer read_seal.abort();
+    const sealed_cancel = try tx.CoordinatorDecision.read(a, &read_seal, missed);
+    defer sealed_cancel.deinit(a);
+    const release = ordered.Completion{ .decision = sealed_cancel };
+    const retire = try release.encodeComplete(a, idle_target);
+    defer a.free(retire);
+    try ordered.apply(a, &right, idle_target, .{ .term = 10, .index = 124 }, retire, false);
 }
 
 pub fn rankedAggregation(comptime Owner: type) !void {

@@ -385,7 +385,78 @@ fn coordinatorTime(alloc: Allocator, id: TxnId, roster: []const []const u8, vote
     return @import("statement_timeline.zig").decision(roster.len, times);
 }
 
+/// A single primary read supplies identity, enlistment and either the
+/// reservation or the terminal decision. No probe followed by a second
+/// read of the now potentially different transaction.
+pub const ParticipantState = struct {
+    phase: enum { begun, prepared, committed, aborted },
+    ordinal: u32,
+    members: [][]u8,
+    logical: ?VisibilityTime,
+    timestamp: u64,
+    certified: bool,
+    retired: bool = false,
+
+    pub fn deinit(self: ParticipantState, alloc: Allocator) void {
+        freeParticipantList(alloc, self.members);
+    }
+
+    pub fn read(alloc: Allocator, txn: anytype, owner: RecoveryOwner, id: TxnId, destination: []const u8) !ParticipantState {
+        const held = try range_visibility.recoveryOwner(txn) orelse return error.MissingTimelineBaseline;
+        if (!std.meta.eql(held, owner)) return error.InvalidTimelineOwner;
+        const record = try decodeRecord(txn.get(&makeRecordKey(id)) catch |err| switch (err) {
+            error.NotFound => return error.TxnNotFound,
+            else => return err,
+        });
+        if (!record.coordinator_known or !record.prepared_known) return error.InvalidTimelineDecision;
+        const members = try decodeParticipantList(alloc, try txn.get(&makeSidecarKey(participants_prefix, id)));
+        errdefer freeParticipantList(alloc, members);
+        if (members.len == 0 or members.len > 64) return error.InvalidTimelineDecision;
+        var ordinal: ?u32 = null;
+        for (members, 0..) |member, i| {
+            if (member.len == 0) return error.InvalidTimelineDecision;
+            for (members[0..i]) |prior| if (std.mem.eql(u8, prior, member)) return error.InvalidTimelineDecision;
+            if (std.mem.eql(u8, member, destination)) ordinal = @intCast(i);
+        }
+        const index = ordinal orelse return error.InvalidTimelineVote;
+        if (record.coordinator != (index == 0)) return error.InvalidTimelineVote;
+        var result = ParticipantState{ .phase = .begun, .ordinal = index, .members = members, .logical = null, .timestamp = record.begin_timestamp, .certified = false };
+        const evidence = try range_visibility.outcome(txn, id);
+        if (record.status == .pending) {
+            if (evidence != null) return error.InvalidTimelineDecision;
+            if (record.prepared) {
+                const vote = try range_visibility.readReservation(txn, id);
+                if (vote.ordinal != index) return error.InvalidTimelineVote;
+                result.phase = .prepared;
+                result.logical = vote.at;
+            } else if (txn.get(&range_visibility.intentKey(id))) |_| return error.InvalidTimelineVote else |err| if (err != error.NotFound) return err;
+        } else {
+            const decision = evidence orelse return error.MissingTimelineDecision;
+            if (decision.ordinal != index or !record.intents_resolved_known or !record.intents_resolved or
+                (record.status == .committed) != (decision.commit != null) or record.finalized_at == 0 or
+                (record.status == .committed and record.commit_version != record.finalized_at)) return error.InvalidTimelineDecision;
+            result.phase = if (record.status == .committed) .committed else .aborted;
+            result.logical = decision.commit;
+            result.timestamp = record.finalized_at;
+            result.certified = decision.certified;
+            // Read the resolution index in the very same primary view. A
+            // terminal decision alone does not authorize coordinator GC.
+            const resolved = try resolvedParticipantsInRead(alloc, txn, id);
+            defer freeParticipantList(alloc, resolved);
+            for (resolved) |name| {
+                for (members) |member| {
+                    if (std.mem.eql(u8, name, member)) break;
+                } else return error.InvalidTimelineDecision;
+            }
+            result.retired = resolved.len == members.len;
+            if (result.retired and index == 0 and !result.certified) return error.InvalidTimelineDecision;
+        }
+        return result;
+    }
+};
+
 pub const CoordinatorDecision = struct {
+    certified: bool = false,
     owner: RecoveryOwner,
     id: TxnId,
     status: TxnStatus,
@@ -403,8 +474,8 @@ pub const CoordinatorDecision = struct {
     /// Construct a borrowed delivery only from a reread coordinator
     /// outcome. The destination comes from the receiving owner's route.
     /// Transport still authenticates the coordinator and the range.
-    pub fn delivery(self: CoordinatorDecision, authority: RecoveryOwner, destination: []const u8, entry: range_visibility.Entry) !TimelineDecision {
-        if (!std.meta.eql(self.owner, authority) or !std.meta.eql(authority.lineage, entry.owner.lineage))
+    pub fn recipientOrdinal(self: CoordinatorDecision, authority: RecoveryOwner, destination: []const u8, lineage: @FieldType(RecoveryOwner, "lineage")) !u32 {
+        if (!std.meta.eql(self.owner, authority) or !std.meta.eql(authority.lineage, lineage))
             return error.InvalidTimelineOwner;
         if (destination.len == 0 or self.participants.len < 2 or self.participants.len > 64 or
             self.resolutionTimestamp() == 0 or self.status == .pending or (self.status == .committed) != (self.logical != null))
@@ -418,6 +489,11 @@ pub const CoordinatorDecision = struct {
         }
         const index = ordinal orelse return error.InvalidTimelineDecision;
         if (index == 0) return error.InvalidTimelineDecision;
+        return index;
+    }
+
+    pub fn delivery(self: CoordinatorDecision, authority: RecoveryOwner, destination: []const u8, entry: range_visibility.Entry) !TimelineDecision {
+        const index = try self.recipientOrdinal(authority, destination, entry.owner.lineage);
         return .{
             .entry = entry,
             .commit = self.logical,
@@ -441,11 +517,12 @@ pub const CoordinatorDecision = struct {
         errdefer freeParticipantList(alloc, members);
         if (members.len == 0) return error.IncompletePrepare;
         const authority = try range_visibility.recoveryOwner(txn) orelse return error.MissingTimelineBaseline;
-        return .{ .owner = authority, .id = id, .status = record.status, .version = record.commit_version, .finalized_at = record.finalized_at, .logical = evidence.commit, .participants = members };
+        return .{ .certified = evidence.certified, .owner = authority, .id = id, .status = record.status, .version = record.commit_version, .finalized_at = record.finalized_at, .logical = evidence.commit, .participants = members };
     }
 };
 
 const TimelineEffect = struct {
+    unstarted: bool = false,
     decision_route: ?DecisionRoute = null,
     prepare_roster: ?[]const []const u8 = null,
     votes: []const TimelineVote = &.{},
@@ -467,7 +544,22 @@ const TimelineEffect = struct {
         const roster_key = makeSidecarKey(participants_prefix, id);
         for (writes) |pair| if (std.mem.eql(u8, pair.key, &roster_key)) return error.InvalidTimelineRecord;
         for (deletes) |key| if (std.mem.eql(u8, key, &roster_key)) return error.InvalidTimelineRecord;
-        if (self.decision_route) |route| try route.verify(alloc, batch, id, self.command == .resolve);
+        if (self.unstarted) {
+            const route = self.decision_route orelse return error.InvalidTimelineDecision;
+            if (self.command != .abort_unprepared or route.ordinal == 0 or route.ordinal >= route.roster.len or
+                route.roster.len > 64 or self.command.abort_unprepared.ordinal != route.ordinal)
+                return error.InvalidTimelineDecision;
+            for (route.roster, 0..) |member, i| {
+                if (member.len == 0) return error.InvalidTimelineDecision;
+                for (route.roster[0..i]) |prior| if (std.mem.eql(u8, prior, member)) return error.InvalidTimelineDecision;
+            }
+            inline for (.{ records_prefix, participants_prefix, resolved_participants_prefix, participant_index_prefix, resolved_index_prefix, schema_leases_prefix, intent_keys_prefix, intent_admission_prefix, read_admission_prefix }) |prefix| {
+                if (batch.get(&makeSidecarKey(prefix, id))) |_| return error.InvalidTimelineDecision else |err| if (err != error.NotFound) return err;
+            }
+            const members = try encodeParticipantList(alloc, route.roster);
+            defer alloc.free(members);
+            try batch.put(&roster_key, members);
+        } else if (self.decision_route) |route| try route.verify(alloc, batch, id, self.command == .resolve);
         if (self.command == .prepare) {
             if (self.command.prepare.ordinal) |index| {
                 const record = try decodeRecord(try batch.get(&makeRecordKey(id)));
@@ -503,8 +595,8 @@ pub fn verifyDecisionReplay(store: *DocStore, id: TxnId, version: u64, decision:
     defer read.abort();
     const marker = try visibility_receipts.readOrderedApplyReceiptTxn(&read) orelse return error.InvalidTimelinePosition;
     try range_visibility.verifyHead(&read, decision.entry.owner, marker);
-    if (decision.route) |route| try route.verify(store.alloc, &read, id, false);
     const evidence = try range_visibility.outcome(&read, id) orelse return error.MissingTimelineDecision;
+    if (decision.route) |route| try route.verify(store.alloc, &read, id, false);
     if (evidence.ordinal != decision.ordinal() or !std.meta.eql(evidence.commit, decision.commit)) return error.InvalidTimelineDecision;
     const record = try decodeRecord(try read.get(&makeRecordKey(id)));
     if (version == 0 or record.finalized_at != version or !record.intents_resolved_known or !record.intents_resolved or
@@ -539,6 +631,8 @@ pub const DecisionRoute = struct {
 };
 
 pub const TimelineDecision = struct {
+    /// Only an authenticated participant delivery may fence an absent BEGIN.
+    fence_unstarted: bool = false,
     route: ?DecisionRoute = null,
     entry: range_visibility.Entry,
     commit: ?VisibilityTime,
@@ -1249,7 +1343,11 @@ pub const TxnManager = struct {
     ) !ResolutionOutcome {
         const rec_key = makeRecordKey(txn_id);
         const schema_lease_key = makeSidecarKey(schema_leases_prefix, txn_id);
-        var record = try self.loadTransactionRecord(txn_id);
+        var record = self.loadTransactionRecord(txn_id) catch |err| {
+            if (err == error.TxnNotFound and status == .aborted and extra_batch.timeline_decision != null and extra_batch.timeline_decision.?.fence_unstarted)
+                return self.fenceUnstarted(txn_id, timestamp, extra_batch.timeline_decision.?);
+            return err;
+        };
         var resolved_participant_key: [resolved_participants_prefix.len + 16]u8 = undefined;
         var resolved_participant_value: ?[]u8 = null;
         defer if (resolved_participant_value) |value| self.alloc.free(value);
@@ -1661,6 +1759,41 @@ pub const TxnManager = struct {
         return std.mem.startsWith(u8, entry.key, intents_prefix);
     }
 
+    // ABORT may outrun BEGIN. Write the negative decision, full roster,
+    // receipt and ordinal together so a delayed prepare cannot resurrect it.
+    fn fenceUnstarted(self: *TxnManager, id: TxnId, timestamp: u64, decision: TimelineDecision) !ResolutionOutcome {
+        if (timestamp == 0 or decision.commit != null or decision.votes.len != 0 or !decision.fence_unstarted)
+            return error.InvalidTimelineDecision;
+        const route = decision.route orelse return error.InvalidTimelineDecision;
+        inline for (.{ intents_prefix, intent_members_prefix, read_members_prefix, participant_index_prefix, resolved_index_prefix }) |family| {
+            const prefix = makeSidecarKey(family, id);
+            const leftovers = try backend_scan.scanPrefix(self.alloc, &self.store, &prefix);
+            defer backend_scan.freeResults(self.alloc, leftovers);
+            if (leftovers.len != 0) return error.InvalidTimelineDecision;
+        }
+        const key = makeRecordKey(id);
+        const value = try self.encodeRecord(.{
+            .status = .aborted,
+            .begin_timestamp = timestamp,
+            .commit_version = 0,
+            .created_at = timestamp,
+            .finalized_at = timestamp,
+            .retain_terminal = true,
+            .intents_resolved = true,
+            .intents_resolved_known = true,
+        });
+        defer self.alloc.free(value);
+        const change = ReservationChange{ .previous = 0, .next = 0, .timeline_id = id, .timeline = .{
+            .unstarted = true,
+            .entry = decision.entry,
+            .decision_route = route,
+            .command = .{ .abort_unprepared = .{ .id = id, .ordinal = route.ordinal } },
+        } };
+        const writes = [_]docstore.KVPair{.{ .key = &key, .value = value }};
+        try self.applyBatchWithReservation(&writes, &.{}, null, change);
+        return .{ .applied = false, .replay_sequence = 0 };
+    }
+
     pub fn hasIntents(self: *TxnManager, txn_id: TxnId) !bool {
         const record = try self.loadTransactionRecord(txn_id);
         if (record.intents_resolved_known and record.intents_resolved) return false;
@@ -1920,26 +2053,10 @@ pub const TxnManager = struct {
         if (participant.len == 0 or roster.len == 0) return error.InvalidTimelineVote;
         var read = try self.store.beginRead();
         defer read.abort();
-        const actual = try range_visibility.recoveryOwner(&read) orelse return error.MissingTimelineBaseline;
-        if (!std.meta.eql(owner, actual)) return error.InvalidTimelineOwner;
-        const record = try decodeRecord(try read.get(&makeRecordKey(id)));
-        if (record.status != .pending or !record.prepared or !record.coordinator_known or
-            record.coordinator != std.mem.eql(u8, roster[0], participant) or
-            try range_visibility.outcome(&read, id) != null) return error.InvalidTimelineVote;
-        const members = try decodeParticipantList(self.alloc, try read.get(&makeSidecarKey(participants_prefix, id)));
-        defer freeParticipantList(self.alloc, members);
-        if (!participantListsEqual(members, roster)) return error.InvalidTimelineVote;
-        var found = false;
-        for (members) |member| {
-            if (!std.mem.eql(u8, member, participant)) continue;
-            if (found) return error.InvalidTimelineVote;
-            found = true;
-        }
-        if (!found) return error.InvalidTimelineVote;
-        const vote = try range_visibility.readReservation(&read, id);
-        const index = vote.ordinal orelse return error.InvalidTimelineVote;
-        if (index >= members.len or !std.mem.eql(u8, members[index], participant)) return error.InvalidTimelineVote;
-        return .{ .id = id, .participant = participant, .at = vote.at };
+        const observed = try ParticipantState.read(self.alloc, &read, owner, id, participant);
+        defer observed.deinit(self.alloc);
+        if (observed.phase != .prepared or !participantListsEqual(observed.members, roster)) return error.InvalidTimelineVote;
+        return .{ .id = id, .participant = participant, .at = observed.logical orelse return error.InvalidTimelineVote };
     }
 
     /// Rehydrate the roster one coordinator at a time. All authority must
@@ -3366,8 +3483,15 @@ fn resolvedParticipantsInRead(alloc: Allocator, read: anytype, txn_id: TxnId) ![
         entry = try cursor.next();
     }
     const marker_key = makeSidecarKey(participant_index_prefix, txn_id);
-    const indexed = try ParticipantIndex.decode(try read.get(&marker_key));
-    if (count != indexed.resolved or names.count() > indexed.enlisted) return error.InvalidTxnRecord;
+    if (read.get(&marker_key)) |bytes| {
+        const indexed = try ParticipantIndex.decode(bytes);
+        if (count != indexed.resolved or names.count() > indexed.enlisted) return error.InvalidTxnRecord;
+    } else |err| {
+        // A BEGIN with no indexed acknowledgments can have only a legacy
+        // resolution sidecar, or no acknowledgments yet.
+        if (err != error.NotFound) return err;
+        if (count != 0) return error.InvalidTxnRecord;
+    }
     const result = try alloc.alloc([]u8, names.count());
     var initialized: usize = 0;
     errdefer {

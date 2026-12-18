@@ -1061,8 +1061,75 @@ pub const RaftApplyStore = struct {
         );
     }
 
+    // The raw Raft watermark is durable before the native transaction.
+    // A retired projection can be rebuilt only from a matching native head.
+    // Verify that head in the same transaction used to stream the documents.
+    fn verifyStatementProjection(
+        projected: *docstore.DocStore,
+        source_txn: *docstore.DocStore.Txn,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        expected: AppliedDataBatch,
+        root_incarnation: u128,
+        marker_key: []const u8,
+        byte_range: AppliedDataRange,
+    ) !bool {
+        const receipts = @import("antfly_local_sources").storage_db_apply_receipts;
+        var read = try projected.beginReadTxn();
+        defer read.abort();
+        var route = try shard_state_store.statementRouteTxn(&read, alloc, group_id) orelse return false;
+        defer route.deinit();
+        const ranked = @import("antfly_local_sources").storage_statement_read_fence.RankedRead;
+        if (!std.meta.eql(route.value.bounds, ranked.rangeDigest(byte_range.start, byte_range.end)))
+            return error.SplitSourceProjectionNotReady;
+        const head = try receipts.readOrderedApplyReceiptTxn(source_txn) orelse return error.SplitSourceProjectionNotReady;
+        const ns = route.value.fence.route.identity_namespace;
+        const binding = receipts.visibility.Binding{
+            .root = root_incarnation,
+            .namespace = .{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id },
+        };
+        try receipts.visibility.verifyHead(source_txn, .{
+            .lineage = (route.value.fence.statement_timeline orelse return error.InvalidTimelineOwner).lineage,
+            .incarnation = binding.domain() orelse return error.InvalidTimelineOwner,
+        }, head);
+        if (head.index < route.value.installed.index or head.index > expected.last_entry_index or
+            (head.index == expected.last_entry_index and expected.last_entry_term != 0 and head.term != expected.last_entry_term))
+            return error.SplitSourceProjectionNotReady;
+
+        // A leadership change or membership update can append a suffix
+        // without a native mutation. Prove each such gap from raw identities.
+        var position = head.index;
+        while (position < expected.last_entry_index) {
+            position += 1;
+            var buf: [176]u8 = undefined;
+            const identity = read.get(try entryIdentityKeyForGroup(&buf, group_id, position)) catch |err| switch (err) {
+                error.NotFound => return error.SplitSourceProjectionNotReady,
+                else => return err,
+            };
+            if (identity.len < 9) return error.SplitSourceProjectionNotReady;
+            switch (identity[8]) {
+                @backingInt(raft_engine.core.types.EntryType.normal) => {
+                    const data = read.get(try normalEntryKeyForGroup(&buf, group_id, position)) catch |err| switch (err) {
+                        error.NotFound => return error.SplitSourceProjectionNotReady,
+                        else => return err,
+                    };
+                    if (data.len != 0) return error.SplitSourceProjectionNotReady;
+                },
+                @backingInt(raft_engine.core.types.EntryType.conf_change), @backingInt(raft_engine.core.types.EntryType.conf_change_v2) => {},
+                else => return error.SplitSourceProjectionNotReady,
+            }
+        }
+        // Only an untrusted projection can be destructively rebuilt. The
+        // completion marker stays absent throughout interrupted page writes.
+        _ = read.get(marker_key) catch |err| switch (err) {
+            error.NotFound => return true,
+            else => return err,
+        };
+        return false;
+    }
+
     /// Reconciles an authoritative document root with bounded memory while
-    /// excluding Raft apply only for this group. Page commits are additive and
+    /// excluding Raft apply only for this group. Page commits are bounded and
     /// retry-safe; the root marker is the final commit, so readers never mistake
     /// an interrupted import for a complete projection.
     pub fn reconcileGroupSnapshotFromAuthoritativeStoreAtRootIncarnation(
@@ -1098,9 +1165,13 @@ pub const RaftApplyStore = struct {
         defer alloc.free(marker_key);
         var marker_value: [16]u8 = undefined;
         std.mem.writeInt(u128, &marker_value, root_incarnation, .little);
-        try shard_state_store.reconcileAuthoritativeGroupDocumentsPaged(
+        var source_txn = try source.beginReadTxn();
+        defer source_txn.abort();
+        const exact_repair = try verifyStatementProjection(&group_store.store, &source_txn, alloc, group_id, expected, root_incarnation, marker_key, byte_range);
+        try shard_state_store.reconcileAuthoritativeGroupDocumentsTxn(
             &group_store.store,
-            source,
+            &source_txn,
+            exact_repair,
             alloc,
             group_id,
             byte_range,
@@ -1222,6 +1293,15 @@ pub const RaftApplyStore = struct {
         const current = (try self.ensureLoaded(shard, group_id)) orelse return false;
         if (!batchIdentityEqual(current.*, expected)) return false;
         const group_store = try self.writableGroupStoreLocked(shard, group_id);
+        // Caller-provided rows carry no native ordered receipt.
+        {
+            var read = try group_store.store.beginReadTxn();
+            defer read.abort();
+            if (try shard_state_store.statementRouteTxn(&read, alloc, group_id)) |route| {
+                route.deinit();
+                return error.SplitSourceProjectionNotReady;
+            }
+        }
         const active_split = try shard_state_store.currentSplitState(&group_store.store, alloc, group_id);
         defer if (active_split) |state| shard_state_store.freeSplitState(alloc, state);
         const current_range = try shard_state_store.currentRange(&group_store.store, alloc, group_id);
@@ -1903,6 +1983,17 @@ pub const RaftApplyStore = struct {
         }
         if (metadata.install) |*install|
             try shard_state_store.stageStatementRoute(&group_store.store, self.alloc, group_id, &install.record, &writes);
+        // PREPARE contains intents, not authoritative post-images. COMMIT
+        // materializes them in the native owner after this raw fold. Retire
+        // the projection proof atomically so split handoff must reconcile.
+        if (metadata.invalidate_projection) {
+            var arena = std.heap.ArenaAllocator.init(self.alloc);
+            defer arena.deinit();
+            if (try shard_state_store.currentSplitState(&group_store.store, arena.allocator(), group_id) != null)
+                return error.TopologyChanged;
+            try deletes.ensureUnusedCapacity(self.alloc, 1);
+            deletes.appendAssumeCapacity(try projectionRootIncarnationKeyAlloc(self.alloc, group_id));
+        }
         try shard_state_store.appendOperationEffects(&group_store.store, self.alloc, group_id, metadata.operations, &writes, &deletes);
         try shard_state_store.putOwnedBatch(&group_store.store, self.alloc, writes.items, deletes.items);
 
@@ -2098,6 +2189,7 @@ pub const RaftApplyStore = struct {
     const statement_control = @import("../statement_route.zig");
     const EntryMetadata = struct {
         install: ?statement_control.Installation,
+        invalidate_projection: bool = false,
         entry_count: usize,
         normal_entry_count: usize,
         admin_entry_count: usize,
@@ -2171,6 +2263,7 @@ pub const RaftApplyStore = struct {
         var normal_entries = std.ArrayListUnmanaged(AppliedNormalEntry).empty;
         var entry_identities = std.ArrayListUnmanaged(AppliedEntryIdentity).empty;
         var installation: ?statement_control.Installation = null;
+        var invalidate_projection = false;
         errdefer if (installation) |*install| install.deinit();
         var checked_legacy_prefix = false;
         var existing_route: ?std.json.Parsed(statement_control.Record) = null;
@@ -2240,6 +2333,7 @@ pub const RaftApplyStore = struct {
                         const target = try record.forEntry(owner.group, .{ .term = entry.term, .index = entry.index });
                         var stamped = try @import("../statement_entry.zig").decode(alloc, target, entry.data);
                         defer stamped.deinit(alloc);
+                        invalidate_projection = invalidate_projection or stamped.committed_participant;
                         if (stamped.rows) |rows| {
                             const start = operations.items.len;
                             try appendProjectedRows(alloc, rows.req, &operations);
@@ -2287,6 +2381,7 @@ pub const RaftApplyStore = struct {
             .normal_entries = owned_normal_entries,
             .entry_identities = owned_entry_identities,
             .install = installation,
+            .invalidate_projection = invalidate_projection,
             .operations = owned_operations,
         };
     }
@@ -2962,6 +3057,23 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
     try std.testing.expectEqualStrings("a", metadata.operations[0].put.key);
     try std.testing.expectEqualStrings("b", metadata.operations[1].delete);
     try std.testing.expectEqual(31, metadata.operations[2].flush_split_delta);
+    try std.testing.expect(!metadata.invalidate_projection);
+    {
+        const participants = @import("antfly_local_sources").api_local_transaction_contract;
+        const member = try participants.participantIdForGroup(alloc, target.table, 91);
+        defer alloc.free(member);
+        const id: [16]u8 = @splat(7);
+        for ([_]bool{ false, true }) |committed| {
+            const decision = try ordered.encodeCoordinatorDecision(alloc, target, id, &.{91}, 100, if (committed) &.{.{ .id = id, .participant = member, .at = @fromBackingInt(16) }} else null);
+            defer alloc.free(decision);
+            var batch = entries;
+            batch[0].data = decision;
+            const result = try RaftApplyStore.describeDecodedEntries(prefix, alloc, &batch, 30, true);
+            defer RaftApplyStore.freeEntryMetadata(alloc, result);
+            try std.testing.expectEqual(committed, result.invalidate_projection);
+            try std.testing.expectEqual(0, result.operations.len);
+        }
+    }
     {
         const control = @import("../statement_route.zig");
         const intent = @import("../../metadata/storage/statement_activation.zig").Intent{
@@ -3040,6 +3152,73 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
     const resolved = try recovered.value.forEntry(91, .{ .term = 2, .index = 31 });
     try std.testing.expectEqualStrings(target.table, resolved.table);
     try std.testing.expectEqualDeep(target.descriptor, resolved.descriptor);
+
+    // A raw decision must retire the existing proof. A stale or foreign
+    // native root must never reinstate it, even if it still contains "a".
+    {
+        const local = @import("antfly_local_sources");
+        const receipts = local.storage_db_apply_receipts;
+        const binding = receipts.visibility.Binding{
+            .root = 901,
+            .namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 },
+        };
+        const history = receipts.visibility.Owner{ .lineage = lineage, .incarnation = binding.domain().? };
+        const physical = try local.storage_internal_keys.documentKeyAlloc(alloc, "a");
+        defer alloc.free(physical);
+        {
+            var txn = try native.beginWriteTxn();
+            errdefer txn.abort();
+            _ = try receipts.stageVisibility(&txn, .{ .owner = history, .term = 2, .index = 32, .predecessor = 0 }, .{ .baseline = @fromBackingInt(1 << 90) });
+            try txn.put(physical, "{}");
+            try txn.commit();
+        }
+        const before = (try reopened.latestBatchForTransition(91)).?;
+        const full = AppliedDataRange{ .start = "", .end = "" };
+        try std.testing.expect(try reopened.reconcileGroupSnapshotFromAuthoritativeStoreAtRootIncarnation(alloc, 91, before, binding.root, full, native, 1, 1));
+        const id: [16]u8 = @splat(7);
+        const member = try local.api_local_transaction_contract.participantIdForGroup(alloc, target.table, 91);
+        defer alloc.free(member);
+        const instant: u128 = 1 << 91;
+        const prepare = try ordered.encodeParticipant(alloc, target, .{ .id = id, .groups = &.{91}, .operation = .{ .prepare = .{
+            .physical = 1,
+            .dependency = @splat(0),
+            .proposed = @bitCast(std.mem.nativeToBig(u128, instant)),
+            .writes = &.{},
+            .deletes = &.{"a"},
+        } } });
+        defer alloc.free(prepare);
+        const decision = try ordered.encodeCoordinatorDecision(alloc, target, id, &.{91}, 100, &.{.{ .id = id, .participant = member, .at = @fromBackingInt(instant) }});
+        defer alloc.free(decision);
+        const suffix = try raft_state_machine.encodeCommittedEntries(alloc, &.{
+            .{ .term = 2, .index = 33, .entry_type = .normal, .data = prepare },
+            .{ .term = 2, .index = 34, .entry_type = .normal, .data = decision },
+        });
+        defer alloc.free(suffix);
+        try reopened.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = 34, .entries_bytes = suffix });
+        const after = (try reopened.latestBatchForTransition(91)).?;
+        try std.testing.expectError(error.SplitSourceProjectionNotReady, reopened.reconcileGroupSnapshotFromAuthoritativeStoreAtRootIncarnation(alloc, 91, after, binding.root, full, native, 1, 1));
+        {
+            var txn = try native.beginWriteTxn();
+            errdefer txn.abort();
+            _ = try receipts.stageVisibility(&txn, .{ .owner = history, .term = 2, .index = 33, .predecessor = 32 }, .{ .prepare = .{
+                .id = id,
+                .vote = .{ .physical = 1, .dependency = @fromBackingInt(0), .proposed = @fromBackingInt(instant) },
+            } });
+            try txn.commit();
+        }
+        {
+            var txn = try native.beginWriteTxn();
+            errdefer txn.abort();
+            _ = try receipts.stageVisibility(&txn, .{ .owner = history, .term = 2, .index = 34, .predecessor = 33 }, .{ .resolve = .{ .id = id, .commit = @as(@FieldType(receipts.visibility.Progress, "closed"), @fromBackingInt(instant)) } });
+            try txn.delete(physical);
+            try txn.commit();
+        }
+        try std.testing.expectError(error.IncompatibleTimeline, reopened.reconcileGroupSnapshotFromAuthoritativeStoreAtRootIncarnation(alloc, 91, after, binding.root + 1, full, native, 1, 1));
+        try std.testing.expect(try reopened.reconcileGroupSnapshotFromAuthoritativeStoreAtRootIncarnation(alloc, 91, after, binding.root, full, native, 1, 1));
+        const restored = try reopened.groupState(alloc, 91);
+        defer shard_state_store.freeGroupStateEntries(alloc, restored);
+        try std.testing.expectEqual(0, restored.len);
+    }
 }
 
 test "data raft protocol barrier persists and transfers in snapshots" {

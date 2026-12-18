@@ -3625,6 +3625,32 @@ pub const ApiHttpClient = struct {
         body: []const u8,
         timeout_ms: ?u32,
     ) !QueryResponse {
+        return self.fetchGroupTxnStatusImpl(base_uri, group_id, table_name, body, timeout_ms, false);
+    }
+
+    pub const statement_participant_header = "X-Antfly-Statement-Participant";
+
+    pub fn fetchGroupStatementParticipant(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        group_id: u64,
+        table_name: []const u8,
+        body: []const u8,
+        timeout_ms: u32,
+    ) !QueryResponse {
+        if (self.internal_service == null) return error.Unauthorized;
+        return self.fetchGroupTxnStatusImpl(base_uri, group_id, table_name, body, timeout_ms, true);
+    }
+
+    fn fetchGroupTxnStatusImpl(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        group_id: u64,
+        table_name: []const u8,
+        body: []const u8,
+        timeout_ms: ?u32,
+        statement: bool,
+    ) !QueryResponse {
         const server_budget_ms = if (timeout_ms) |value| blk: {
             if (value <= txn_contract.status_server_response_reserve_ms) return error.Timeout;
             break :blk @min(
@@ -3637,10 +3663,17 @@ pub const ApiHttpClient = struct {
             try std.fmt.bufPrint(&timeout_buffer, "{d}", .{value})
         else
             null;
-        const headers = if (timeout_value) |value|
-            &[_]http_common.RequestHeader{.{ .name = txn_contract.status_remaining_ms_header, .value = value }}
-        else
-            &[_]http_common.RequestHeader{};
+        var status_headers: [2]http_common.RequestHeader = undefined;
+        var header_count: usize = 0;
+        if (timeout_value) |value| {
+            status_headers[header_count] = .{ .name = txn_contract.status_remaining_ms_header, .value = value };
+            header_count += 1;
+        }
+        if (statement) {
+            status_headers[header_count] = .{ .name = statement_participant_header, .value = "1" };
+            header_count += 1;
+        }
+        const headers = status_headers[0..header_count];
         const suffix = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
             routes.Routes.tables_prefix,
             table_name,

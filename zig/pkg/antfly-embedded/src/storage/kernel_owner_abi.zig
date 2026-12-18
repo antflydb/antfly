@@ -1145,9 +1145,54 @@ pub const JsonOperationRequest = extern struct {
     request_json: BorrowedBytes = .{},
 };
 
+pub const StatementParticipantRequest = extern struct {
+    version: u32 = abi_version,
+    table_name: BorrowedBytes = .{},
+    group_id: u64,
+    lineage: [16]u8,
+    domain: [16]u8,
+    id: [16]u8,
+};
+
+pub const StatementParticipantResult = extern struct {
+    /// Identical validation for local ABI and authenticated peer replies.
+    pub fn validate(self: *const @This(), group_id: u64) !void {
+        const std = @import("std");
+        if (self.phase == .absent) {
+            if (!std.meta.eql(self.*, @This(){})) return error.InvalidTimelineDecision;
+            return;
+        }
+        if (self.count > self.groups.len or self.ordinal >= self.count or self.groups[self.ordinal] != group_id or self.timestamp == 0 or self.certified > 1) return error.InvalidTimelineDecision;
+        if (self.certified != 0 and (self.ordinal != 0 or (self.phase != .committed and self.phase != .aborted))) return error.InvalidTimelineDecision;
+        if (self.retired > 1 or (self.retired != 0 and
+            ((self.ordinal == 0 and self.certified == 0) or (self.phase != .committed and self.phase != .aborted)))) return error.InvalidTimelineDecision;
+        for (self.groups[0..self.count], 0..) |member, i| {
+            if (member == 0 or std.mem.indexOfScalar(u64, self.groups[0..i], member) != null) return error.InvalidTimelineDecision;
+        }
+        for (self.groups[self.count..]) |member| if (member != 0) return error.InvalidTimelineDecision;
+        const instant = std.mem.readInt(u128, &self.logical, .big);
+        switch (self.phase) {
+            .prepared, .committed => if (instant == 0 or instant == std.math.maxInt(u128)) return error.InvalidTimelineDecision,
+            .begun, .aborted => if (instant != 0) return error.InvalidTimelineDecision,
+            else => return error.InvalidTimelineDecision,
+        }
+    }
+
+    phase: enum(u32) { absent, begun, prepared, committed, aborted, _ } = .absent,
+    ordinal: u32 = 0,
+    count: u32 = 0,
+    certified: u32 = 0,
+    retired: u32 = 0,
+    groups: [64]u64 = @splat(0),
+    timestamp: u64 = 0,
+    logical: [16]u8 = @splat(0),
+};
+
+pub extern fn antfly_storage_owner_statement_participant(owner: ?*anyopaque, request: *const StatementParticipantRequest, result: *StatementParticipantResult) callconv(.c) Status;
+
 pub const StatementProgressRequest = extern struct {
     version: u32 = abi_version,
-    operation: enum(u32) { binding, probe, install, _ } = .binding,
+    operation: enum(u32) { binding, probe, install, verify_install, _ } = .binding,
     table_name: BorrowedBytes = .{},
     group_id: u64 = 0,
     lineage: [16]u8 = @splat(0),

@@ -4295,6 +4295,27 @@ pub const AntflyApiHandler = struct {
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "invalid transaction request");
+        if (ctx.header(@import("http_client.zig").ApiHttpClient.statement_participant_header)) |version| {
+            // A legacy migration allowance or end-user identity is never authority
+            // to observe durable transaction participants.
+            const node_token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+            var node = self.api_server.authenticateInternalServiceRequest(node_token) catch return unauthorizedResponse(ctx);
+            defer node.deinit(self.api_server.alloc);
+            if (!node.is_internal_service) return unauthorizedResponse(ctx);
+            if (!std.mem.eql(u8, version, "1") or ctx.application_deadline_invalid or
+                ctx.header(distributed_txn_contract.status_remaining_ms_header) == null)
+                return textResponse(ctx, 400, "invalid participant request");
+            const deadline_ns = @import("../request_deadline.zig").platformDeadline(ctx) orelse
+                return textResponse(ctx, 400, "missing participant deadline");
+            const reader = self.api_server.cfg.statement_participant orelse
+                return textResponse(ctx, 503, "statement participant unavailable");
+            const result = distributed_txn.readStatementParticipant(reader, ctx.allocator, params.group_id, params.table_name, body, deadline_ns) catch |err| switch (err) {
+                error.InvalidParticipantRequest => return textResponse(ctx, 400, "invalid participant request"),
+                error.TopologyChanged, error.CatalogGenerationChanged => return textResponse(ctx, 409, "topology changed"),
+                else => return textResponse(ctx, 503, "statement participant unavailable"),
+            };
+            return ctx.json(result);
+        }
         const input = distributed_txn.parseTxnStatusRequestWithScope(ctx.allocator, body) catch return textResponse(ctx, 400, "invalid transaction request");
         const status = self.internalGroupOperations().txnStatusWithRequest(ctx.allocator, operationContext(ctx, null), params.group_id, params.table_name, input) catch |err|
             return internalTxnErrorResponse(ctx, err, .status);
