@@ -687,6 +687,7 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const reconcileGraphEdgeContendersWithLifetimePolicy = materialization.reconcileGraphEdgeContendersWithLifetimePolicy;
         pub const reconcileGraphEdgeContendersWithOverlay = materialization.reconcileGraphEdgeContendersWithOverlay;
         pub const reconcileSingleGraphStateContenders = materialization.reconcileSingleGraphStateContenders;
+        pub const stageExtractionRepair = materialization.stageExtractionRepair;
         pub const recordArtifactRepairIssueContext = materialization.recordArtifactRepairIssueContext;
         pub const recordArtifactRepairIssueContextDetailed = materialization.recordArtifactRepairIssueContextDetailed;
         pub const recordArtifactRepairIssueContextDetailedGuarded = materialization.recordArtifactRepairIssueContextDetailedGuarded;

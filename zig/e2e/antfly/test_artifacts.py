@@ -3602,6 +3602,10 @@ def _assert_artifact_chunk_vector_replacement(
 
 
 def test_unreachable_pdf_error_identity_and_successful_repair_clear_debt(stateful_api):
+    _assert_repair_clears_debt(stateful_api)
+
+
+def _assert_repair_clears_debt(stateful_api, cluster=None):
     """Exercise the released server's fetch/error/publication boundaries."""
     import socket
 
@@ -3615,6 +3619,8 @@ def test_unreachable_pdf_error_identity_and_successful_repair_clear_debt(statefu
         f"/tables/{table}",
         {"num_shards": 1, "indexes": {"units": _document_units_index_config()}},
     )
+    if cluster is not None:
+        read_committed_document(stateful_api, f"/tables/{table}/documents/broken", 404)
     document = {
         "filename": "unreachable.pdf",
         "mime_type": "application/pdf",
@@ -3649,7 +3655,12 @@ def test_unreachable_pdf_error_identity_and_successful_repair_clear_debt(statefu
     ]
     issues_path = f"/tables/{table}/repair/issues"
     asset_issues = stateful_api.post(issues_path, {"kind": "asset", "limit": 100})
-    assert asset_issues["issues"], asset_issues
+    assert len(asset_issues["issues"]) == 1, asset_issues
+    issue = asset_issues["issues"][0]
+    assert issue["doc_key"] == "broken"
+    assert issue["index_name"] == "units"
+    assert issue["artifact_name"] == DOCUMENT_UNITS_ARTIFACT
+    assert issue["generation_error"] == "ConnectionRefused"
     assert (
         stateful_api.post(issues_path, {"kind": "embedding", "limit": 100})["issues"]
         == []
@@ -3658,6 +3669,18 @@ def test_unreachable_pdf_error_identity_and_successful_repair_clear_debt(statefu
         "POST", issues_path, {"artifact_kind": "embedding"}
     )
     assert wrong_filter.status_code == 400, wrong_filter.text
+
+    repair = f"/tables/{table}/repair"
+    queued = stateful_api.post(
+        repair + "/control-jobs",
+        {"control": "pause_automatic", "index": "units", "advance": False},
+    )
+    assert queued["phase"] == "queued"
+    assert queued["table_name"] == table
+    control = f"{repair}/jobs/{queued['job_id']}"
+    cancelled = stateful_api.post(control + "/cancel", {})
+    assert cancelled["phase"] == "cancelled", cancelled
+    assert stateful_api.get(control)["phase"] == "cancelled"
 
     document.update(
         filename="recovered.txt",
@@ -3684,6 +3707,24 @@ def test_unreachable_pdf_error_identity_and_successful_repair_clear_debt(statefu
         "manifest": recovered,
         "issues": stateful_api.post(issues_path, {"kind": "asset", "limit": 100}),
     }
+
+    request = {"target": "artifact", "kind": "asset", "limit": 100}
+    result = stateful_api.post(repair + "/run", request)
+    assert result["remaining_failures"] == [], result
+    job = stateful_api.post(repair + "/jobs", {**request, "advance": False})
+    assert job["phase"] == "queued"
+    path = f"{repair}/jobs/{job['job_id']}"
+    stateful_api.post(path + "/advance", {})
+
+    def completed():
+        state = stateful_api.get(path)
+        assert state["job_id"] == job["job_id"]
+        assert state["phase"] in ("queued", "running", "succeeded"), state
+        return state if state["phase"] == "succeeded" else None
+
+    finished = wait_until(completed, timeout_s=30)
+    assert finished is not None, stateful_api.get(path)
+    assert finished["remaining_failures"] == [], finished
 
 
 def test_extraction_changed_units(stateful_api):

@@ -38767,6 +38767,22 @@ pub const DB = struct {
         try deletes.appendSlice(self.alloc, prepared_value.extraction_deletes);
         try appendSourceRevisionWritesForEffects(self.alloc, sequence, &writes, deletes.items, &.{}, &.{}, &owned_keys, &owned_values);
         try appendDenseArtifactCounterMutations(self.alloc, self.core.store, self.core.index_manager, &writes, deletes.items, &owned_keys, &owned_values);
+        var repair_locked = false;
+        defer if (repair_locked) self.async_context.artifactRepairIssueMutex().unlock();
+        if (prepared_value.chunk_fence) |fence| if (fence.extraction_directory != null) {
+            const arena = prepared_value.arena.allocator();
+            const consumers = try self.core.index_manager.indexesDependingOnArtifact(arena, command.producer_name);
+            const manifest = for (command.mutations) |effect| {
+                if (std.mem.eql(u8, effect.key, fence.key)) break effect.value orelse return error.InvalidBatchRequest;
+            } else return error.InvalidBatchRequest;
+            var issue_writes = std.ArrayListUnmanaged(docstore_mod.KVPair).empty;
+            var issue_deletes = std.ArrayListUnmanaged([]const u8).empty;
+            lockAtomicWithBackoff(self.async_context.artifactRepairIssueMutex());
+            repair_locked = true;
+            try local_mutation.stageExtractionRepair(arena, self.async_context, if (consumers.len == 0) &.{""} else consumers, fence.key, command.sources[0].document_key, command.producer_name, manifest, sequence, command.sources[0].timestamp, &issue_writes, &issue_deletes);
+            try writes.appendSlice(self.alloc, issue_writes.items);
+            try deletes.appendSlice(self.alloc, issue_deletes.items);
+        };
         var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
         try writes.append(self.alloc, orderedApplyReceiptWrite(entry, &marker_buf));
         var standby_buf: [replication_applied_lsn_value_len]u8 = undefined;
@@ -38854,6 +38870,10 @@ pub const DB = struct {
             error.ArtifactCoverageBaselinePending, error.ArtifactPublicationPending => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .baseline_pending, &apply_held),
             else => return err,
         };
+        if (repair_locked) {
+            self.async_context.artifactRepairIssueMutex().unlock();
+            repair_locked = false;
+        }
         self.executor.commitBacklogAdmission(sequence, &backlog);
         self.core.unlockApply();
         apply_held = false;
