@@ -23,6 +23,7 @@ import re
 import signal
 import subprocess
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -300,7 +301,7 @@ def _block_retirement_rename(root):
     return trash
 
 
-def _committed_private_retirement(root, job):
+def _committed_private_retirement(root, job, *, wait=False):
     # A single-entry batch has a stable address across phase changes.
     plan = job["plan"]
     name = plan["child"]["name"].encode()
@@ -318,7 +319,12 @@ def _committed_private_retirement(root, job):
     digest = hashlib.sha256(magic + entry).hexdigest()
     path = root / ".antfly-replica-retirement" / f"batch-{digest}.bin"
     committed = magic + bytes([2]) + entry
-    assert path.read_bytes() == committed + hashlib.sha256(committed).digest()
+    expected = committed + hashlib.sha256(committed).digest()
+    if wait:
+        assert wait_until(
+            lambda: path.is_file() and path.read_bytes() == expected, timeout_s=20
+        )
+    assert path.read_bytes() == expected
     return path
 
 
@@ -963,6 +969,21 @@ def _preparation_authority(monkeypatch):
     monkeypatch.setenv("ANTFLY_SQL_PREPARATION_ISSUER", "mixed-owner-test")
 
 
+def _reject_fk_mutations(cluster, writer, parent_api, insert, delete):
+    for endpoint, statement in ((writer, insert), (parent_api, delete)):
+        rejected = requests.post(
+            endpoint + "/sql",
+            json={"statement": statement},
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            timeout=30,
+        )
+        assert not rejected.ok and rejected.json()["code"] == "23503", (
+            statement,
+            rejected.text,
+            cluster.debug_logs(),
+        )
+
+
 @_encrypted_fk_clusters
 @pytest.mark.usefixtures("_preparation_authority")
 def test_encrypted_fk_distinct_owners(three_by_three_backup_cluster):
@@ -1082,38 +1103,37 @@ def test_encrypted_fk_distinct_owners(three_by_three_backup_cluster):
     assert parent_sql("DELETE FROM remote_parent WHERE id = 42")["rows_affected"] == 1
     assert parent_sql("INSERT INTO remote_parent VALUES (43)")["rows_affected"] == 1
     assert sql("INSERT INTO remote_child VALUES (2, 43)")["rows_affected"] == 1
-    for endpoint, statement in (
-        (writer, "INSERT INTO remote_child VALUES (3, 42)"),
-        (parent_api, "DELETE FROM remote_parent WHERE id = 43"),
-    ):
-        rejected = requests.post(
-            endpoint + "/sql",
-            json={"statement": statement},
-            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
-            timeout=30,
-        )
-        assert not rejected.ok and rejected.json()["code"] == "23503", (
-            statement,
-            rejected.text,
-            cluster.debug_logs(),
-        )
+    _reject_fk_mutations(
+        cluster,
+        writer,
+        parent_api,
+        "INSERT INTO remote_child VALUES (3, 42)",
+        "DELETE FROM remote_parent WHERE id = 43",
+    )
     assert sql("SELECT id FROM remote_parent")["rows"] == [["43"]]
     assert sql("SELECT parent_id FROM remote_child")["rows"] == [["43"]]
 
 
 @_encrypted_fk_clusters
-def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster):
+@pytest.mark.parametrize("remote", [False, True], ids=["local-parent", "remote-parent"])
+@pytest.mark.usefixtures("_preparation_authority")
+def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, remote):
     from test_backup_restore import _table_directory_stores, _verify_directory_key
 
     cluster = three_by_three_backup_cluster
     if cluster.backend == "quepaxa":
         cluster._enroll_store_roots()
     cluster._enroll_store_roots(prepare_pq=True)
+    parent_index = int(remote)
+    if remote:
+        # Keep the lowest numbered owner cleanly offline until parent placement.
+        cluster.data_procs[0].send_signal(signal.SIGTERM)
+        assert cluster.data_procs[0].wait(timeout=30) == 0, cluster.debug_logs()
     if cluster.backend == "quepaxa":
-        owner = cluster.data_procs[0]
+        owner = cluster.data_procs[parent_index]
         owner.send_signal(signal.SIGTERM)
         assert owner.wait(timeout=30) == 0, cluster.debug_logs()
-        cluster.restart_crashed_node(metadata=False, index=0)
+        cluster.restart_crashed_node(metadata=False, index=parent_index)
     voter = (
         1
         if cluster.backend == "quepaxa"
@@ -1124,7 +1144,7 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster):
     node = cluster.data_node_ids[0]
     writer = cluster.data_api_urls[0]
 
-    def ready(after=0):
+    def ready(after=0, node=node):
         observed = _boot_observation(metadata, node=node)
         if (
             observed
@@ -1136,14 +1156,26 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster):
                 return observed
         return None
 
-    before = wait_until(ready, timeout_s=60)
-    assert before, cluster.debug_logs()
-    _sql(
+    parent_api = cluster.data_api_urls[parent_index]
+    parent_node = cluster.data_node_ids[parent_index]
+    parent_boot = wait_until(lambda: ready(node=parent_node), timeout_s=60)
+    assert parent_boot, cluster.debug_logs()
+    created = _sql(
         cluster,
         "CREATE UNLOGGED TABLE lost_parent (id BIGINT PRIMARY KEY)",
-        api_url=writer,
+        api_url=parent_api,
     )
-    _sql(cluster, "INSERT INTO lost_parent VALUES (21)", api_url=writer)
+    parent_id = int(created["ddl_receipt"]["table_id"])
+    _sql(cluster, "INSERT INTO lost_parent VALUES (21)", api_url=parent_api)
+    parent_image = _boot_observation(metadata, parent_id, node=parent_node)[
+        "initialized"
+    ]
+    assert parent_image["version"] == 2
+    assert parent_image["identity"]["node_id"] == parent_node
+    if remote:
+        cluster.restart_crashed_node(metadata=False, index=0)
+    before = wait_until(ready, timeout_s=60)
+    assert before, cluster.debug_logs()
     statement = (
         "CREATE UNLOGGED TABLE lost_child (id BIGINT PRIMARY KEY, "
         "parent_id BIGINT, CONSTRAINT lost_fk FOREIGN KEY (parent_id) REFERENCES lost_parent(id))"
@@ -1183,23 +1215,89 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster):
         keyring,
         json.loads(Path(keyring).read_text())["active"],
     )
+
+    def crash_child():
+        process = cluster.data_procs[0]
+        process.kill()
+        assert process.wait(timeout=15) == -signal.SIGKILL
+        journal = _committed_private_retirement(root, job)
+        assert directory.is_dir()
+        return journal
+
     trash = _block_retirement_rename(root)
-    cluster.restart_crashed_node(metadata=False, index=0)
+    # Pause the surviving parent so no worker can obtain its retirement
+    # receipt. Neither the hidden group nor its journal can disappear.
+    with ExitStack() as held:
+        if remote:
+            parent_process = cluster.data_procs[parent_index]
+            parent_process.send_signal(signal.SIGSTOP)
+            held.callback(parent_process.send_signal, signal.SIGCONT)
+        cluster.restart_crashed_node(metadata=False, index=0)
+        if remote:
+
+            def canceling():
+                state = _catalog_read(metadata, query)
+                return state if state and state["phase"] == "canceling" else None
+
+            blocked = wait_until(canceling, timeout_s=45)
+            assert blocked, cluster.debug_logs()
+            assert blocked["native_initialized"] == image
+            assert not blocked["parent_canceled"]
+            assert directory.is_dir()
+            assert not ready(before["record"]["generation"])
+            # Crash with an outstanding receipt. The recovered child must
+            # neither forget its journal nor adopt the old private image.
+            _committed_private_retirement(root, job, wait=True)
+            waiting = crash_child()
+            cluster.restart_crashed_node(metadata=False, index=0)
+
+            def recovering():
+                current = _boot_observation(metadata, node=node)
+                record = (current or {}).get("record")
+                return (
+                    record
+                    and record["phase"] == "recovering"
+                    and record["generation"] > blocked["lost_native_boot"]["generation"]
+                )
+
+            assert wait_until(recovering, timeout_s=30), cluster.debug_logs()
+            assert wait_until(canceling, timeout_s=30) == blocked
+            assert waiting.is_file() and directory.is_dir()
     after = wait_until(lambda: ready(before["record"]["generation"]), timeout_s=120)
     assert after, cluster.debug_logs()
     assert after["record"]["unclean_restart"]
     assert before["sql_binding_pq_key_id"] == after["sql_binding_pq_key_id"]
     terminal = _catalog_read(metadata, query)
     assert terminal["phase"] == "canceled"
+    if remote:
+        assert terminal["lost_native_boot"] == blocked["lost_native_boot"]
+        assert {receipt["group_id"] for receipt in terminal["parent_canceled"]} == {
+            owner_range["group_id"]
+            for parent in job["plan"]["parents"]
+            for owner_range in parent["ranges"]
+        }
+    else:
+        assert not terminal["parent_canceled"]
     assert (
         terminal["lost_native_boot"]["physical_root_incarnation"]
         == image["binding"]["physical_root_incarnation"]
     )
-    owner = cluster.data_procs[0]
-    owner.kill()
-    assert owner.wait(timeout=15) == -signal.SIGKILL
-    pending = _committed_private_retirement(root, job)
-    assert directory.is_dir()
+    pending = crash_child()
+    if remote:
+        # Lose the entire warm catalog while the canceled group and its
+        # committed retirement journal still await the next child boot.
+        cluster.restart_cold_majority(metadata=True, voters=(0, 1))
+        recovered = (
+            1
+            if cluster.backend == "quepaxa"
+            else cluster.metadata_stable_leader_id(timeout_s=30)
+        )
+        assert recovered, cluster.debug_logs()
+        metadata = cluster.metadata_admin_urls[recovered - 1]
+        assert (
+            wait_until(lambda: _catalog_read(metadata, query), timeout_s=45) == terminal
+        ), cluster.debug_logs()
+        cluster.restart_crashed_node(metadata=True, index=2)
     trash.unlink()
     cluster.restart_crashed_node(metadata=False, index=0)
     replayed = wait_until(lambda: ready(after["record"]["generation"]), timeout_s=120)
@@ -1210,7 +1308,15 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster):
     assert wait_until(lambda: not directory.parent.exists(), timeout_s=30), (
         cluster.debug_logs()
     )
-    assert _sql(cluster, "SELECT id FROM lost_parent", api_url=writer)["rows"] == []
+    if remote:
+        assert ready(node=parent_node)["record"] == parent_boot["record"]
+        assert (
+            _boot_observation(metadata, parent_id, node=parent_node)["initialized"]
+            == parent_image
+        )
+    assert _sql(cluster, "SELECT id FROM lost_parent", api_url=writer)["rows"] == (
+        [["21"]] if remote else []
+    )
     _sql(cluster, statement, api_url=writer)
 
     def published():
@@ -1226,6 +1332,26 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster):
         )
 
     assert wait_until(published, timeout_s=45), cluster.debug_logs()
+    if remote:
+        assert wait_until(
+            lambda: _single_range_enforced(writer, "lost_child"), timeout_s=30
+        ), cluster.debug_logs()
+        assert (
+            _sql(cluster, "INSERT INTO lost_child VALUES (1, 21)", api_url=writer)[
+                "rows_affected"
+            ]
+            == 1
+        )
+        _reject_fk_mutations(
+            cluster,
+            writer,
+            parent_api,
+            "INSERT INTO lost_child VALUES (2, 22)",
+            "DELETE FROM lost_parent WHERE id = 21",
+        )
+        assert _sql(cluster, "SELECT parent_id FROM lost_child", api_url=writer)[
+            "rows"
+        ] == [["21"]]
 
 
 def _rewrap_replacement_primaries(cluster, node, groups):

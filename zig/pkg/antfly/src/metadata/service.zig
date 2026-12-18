@@ -3858,7 +3858,9 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
             0,
         else => 0,
     };
-    const native_child_version: u16 = if (command == .apply_fk_initial_create and wire.requiresLostInitialChild(command.apply_fk_initial_create))
+    const native_child_version: u16 = if (command == .apply_fk_initial_create and wire.requiresRemoteParentLoss(command.apply_fk_initial_create))
+        metadata_topology_protocol.remote_parent_loss_version
+    else if (command == .apply_fk_initial_create and wire.requiresLostInitialChild(command.apply_fk_initial_create))
         metadata_topology_protocol.lost_initial_child_version
     else if (command == .apply_fk_initial_create and wire.requiresNativeInitialChild(command.apply_fk_initial_create))
         @import("hybrid_proof.zig").Policy.native_initial_child.version()
@@ -4899,6 +4901,11 @@ test "FK generation proof decoder binds loss only to a private cancellation" {
     const encoded = try std.json.Stringify.valueAlloc(a, command, .{});
     defer a.free(encoded);
     try std.testing.expectEqual(metadata_topology_protocol.lost_initial_child_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = encoded }));
+    command.remote_parent_loss = true;
+    const mixed_loss = try std.json.Stringify.valueAlloc(a, command, .{});
+    defer a.free(mixed_loss);
+    try std.testing.expectEqual(metadata_topology_protocol.remote_parent_loss_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = mixed_loss }));
+    command.remote_parent_loss = false;
     command.action = .publish_child;
     try std.testing.expectError(error.InvalidGenerationPublication, command.validateShape());
     command.action = .cancel;

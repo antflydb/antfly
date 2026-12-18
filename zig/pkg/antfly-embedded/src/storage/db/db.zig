@@ -40733,7 +40733,12 @@ pub const DB = struct {
                     const admission = @import("relational/integrity/generation_admission.zig");
                     const transitions = command.child_generations.?;
                     try admission.validateTransitions(transitions);
-                    for (transitions) |transition| try admission.cancelTransition(self.alloc, &txn, transition);
+                    if (command.remote_parent_loss) {
+                        if (command.fence.role != .child_generation_parent or native_prepared == null or
+                            self.sql_persistence == null or self.sql_persistence.?.kind != .unlogged or command.sql_drop_control)
+                            return error.InvalidBatchRequest;
+                        try admission.retireLostInitialParent(self.alloc, &txn, command.fence, transitions);
+                    } else for (transitions) |transition| try admission.cancelTransition(self.alloc, &txn, transition);
                     try admission.stageCanceledReceipt(&txn, command.fence, transitions, if (receipt_entry) |entry| entry.term else 0, if (receipt_entry) |entry| entry.index else 0);
                 }
                 if (command.fence.role == .child_generation_dual)

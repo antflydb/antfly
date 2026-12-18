@@ -568,7 +568,9 @@ pub const managed_sql_grant_cut_version: u16 = 352;
 pub const managed_document_confirmation_version: u16 = 353;
 /// Native reporter admission requires the enrolled ML-DSA verifier.
 pub const native_reporter_pq_version: u16 = 354;
-pub const current_version: u16 = native_reporter_pq_version;
+/// Surviving FK parents must attest retirement before a lost private child is removed.
+pub const remote_parent_loss_version: u16 = 355;
+pub const current_version: u16 = remote_parent_loss_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
 

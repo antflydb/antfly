@@ -321,7 +321,7 @@ fn AdapterFor(comptime Group: type) type {
             pub fn validateTableTopologyProtocolReadinessWithContext(self: *@This(), request: operation.RequestContext, ready: u16) !void {
                 try request.ensureActive();
                 if (ready <= Catalog.table_topology_version) return;
-                if (ready == ProofPolicy.native_initial_child.version() or ready == topology_protocol.lost_initial_child_version or ready == ProofPolicy.fk_generation.version()) {
+                if (ready == ProofPolicy.native_initial_child.version() or ready == topology_protocol.lost_initial_child_version or ready == topology_protocol.remote_parent_loss_version or ready == ProofPolicy.fk_generation.version()) {
                     const active = (try self.group.store.topologyActivation(self.metadata_group_id)) orelse return error.TableTopologyProtocolUpgradeRequired;
                     if (!active.satisfies(self.group.topologyActivation(@max(ready, ProofPolicy.native_initial_child.version())))) return error.TableTopologyProtocolUpgradeRequired;
                     return;
@@ -462,7 +462,7 @@ fn AdapterFor(comptime Group: type) type {
                 // Graph and hybrid enrollment may activate their own decoder.
                 // The voter checks every live member before publication.
                 if (required_version != Catalog.graph_topology_version and required_version != ProofPolicy.sql_binding.version() and
-                    required_version != ProofPolicy.native_initial_child.version() and required_version != topology_protocol.lost_initial_child_version)
+                    required_version != ProofPolicy.native_initial_child.version() and required_version != topology_protocol.lost_initial_child_version and required_version != topology_protocol.remote_parent_loss_version)
                     _ = try self.ensureTableTopologyProtocolReadyWithContext(self.request, required_version);
                 const cut = self.cut orelse return error.MetadataSnapshotUnavailable;
                 const current = try self.group.store.topologyActivation(cut.group);
@@ -501,7 +501,7 @@ fn AdapterFor(comptime Group: type) type {
                     // floor. Check the current membership again at submission.
                     activation != null and activation.?.satisfies(self.group.topologyActivation(topology_protocol.sql_publication_slot_version))
                 else if (command == .apply_fk_initial_create and
-                    (required == ProofPolicy.native_initial_child.version() or required == topology_protocol.lost_initial_child_version or required == ProofPolicy.fk_generation.version()))
+                    (required == ProofPolicy.native_initial_child.version() or required == topology_protocol.lost_initial_child_version or required == topology_protocol.remote_parent_loss_version or required == ProofPolicy.fk_generation.version()))
                     activation != null and activation.?.satisfies(self.group.topologyActivation(@max(required, ProofPolicy.native_initial_child.version())))
                 else if (command == .apply_sql_relation_boot and required == ProofPolicy.sql_binding.version())
                     activation != null and activation.?.satisfies(self.group.topologyActivation(required))

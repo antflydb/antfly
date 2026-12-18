@@ -11536,17 +11536,34 @@ checks the current registration, recovering boot, sealed reservation and
 each parent lifetime in the same transaction. A clean boot, surviving
 parent, different owner or partition birth cannot use this path.
 
-Cancellation preserves the phase and existing owner receipts, releases
-the name and table locks and leaves a retirement tombstone. The native
+Decoder 355 extends private child recovery to surviving unlogged parents
+on other owners. Upgrade all data owners and metadata voters before
+using this path. The sealed plan determines which ranges require remote
+receipts. While any are outstanding, metadata keeps the job in
+`canceling`, retains the hidden image and holds the name and table locks.
+Loss of the child boot cannot authorize resetting a surviving parent.
+
+Each remote parent reads the cancellation decision from metadata.
+The [owner transaction](pkg/antfly-embedded/src/storage/db/relational/integrity/generation_admission.zig)
+retires only the matching initial generation and records the cancellation.
+It checks the child ID, plan ID, decision digest and active generation
+before retiring an activated scope. An activation awaiting acknowledgment
+can release its barrier only for the same fence and transitions.
+Metadata verifies the signed receipt against the current parent boot,
+owner binding and enrolled verification policy for every remote range.
+
+Terminal cancellation preserves the phase and existing owner receipts,
+releases the name and table locks and leaves a retirement tombstone. The native
 owner prepares a local retirement journal before proposing cancellation.
 During cleanup it checks the committed plan, registration of the group,
 storage descriptor, physical root and private plan stamp from a read-only
 inspection of the primary. A stale journal cannot authorize removal by
 table name. Raft replicas retain their separate acknowledgment protocol.
 
-Recovery resets the lost public parents. Check the creation status before issuing
-a fresh create for a canceled child. If publication already committed,
-the public parent and child instead reset together.
+Recovery resets public parents on the lost boot. A surviving parent
+keeps its rows. Check the creation status before issuing a fresh create
+for a canceled child. If publication already committed, use the public
+relation recovery path described above.
 
 The control-write tests inject flush and sync failures. The local crash
 cases cover parent staging, activation, acknowledgment and the intervals
@@ -11561,8 +11578,9 @@ child remains accessible with its constraint enforced.
 The [QuePaxa catalog](pkg/antfly/src/metadata/quepaxa_catalog_http.zig)
 admits a single unlogged child after membership activation of decoder
 346. It advertises the matching store registration capability separately
-from the general DDL version. Loss cancellation requires decoder 347.
-Neither version raises the restore command ceiling. Upgrade the catalog
+from the general DDL version. Loss cancellation requires decoder 347 for
+one owner and 355 for surviving remote parents. These versions leave the
+restore command ceiling unchanged. Upgrade the catalog
 voters and re-register the data owner before creating these tables.
 
 The encrypted Raft and QuePaxa tests each use three metadata voters and
@@ -11572,8 +11590,18 @@ crash. Both tests match the journal address, committed batch and SHA-256
 checksum against the exact group, table and sealed plan. They check that
 the enrolled verifier and terminal cancellation survive replay and that
 the old physical group and journal disappear before reusing the name.
-Crashes before the private stamp, mixed-owner recovery and rolling upgrades
-remain unqualified.
+
+The [mixed-owner cases](e2e/antfly/test_sql_boot_enrollment.py) passed on
+local encrypted Raft and QuePaxa clusters with stripped Debug CLI
+`f7b2d37c7ab2`. Each paused the surviving parent, checked the hidden
+child and committed journal, and crashed the child owner again while
+the parent receipt was outstanding. After the parent resumed, the test
+verified the complete receipt set, restarted a cold metadata majority
+and replayed the terminal cancellation. The surviving parent's signed
+image and row were unchanged. The replacement child accepted a valid
+reference. An orphan insert and deletion of the referenced parent both
+failed with SQLSTATE `23503`. Crashes before the private stamp, simultaneous
+loss of multiple owners and rolling upgrades still need qualification.
 
 At topology version 341, an enrolled Raft or native physical root must countersign
 new [relational index publication acknowledgments](pkg/antfly/src/metadata/relational_index/publication.zig)

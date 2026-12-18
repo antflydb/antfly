@@ -176,6 +176,10 @@ pub fn requiresSqlSubscriptionDdl(bytes: []const u8) bool {
     return requiresMarker(bytes, "sql_subscription_ddl");
 }
 
+pub fn requiresRemoteParentLoss(bytes: []const u8) bool {
+    return requiresMarker(bytes, "remote_parent_loss");
+}
+
 pub fn requiresLostInitialChild(bytes: []const u8) bool {
     return requiresMarker(bytes, "lost_native_boot");
 }

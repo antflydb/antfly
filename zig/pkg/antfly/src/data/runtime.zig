@@ -11249,6 +11249,7 @@ pub const DataServer = struct {
                 job.plan.child_ranges[0].group_id != hidden.group or child.sql_persistence == null or !child.sql_persistence.?.eql(candidate.table.descriptor))
                 return error.SqlRelationOwnerChanged;
             if (boot.unclean_restart) {
+                if (job.lost_native_boot != null) return error.SqlRelationRecoveryIncomplete;
                 if (!@import("../metadata/fk_generation_publication.zig").InitialLoss.eligible(job.phase)) return error.SqlRelationRecoveryIncomplete;
                 const command: @import("../metadata/fk_generation_publication.zig").InitialCommand = .{
                     .action = .cancel,
@@ -11256,6 +11257,7 @@ pub const DataServer = struct {
                     .plan_id = job.plan.id,
                     .child_table_id = hidden.table,
                     .expected_revision = job.revision,
+                    .remote_parent_loss = job.hasRemoteParent(),
                     .lost_native_boot = .{ .phase = job.phase, .physical_root_incarnation = before.binding.physical_root_incarnation, .generation = boot.generation, .claim_digest = boot.claim_digest, .child_digest = try before.digest() },
                 };
                 // Journal the exact private identity before proposing removal.
@@ -21357,6 +21359,7 @@ pub const DataServer = struct {
         // set. Their phase enums differ; each read-index endpoint already
         // authenticates the requested action against its durable phase.
         const ParentDecision = struct {
+            remote_parent_loss: bool = false,
             sql_drop_control: bool = false,
             historical_reference_coverage: bool = false,
             reference_coverage_ready: bool = false,
@@ -21369,6 +21372,7 @@ pub const DataServer = struct {
         };
         const decision = try std.json.parseFromSliceLeaky(ParentDecision, scratch, decision_bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
         const native_lane = decision.parent_table.sql_persistence != null;
+        if (decision.remote_parent_loss and (!native_lane or request.action != .cancel or decision.fence.role != .child_generation_parent)) return error.GenerationPublicationChanged;
         const target = try self.fkGenerationControlTarget(group_id, table_name, decision.parent_table.sql_persistence, decision.sql_drop_control or decision.fence.role == .child_generation_parent, null, context);
         if (decision.parent_table.table_id != request.parent_table_id or
             !std.mem.eql(u8, decision.parent_table.name, table_name) or
@@ -21456,6 +21460,7 @@ pub const DataServer = struct {
             .action = action,
             .fence = decision.fence,
             .child_generations = transitions,
+            .remote_parent_loss = decision.remote_parent_loss,
             .child_generation_reference_coverage_required = request.action == .activate and decision.historical_reference_coverage,
             .child_reference_coverage_ready = decision.reference_coverage_ready,
             .sql_drop_control = decision.sql_drop_control,
@@ -38890,6 +38895,9 @@ pub const DataServer = struct {
             break :blk before.binding.physical_root_incarnation;
         } else blk: {
             const loss = job.lost_native_boot orelse return .retained;
+            // Keep the durable cleanup intent across remote cancellation and
+            // owner restart. A retained classification would discard the journal.
+            if (job.phase == .canceling) return .retiring;
             if (job.phase != .canceled or job.native_initialized != null) return error.InitialChildPublicationChanged;
             const current = try self.write_source.catalog.sqlRelationBinding(a, .{ .retired_group = group }, deadline);
             if (current.native_group_active) return .retained;

@@ -31304,7 +31304,9 @@ pub const ApplyStore = struct {
         var incarnation_key_buf: [160]u8 = undefined;
         const incarnation_bytes = txn.get(try metadataIncarnationKeyForGroup(&incarnation_key_buf, group_id)) catch return error.InvalidMetadataIncarnation;
         const incarnation = (try decodeMetadataIncarnationRecord(incarnation_bytes)).incarnation;
+        if (publication.lost_native_boot != null and !publication.remoteParent(parent.table)) return error.GenerationPublicationChanged;
         const decision: fk_generation_publication.InitialParentDecision = .{
+            .remote_parent_loss = publication.lost_native_boot != null,
             .phase = publication.phase,
             .metadata_group_id = group_id,
             .metadata_incarnation = incarnation,
@@ -31332,7 +31334,7 @@ pub const ApplyStore = struct {
     }
 
     fn requireLostInitialFkTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, job: fk_generation_publication.InitialPublication, loss: fk_generation_publication.InitialLoss) !void {
-        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.lost_initial_child_version);
+        _ = try self.requireTopologyActivationTxn(txn, group, if (job.hasRemoteParent()) topology_protocol.remote_parent_loss_version else topology_protocol.lost_initial_child_version);
         const plan = job.plan;
         if (job.phase != loss.phase or !fk_generation_publication.InitialLoss.eligible(job.phase) or plan.partition_birth != null or
             plan.partition_parent or plan.parents.len == 0) return error.StaleInitialFkCreateCommand;
@@ -31347,8 +31349,8 @@ pub const ApplyStore = struct {
             !std.mem.eql(u8, &loss.claim_digest, &boot.claim_digest) or !std.mem.eql(u8, &loss.child_digest, &try before.digest()))
             return error.StaleInitialFkCreateCommand;
         try self.requireSqlRelationRegistrationTxn(txn, group, .{ .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .instance = boot.instance });
-        // An owner loss substitutes for cancellation receipts only when no
-        // participant can resume serving its old physical generation.
+        // Only participants on the lost boot can skip their cancel receipt.
+        // Remote parents stay locked until their exact ranges attest retirement.
         for (plan.parents) |parent| {
             const descriptor = parent.table.sql_persistence orelse return error.StaleInitialFkCreateCommand;
             if (descriptor.kind != .unlogged) return error.StaleInitialFkCreateCommand;
@@ -31356,8 +31358,9 @@ pub const ApplyStore = struct {
             const entry = (try sql_relation_lifetimes.read(a, txn, group, parent.table.table_id)) orelse return error.StaleInitialFkCreateCommand;
             const image = entry.initialized orelse return error.StaleInitialFkCreateCommand;
             if (!entry.descriptor.eql(descriptor) or !image.binding.descriptor.eql(descriptor) or image.binding.table_id != parent.table.table_id or
-                !std.meta.eql(image.identity, before.identity) or image.boot_generation != before.boot_generation or
-                !std.mem.eql(u8, &image.binding.native_instance, &before.binding.native_instance)) return error.StaleInitialFkCreateCommand;
+                image.identity.node_id != descriptor.owner_node_id or image.identity.store_id != descriptor.owner_store_id) return error.StaleInitialFkCreateCommand;
+            if (!job.remoteParent(parent.table) and (!std.meta.eql(image.identity, before.identity) or image.boot_generation != before.boot_generation or
+                !std.mem.eql(u8, &image.binding.native_instance, &before.binding.native_instance))) return error.StaleInitialFkCreateCommand;
             try image.verifyRetainedPq(txn, group);
         }
     }
