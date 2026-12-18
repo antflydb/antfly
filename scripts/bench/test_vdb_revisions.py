@@ -84,6 +84,32 @@ class Revisions(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "wrong artifact"):
                 rev.receipt(archive, "b" * 40)
 
+    def test_cross_revision_has_no_implied_consolidation(self):
+        from vdb_scale import summary
+
+        def fixture(ms):
+            timing = [ms] * 128
+            cut = {"target": 7, "consolidated": 7, "searchable": 7}
+            return {
+                "start": cut,
+                "end": dict(cut),
+                "ordered_ms": timing,
+                "ms": summary(timing),
+            }
+
+        base = {"replacement_warm": fixture(20)}
+        candidate = {"replacement_warm": fixture(21)}
+        base["replacement_warm"]["end"].pop("consolidated")
+        evidence = rev.warm_evidence(base, candidate)
+        self.assertFalse(evidence["replacement"]["base_consolidated"])
+        self.assertTrue(evidence["replacement"]["candidate_consolidated"])
+        self.assertEqual(evidence["replacement"]["decision"], "inconclusive")
+        self.assertEqual(evidence["reopened"]["decision"], "unmeasured")
+        candidate["replacement_warm"] = fixture(22)
+        self.assertEqual(
+            rev.warm_evidence(base, candidate)["replacement"]["decision"], "regression"
+        )
+
     def test_gate(self):
         m = {
             "ingestion_rows_s": 100,

@@ -20,7 +20,14 @@ import json
 import re
 from pathlib import Path
 
-from vdb_compare import check, inserted, read, verified_cap
+from vdb_compare import (
+    check,
+    inserted,
+    paired_warm_p95,
+    read,
+    recovery_evidence,
+    verified_cap,
+)
 from vdb_control import RECEIPTS, checked, key, load, prefix_metrics, seal
 from vdb_scale import arm_args
 from vdb_scale_inputs import digest
@@ -102,8 +109,53 @@ def performance(r, m):
         "serving_phases": m["serving_phases"],
         "recovered_ready_s": r["recovered_ready_s"],
         "shutdown": r["shutdown"],
+        "recovery_audit": recovery_evidence(r),
         "watchdogs": len(m["checkpoint_work"]["watchdog_exits"]),
     }
+
+
+def warm_evidence(base, candidate):
+    """Separate repeated measurements from proof of consolidation."""
+    out = {}
+    for name, before, after, repeats in (
+        (
+            "serving_1",
+            base.get("warm_after", {}).get("1"),
+            candidate.get("warm_after", {}).get("1"),
+            8,
+        ),
+        (
+            "serving_8",
+            base.get("warm_after", {}).get("8"),
+            candidate.get("warm_after", {}).get("8"),
+            8,
+        ),
+        (
+            "replacement",
+            base.get("replacement_warm"),
+            candidate.get("replacement_warm"),
+            4,
+        ),
+        ("reopened", base.get("reopened_warm"), candidate.get("reopened_warm"), 4),
+    ):
+        if (
+            not before
+            or not after
+            or ("ordered_ms" not in before and "ordered_ms" not in after)
+        ):
+            out[name] = {"decision": "unmeasured"}
+            continue
+        record = paired_warm_p95(before, after, repeats)
+        if repeats == 4:
+            for label, wave in (("base", before), ("candidate", after)):
+                target = wave["start"].get("target")
+                record[label + "_consolidated"] = bool(target) and all(
+                    wave[mark].get(k) == target
+                    for mark in ("start", "end")
+                    for k in ("target", "searchable", "consolidated")
+                )
+        out[name] = record
+    return out
 
 
 def compare(base_path, base_sha, pr_path, pr_sha):
@@ -124,6 +176,28 @@ def compare(base_path, base_sha, pr_path, pr_sha):
     )
     same = runs[0][0]["_ranking_proof"] == runs[1][0]["_ranking_proof"]
     a, b = [performance(r, m) for r, m in runs]
+    paired = warm_evidence(runs[0][1], runs[1][1])
+    audited = a.get("recovery_audit")
+    if audited:
+        check(
+            b.get("recovery_audit")
+            and audited["ids_sha256"] == b["recovery_audit"]["ids_sha256"],
+            "changed recovered IDs",
+        )
+    decisions = {entry["decision"] for entry in paired.values()}
+    budget = (
+        "regression"
+        if "regression" in decisions
+        else "pass"
+        if decisions == {"pass"}
+        else "inconclusive"
+    )
+    consolidated = all(
+        paired[name].get(label + "_consolidated")
+        for name in ("replacement", "reopened")
+        for label in ("base", "candidate")
+    )
+
     fields = (
         "ingestion_rows_s",
         "searchable_rows_s",
@@ -144,7 +218,15 @@ def compare(base_path, base_sha, pr_path, pr_sha):
             x["passed"] and not x["watchdogs"] and not x["errors"] and not x["skips"]
             for x in (a, b)
         ),
-        "steady_state_within_budget": all(ratios[k] < 1.05 for k in fields[2:]),
+        "warm_p95_pairs": paired,
+        "warm_latency_evidence": budget,
+        "consolidation_proven_on_both": consolidated,
+        "steady_state_within_budget": budget == "pass" and consolidated,
+        "faster_searchable_convergence": b["searchable_rows_s"]
+        > a["searchable_rows_s"],
+        "lower_checkpoint_bytes_per_row": 0
+        < b.get("checkpoint_bytes_per_row", 0)
+        < a.get("checkpoint_bytes_per_row", 0),
         "ingestion_within_budget": ratios["ingestion_rows_s"] > 0.95,
     }
 
