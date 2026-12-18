@@ -30,6 +30,7 @@ from vdb_scale import (
     EXACT_ARMS,
     EXACT_FIELDS,
     MATCHED_LIMITS,
+    PLANNED_REWRITES,
     POLICY_FLAGS,
     PROTECTED_ARMS,
     REPLAY_DRAIN_S,
@@ -4663,6 +4664,12 @@ def comparison_arms(checkpoint_policies, policy):
         )
         if policy == "paced_replay":
             return (*comparison_arms(False, "query_scope"), policy)
+        if policy in PLANNED_REWRITES:
+            return (
+                *comparison_arms(False, PLANNED_REWRITES[policy]),
+                "checkpoint_plan",
+                policy,
+            )
         if policy == "broad_plan":
             return ("shipping", "broad", "checkpoint_plan", policy)
         if policy == "broad_defer":
@@ -5328,6 +5335,65 @@ def review_logical_wal(arm, base, control, r, m, report):
         if not 0 < m.get(field, 0) < control.get(field, 0) * 1.05:
             report["review"].append("read_amplification_" + field)
     return triggered
+
+
+def planned_rewrite_effect(arm, receipts, findings):
+    """Require both isolated interventions and both effects in the combined run."""
+    delay = PLANNED_REWRITES[arm]
+    event = {
+        "defer_obsolete": "count",
+        "coalesce_growth": "extended",
+        "obsolete_full_cost": "full_cost_advances",
+    }[delay]
+    active = True
+    for label in ("shipping", delay, "checkpoint_plan", arm):
+        counters = receipts[label][1].get("checkpoint_work", {})
+        events = counters.get("events", {})
+        calls = (
+            counters.get("work", {})
+            .get("published.delta.page_plan_calls", {})
+            .get("total", 0)
+        )
+        if events.get("invalid_page_plan") or (calls > 0) != (
+            label in ("checkpoint_plan", arm)
+        ):
+            findings.append("unexpected_page_plan_" + label)
+            active = False
+        resumed = counters.get("resumed_obsolete_layouts", {})
+        count = sum(row["count"] for row in resumed.values())
+        if label in (delay, arm):
+            valid = (
+                resumed.get("advanced", {}).get(event, 0) > 0
+                and count == events.get("wide_resumed", 0)
+                and (
+                    delay == "obsolete_full_cost"
+                    or not any(row.get("held_above_delta") for row in resumed.values())
+                )
+                and (
+                    delay != "defer_obsolete"
+                    or not any(row.get("extended") for row in resumed.values())
+                )
+            )
+        else:
+            valid = not count and not events.get("wide_resumed")
+        if not valid:
+            findings.append("unexpected_rewrite_delay_" + label)
+            active = False
+    # A cheaper delta can move more work into the eventual full rewrite.
+    # Include device traffic through validation for every matched reference.
+    for label in ("shipping", delay, "checkpoint_plan"):
+        # The shared combination gate checks writes against both parents.
+        fields = ["reads_per_row_through_validation"]
+        if label == "shipping":
+            fields.append("write_bytes_per_row_through_validation")
+        for field in fields:
+            if (
+                not 0
+                < (receipts[arm][1].get(field) or 0)
+                < (receipts[label][1].get(field) or 0)
+            ):
+                findings.append(f"no_saving_{field}_vs_{label}")
+    return int(active)
 
 
 def compare(receipts, *, checkpoint_policies=False, policy=None):
@@ -6235,6 +6301,8 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                                 report["review"].append(
                                     f"write_amplification_{field}_vs_{baseline}"
                                 )
+            elif arm in PLANNED_REWRITES:
+                triggered = planned_rewrite_effect(arm, receipts, report["review"])
             elif arm in (
                 "defer_wide",
                 "broad_defer",
@@ -6629,9 +6697,10 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     if arm in ("rotation", "timed_rotation")
                     else "checkpoint_policy_not_exercised"
                 )
-        if arm in ("broad_defer", "broad_plan"):
+        if arm in ("broad_defer", "broad_plan") or arm in PLANNED_REWRITES:
+            first = PLANNED_REWRITES.get(arm, "broad")
             second = "defer_wide" if arm == "broad_defer" else "checkpoint_plan"
-            for label in ("broad", second):
+            for label in (first, second):
                 prior, metrics = receipts[label]
                 if (
                     "invalid_page_plan" in result[label]["review"]
@@ -6683,6 +6752,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
             arm == policy
             and policy
             in (
+                *PLANNED_REWRITES,
                 "checkpoint_plan",
                 "broad",
                 "flat_base",

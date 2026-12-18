@@ -941,6 +941,13 @@ POLICY_FLAGS["record_shared_plan"] = (
 )
 POLICY_FLAGS["broad_defer"] = (*POLICY_FLAGS["broad"], *POLICY_FLAGS["defer_wide"])
 POLICY_FLAGS["broad_plan"] = (*POLICY_FLAGS["broad"], *POLICY_FLAGS["checkpoint_plan"])
+# Cross the delta planner with the independently measured rewrite delay.
+PLANNED_REWRITES = {
+    "planned_" + arm: arm
+    for arm in ("defer_obsolete", "coalesce_growth", "obsolete_full_cost")
+}
+for combined, delay in PLANNED_REWRITES.items():
+    POLICY_FLAGS[combined] = (*POLICY_FLAGS["checkpoint_plan"], *POLICY_FLAGS[delay])
 POLICY_FLAGS["flatten_stages"] = (
     *POLICY_FLAGS["flatten_scans"],
     "FLATTEN_PAGE_PLAN",

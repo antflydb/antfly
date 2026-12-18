@@ -4458,6 +4458,61 @@ class CompareTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid worker clock"):
                 worker_windows(root, "x", samples)
 
+    def test_planned_rewrite_needs_two_independent_effects_and_net_savings(self):
+        delays = ("defer_obsolete", "coalesce_growth", "obsolete_full_cost")
+        calls = "published.delta.page_plan_calls"
+        for idx, delay in enumerate(delays):
+            arm = "planned_" + delay
+            arms = ("shipping", *delays[: idx + 1], "checkpoint_plan", arm)
+            self.assertEqual(comparison_arms(False, arm), arms)
+            self.assertEqual(
+                arm_args(arm), arm_args("checkpoint_plan") + arm_args(delay)
+            )
+            trials = {a: fixture(a) for a in arms}
+            for i, label in enumerate(arms):
+                _, metrics = trials[label]
+                metrics.update(
+                    rows_per_s_through_catchup=100 + i,
+                    checkpoint_bytes_per_row=500 - i,
+                    completed_segment_bytes_per_row=510 - i,
+                    write_bytes_per_row_through_validation=600 - i,
+                    reads_per_row_through_validation=700 - i,
+                )
+                work = metrics["checkpoint_work"] = {}
+                if label in ("checkpoint_plan", arm):
+                    work["work"] = {calls: {"total": 1}}
+                if label in delays or label == arm:
+                    base = delay if label == arm else label
+                    work["events"] = {"wide_resumed": 1}
+                    work["resumed_obsolete_layouts"] = {
+                        "advanced": {
+                            "count": 1,
+                            "extended": int(base != delays[0]),
+                            "held_above_delta": int(base == delays[2]),
+                            "full_cost_advances": int(base == delays[2]),
+                        }
+                    }
+
+            def issues():
+                return compare(trials, policy=arm)["arms"][arm]["review"]
+
+            self.assertEqual(issues(), [])
+            metrics["reads_per_row_through_validation"] = 700
+            self.assertIn(
+                "no_saving_reads_per_row_through_validation_vs_shipping", issues()
+            )
+            work["work"][calls]["total"] = 0
+            self.assertIn("checkpoint_policy_not_exercised", issues())
+            work["work"][calls]["total"] = 1
+            work["events"]["wide_resumed"] = 2
+            self.assertIn("unexpected_rewrite_delay_" + arm, issues())
+            trials[delay][1]["checkpoint_work"]["work"] = {calls: {"total": 1}}
+            self.assertIn("unexpected_page_plan_" + delay, issues())
+            trials["checkpoint_plan"][1]["checkpoint_work"]["events"] = {
+                "wide_resumed": 1
+            }
+            self.assertIn("unexpected_rewrite_delay_checkpoint_plan", issues())
+
     def test_broad_plan_requires_published_work_and_clean_controls(self):
         trials = {
             a: fixture(a)
