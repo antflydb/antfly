@@ -170,9 +170,6 @@ volumes:
   antfly-data:
 ```
 
-The `latest` tag follows the global release channel and can lag maintenance
-releases. For production, [pin a tested image and use dedicated storage](https://github.com/antflydb/antfly/blob/main/docs/operations/standalone-storage.md).
-
 This example disables authentication. Before publishing the port for remote access, configure authentication and TLS as described in [secure deployment](https://github.com/antflydb/antfly/blob/main/docs/reference/auth.md#secure-deployment).
 
 Antfly Inference runs inside the same process, so no separate model server is needed. Pull models with `docker exec <container> antfly inference pull <model>`.

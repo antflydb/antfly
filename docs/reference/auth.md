@@ -30,11 +30,10 @@ For Docker, forward the variable without putting its value in command arguments:
 docker run -p 127.0.0.1:8080:8080 \
   --env ANTFLY_BOOTSTRAP_ADMIN_PASSWORD \
   -v antfly-data:/antflydb \
-  "${ANTFLY_IMAGE:?Set ANTFLY_IMAGE to a tested version or digest}" \
+  ghcr.io/antflydb/antfly:latest \
   standalone --host 0.0.0.0 --data-dir /antflydb --auth true
 ```
 
-Set `ANTFLY_IMAGE` to a tested reference such as `ghcr.io/antflydb/antfly:v0.3.11`.
 Use an exclusive volume for the data directory. Include the local authentication
 store in your [backup and recovery plan](../operations/standalone-storage.md#back-up-data-and-access).
 Restoring tables alone does not restore local users or grants.
