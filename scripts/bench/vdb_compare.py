@@ -1595,7 +1595,64 @@ def checkpoint_intervals(root, *, repacks=None, attempts=None, reader_blocks=Non
     return merged
 
 
-def saturated_slots(ordered, classify):
+def witness_exposure(records, ordered, ingestion_s):
+    """Bracket replacement vector probes on the driver's monotonic clock."""
+    probes = []
+    for rec in records:
+        if rec.get("witness_scheduled") and "witness_s" not in rec:
+            return None
+        times = rec.get("witness_s", rec.get("observation_s", {}))
+        if "vector_probe" not in times:
+            if "probe" in rec:
+                return None
+            continue
+        start, stop = times["vector_probe"]
+        check(
+            0 <= start <= stop < math.inf and (not probes or probes[-1][1] <= start),
+            "invalid probe timeline",
+        )
+        if start < stop:
+            probes.append((start, stop))
+    if not probes:
+        return None
+    starts = [a for a, _ in probes]
+    ends = [b for _, b in probes]
+    exposure = {"ingestion": {}, "drain": {}}
+
+    def bucket(due):
+        phase = "ingestion" if due < ingestion_s else "drain"
+        return exposure[phase]
+
+    for item in ordered:
+        due = item["i"] * 0.5
+        i = bisect_right(starts, due) - 1
+        key = "during" if i >= 0 and due < ends[i] else "outside"
+        counts = bucket(due).setdefault(key, Counter())
+        counts["arrivals"] += 1
+        counts["skips"] += int("skip" in item)
+        counts["errors"] += int("error" in item)
+
+    def occupied(due, state, first, last, instant):
+        # The skip decision can be later than the scheduled slot. A
+        # recently ended probe may have overlapped an occupied request.
+        i = bisect_right(starts, instant) - 1
+        if i < 0 or ends[i] <= first:
+            label = "no_overlap"
+        elif instant >= ends[i]:
+            label = "ended_before_decision"
+        elif starts[i] > last:
+            label = "all_started_before_probe"
+        elif starts[i] <= first:
+            label = "all_started_during_probe"
+        else:
+            label = "mixed_starts"
+        by_state = bucket(due).setdefault("occupied", {})
+        by_state.setdefault(state, Counter())[label] += 1
+
+    return exposure, occupied
+
+
+def saturated_slots(ordered, classify, occupied=None):
     """Classify the full occupied interval up to each client-limit decision.
 
     Interpret occupancy only when all eight successful intervals are known.
@@ -1605,6 +1662,11 @@ def saturated_slots(ordered, classify):
     active = []
     counts = Counter()
     windows = {}
+    # Count each completed request once, even if it spans many decisions
+    # or crosses checkpoint boundaries. Never weight profiles by duration.
+    requests = {}
+    previous_skip = None
+    streak = 0
     for item in ordered:
         due = item["i"] * 0.5
         active = [row for row in active if row[1] > due]
@@ -1623,12 +1685,17 @@ def saturated_slots(ordered, classify):
                     due + finish / 1000,
                     due + switch / 1000 if switch is not None else None,
                     item["i"] % 8 == 0,
+                    item,
                 )
             )
             continue
         if "skip" not in item or item.get("reason") != "client_limit":
             continue
         counts["client_limit"] += 1
+        streak = streak + 1 if previous_skip == item["i"] - 1 else 1
+        previous_skip = item["i"]
+        counts["runs"] += int(streak == 1)
+        counts["longest_run_slots"] = max(counts["longest_run_slots"], streak)
         lag = item.get("lag_ms")
         if item.get("pending") != 8 or lag is None or not 0 <= lag < 500:
             counts["unresolved"] += 1
@@ -1640,20 +1707,34 @@ def saturated_slots(ordered, classify):
             continue
         starts = [row[0] for row in busy]
         state, _, _ = classify(min(starts), instant)
+        if occupied is not None:
+            occupied(due, state, min(starts), max(starts), instant)
         bucket = windows.setdefault(state, Counter())
         bucket["skips"] += 1
         bucket["all_eight_over_four_s"] += int(instant - max(starts) >= 4)
-        for _, _, switch, lexical in busy:
+        for _, _, switch, lexical, request in busy:
+            requests[request["i"]] = request
             if lexical and switch is None:
                 bucket["unknown_slot_observations"] += 1
             elif switch is not None and switch <= instant:
                 bucket["lexical_slot_observations"] += 1
             else:
                 bucket["dense_slot_observations"] += 1
-    return {"counts": counts, "intervals": windows}
+    result = {"counts": counts, "intervals": windows}
+    if requests:
+        result["occupied_requests"] = {
+            "distinct": len(requests),
+            "request_ms": summary(
+                [r["ms"] - r["dispatch_ms"] for r in requests.values()]
+            ),
+            "scan": scan_costs(requests.values()),
+        }
+    return result
 
 
-def worker_windows(root, device, samples, *, terminal=None, write_intervals=None):
+def worker_windows(
+    root, device, samples, *, terminal=None, write_intervals=None, ingestion_s=None
+):
     """Attribute only intervals bracketed by two guest monotonic observations."""
     with (root / "progress.jsonl").open() as stream:
         records = [r for r in map(json.loads, stream) if r["table"] == "replacement"]
@@ -1961,8 +2042,15 @@ def worker_windows(root, device, samples, *, terminal=None, write_intervals=None
             bucket["frontier"] = {
                 key: arrivals(rows) for key, rows in bucket["frontier"].items()
             }
-    saturation = saturated_slots(ordered, classify)
-    if saturation["counts"]:
+    exposure = (
+        witness_exposure(records, ordered, ingestion_s)
+        if ingestion_s is not None
+        else None
+    )
+    saturation = saturated_slots(ordered, classify, exposure[1] if exposure else None)
+    if exposure:
+        saturation["vector_probe"] = exposure[0]
+    if saturation["counts"] or exposure:
         groups["saturation"] = saturation
     return groups
 
@@ -2412,7 +2500,11 @@ def diagnose(root, device):
         "io_through_last_sample": io[device],
         "dispatch_after_cutoff": r.get("dispatch_after_cutoff"),
         "worker_windows": worker_windows(
-            root, device, samples, write_intervals=write_intervals
+            root,
+            device,
+            samples,
+            write_intervals=write_intervals,
+            ingestion_s=r["ingestion_s"],
         ),
         "publication_windows": publication_windows(path, device, samples),
         "ingestion_windows": ingestion_windows(
@@ -2893,7 +2985,11 @@ def read(root, device):
         "guest_reads_per_row": io[device]["rios"] / rows,
         "dispatch_after_cutoff": r.get("dispatch_after_cutoff"),
         "worker_windows": worker_windows(
-            root, device, samples, write_intervals=write_intervals
+            root,
+            device,
+            samples,
+            write_intervals=write_intervals,
+            ingestion_s=r["ingestion_s"],
         ),
         "publication_windows": publication_windows(
             root / "progress.jsonl", device, samples

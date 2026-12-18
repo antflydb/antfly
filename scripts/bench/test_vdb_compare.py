@@ -35,6 +35,7 @@ from vdb_compare import (
     review_reopen_plan,
     review_source_metadata,
     saturated_slots,
+    witness_exposure,
     source_progress,
     tail_window,
     validation_diagnostics,
@@ -2951,6 +2952,45 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(report()["counts"]["unresolved"], 1)
         skip["reason"] = "scheduler_late"
         self.assertFalse(report()["counts"])
+
+    def test_repeated_skips_count_each_occupied_request_once(self):
+        probes = [{"i": i, "dispatch_ms": 1, "ms": 10000} for i in range(8)]
+        missed = [
+            dict(i=i, skip=True, reason="client_limit", pending=8, lag_ms=0)
+            for i in (8, 9, 10, 12)
+        ]
+        report = saturated_slots(probes + missed, lambda a, b: ("outside", 0, 1))
+        self.assertEqual(report["counts"]["runs"], 2)
+        self.assertEqual(report["counts"]["longest_run_slots"], 3)
+        self.assertEqual(report["occupied_requests"]["distinct"], 8)
+        self.assertEqual(report["occupied_requests"]["request_ms"]["max"], 9999)
+        self.assertIsNone(report["occupied_requests"]["scan"])
+
+    def test_vector_witness_overlap_uses_all_occupied_slots(self):
+        slots = [{"i": i, "dispatch_ms": 0, "ms": 10000} for i in range(8)]
+        slots.append(dict(i=8, skip=True, reason="client_limit", pending=8, lag_ms=100))
+        records = [dict(witness_scheduled=True, witness_s={})]
+        for bounds, label in [
+            ([0, 4.11], "all_started_during_probe"),
+            ([1, 5], "mixed_starts"),
+            ([4.05, 5], "all_started_before_probe"),
+            ([0, 4.1], "ended_before_decision"),
+            ([4.11, 6], "no_overlap"),
+        ]:
+            records[0]["witness_s"]["vector_probe"] = bounds
+            phases, observe = witness_exposure(records, slots, 4)
+            saturated_slots(slots, lambda a, b: ("outside", 0, 1), observe)
+            self.assertEqual(phases["drain"]["occupied"]["outside"], {label: 1})
+            group = "during" if bounds[0] <= 4 < bounds[1] else "outside"
+            self.assertEqual(phases["drain"][group]["skips"], 1)
+            self.assertEqual(
+                sum(v["arrivals"] for v in phases["ingestion"].values()), 8
+            )
+        with self.assertRaisesRegex(ValueError, "invalid probe timeline"):
+            witness_exposure(records * 2, slots, 4)
+        self.assertIsNone(witness_exposure([{"probe": {}}], slots, 4))
+        self.assertIsNone(witness_exposure([{"witness_scheduled": True}], slots, 4))
+        self.assertIsNone(witness_exposure([], slots, 4))
 
     def test_guest_worker_windows(self):
         with tempfile.TemporaryDirectory() as tmp:

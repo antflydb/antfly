@@ -4947,6 +4947,36 @@ recorded 72.7% full I/O pressure versus 46.8% without skips, at 299.8
 and 299.5 reads/s respectively. These are concurrent serving diagnostics
 from a single trial. They do not establish a treatment effect.
 
+The same trial had 241 runs of consecutive client-limit skips. The
+longest spanned 60 scheduled slots (30 seconds). The 912 distinct
+completed requests present at those decisions had p95 29.47 s. This
+is a sample selected for long occupancy, so report the full serving
+distribution separately. The optional `occupied_requests.scan` reports
+each such request's full scan profile once when recorded.
+
+`worker_windows.saturation.vector_probe` groups arrivals by scheduled time
+relative to replacement vector probes, including probes that cross the
+last write. Probe intervals include their start and exclude their end.
+
+| Scheduled phase | Skips during vector probes | Skips outside vector probes |
+|---|---:|---:|
+| Ingestion | 107 / 998 | 368 / 3,133 |
+| Catch-up | 759 / 2,876 | 296 / 4,411 |
+
+For resolved skips, `occupied` also checks the full interval from the
+oldest occupied dispatch through the decision, including scheduler lag.
+The last probe started by that decision determines whether it had already
+ended, all eight requests started before it, all started during it, or
+their starts straddled its start. A disjoint interval is `no_overlap`.
+Missing timing evidence cannot establish disjoint intervals.
+
+During catch-up, 263 skips occurred with all eight requests starting
+inside the same still-running probe and the full interval outside recorded
+checkpoint builds. Across both phases 139 skips (93 ingestion, 46 catch-up)
+had no overlap with either. This does not isolate cause. Probe duration
+itself can increase under contention. The report covers replacement vector
+queries only. Text probes and replay work can run outside those intervals.
+
 ### Directory admission during a broad delta checkpoint
 
 The shipping 1M snapshot trial on Wolfspider (server `bd24056990`)
