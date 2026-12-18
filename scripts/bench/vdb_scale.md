@@ -7616,6 +7616,27 @@ rewrites. Investigate the latter separately with `defer_obsolete`.
 A matched diagnostic cannot authorize a default change. Retain the
 cross-branch, consolidation, latency and exhaustive recovery gates.
 
+### Attribute full rewrite time by trigger
+
+For each group in `checkpoint_work.publication_costs.groups`, compare
+`staged_count` with `count` before using `staging_totals`. The totals
+include only full builds with one tagged stage and one successful worker
+and handoff for the same generation, sequence, kind and attempt. The
+byte count must match the installed extent. `slowest_staging` retains the
+corresponding build and publication times. Centroid time is nested in
+topology and individual scan timings are nested in scans. Older untagged
+stage logs still contribute to the overall distributions.
+
+In the two asynchronous trials above, the historical stage logs each
+had a single compatible handoff by sequence and output bytes. The four
+planned full rewrites matched obsolete-scan triggers, while the three
+control rewrites matched two WAL triggers and one acceleration trigger.
+The slowest planned staging interval lasted 2,122.55 s, including 613.95 s
+in topology and 1,383.19 s in scans. These wall times include pauses.
+The differing trigger mix prevents attributing the gap to planned reads
+alone. Compare the obsolete-rewrite policy independently and include
+eventual consolidation costs even when they fall outside the drain window.
+
 ### Cold checkpoint, restart and consolidation interaction
 
 Set `ANTFLY_BENCH_WAL_LIFECYCLE=1` when running `run_hbc_compose.sh`
