@@ -69,6 +69,11 @@ PY
 echo "pub const quick_dims = $dims;" >>pkg/antfly-embedded/src/storage/hbc_adapter.zig
 cat >>pkg/antfly-embedded/src/storage/hbc_adapter.zig <<'ZIG'
 
+// Force several owner handoffs on the small recovery fixture. This
+// declaration exists only in the standalone benchmark's disposable tree.
+pub fn quickWalWaveLimit() usize {
+    return if (std.c.getenv("ANTFLY_BENCH_HBC_SHORT_WAVES") != null) 256 else 65536;
+}
 pub const QuickDeviceIo = @import("quick_device_io.zig");
 pub const QuickResources = resource_manager_mod.ResourceManager;
 pub fn quickProcessAllocator() std.mem.Allocator {
