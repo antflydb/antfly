@@ -55025,7 +55025,26 @@ pub const CausalPagedRelativeBf16 = struct {
         output: *MetalTensor,
     ) !void {
         const range = try append.stagedRange(group);
-        if (query.start != append.sequence.committed_tokens or query.rows != range.visible_end - query.start or
+        if (query.start != append.sequence.committed_tokens) return error.InvalidShape;
+        try encodeRange(runtime, range, query, input, planes, key, value, convolution, scratch, output);
+    }
+
+    /// `encode` over an already staged page range: the convolved keys and
+    /// values of rows `query.start ..` land in `planes`, then attention
+    /// reads them back in the same frame.
+    pub fn encodeRange(
+        runtime: *RawMetalDecodeRuntime,
+        range: metadata.StagedRange,
+        query: PagedRelativeBf16Attention.geometry.Query,
+        input: QueryInputs,
+        planes: PagedRelativeBf16Attention.Planes,
+        key: Operand,
+        value: Operand,
+        convolution: CausalDepthwise4Bf16,
+        scratch: ?*MetalTensor,
+        output: *MetalTensor,
+    ) !void {
+        if (query.rows != range.visible_end - query.start or
             convolution.rows != query.rows or query.kv_heads > 64 or convolution.channels != query.kv_heads * 128 or
             convolution.valid_history != @min(3, query.start) or !convolution.normalize)
             return error.InvalidShape;

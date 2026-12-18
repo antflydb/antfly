@@ -1146,6 +1146,153 @@ pub const MoeRoutedExpertsRequest = struct {
 
 pub const BlockScaledFormat = enum { nvfp4, mxfp8 };
 
+/// Depth mix of a residual stack ("attention residuals"). For each row, every
+/// source (the `sources - 1` earlier blocks, then `last` plus `addend`) is
+/// scored `dot(x, query / sqrt(width)) / rms(x)` (rms with `epsilon`); the
+/// output is the softmax-over-sources weighted sum of `x / rms(x)`. F32 rows
+/// out, or with `gamma` the RMS-normalized product with `gamma` (BF16 rows,
+/// `norm_epsilon`). Sources are BF16. Block `i` of `blocks` is slot
+/// `(block_indices >> 4 * i) & 15` of a `[slots, rows, width]` stack.
+pub const ResidualDepthMixRequest = struct {
+    blocks: ?CT = null,
+    block_indices: u32 = 0x76543210,
+    last: CT,
+    addend: ?CT = null,
+    query: CT,
+    sources: u32,
+    rows: u32,
+    width: u32,
+    epsilon: f32,
+    gamma: ?CT = null,
+    norm_epsilon: f32 = 0,
+};
+
+/// Causal depthwise convolution over four taps per channel, carrying the last
+/// three rows across calls: row `t` of the output is
+/// `output_scale * sum_k weight[k] * x[t - 3 + k]`, where rows before the
+/// first input row come from `history` (`valid_history` of them are real; the
+/// rest read as zero). BF16 throughout; `next_history` holds the newest three
+/// rows for the next call.
+/// With `dynamic_taps` (`[rows, channels / head_size, 4]` BF16) each head's
+/// taps for each row are added to `weight`'s. With `head_norm`, each
+/// `head_size` group of the output is RMS-normalized (`epsilon`), and when
+/// `clip > 0` its L2 norm is capped at `clip`.
+pub const CausalTapConvRequest = struct {
+    input: CT,
+    weight: CT,
+    history: CT,
+    dynamic_taps: ?CT = null,
+    rows: u32,
+    channels: u32,
+    head_size: u32 = 0,
+    valid_history: u32,
+    output_scale: f32,
+    head_norm: bool = false,
+    clip: f32 = 0,
+    epsilon: f32 = 1,
+};
+
+pub const CausalTapConvResult = struct {
+    output: CT,
+    next_history: CT,
+};
+
+/// A gated low-rank residual controller. The message is the two-source depth
+/// mix of the bank blocks (`bank_first`, `bank_second`) against `query`; the
+/// pair `[rms_normalize(destination), rms_normalize(message)]` projects down
+/// to `rank` (`down`, `[rank, 2 * width]` BF16) and up to gain and forget
+/// gates (`gates`, `[2, width, rank]` BF16, F32 out); the output is
+/// `rms_norm((1 - tanh(forget)) * destination + tanh(gain) * message) * gamma`
+/// (BF16 rows). `destination` and the message are F32 rows.
+pub const GatedResidualRequest = struct {
+    destination: CT,
+    bank_first: CT,
+    bank_second: CT,
+    query: CT,
+    down: CT,
+    gates: CT,
+    gamma: CT,
+    rows: u32,
+    width: u32,
+    rank: u32,
+    epsilon: f32,
+};
+
+/// Per-head RMS norm over BF16 rows `[rows, heads * dim]`, optionally
+/// weighted by `gamma` (`[heads * dim]`). With `clip > 0` each head's L2 norm
+/// is capped at `clip` instead. Rows at absolute position `position + r`
+/// beyond `log_floor` are further scaled by `1 + log_alpha * log(p / log_floor)`
+/// (length-aware query scaling; `log_floor` 0 turns it off). BF16 out.
+pub const LogScaledHeadNormRequest = struct {
+    input: CT,
+    gamma: ?CT = null,
+    rows: u32,
+    heads: u32,
+    dim: u32,
+    position: u32,
+    log_floor: u32 = 0,
+    log_alpha: f32 = 0,
+    clip: f32 = 0,
+    epsilon: f32,
+};
+
+/// Pages one paged-attention step reads and writes: rows
+/// `visible_start .. visible_end` live in pages `first_page ..` of the
+/// sequence's page table, and the step's own rows end the range.
+pub const PagedKvRange = @import("../runtime/kv/hybrid_paged.zig").StagedRange;
+pub const PagedKvPlaneFormat = @import("../runtime/kv/hybrid_paged.zig").PlaneFormat;
+pub const PagedRelativeQuery = @import("paged_relative_attention.zig").Query;
+
+/// One causal attention step over paged K/V with relative-position logits,
+/// per-head sinks and an output gate (`head_dim` 128).
+///
+/// The step's projected key and value rows first pass a 4-tap causal
+/// convolution (static `*_taps` weights, optional per-row `*_dynamic_taps`,
+/// the previous three rows in `*_history`) and a per-head RMS norm (keys
+/// clipped at `key_clip`), and land in `key_pages`/`value_pages` at
+/// positions `attention.start ..` through `page_ids`. Attention then reads
+/// rows `range.visible_start ..` back, windowed when `attention.window` is
+/// nonzero. `relative` carries `[rows * q_heads, relative_extent]` logits
+/// added by distance. The result carries the attended heads and the next
+/// three-row histories.
+pub const PagedRelativeAttentionRequest = struct {
+    query: CT,
+    relative: ?CT = null,
+    sinks: CT,
+    gates: CT,
+    key: CT,
+    value: CT,
+    key_taps: CT,
+    value_taps: CT,
+    key_dynamic_taps: ?CT = null,
+    value_dynamic_taps: ?CT = null,
+    key_history: ?CT = null,
+    value_history: ?CT = null,
+    key_pages: CT,
+    value_pages: CT,
+    page_ids: CT,
+    range: PagedKvRange,
+    format: PagedKvPlaneFormat = .bf16,
+    attention: PagedRelativeQuery,
+    conv_output_scale: f32,
+    key_clip: f32,
+    epsilon: f32,
+};
+
+pub const PagedRelativeAttentionResult = struct {
+    output: CT,
+    next_key_history: CT,
+    next_value_history: CT,
+};
+
+/// `previous + a + b` over BF16 rows, `previous` optional; BF16 out.
+pub const ResidualSum3Request = struct {
+    previous: ?CT = null,
+    a: CT,
+    b: CT,
+    values: u32,
+};
+
 /// Prepare the page-backed packed projections consumed by the qualified A4B
 /// layer-0 device-mapped MoE path. The backend must keep this bounded to the
 /// three supplied projection spans and complete the touch before returning.
@@ -3838,6 +3985,18 @@ pub const ComputeBackend = struct {
         /// `moeRoutedExperts`, with the routes as explicit tensors.
         moeSelectRoutesTensor: ?*const fn (ctx: *anyopaque, request: *const MoeSelectRoutesTensorRequest) anyerror!?MoeRoutes = null,
         moeRoutedExperts: ?*const fn (ctx: *anyopaque, request: *const MoeRoutedExpertsRequest) anyerror!?CT = null,
+        /// Residual stack depth mix (`ResidualDepthMixRequest`).
+        residualDepthMix: ?*const fn (ctx: *anyopaque, request: *const ResidualDepthMixRequest) anyerror!?CT = null,
+        /// Causal four-tap convolution with carried history (`CausalTapConvRequest`).
+        causalTapConv: ?*const fn (ctx: *anyopaque, request: *const CausalTapConvRequest) anyerror!?CausalTapConvResult = null,
+        /// Gated low-rank residual controller (`GatedResidualRequest`).
+        gatedResidual: ?*const fn (ctx: *anyopaque, request: *const GatedResidualRequest) anyerror!?CT = null,
+        /// Per-head RMS norm with length-aware scaling (`LogScaledHeadNormRequest`).
+        logScaledHeadNorm: ?*const fn (ctx: *anyopaque, request: *const LogScaledHeadNormRequest) anyerror!?CT = null,
+        /// Causal paged relative attention step (`PagedRelativeAttentionRequest`).
+        pagedRelativeAttention: ?*const fn (ctx: *anyopaque, request: *const PagedRelativeAttentionRequest) anyerror!?PagedRelativeAttentionResult = null,
+        /// Three-way BF16 residual sum (`ResidualSum3Request`).
+        residualSum3: ?*const fn (ctx: *anyopaque, request: *const ResidualSum3Request) anyerror!?CT = null,
 
         /// Synchronously make the qualified layer-0 mapped expert projections
         /// GPU-visible during model preparation. Backends return null when the
@@ -7995,6 +8154,36 @@ pub const ComputeBackend = struct {
 
     pub fn moeRoutedExperts(self: *const ComputeBackend, request: *const MoeRoutedExpertsRequest) !?CT {
         const op = self.vtable.moeRoutedExperts orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn residualDepthMix(self: *const ComputeBackend, request: *const ResidualDepthMixRequest) !?CT {
+        const op = self.vtable.residualDepthMix orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn causalTapConv(self: *const ComputeBackend, request: *const CausalTapConvRequest) !?CausalTapConvResult {
+        const op = self.vtable.causalTapConv orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn gatedResidual(self: *const ComputeBackend, request: *const GatedResidualRequest) !?CT {
+        const op = self.vtable.gatedResidual orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn logScaledHeadNorm(self: *const ComputeBackend, request: *const LogScaledHeadNormRequest) !?CT {
+        const op = self.vtable.logScaledHeadNorm orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn pagedRelativeAttention(self: *const ComputeBackend, request: *const PagedRelativeAttentionRequest) !?PagedRelativeAttentionResult {
+        const op = self.vtable.pagedRelativeAttention orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn residualSum3(self: *const ComputeBackend, request: *const ResidualSum3Request) !?CT {
+        const op = self.vtable.residualSum3 orelse return null;
         return op(self.ptr, request);
     }
 

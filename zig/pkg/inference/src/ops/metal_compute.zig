@@ -8861,6 +8861,226 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.takeTensor(result);
     }
 
+    fn metalTensorOf(ct: CT) ?*MetalTensor {
+        return if (toBuf(ct).metal_tensor) |*t| t else null;
+    }
+
+    fn residualDepthMixOp(ctx: *anyopaque, request: *const ops.ResidualDepthMixRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (request.sources == 0 or request.sources > 8 or request.rows == 0 or request.width == 0) return null;
+        const last = metalTensorOf(request.last) orelse return null;
+        const query = metalTensorOf(request.query) orelse return null;
+        const blocks = if (request.blocks) |t| metalTensorOf(t) orelse return null else null;
+        if (request.sources > 1 and blocks == null) return null;
+        const addend = if (request.addend) |t| metalTensorOf(t) orelse return null else null;
+        const gamma = if (request.gamma) |t| metalTensorOf(t) orelse return null else null;
+        var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), if (gamma != null) .i16 else .f32, .private, &.{ @intCast(request.rows), @intCast(request.width) });
+        var live = true;
+        defer if (live) self.retireTemporaryWorkspaceValue(&output);
+        const mixer: metal_runtime.ResidualMixBf16 = .{
+            .rows = request.rows,
+            .width = request.width,
+            .sources = request.sources,
+            .epsilon = request.epsilon,
+            .norm_epsilon = request.norm_epsilon,
+            .block_indices = request.block_indices,
+        };
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try mixer.encode(runtime, .{ .blocks = blocks, .last = last, .add_last = addend, .query = query, .gamma = gamma }, &output);
+        live = false;
+        return self.takeTensor(output);
+    }
+
+    fn causalTapConvOp(ctx: *anyopaque, request: *const ops.CausalTapConvRequest) anyerror!?ops.CausalTapConvResult {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (request.valid_history > 3) return null;
+        const input = metalTensorOf(request.input) orelse return null;
+        const weight = metalTensorOf(request.weight) orelse return null;
+        const history = metalTensorOf(request.history) orelse return null;
+        var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{ @intCast(request.rows), @intCast(request.channels) });
+        var output_live = true;
+        defer if (output_live) self.retireTemporaryWorkspaceValue(&output);
+        var next = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{ 3, @intCast(request.channels) });
+        var next_live = true;
+        defer if (next_live) self.retireTemporaryWorkspaceValue(&next);
+        const dynamic = if (request.dynamic_taps) |t| metalTensorOf(t) orelse return null else null;
+        const convolution: metal_runtime.CausalDepthwise4Bf16 = .{
+            .rows = request.rows,
+            .channels = request.channels,
+            .valid_history = request.valid_history,
+            .output_scale = request.output_scale,
+            .clip = request.clip,
+            .epsilon = request.epsilon,
+            .normalize = request.head_norm,
+        };
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try convolution.encode(runtime, .{ .values = input, .weight = weight, .history = history, .dynamic_taps = dynamic }, &output, &next);
+        output_live = false;
+        const output_ct = try self.takeTensor(output);
+        errdefer freeOp(@ptrCast(self), output_ct);
+        next_live = false;
+        return .{ .output = output_ct, .next_history = try self.takeTensor(next) };
+    }
+
+    fn pagedRelativeAttentionOp(ctx: *anyopaque, request: *const ops.PagedRelativeAttentionRequest) anyerror!?ops.PagedRelativeAttentionResult {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const q = request.attention;
+        const channels = q.kv_heads * 128;
+        const optional = struct {
+            fn of(ct: ?CT) error{NotMetal}!?*MetalTensor {
+                const t = ct orelse return null;
+                return metalTensorOf(t) orelse error.NotMetal;
+            }
+        }.of;
+        const tensors = .{
+            metalTensorOf(request.query),      metalTensorOf(request.sinks),     metalTensorOf(request.gates),
+            metalTensorOf(request.key),        metalTensorOf(request.value),     metalTensorOf(request.key_taps),
+            metalTensorOf(request.value_taps), metalTensorOf(request.key_pages), metalTensorOf(request.value_pages),
+            metalTensorOf(request.page_ids),
+        };
+        inline for (tensors) |t| if (t == null) return null;
+        const relative = optional(request.relative) catch return null;
+        const key_dynamic = optional(request.key_dynamic_taps) catch return null;
+        const value_dynamic = optional(request.value_dynamic_taps) catch return null;
+        const key_history = optional(request.key_history) catch return null;
+        const value_history = optional(request.value_history) catch return null;
+        const attention: metal_runtime.PagedRelativeBf16Attention = .{ .query = q, .range = request.range, .format = request.format };
+        const scratch_elements = try attention.scratchElements();
+
+        const Owned = struct {
+            tensors: [4]?MetalTensor = @splat(null),
+            fn add(owned: *@This(), slot: usize, a: std.mem.Allocator, rt: *metal_runtime.RawMetalDecodeRuntime, dtype: metal_tensor_mod.DType, dims: []const i32) !*MetalTensor {
+                owned.tensors[slot] = try MetalTensor.deviceAllocateTyped(a, @ptrCast(rt), dtype, .private, dims);
+                return &owned.tensors[slot].?;
+            }
+        };
+        var owned: Owned = .{};
+        defer for (&owned.tensors) |*entry| if (entry.*) |*t| self.retireTemporaryWorkspaceValue(t);
+        const output = try owned.add(0, self.allocator, runtime, .i16, &.{ @intCast(q.rows), @intCast(q.q_heads * 128) });
+        const next_key = try owned.add(1, self.allocator, runtime, .i16, &.{ 3, @intCast(channels) });
+        const next_value = try owned.add(2, self.allocator, runtime, .i16, &.{ 3, @intCast(channels) });
+        const scratch = if (scratch_elements == 0) null else try owned.add(3, self.allocator, runtime, .f32, &.{scratch_elements});
+
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try metal_runtime.CausalPagedRelativeBf16.encodeRange(runtime, request.range, q, .{
+            .query = tensors[0].?,
+            .relative = relative,
+            .page_ids = tensors[9].?,
+            .sinks = tensors[1].?,
+            .gates = tensors[2].?,
+        }, .{ .key = tensors[7].?, .value = tensors[8].?, .format = request.format }, .{
+            .input = .{ .values = tensors[3].?, .weight = tensors[5].?, .history = key_history, .dynamic_taps = key_dynamic },
+            .next_history = next_key,
+        }, .{
+            .input = .{ .values = tensors[4].?, .weight = tensors[6].?, .history = value_history, .dynamic_taps = value_dynamic },
+            .next_history = next_value,
+        }, .{
+            .channels = channels,
+            .rows = q.rows,
+            .valid_history = @min(3, q.start),
+            .output_scale = request.conv_output_scale,
+            .clip = request.key_clip,
+            .epsilon = request.epsilon,
+        }, scratch, output);
+        const take = struct {
+            fn slot(compute: *MetalCompute, all: *Owned, index: usize) !CT {
+                const tensor = all.tensors[index].?;
+                all.tensors[index] = null;
+                return compute.takeTensor(tensor);
+            }
+        }.slot;
+        const output_ct = try take(self, &owned, 0);
+        errdefer freeOp(@ptrCast(self), output_ct);
+        const key_ct = try take(self, &owned, 1);
+        errdefer freeOp(@ptrCast(self), key_ct);
+        const value_ct = try take(self, &owned, 2);
+        return .{ .output = output_ct, .next_key_history = key_ct, .next_value_history = value_ct };
+    }
+
+    fn gatedResidualOp(ctx: *anyopaque, request: *const ops.GatedResidualRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const destination = metalTensorOf(request.destination) orelse return null;
+        const first = metalTensorOf(request.bank_first) orelse return null;
+        const second = metalTensorOf(request.bank_second) orelse return null;
+        const query = metalTensorOf(request.query) orelse return null;
+        const down = metalTensorOf(request.down) orelse return null;
+        const gates = metalTensorOf(request.gates) orelse return null;
+        const gamma = metalTensorOf(request.gamma) orelse return null;
+        const rows: i32 = @intCast(request.rows);
+        const width: i32 = @intCast(request.width);
+        const Owned = struct {
+            tensors: [5]?MetalTensor = @splat(null),
+            fn add(owned: *@This(), slot: usize, a: std.mem.Allocator, rt: *metal_runtime.RawMetalDecodeRuntime, dtype: metal_tensor_mod.DType, dims: []const i32) !*MetalTensor {
+                owned.tensors[slot] = try MetalTensor.deviceAllocateTyped(a, @ptrCast(rt), dtype, .private, dims);
+                return &owned.tensors[slot].?;
+            }
+        };
+        var owned: Owned = .{};
+        defer for (&owned.tensors) |*entry| if (entry.*) |*t| self.retireTemporaryWorkspaceValue(t);
+        const message = try owned.add(0, self.allocator, runtime, .f32, &.{ rows, width });
+        const pair = try owned.add(1, self.allocator, runtime, .i16, &.{ rows, 2 * width });
+        const rank = try owned.add(2, self.allocator, runtime, .i16, &.{ rows, @intCast(request.rank) });
+        const gate_values = try owned.add(3, self.allocator, runtime, .f32, &.{ rows, 2 * width });
+        const output = try owned.add(4, self.allocator, runtime, .i16, &.{ rows, width });
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        const bank: metal_runtime.ResidualMixBf16 = .{ .rows = request.rows, .width = request.width, .sources = 2, .epsilon = request.epsilon };
+        try bank.encode(runtime, .{ .blocks = first, .last = second, .query = query }, message);
+        const controller: metal_runtime.GatedResidualBf16 = .{ .rows = request.rows, .width = request.width, .rank = request.rank, .epsilon = request.epsilon };
+        try controller.encode(runtime, destination, message, .{ .down = down, .gates = gates, .gamma = gamma }, .{ .pair = pair, .rank = rank, .gates = gate_values }, output);
+        const result = owned.tensors[4].?;
+        owned.tensors[4] = null;
+        return self.takeTensor(result);
+    }
+
+    fn logScaledHeadNormOp(ctx: *anyopaque, request: *const ops.LogScaledHeadNormRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const input = metalTensorOf(request.input) orelse return null;
+        const gamma = if (request.gamma) |t| metalTensorOf(t) orelse return null else null;
+        var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{ @intCast(request.rows), @intCast(request.heads * request.dim) });
+        var live = true;
+        defer if (live) self.retireTemporaryWorkspaceValue(&output);
+        const norm: metal_runtime.HeadNormBf16 = .{
+            .rows = request.rows,
+            .heads = request.heads,
+            .dim = request.dim,
+            .position = request.position,
+            .log_floor = request.log_floor,
+            .clip = request.clip,
+            .epsilon = request.epsilon,
+            .log_alpha = request.log_alpha,
+        };
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try norm.encode(runtime, input, gamma, &output);
+        live = false;
+        return self.takeTensor(output);
+    }
+
+    fn residualSum3Op(ctx: *anyopaque, request: *const ops.ResidualSum3Request) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const a = metalTensorOf(request.a) orelse return null;
+        const b = metalTensorOf(request.b) orelse return null;
+        const previous = if (request.previous) |t| metalTensorOf(t) orelse return null else null;
+        var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{std.math.cast(i32, request.values) orelse return null});
+        var live = true;
+        defer if (live) self.retireTemporaryWorkspaceValue(&output);
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try metal_runtime.residualSumBf16(runtime, request.values, previous, a, b, &output);
+        live = false;
+        return self.takeTensor(output);
+    }
+
     fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (request.block_scaled_format) |format| return self.routedExpertsBlockScaled(request, format);
@@ -41737,6 +41957,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.moeSelectRoutes = moeSelectRoutesOp;
         vt.moeSelectRoutesTensor = moeSelectRoutesTensorOp;
         vt.moeRoutedExperts = moeRoutedExpertsOp;
+        vt.residualDepthMix = residualDepthMixOp;
+        vt.residualSum3 = residualSum3Op;
+        vt.causalTapConv = causalTapConvOp;
+        vt.gatedResidual = gatedResidualOp;
+        vt.logScaledHeadNorm = logScaledHeadNormOp;
+        vt.pagedRelativeAttention = pagedRelativeAttentionOp;
         vt.prewarmA4bMappedLayer0 = prewarmA4bMappedLayer0Op;
         vt.splitLastDim3 = splitLastDim3Op;
         vt.linearPair = linearPairOp;

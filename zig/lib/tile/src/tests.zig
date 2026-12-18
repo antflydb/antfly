@@ -340,6 +340,8 @@ test {
     _ = @import("q4_q8_projection.zig");
     _ = @import("q6_q8_head.zig");
     _ = @import("gated_delta_step.zig");
+    _ = @import("head_norm.zig");
+    _ = @import("causal_conv.zig");
     _ = @import("rms_q8_1.zig");
 }
 

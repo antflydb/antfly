@@ -5134,6 +5134,14 @@ pub const CudaCompute = struct {
     block_scaled_weight_decoder: @import("block_scaled_projection_training.zig").Module = .{},
     /// Block-scaled routed experts behind `moeRoutedExperts`.
     block_scaled_experts: @import("routed_block_scaled_projection.zig").Module = .{},
+    /// Residual stack depth mix and sums behind `residualDepthMix`/`residualSum3`.
+    residual_mix: @import("residual_block_mix_bf16.zig").Module = .{},
+    /// Causal four-tap convolution behind `causalTapConv`.
+    tap_conv: @import("causal_depthwise4_bf16.zig").Module = .{},
+    /// Paged relative attention behind `pagedRelativeAttention`.
+    relative_attention: @import("paged_relative_attention.zig").Module = .{},
+    /// Per-head norm behind `logScaledHeadNorm`.
+    head_norm: @import("head_norm_bf16.zig").Module = .{},
     resident_weights: std.StringHashMapUnmanaged(CudaTensor) = .{},
     packed_dense_weight_storage: buffer_mod.DeviceBuffer = .{},
     immutable_scalar_cache: std.StringHashMapUnmanaged(ImmutableScalarCacheEntry) = .{},
@@ -7478,6 +7486,10 @@ pub const CudaCompute = struct {
         var auxiliary_quotas = self.detachAuxiliaryCacheData(current) catch platform.inference_process_supervisor.restartWorker();
         self.block_scaled_weight_decoder.deinit(&self.ctx);
         self.block_scaled_experts.deinit(&self.ctx);
+        self.residual_mix.deinit(&self.ctx);
+        self.tap_conv.deinit(&self.ctx);
+        self.head_norm.deinit(&self.ctx);
+        self.relative_attention.deinit(&self.ctx);
         self.scalar_clamp_kernel.deinit(&self.ctx);
         self.row_selection_stats.deinit(&self.ctx);
         self.relative_score_softmax.deinitChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
@@ -29825,6 +29837,206 @@ fn routedExpertsBlockScaled(self: *CudaCompute, request: *const ops.MoeRoutedExp
     return result;
 }
 
+fn bf16Output(self: *CudaCompute, rows: usize, width: usize, f32_values: bool) !OwnedF32Output {
+    const shape = try dupeShape(self.allocator, &.{ @intCast(rows), @intCast(width) });
+    const count = try checkedMul(rows, width);
+    return OwnedF32Output.fromOwnedShapeBytes(self, shape, count, try checkedMul(count, if (f32_values) @as(usize, 4) else 2));
+}
+
+/// The CUDA stack is contiguous: only the identity block map.
+fn residualDepthMixOp(ctx: *anyopaque, request: *const ops.ResidualDepthMixRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    // The module mixes at epsilon 1e-6.
+    if (request.block_indices != 0x76543210 or request.sources == 0 or request.sources > 8 or request.epsilon != 1e-6) return null;
+    const mix = @import("residual_block_mix_bf16.zig");
+    const shape: mix.Shape = .{ .rows = request.rows, .width = request.width };
+    const blocks: buffer_mod.DeviceBuffer = if (request.blocks) |t| tensorFromCt(t).buffer else .{};
+    const addend: buffer_mod.DeviceBuffer = if (request.addend) |t| tensorFromCt(t).buffer else .{};
+    var output = try bf16Output(self, request.rows, request.width, request.gamma == null);
+    defer output.deinit();
+    if (request.gamma) |gamma| {
+        try self.residual_mix.mixAndNorm(&self.ctx, shape, blocks, tensorFromCt(request.last).buffer, addend, request.sources, tensorFromCt(request.query).buffer, tensorFromCt(gamma).buffer, request.norm_epsilon, output.buffer);
+    } else {
+        try self.residual_mix.mix(&self.ctx, shape, blocks, tensorFromCt(request.last).buffer, addend, request.sources, tensorFromCt(request.query).buffer, output.buffer);
+    }
+    const result = output.intoTensor();
+    if (request.gamma != null) tensorFromCt(result).dtype = .bf16;
+    return result;
+}
+
+fn causalTapConvOp(ctx: *anyopaque, request: *const ops.CausalTapConvRequest) anyerror!?ops.CausalTapConvResult {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (request.valid_history > 3) return null;
+    var output = try bf16Output(self, request.rows, request.channels, false);
+    defer output.deinit();
+    var next = try bf16Output(self, 3, request.channels, false);
+    defer next.deinit();
+    const stencil: @import("causal_depthwise4_bf16.zig").Request = .{
+        .rows = request.rows,
+        .channels = request.channels,
+        .head_size = if (request.head_size == 0) request.channels else request.head_size,
+        .input = tensorFromCt(request.input).buffer,
+        .weight = tensorFromCt(request.weight).buffer,
+        .history = tensorFromCt(request.history).buffer,
+        .dynamic_taps = if (request.dynamic_taps) |t| tensorFromCt(t).buffer else .{},
+        .next_history = next.buffer,
+        .output = output.buffer,
+        .valid_history = request.valid_history,
+        .output_scale = request.output_scale,
+    };
+    if (request.head_norm) {
+        try self.tap_conv.runHeadNorm(&self.ctx, stencil, request.clip, request.epsilon);
+    } else {
+        if (request.dynamic_taps != null) return null;
+        try self.tap_conv.run(&self.ctx, stencil);
+    }
+    const output_ct = output.intoTensor();
+    tensorFromCt(output_ct).dtype = .bf16;
+    const next_ct = next.intoTensor();
+    tensorFromCt(next_ct).dtype = .bf16;
+    return .{ .output = output_ct, .next_history = next_ct };
+}
+
+/// BF16 page planes only; the staged keys and values are appended to the
+/// pages on the stream before attention reads them.
+fn pagedRelativeAttentionOp(ctx: *anyopaque, request: *const ops.PagedRelativeAttentionRequest) anyerror!?ops.PagedRelativeAttentionResult {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (request.format != .bf16) return null;
+    const relative = @import("paged_relative_attention.zig");
+    const hybrid = @import("hybrid_paged_kv.zig");
+    const q = request.attention;
+    const rows: usize = q.rows;
+    const channels: usize = @as(usize, q.kv_heads) * 128;
+    var staged = [2]OwnedF32Output{ try bf16Output(self, rows, channels, false), undefined };
+    defer staged[0].deinit();
+    staged[1] = try bf16Output(self, rows, channels, false);
+    defer staged[1].deinit();
+    var next = [2]OwnedF32Output{ try bf16Output(self, 3, channels, false), undefined };
+    defer next[0].deinit();
+    next[1] = try bf16Output(self, 3, channels, false);
+    defer next[1].deinit();
+    var output = try bf16Output(self, rows, @as(usize, q.q_heads) * 128, false);
+    defer output.deinit();
+    const buffer_of = struct {
+        fn of(ct: ?CT) buffer_mod.DeviceBuffer {
+            return if (ct) |t| tensorFromCt(t).buffer else .{};
+        }
+    }.of;
+    const operands = [2]struct { ?CT, CT, CT, ?CT, ?CT, f32 }{
+        .{ request.key_history, request.key, request.key_taps, request.key_dynamic_taps, null, request.key_clip },
+        .{ request.value_history, request.value, request.value_taps, request.value_dynamic_taps, null, 0 },
+    };
+    for (operands, &staged, &next) |operand, *destination, *history| {
+        try self.tap_conv.runHeadNorm(&self.ctx, .{
+            .rows = q.rows,
+            .channels = @intCast(channels),
+            .head_size = 128,
+            .input = tensorFromCt(operand[1]).buffer,
+            .weight = tensorFromCt(operand[2]).buffer,
+            .history = buffer_of(operand[0]),
+            .dynamic_taps = buffer_of(operand[3]),
+            .next_history = history.buffer,
+            .output = destination.buffer,
+            .valid_history = @min(3, q.start),
+            .output_scale = request.conv_output_scale,
+        }, operand[5], request.epsilon);
+    }
+    const view: hybrid.StagedView = .{
+        .planes = .{ .key = tensorFromCt(request.key_pages).buffer, .value = tensorFromCt(request.value_pages).buffer },
+        .range = request.range,
+    };
+    const page_ids = tensorFromCt(request.page_ids).buffer;
+    try self.relative_attention.appendStaged(&self.ctx, view, page_ids, .{ .key = staged[0].buffer, .value = staged[1].buffer }, q.start, channels * 2);
+    var scratch = try allocDeviceBuffer(self, @max(1, try relative.scratchBytes(q, request.range.visible_start, request.range.visible_end)));
+    defer releaseDeviceBuffer(self, &scratch);
+    try self.relative_attention.run(&self.ctx, .{
+        .geometry = q,
+        .kv = view,
+        .device_page_ids = page_ids,
+        .query = tensorFromCt(request.query).buffer,
+        .relative = buffer_of(request.relative),
+        .sinks = tensorFromCt(request.sinks).buffer,
+        .gate = tensorFromCt(request.gates).buffer,
+        .scratch = scratch,
+        .output = output.buffer,
+    });
+    const output_ct = output.intoTensor();
+    tensorFromCt(output_ct).dtype = .bf16;
+    errdefer freeTensor(self, output_ct);
+    const key_ct = next[0].intoTensor();
+    tensorFromCt(key_ct).dtype = .bf16;
+    errdefer freeTensor(self, key_ct);
+    const value_ct = next[1].intoTensor();
+    tensorFromCt(value_ct).dtype = .bf16;
+    return .{ .output = output_ct, .next_key_history = key_ct, .next_value_history = value_ct };
+}
+
+fn gatedResidualOp(ctx: *anyopaque, request: *const ops.GatedResidualRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const blas = if (self.cublaslt) |*value| value else return null;
+    const rows: usize = request.rows;
+    const width: usize = request.width;
+    const rank: usize = request.rank;
+    const shape: @import("residual_block_mix_bf16.zig").Shape = .{ .rows = request.rows, .width = request.width };
+    var message = try allocDeviceBuffer(self, rows * width * 4);
+    defer releaseDeviceBuffer(self, &message);
+    var pair = try allocDeviceBuffer(self, rows * width * 4);
+    defer releaseDeviceBuffer(self, &pair);
+    var rank_rows = try allocDeviceBuffer(self, rows * rank * 2);
+    defer releaseDeviceBuffer(self, &rank_rows);
+    var gate_values = try allocDeviceBuffer(self, 2 * rows * width * 4);
+    defer releaseDeviceBuffer(self, &gate_values);
+    var output = try bf16Output(self, rows, width, false);
+    defer output.deinit();
+    const destination = tensorFromCt(request.destination).buffer;
+    try self.residual_mix.mixPair(&self.ctx, shape, tensorFromCt(request.bank_first).buffer, tensorFromCt(request.bank_second).buffer, tensorFromCt(request.query).buffer, destination, message, pair);
+    const workspace = cublasLtWorkspace(self);
+    try blas.matmulBf16WeightBf16Out(&self.ctx, rank_rows, pair, tensorFromCt(request.down).buffer, workspace, rows, 2 * width, rank);
+    const gates = tensorFromCt(request.gates).buffer;
+    const gate_bytes = width * rank * 2;
+    const half = rows * width * 4;
+    for (0..2) |index| {
+        try blas.matmulBf16WeightF32Out(&self.ctx, try gate_values.borrowRange(index * half, half), rank_rows, try gates.borrowRange(index * gate_bytes, gate_bytes), workspace, rows, rank, width);
+    }
+    try self.residual_mix.blend(&self.ctx, shape, destination, message, try gate_values.borrowRange(0, half), try gate_values.borrowRange(half, half), tensorFromCt(request.gamma).buffer, request.epsilon, output.buffer);
+    const result = output.intoTensor();
+    tensorFromCt(result).dtype = .bf16;
+    return result;
+}
+
+fn logScaledHeadNormOp(ctx: *anyopaque, request: *const ops.LogScaledHeadNormRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    var output = try bf16Output(self, request.rows, @as(usize, request.heads) * request.dim, false);
+    defer output.deinit();
+    try self.head_norm.run(&self.ctx, .{
+        .input = tensorFromCt(request.input).buffer,
+        .output = output.buffer,
+        .gamma = if (request.gamma) |t| tensorFromCt(t).buffer else .{},
+        .rows = request.rows,
+        .heads = request.heads,
+        .dim = request.dim,
+        .position = request.position,
+        .log_floor = request.log_floor,
+        .log_alpha = request.log_alpha,
+        .clip = request.clip,
+        .eps = request.epsilon,
+    });
+    const result = output.intoTensor();
+    tensorFromCt(result).dtype = .bf16;
+    return result;
+}
+
+fn residualSum3Op(ctx: *anyopaque, request: *const ops.ResidualSum3Request) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    var output = try bf16Output(self, 1, request.values, false);
+    defer output.deinit();
+    const previous: buffer_mod.DeviceBuffer = if (request.previous) |t| tensorFromCt(t).buffer else .{};
+    try self.residual_mix.sum(&self.ctx, .{ .rows = 1, .width = request.values }, previous, tensorFromCt(request.a).buffer, tensorFromCt(request.b).buffer, output.buffer);
+    const result = output.intoTensor();
+    tensorFromCt(result).dtype = .bf16;
+    return result;
+}
+
 fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
     if (request.block_scaled_format) |format| return routedExpertsBlockScaled(@ptrCast(@alignCast(ctx)), request, format);
     if (moeTunedSchedulesEnabled()) if (try gemma4_family.a4bScheduleRoutedExperts(ctx, request)) |output| return output;
@@ -36695,6 +36907,12 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .runGatedDecoderBlock = &runGatedDecoderBlockOp,
     .moeSelectRoutesTensor = &moeSelectRoutesTensorOp,
     .moeRoutedExperts = &moeRoutedExpertsOp,
+    .residualDepthMix = &residualDepthMixOp,
+    .residualSum3 = &residualSum3Op,
+    .causalTapConv = &causalTapConvOp,
+    .gatedResidual = &gatedResidualOp,
+    .logScaledHeadNorm = &logScaledHeadNormOp,
+    .pagedRelativeAttention = &pagedRelativeAttentionOp,
     .runAttentionOutputResidual = &runAttentionOutputResidualOp,
     .multiplyScalar = &multiplyScalar,
     .clampScalar = &clampScalar,
