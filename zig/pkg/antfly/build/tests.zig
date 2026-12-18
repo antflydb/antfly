@@ -9648,6 +9648,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.entity_alias_curation.",
             "storage.db.group_prior_context.",
             "storage.db.group_prior_scan.",
+            "storage.db.group_source_apply.",
             "storage.db.group_source_baseline.",
             "storage.db.group_source_bytes.",
             "storage.db.group_source_debt.",
