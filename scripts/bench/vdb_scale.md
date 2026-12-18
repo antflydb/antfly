@@ -7692,3 +7692,32 @@ estimate `query_active_pause` before aggregation. The counters classify
 each sleep at its start. An absent quiet counter leaves that split
 unknown. Queued reads continue to take priority over both kinds of
 query pressure.
+
+### Sealed WAL replay
+
+From `zig/`, run this focused, memory-resident comparison.
+
+```sh
+zig test -O ReleaseFast --test-filter 'sealed prefix benchmark' \
+  --dep posting_wal -Mroot=../scripts/bench/sealed_replay.zig \
+  --dep antfly_hash --dep antfly_platform \
+  -Mposting_wal=lib/vectorindex/src/posting_wal.zig \
+  -Mantfly_hash=lib/hash/src/mod.zig -Mantfly_platform=lib/platform/src/root.zig
+```
+
+The fixture builds eight sealed extents and a committed active tail
+(137,388,134 bytes and 66,050 frames). Four runs of each parser in
+alternating order measured 32.4–32.8 ms for the previous main parser
+and 15.6–15.8 ms for one-pass replay. The release branch measured
+32.4–39.1 ms and 15.4–15.8 ms respectively. The control constructs
+and drops an index for each extent before parsing the whole stream.
+One-pass replay checks the commit boundary, batch and coverage of each
+extent, carries ordering across boundaries and builds one index.
+
+Timing covers frame validation and index construction on the local Mac.
+It excludes filesystem reads, final replay destruction, posting reader
+activation and service startup. The storage path now reads sealed files
+directly into their final buffer where the backend supports it. The
+separate parser regression compares every active-tail cut with ordinary
+replay and rejects truncated sealed extents, mismatched receipts,
+damaged checksums and repeated batches.

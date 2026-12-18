@@ -1586,36 +1586,46 @@ pub const Store = struct {
             if (active.len > max_wal_bytes) return error.PostingWalTooLarge;
             return .{ .alloc = self.alloc, .bytes = active, .replay = try posting_wal.Replay.parse(self.alloc, active) };
         }
-        defer self.alloc.free(active);
-        var combined = std.ArrayListUnmanaged(u8).empty;
-        defer combined.deinit(self.alloc);
-        if (self.checkpoint) |checkpoint| {
-            const sealed_bytes = checkpoint.sealedWalBytes();
+        const checkpoint = self.checkpoint.?;
+        const sealed = checkpoint.sealed_wals[0..checkpoint.sealed_wal_count];
+        const sealed_bytes = checkpoint.sealedWalBytes();
+        const bytes = blk: {
+            defer self.alloc.free(active);
             if (sealed_bytes > max_wal_bytes or active.len > max_wal_bytes - sealed_bytes) return error.PostingWalTooLarge;
-            try combined.ensureTotalCapacity(self.alloc, @intCast(sealed_bytes + active.len));
-            for (checkpoint.sealed_wals[0..checkpoint.sealed_wal_count]) |extent| {
-                const path = try self.walPathAlloc(extent.generation);
-                defer self.alloc.free(path);
-                const bytes = self.storage.readFileAlloc(self.alloc, path, @intCast(extent.committed_bytes + 1)) catch |err| switch (err) {
-                    error.FileNotFound => return error.MissingPostingWal,
-                    else => return err,
-                };
-                defer self.alloc.free(bytes);
-                if (bytes.len != extent.committed_bytes) return error.InvalidPostingWalBoundary;
-                var replay = try posting_wal.Replay.parse(self.alloc, bytes);
-                defer replay.deinit();
-                if (replay.committed_bytes != bytes.len or replay.covered_source_sequence != extent.covered_source_sequence or
-                    replay.last_committed_batch != extent.last_batch) return error.InvalidPostingWalBoundary;
-                combined.appendSliceAssumeCapacity(bytes);
-            }
-        }
-        try combined.appendSlice(self.alloc, active);
-        const bytes = try combined.toOwnedSlice(self.alloc);
+            const joined = try self.alloc.alloc(u8, @intCast(sealed_bytes + active.len));
+            @memcpy(joined[@intCast(sealed_bytes)..], active);
+            break :blk joined;
+        };
         errdefer self.alloc.free(bytes);
+        var offset: usize = 0;
+        for (sealed) |extent| {
+            const path = try self.walPathAlloc(extent.generation);
+            defer self.alloc.free(path);
+            const size = self.storage.fileSize(path) catch |err| return switch (err) {
+                error.FileNotFound => error.MissingPostingWal,
+                else => err,
+            };
+            if (size != extent.committed_bytes) return error.InvalidPostingWalBoundary;
+            const dest = bytes[offset..][0..@intCast(size)];
+            // Immutable after rotation. Read straight into replay-owned
+            // memory and bound temporary storage on emulated range reads.
+            const chunk = if (self.storage.vtable.read_file_range_into != null) dest.len else 1024 * 1024;
+            var pos: usize = 0;
+            while (pos < dest.len) {
+                const end = pos + @min(chunk, dest.len - pos);
+                self.storage.readFileRangeInto(self.alloc, path, pos, dest[pos..end]) catch |err| return switch (err) {
+                    error.FileNotFound => error.MissingPostingWal,
+                    error.EndOfStream => error.InvalidPostingWalBoundary,
+                    else => err,
+                };
+                pos = end;
+            }
+            offset += dest.len;
+        }
         return .{
             .alloc = self.alloc,
             .bytes = bytes,
-            .replay = try posting_wal.Replay.parse(self.alloc, bytes),
+            .replay = try posting_wal.Replay.parseWithSealedPrefix(self.alloc, bytes, sealed),
         };
     }
 

@@ -533,7 +533,34 @@ pub const Replay = struct {
         };
         errdefer replay.deinit();
 
-        var offset: usize = 0;
+        try replay.consumeExtent(bytes, patches_only);
+        try replay.buildPostingIndex();
+        return replay;
+    }
+
+    /// The input holds all immutable WAL extents followed by the active
+    /// file. Decode each frame once, keeping the ordering cursor across
+    /// extents. Never complete a sealed record or batch with later bytes.
+    pub fn parseWithSealedPrefix(alloc: Allocator, bytes: []const u8, sealed: []const Checkpoint.SealedWal) !Replay {
+        var replay: Replay = .{ .alloc = alloc };
+        errdefer replay.deinit();
+        for (sealed) |extent| {
+            if (extent.committed_bytes == 0 or extent.committed_bytes > bytes.len - replay.committed_bytes)
+                return error.InvalidPostingWalBoundary;
+            const end = replay.committed_bytes + @as(usize, @intCast(extent.committed_bytes));
+            try replay.consumeExtent(bytes[0..end], false);
+            if (replay.committed_bytes != end or replay.last_committed_batch != extent.last_batch or
+                replay.covered_source_sequence != extent.covered_source_sequence)
+                return error.InvalidPostingWalBoundary;
+        }
+        // Only the active suffix may contain an unfinished final batch.
+        try replay.consumeExtent(bytes, false);
+        try replay.buildPostingIndex();
+        return replay;
+    }
+
+    fn consumeExtent(replay: *Replay, bytes: []const u8, comptime patches_only: bool) !void {
+        var offset = replay.committed_bytes;
         var open_batch: ?u64 = null;
         var open_batch_start: usize = 0;
         var open_batch_records: usize = 0;
@@ -575,7 +602,7 @@ pub const Replay = struct {
                 if (!patches_only or switch (record.kind) {
                     .base, .quantized_checkpoint, .mutation, .tombstone, .base_tombstone, .quantized_checkpoint_tombstone => true,
                     else => false,
-                }) try replay.records.append(alloc, record);
+                }) try replay.records.append(replay.alloc, record);
                 open_batch_records += 1;
                 open_batch_max_sequence = @max(open_batch_max_sequence, record.source_sequence);
             }
@@ -585,8 +612,6 @@ pub const Replay = struct {
         }
 
         if (open_batch != null) replay.records.shrinkRetainingCapacity(open_batch_start);
-        try replay.buildPostingIndex();
-        return replay;
     }
 
     pub fn deinit(self: *Replay) void {
@@ -990,6 +1015,65 @@ test "posting WAL validates a committed suffix against its retained boundary" {
     try std.testing.expectError(error.OutOfOrderPostingWalBatch, Replay.parseCommittedSuffix(alloc, bytes, 11, 100));
     try std.testing.expectError(error.OutOfOrderPostingWalSequence, Replay.parseCommittedSuffix(alloc, bytes, 10, 102));
     try std.testing.expectError(error.PostingWalUncommittedTail, Replay.parseCommittedSuffix(alloc, bytes[0 .. bytes.len - 1], 10, 100));
+}
+
+test "sealed WAL replay respects each extent and only discards active tails" {
+    const alloc = std.testing.allocator;
+    var writer = Writer.init(alloc);
+    defer writer.deinit();
+    try writer.append(.base, 1, 9, 100, "first");
+    try writer.commit(1, 100);
+    const a = writer.bytes().len;
+    try writer.append(.base_tombstone, 2, 9, 100, "");
+    try writer.append(.base, 2, 3, 100, "second");
+    try writer.commit(2, 100);
+    const b = writer.bytes().len;
+    try writer.append(.base, 3, 9, 101, "active");
+    try writer.commit(3, 101);
+    const bytes = writer.bytes();
+    const sealed = [_]Checkpoint.SealedWal{
+        .{ .generation = 10, .committed_bytes = a, .last_batch = 1, .covered_source_sequence = 100 },
+        .{ .generation = 11, .committed_bytes = b - a, .last_batch = 2, .covered_source_sequence = 100 },
+    };
+    for (b..bytes.len + 1) |n| {
+        var replay = try Replay.parseWithSealedPrefix(alloc, bytes[0..n], &sealed);
+        defer replay.deinit();
+        var control = try Replay.parse(alloc, bytes[0..n]);
+        defer control.deinit();
+        try std.testing.expectEqual(control.valid_bytes, replay.valid_bytes);
+        try std.testing.expectEqual(control.committed_bytes, replay.committed_bytes);
+        try std.testing.expectEqual(control.last_committed_batch, replay.last_committed_batch);
+        try std.testing.expectEqual(control.covered_source_sequence, replay.covered_source_sequence);
+        try std.testing.expectEqualDeep(control.records.items, replay.records.items);
+        try std.testing.expectEqualDeep(control.posting_order.items, replay.posting_order.items);
+        try std.testing.expectEqualDeep(control.resolve(9, .base), replay.resolve(9, .base));
+    }
+    // The combined bytes still decode if the first boundary moves inside
+    // a frame. Every such prefix must fail independent of the suffix.
+    for (0..a) |cut| {
+        var invalid = sealed;
+        invalid[0].committed_bytes = cut;
+        invalid[1].committed_bytes = b - cut;
+        try std.testing.expectError(error.InvalidPostingWalBoundary, Replay.parseWithSealedPrefix(alloc, bytes, &invalid));
+    }
+    for (0..2) |i| {
+        var invalid = sealed;
+        invalid[i].last_batch += 1;
+        try std.testing.expectError(error.InvalidPostingWalBoundary, Replay.parseWithSealedPrefix(alloc, bytes, &invalid));
+        invalid = sealed;
+        invalid[i].covered_source_sequence += 1;
+        try std.testing.expectError(error.InvalidPostingWalBoundary, Replay.parseWithSealedPrefix(alloc, bytes, &invalid));
+        invalid = sealed;
+        invalid[i].committed_bytes = std.math.maxInt(u64);
+        try std.testing.expectError(error.InvalidPostingWalBoundary, Replay.parseWithSealedPrefix(alloc, bytes, &invalid));
+    }
+    const damaged = try alloc.dupe(u8, bytes);
+    defer alloc.free(damaged);
+    damaged[a + checksum_body_offset] ^= 1;
+    try std.testing.expectError(error.PostingWalChecksumMismatch, Replay.parseWithSealedPrefix(alloc, damaged, &sealed));
+    damaged[a + checksum_body_offset] ^= 1;
+    @memcpy(damaged[b..][0..a], bytes[0..a]);
+    try std.testing.expectError(error.OutOfOrderPostingWalBatch, Replay.parseWithSealedPrefix(alloc, damaged[0 .. b + a], &sealed));
 }
 
 pub fn testCommittedBatchesReplayInOrder() !void {
