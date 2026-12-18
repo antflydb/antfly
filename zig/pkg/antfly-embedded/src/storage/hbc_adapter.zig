@@ -12651,11 +12651,14 @@ pub const HBCIndex = struct {
         kind_override: ?ExperimentalPostingCheckpointKind,
         trigger: CheckpointTrigger,
     ) !bool {
+        const trace = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_CHECKPOINT_START_TIMING");
+        const started = if (trace) nowNs() else 0;
         // Reserve the build slot for the complete construction and task
         // handoff. Publication and teardown may run from independent
         // maintenance/recovery notifications.
         lockAtomic(&self.experimental_posting_checkpoint_build_mu);
         defer self.experimental_posting_checkpoint_build_mu.unlock();
+        const locked = if (trace) nowNs() else 0;
         if (self.experimental_posting_checkpoint_build != null) return false;
         // Reject discretionary work before resolving source metadata or
         // sealing an extent. A worker-side cancellation alone is too late.
@@ -12708,6 +12711,7 @@ pub const HBCIndex = struct {
         // Capacity recovery may start here before a rejected capture restores
         // self.metadata. Taking that mutable value would pair an uncommitted
         // root/count with committed postings and persist a mixed generation.
+        const selected = if (trace) nowNs() else 0;
         const source_metadata = self.metadataFromExperimentalPostingGeneration(source_generation) catch |err| {
             source_generation.release();
             return err;
@@ -12715,13 +12719,17 @@ pub const HBCIndex = struct {
         // A current committed view can seal its append target without copying
         // any payload. Older retained views still use the validated byte-prefix
         // fallback; never seal an extent beyond the view being checkpointed.
+        const resolved = if (trace) nowNs() else 0;
+        var seal: posting_segment_store_mod.Store.SealTimings = .{};
+        var rotated = false;
         if (source_wal_bytes == posting_store.wal_committed_bytes) {
-            _ = posting_store.sealWalForCheckpoint() catch |err| {
+            rotated = posting_store.sealWalForCheckpointMeasured(if (trace) &seal else null) catch |err| {
                 source_generation.release();
                 return err;
             };
             source_generation.advanceDurableBoundary(source_sequence, posting_store.wal_generation, source_wal_bytes);
         }
+        const sealed = if (trace) nowNs() else 0;
         const build_alloc = ExperimentalPostingCheckpointBuild.allocator();
         const owned_root = build_alloc.dupe(u8, posting_store.root_dir) catch |err| {
             source_generation.release();
@@ -12808,6 +12816,11 @@ pub const HBCIndex = struct {
             _ = manager.dense_checkpoint_builders.fetchAdd(1, .release);
             build.counted_for_replay = true;
         }
+        if (trace) std.log.info("dense_checkpoint_start sequence={} attempt={}_{} rotated={} lock_ns={} select_ns={} metadata_ns={} seal_ns={} sync_ns={} next_ns={} current_ns={} setup_ns={}", .{
+            source_sequence,   build.queued_ns,    build.attempt,        rotated,
+            locked -| started, selected -| locked, resolved -| selected, sealed -| resolved,
+            seal.sync_ns,      seal.next_ns,       seal.current_ns,      build.queued_ns -| sealed,
+        });
         // Unproductive scan probes have their own retry timer. Only a
         // successful publication should restart the row quiet period.
         if (!scan_only) self.row_checkpoint_schedule.last_checkpoint_activity.store(nowNs(), .release);
