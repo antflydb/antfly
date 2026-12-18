@@ -190,12 +190,20 @@ class Recorder:
             item.nodeid,
             count=1,
         )
-        executables = (
-            cluster.metadata_command_prefix[0],
-            cluster.data_command_prefix[0],
-            cluster.cli_binary,
-        )
-        binaries = tuple(map(self.fingerprint, executables))
+
+        def current_binaries():
+            return tuple(
+                map(
+                    self.fingerprint,
+                    (
+                        cluster.metadata_command_prefix[0],
+                        cluster.data_command_prefix[0],
+                        cluster.cli_binary,
+                    ),
+                )
+            )
+
+        binaries = current_binaries()
         data_origins = {_origin(urlsplit(url)) for url in cluster.data_urls}
         metadata_origins = {
             _origin(urlsplit(url)) for url in cluster.metadata_admin_urls
@@ -233,7 +241,7 @@ class Recorder:
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(requests.Session, "send", observe)
             yield
-        if binaries != tuple(map(self.fingerprint, executables)):
+        if binaries != current_binaries():
             # A cold restart may have picked up another executable.
             self.changed.add(item.nodeid)
             return

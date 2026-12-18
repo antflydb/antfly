@@ -237,6 +237,27 @@ physical root and its signing key to the catalog incarnation. The fixture
 enrolls the initial cohort before the test runs. When adding a new voter,
 enroll its root before requesting a proof from it.
 
+## Rolling restart and upgrade recovery
+
+The rolling test starts three metadata and three data voters. It kills one
+at a time, commits indexed rows and a catalog change with that voter down,
+then reopens the same disk. It finishes with a cold data and metadata
+majority and rechecks the rows and catalog receipts.
+
+By default every restart uses the initial binary. To test two builds, keep
+two distinct stripped executables named `antfly` and set the target explicitly.
+Run from `zig/e2e/antfly` with role-specific binary overrides unset.
+
+```bash
+ANTFLY_BIN="$PWD/../../.zig-cache/initial-release/antfly" \
+ANTFLY_E2E_ROLLING_TARGET_BIN="$PWD/../../.zig-cache/release-candidate/antfly" \
+ANTFLY_E2E_QUEPAXA=1 uv run pytest -n0 test_replication_recovery.py -k rolling_restarts
+```
+
+QuePaxa starts with a build from its first release series. Each cluster
+keeps its original replication mode. The route inventory excludes tests
+that switch binaries during the workload.
+
 ## Matched public route observations
 
 To check all public database routes on a single candidate, build the combined

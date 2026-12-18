@@ -107,7 +107,12 @@ def main():
         digest = hashlib.file_digest(executable, "sha256").hexdigest()
     cases = scenarios()
     env = os.environ.copy()
-    for name in ("ANTFLY_E2E_METADATA_BIN", "ANTFLY_E2E_DATA_BIN", "ANTFLY_CLI_BIN"):
+    for name in (
+        "ANTFLY_E2E_METADATA_BIN",
+        "ANTFLY_E2E_DATA_BIN",
+        "ANTFLY_CLI_BIN",
+        "ANTFLY_E2E_ROLLING_TARGET_BIN",
+    ):
         env.pop(name, None)
     env.update(ANTFLY_BIN=str(binary), ANTFLY_E2E_QUEPAXA="1")
     # Only read a report produced by this process, even after collection errors.

@@ -15,7 +15,10 @@
 
 """Run document and catalog recovery workloads against both distributed engines."""
 
+import hashlib
+import os
 import time
+from pathlib import Path
 
 import pytest
 import requests
@@ -440,6 +443,27 @@ def test_rolling_restarts_preserve_live_writes_and_catalog_receipts(
             first_metadata = None if leader is None else leader - 1
         assert first_metadata is not None, cluster.debug_logs()
 
+        # The existing processes keep running the source executable. Each
+        # restarted voter opens its original disk using the target executable.
+        if configured := os.environ.get("ANTFLY_E2E_ROLLING_TARGET_BIN"):
+            target = Path(configured).resolve(strict=True)
+            assert target.name == "antfly" and target.is_file(), target
+
+            def digest(path):
+                with Path(path).open("rb") as stream:
+                    return hashlib.file_digest(stream, "sha256").hexdigest()
+
+            target_hash = digest(target)
+            record_property("rolling_target_sha256", target_hash)
+            for role in ("metadata", "data"):
+                prefix = getattr(cluster, f"{role}_command_prefix")
+                source_hash = digest(prefix[0])
+                assert source_hash != target_hash, (
+                    "rolling upgrade requires distinct builds"
+                )
+                record_property(f"rolling_{role}_source_sha256", source_hash)
+                setattr(cluster, f"{role}_command_prefix", (str(target), role))
+
         stage = 0
         for metadata, processes, first in (
             (True, cluster.metadata_procs, first_metadata),
@@ -526,6 +550,10 @@ def test_rolling_restarts_preserve_live_writes_and_catalog_receipts(
         )
         cluster.restart_cold_majority(metadata=True, voters=metadata_survivors)
         cluster.restart_cold_majority(metadata=False, voters=data_survivors)
+        if configured:
+            assert digest(target) == target_hash, (
+                "rolling target changed during restart"
+            )
         assert len(catalog_receipts) == stage
         enum_casts = ", ".join(
             f"'ready'::rolling_catalog_{number}" for number in range(stage)

@@ -89,6 +89,8 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
             response = client.send(request, status=status)
             if rejected:
                 assert_distributed_rejection(response, status, "disabled")
+        if mode == "upgraded":
+            cluster.data_command_prefix = (cli, "data")
         if mode == "replaced":
             server.write_bytes(b"new server during restart")
         with pytest.raises(StopIteration):
@@ -139,6 +141,7 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
     exercise("raft", "raft", "separate")
     server.write_bytes(b"second build")
     exercise("quepaxa", "quepaxa", "separate")
+    exercise("quepaxa", "quepaxa", "upgraded")
     exercise("quepaxa", "quepaxa", "replaced")
     recorder.pytest_sessionfinish()
     report = recorder.output.read_text()
@@ -147,7 +150,8 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
     assert len(parsed["builds"]) == 2
     assert parsed["rejected_only"] == 0
     assert parsed["excluded_binary_changes"] == [
-        "test_replication.py::test_read[replaced-quepaxa]"
+        "test_replication.py::test_read[replaced-quepaxa]",
+        "test_replication.py::test_read[upgraded-quepaxa]",
     ]
     row = parsed["routes"][f"GET {DOCUMENT}"]
     jobs = ["test_replication.py::test_read[job-{engine}]"]
@@ -244,7 +248,12 @@ def test_matrix_runner_pins_roles_and_requires_fresh_evidence(
         "argv",
         ["matrix", "--binary", str(binary), "--report", str(output)],
     )
-    overrides = {"ANTFLY_E2E_DATA_BIN", "ANTFLY_E2E_METADATA_BIN", "ANTFLY_CLI_BIN"}
+    overrides = {
+        "ANTFLY_E2E_DATA_BIN",
+        "ANTFLY_E2E_METADATA_BIN",
+        "ANTFLY_CLI_BIN",
+        "ANTFLY_E2E_ROLLING_TARGET_BIN",
+    }
     for name in overrides:
         monkeypatch.setenv(name, "unrelated")
 
