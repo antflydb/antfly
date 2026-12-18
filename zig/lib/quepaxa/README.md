@@ -664,6 +664,13 @@ generation and verifies its fingerprint before reuse. If the head changes,
 the worker discards the stale input. A preview reads the quality summary
 without submitting a replay.
 
+If the worker stops after the final page commits, its successor can publish
+the staged result without calling OCR again. It matches the catalog authority,
+source and receipt digest, target generation and replay sequence, then verifies
+the directory and root under one storage snapshot. Selection still checks the
+current worker token and the previous output guards. A crash before staging
+completes can require another provider call.
+
 A later source edit can carry a completed replay sequence forward only when
 the guarded prior manifest records the same sequence. Selection updates the
 directory and navigation summary and removes obsolete navigation blocks in

@@ -22746,6 +22746,9 @@ fn processDocumentExtractionAsset(
     // Incomplete-only repair must never replace a partial publication with a
     // failure manifest, or implicitly turn a recipe change into a full rerun.
     if (reprocess.review_only and (!published.complete() or published.review_pages == 0 or published.pdf_sha256 == null or (published.retained_ocr orelse 0) < published.review_pages)) return error.OcrResumeRequiresFullReprocess;
+    if (reprocess.pending and reprocess.sequence != 0) {
+        if (ordered) |token| try resumeStagedExtraction(runtime, request, token, manifest_key, reprocess.sequence, to_generation);
+    }
     const protect_ocr = reprocess.only_incomplete and (published.retained_ocr orelse 1) != 0;
 
     // A completed repair adds no JSON decoding to the fingerprint fast path.
@@ -39947,6 +39950,53 @@ const OrderedExtractionUnits = struct {
         if (seen != self.keys.len) return error.InvalidDocumentPublicationSpool;
     }
 };
+
+/// A committed append can outlive its worker or receive a deferred head
+/// publication. Retry the selection without fetching or rendering the PDF.
+fn resumeStagedExtraction(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, token: *@import("../artifact_producer_context.zig").Token, root: []const u8, sequence: u64, generation: u64) !void {
+    const recovery = @import("../artifact_generation_recovery.zig");
+    const store = runtime.artifact_store orelse return;
+    const a = runtime.alloc;
+    const scope = try @import("../artifact_generation_scope.zig").extractionKeyAlloc(a, request.doc_key, requestArtifactName(request));
+    defer a.free(scope);
+    var command = try token.command(&.{});
+    const input = command.inputDigest();
+    const authority: ordered_publication.Authority = .{ .namespace = token.namespace, .epoch = token.epoch, .catalog_digest = token.catalog_digest };
+    var cursor: ?recovery.Cursor = null;
+    while (true) {
+        try runtime.active_provider_guard.check();
+        var page = try recovery.discover(a, store, scope, cursor, .{});
+        defer page.deinit();
+        for (page.states) |state| {
+            if (state.retiring or !std.meta.eql(state.progress, state.spec.output) or
+                !std.meta.eql(state.spec.authority, authority) or !std.mem.eql(u8, &state.spec.input_digest, &input)) continue;
+            if (page.selected) |selected| if (std.mem.eql(u8, &selected, &state.spec.id())) continue;
+            var plan = try @import("../artifact_extraction_generation.zig").Plan.init(a, scope, state.spec);
+            defer plan.deinit();
+            const manifest = blk: {
+                var read = try runtime.store.beginProbe();
+                defer read.abort();
+                try token.validate(a, &read);
+                const bytes = try plan.stagedRoot(a, &read);
+                const snapshot = try @import("document_extraction_completion.zig").snapshot(a, bytes);
+                if (snapshot.generation != generation or snapshot.reprocess_sequence != sequence) continue;
+                break :blk try a.dupe(u8, bytes);
+            };
+            defer a.free(manifest);
+            const encoded = state.spec.encode();
+            command.mode = .publish;
+            command.mutations = &.{
+                .{ .family = .document_artifact, .key = root, .value = manifest, .source_index = 0 },
+                .{ .family = .document_artifact, .key = plan.core.head_key, .value = &encoded, .source_index = 0 },
+            };
+            command.chunk_generation = .{ .spec = encoded };
+            try submitChunkGenerationCommand(runtime, token, &command, .{ .budget_error = error.PublicationEncoderAdmissionDenied, .flight_owner = logicalRequestFingerprint(request) });
+            return error.ArtifactPublicationPending;
+        }
+        cursor = page.next;
+        if (cursor == null) return;
+    }
+}
 
 fn publishOrderedExtraction(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, token: *@import("../artifact_producer_context.zig").Token, root: []const u8, manifest: []const u8, units: ?OrderedExtractionUnits) !void {
     const generations = @import("../artifact_chunk_generation.zig");

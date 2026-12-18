@@ -202,13 +202,18 @@ pub const Plan = struct {
     /// that exact value against the private generation before preparing replay.
     /// The committing transaction must still fence state and directory progress.
     pub fn requireStagedRoot(self: *const Plan, alloc: std.mem.Allocator, txn: anytype, expected: []const u8) !void {
+        const root = try self.stagedRoot(alloc, txn);
+        if (!std.mem.eql(u8, root, expected)) return error.InvalidBatchRequest;
+    }
+
+    /// Borrow the authenticated root only while the staging snapshot is open.
+    pub fn stagedRoot(self: *const Plan, alloc: std.mem.Allocator, txn: anytype) ![]const u8 {
         const state = self.core.load(txn) catch |err| if (err == error.NotFound) return error.ArtifactPublicationPending else return err;
         if (state.retiring) return error.EnrichmentSourceChanged;
         if (!std.meta.eql(state.progress, self.core.spec.output)) return error.ArtifactPublicationPending;
         if (!std.meta.eql(try self.directoryProgress(txn), state.progress)) return error.ArtifactCatalogCorrupt;
         const view: View(@TypeOf(txn.*)) = .{ .txn = txn, .plan = self.* };
-        const root = (try view.get(alloc, "root")) orelse return error.ArtifactCatalogCorrupt;
-        if (!std.mem.eql(u8, root, expected)) return error.InvalidBatchRequest;
+        return (try view.get(alloc, "root")) orelse error.ArtifactCatalogCorrupt;
     }
 
     /// Verify both lookup directions without reading the unit payload. The
@@ -574,6 +579,7 @@ test "ordered artifact inventory named extraction directory resumes lookup enume
         var first = try PreparedAppend.init(alloc, &plan, try plan.core.load(&txn), entries[0..1]);
         defer first.deinit();
         _ = try first.stage(&plan, &txn);
+        try std.testing.expectError(error.ArtifactPublicationPending, plan.stagedRoot(alloc, &txn));
         try std.testing.expectError(error.ArtifactPublicationPending, plan.publish(&txn, null, Guard{}));
         try txn.commit();
     }
@@ -607,6 +613,8 @@ test "ordered artifact inventory named extraction directory resumes lookup enume
         errdefer txn.abort();
         _ = try rest.stage(&plan, &txn);
         try std.testing.expect(!try rest.stage(&plan, &txn));
+        try std.testing.expectEqualStrings("manifest", try plan.stagedRoot(alloc, &txn));
+        try std.testing.expectError(error.InvalidBatchRequest, plan.requireStagedRoot(alloc, &txn, "other"));
         _ = try plan.publish(&txn, null, Guard{});
         try txn.commit();
     }
