@@ -568,7 +568,7 @@ def compare_transition(control, candidate):
     }
 
 
-def suffix_costs(log, logical):
+def suffix_costs(log, logical, *, prime=None):
     """Bound acceleration savings through the next full rewrite and first searches."""
     require(
         log.count("1 passed; 0 skipped; 0 failed; 0 leaked.") == 1, "incomplete suffix"
@@ -621,6 +621,35 @@ def suffix_costs(log, logical):
         in ((0, 0, 0), (4, 4, 10)),
         "incomplete warm comparison",
     )
+    hints = select("suffix_prime")
+    if prime is None:
+        require(not hints, "unexpected primed search")
+    else:
+        require(
+            logical
+            and restarts
+            and warm
+            and prime in ("base", "deltas")
+            and len(hints) == 1,
+            "missing prime profile",
+        )
+        hint = hints[0]
+        sizes = [
+            int(r["bytes"])
+            for r in select("search_evicted", through=cuts[-2])
+            if (r["segment"] == "0") == (prime == "base")
+        ]
+        chunk = 1 << 20
+        require(
+            hint["through"] == cuts[-2]
+            and hint["mode"] == prime
+            and sizes
+            and min(sizes) > 0
+            and int(hint["bytes"]) == sum(sizes) <= 32 * chunk
+            and int(hint["calls"])
+            == sum((size + chunk - 1) // chunk for size in sizes),
+            "invalid primed range",
+        )
     for i, (build, wave) in enumerate(zip(builds, waves, strict=True)):
         cut = cuts[i]
         last = i == 3
@@ -714,6 +743,7 @@ def suffix_costs(log, logical):
             bool(restarts),
         ],
         "suffix_restart_ns": int(restart["ns"]) if restarts else None,
+        "prime": hints[0] if hints else None,
         "warm_p95_ns": [int(r["p95_ns"]) for r in warm],
         "totals": totals,
         "stages": stages,
@@ -2206,7 +2236,27 @@ if __name__ == "__main__":
         metavar="CANDIDATE",
         help="Measure three logical deltas and the following full rewrite",
     )
+    parser.add_argument(
+        "--prime-suffix",
+        type=Path,
+        nargs=2,
+        metavar=("BASE", "DELTAS"),
+        help="Compare unprimed logical restart with base-only and delta-only read-ahead",
+    )
     args = parser.parse_args()
+    if args.prime_suffix:
+        if any(v for k, v in vars(args).items() if k not in ("log", "prime_suffix")):
+            parser.error("priming diagnostics require three standalone logs")
+        runs = {"unprimed": suffix_costs(args.log.read_text(), True)}
+        for mode, path in zip(("base", "deltas"), args.prime_suffix, strict=True):
+            run = suffix_costs(path.read_text(), True, prime=mode)
+            require(
+                run["identity"] == runs["unprimed"]["identity"],
+                "unmatched restart trials",
+            )
+            runs[mode] = run
+        print(json.dumps(runs, indent=2))
+        raise SystemExit(0)
     if args.logical_suffix:
         if any(v for k, v in vars(args).items() if k not in ("log", "logical_suffix")):
             parser.error("suffix diagnostics cannot qualify a layout")

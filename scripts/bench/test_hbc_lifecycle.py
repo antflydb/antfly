@@ -90,7 +90,7 @@ class Lifecycle(unittest.TestCase):
                     )
                 for n in range(1 if last else i + 2):
                     lines.append(
-                        f"checkpoint_search_evicted through={cut} segment={n} pages=4"
+                        f"checkpoint_search_evicted through={cut} segment={n} pages=4 bytes=16384"
                     )
                 if not last:
                     kind = "base" if logical else "quantized_directory"
@@ -125,6 +125,24 @@ class Lifecycle(unittest.TestCase):
         resumed = suffix_costs(b + restart, True)
         self.assertNotEqual(resumed["identity"], control["identity"])
         self.assertEqual(resumed["suffix_restart_ns"], 4)
+        for mode, n in (("base", 1), ("deltas", 3)):
+            event = f"\ncheckpoint_suffix_prime through=18 mode={mode} bytes={n * 16384} calls={n}"
+            log = b + restart + event
+            self.assertEqual(
+                suffix_costs(log, True, prime=mode)["identity"], resumed["identity"]
+            )
+            with self.assertRaises(ValueError):
+                suffix_costs(log, True)
+            for invalid in (
+                b + restart,
+                b + event,
+                log + event,
+                log.replace("calls=", "calls=4"),
+                log.replace(f"bytes={n * 16384} calls", "bytes=1 calls"),
+                log.replace("mode=" + mode, "mode=unknown"),
+            ):
+                with self.assertRaises(ValueError):
+                    suffix_costs(invalid, True, prime=mode)
         for invalid in (
             a,
             b + restart.replace("pending=true", "pending=false"),

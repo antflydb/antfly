@@ -44747,6 +44747,32 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
         // Only the standalone fixture owns these files exclusively. For a
         // growing row chain, evict every retained immutable segment. Keep
         // the captured WAL and application caches intact in both profiles.
+        // Diagnostic only. Charge all reads to the wave, including speculative
+        // pages. Limit this to the small retained-chain fixture.
+        pub fn primeSuffix(idx: *HBCIndex, through: usize, mode: []const u8) !void {
+            if (comptime builtin.os.tag != .linux) return error.RequiresLinux;
+            const base = std.mem.eql(u8, mode, "base");
+            if (!base and !std.mem.eql(u8, mode, "deltas")) return error.InvalidPrimeMode;
+            const gen = idx.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoGeneration;
+            defer gen.release();
+            const root = experimentalPostingRootState(gen) orelse return error.NoGeneration;
+            if (root.retained_segments.len != 4) return error.MissingDeltaChain;
+            var bytes: usize = 0;
+            var calls: usize = 0;
+            for (root.retained_segments, 0..) |segment, i| {
+                if ((i == 0) != base) continue;
+                const map = segment.mappedBytes() orelse return error.MissingMappedBase;
+                bytes += map.len;
+                if (bytes > 32 * 1024 * 1024) return error.PrimeBudgetExceeded;
+                var off: usize = 0;
+                while (off < map.len) : (off += 1024 * 1024) {
+                    try std.posix.madvise(@alignCast(map.ptr + off), @min(1024 * 1024, map.len - off), std.posix.MADV.WILLNEED);
+                    calls += 1;
+                }
+            }
+            std.debug.print("checkpoint_suffix_prime through={} mode={s} bytes={} calls={}\n", .{ through, mode, bytes, calls });
+        }
+
         pub fn coldBase(idx: *HBCIndex, through: usize, chain: bool) !device_io.Device {
             return evictFiles(idx, through, chain, "evicted");
         }

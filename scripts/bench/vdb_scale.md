@@ -3438,6 +3438,27 @@ The write saving survives consolidation. The reopen penalty warrants a
 separate cold-read experiment. The small fixture cannot establish the
 sustained throughput or the timing of background acceleration at scale.
 
+To isolate the cold restart penalty, repeat the reopened logical trial
+with `ANTFLY_BENCH_PRIME_SUFFIX=base` and then `deltas`. Reverse that order
+for the second pair. Compare with
+`python3 hbc_lifecycle.py unprimed.log --prime-suffix base.log deltas.log`.
+The standalone Linux fixture requests read-ahead in chunks of at most
+1 MiB after eviction, inside the timer for the third wave. The 32 MiB
+limit applies to the total size of the files selected for read-ahead.
+
+| Third wave after reopen | Device reads | Device bytes | Eight queries | Warm p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Unprimed | 442 | 6,066,176 | 1.49–1.51 s | 29.8–30.5 ms |
+| Base only | 323–325 | 6,684,672 | 1.11–1.12 s | 31.8–33.6 ms |
+| Three deltas only | 130 | 6,787,072 | 0.49–0.50 s | 30.6–32.1 ms |
+
+The delta hints covered 2,762,843 bytes in four calls. Both repetitions
+preserved every ordered result. The warm rounds issued zero device
+reads. The 71% reduction in cold requests cost 12% more bytes. The two
+repetitions cannot establish the warm latency budget. Whole-file hints
+remain a diagnostic for small segments. A large or sparsely accessed
+segment needs a separate range selection test.
+
 A discarded per-leaf read-ahead experiment issued hints for the logical
 patch dependencies of each missing scan row. The first post-restart
 wave still needed 442 device reads. The first two waves rose from
