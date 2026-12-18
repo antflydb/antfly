@@ -10153,12 +10153,7 @@ class SqlCatalogFixture:
         return history
 
     def observe(self, voter, command):
-        # A restarted process can be ready before a quorum read is available.
-        return self.read_sql_catalog(
-            voter,
-            self.observation(command),
-            retry_errors=(b"MetadataSnapshotUnavailable",),
-        )
+        return self.read_sql_catalog(voter, self.observation(command))
 
     @staticmethod
     def observation(command):
@@ -10205,6 +10200,11 @@ class SqlCatalogFixture:
         )
 
     def read_sql_catalog(self, voter, query, *, retry_errors=()):
+        # A ready process may still be waiting for a quorum snapshot.
+        # Prepare and outcome queries are read-only. Keep the original nonce
+        # and deadline, and never extend this retry to mutation submission.
+        assert query.keys() in ({"sql_catalog_prepare"}, {"sql_catalog_outcome"})
+        retry_errors = (*retry_errors, b"MetadataSnapshotUnavailable")
         deadline = time.monotonic() + 15
         while True:
             status, body, headers = self.sql_catalog(voter, query)

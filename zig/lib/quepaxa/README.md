@@ -1297,6 +1297,10 @@ returns, the catalog replays the selected WAL generation in the same
 process. It checks the previous durable log position, committed prefix,
 and active application checkpoint and incarnation before resuming votes.
 For a compacted generation it also verifies the authenticated snapshot.
+If a batch exceeds the receiving HTTP client's response limit or the
+donor returns HTTP 413, follower catch-up and strong read repair request
+the same slot individually. The single reply must still fit the limit
+and pass authentication before the voter can use it.
 The test verifies strong reads and new writes through the live voter,
 then checks exact receipt and catalog recovery after a cold restart.
 

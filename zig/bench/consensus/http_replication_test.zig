@@ -857,6 +857,7 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
         key: [32]u8,
         range_error: ?u16 = null,
         fail_allocation: bool = false,
+        limit_response: bool = false,
         online: bool = true,
         ranges: usize = 0,
         single: usize = 0,
@@ -881,7 +882,12 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
                 .read_probe => {},
                 else => return error.UnexpectedPeerMessage,
             }
-            return self.inner.execute(alloc, req);
+            // Exercise the HTTP client's own size check without changing
+            // the frame budget advertised to the donor.
+            var bounded = req;
+            if (self.limit_response and frame.message != .read_probe)
+                bounded.max_response_bytes = Wire.content_frame_overhead + "payload".len;
+            return self.inner.execute(alloc, bounded);
         }
     };
     const Sink = struct {
@@ -907,11 +913,11 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
     for (1..6) |index| try std.testing.expectEqual(@as(u64, index), try donor.submit(index, "payload", rng.random(), 64));
 
     const cfg: FollowerLog.Config = .{ .node = members[2], .group = group_id, .epoch = 1, .members = members, .ordered_membership = true, .application = 48 };
-    const Mode = enum { full, limited, oversized, invalid, allocation_pressure };
+    const Mode = enum { full, limited, oversized, local_limit, invalid, allocation_pressure };
     const modes: []const Mode = if (operation == .follow)
-        &.{ .full, .limited, .oversized, .invalid, .allocation_pressure }
+        &.{ .full, .limited, .oversized, .local_limit, .invalid, .allocation_pressure }
     else
-        &.{ .full, .limited, .oversized };
+        &.{ .full, .limited, .oversized, .local_limit };
     for (modes) |mode| {
         var wal = qp.testing.MemoryWal{ .allocator = a };
         defer wal.deinit();
@@ -921,6 +927,7 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             .inner = cluster.http.executor(),
             .key = cfg.peerKey(donor.config.key),
             .fail_allocation = mode == .allocation_pressure,
+            .limit_response = mode == .local_limit,
             .range_error = switch (mode) {
                 .oversized => 413,
                 .invalid => 400,
@@ -965,6 +972,7 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             .full => if (operation == .follow) 2 else 1,
             .limited => if (operation == .follow) 4 else 2,
             .oversized => if (operation == .follow) 3 else 2,
+            .local_limit => if (operation == .follow) 6 else 4,
             .allocation_pressure => 3,
             .invalid => unreachable,
         };
@@ -972,6 +980,7 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             .full => 0,
             .limited => if (operation == .follow) 0 else 1,
             .oversized => 1,
+            .local_limit => 5,
             .allocation_pressure => 0,
             .invalid => unreachable,
         };

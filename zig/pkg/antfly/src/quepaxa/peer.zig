@@ -745,7 +745,10 @@ pub fn Peer(comptime Log: type) type {
 
         fn remoteContent(self: *Self, voter: usize, slot: Log.SlotId, request: Wire.Message) !Received {
             return self.call(voter, slot, request) catch |err| switch (err) {
-                error.FrameTooLarge => if (request == .candidate_range)
+                // The local HTTP response cap can be smaller than the
+                // authenticated peer frame budget. Retry only the requested
+                // slot, with the same cap and response verification.
+                error.FrameTooLarge, error.ResponseTooLarge => if (request == .candidate_range)
                     self.call(voter, slot, .candidate)
                 else
                     err,
@@ -1394,7 +1397,7 @@ pub fn Peer(comptime Log: type) type {
                 // Reserve budget to apply the fetched entries as well.
                 const request: Wire.Message = .{ .lookup_range = self.rangeRequest(remaining / 2 + remaining % 2) };
                 if (self.call(voter, slot, request)) |reply| return reply else |err| switch (err) {
-                    error.FrameTooLarge => {},
+                    error.FrameTooLarge, error.ResponseTooLarge => {},
                     else => return err,
                 }
             }
