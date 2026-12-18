@@ -89,6 +89,9 @@ pub fn check(alloc: std.mem.Allocator, observed: Observation, context: raft.Prop
 
 fn acquires(alloc: std.mem.Allocator, payload: []const u8) !bool {
     if (payload.len == 0 or !batch.looksLikeEnvelope(payload)) return false;
+    // The statement envelope admits only ordinary rows and idle closes.
+    // Escaped strings in either descriptor or row are not merge controls.
+    if (@import("statement_entry.zig").looksLikeEntry(payload)) return false;
     // Canonical encoders use literal field names. Escaped JSON keys must fall
     // back to the parser; a Unicode escape is the only way to disguise one
     // of these ASCII identifier characters in a valid JSON object key.

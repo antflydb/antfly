@@ -223,6 +223,14 @@ test "retained read client search cohort intersects native primary pins after co
     const target: ordered.Target = .{ .table = "docs", .fence = &left_route, .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } } };
     var rows = db_mod.types.BatchRequest{ .timestamp_ns = 9001, .writes = &.{.{ .key = "a", .value = "{\"n\":17}" }} };
     if (comptime @hasField(db_mod.types.BatchRequest, "source_producer")) rows.source_producer = .ordinary;
+    const recovery = @import("../data/statement_route.zig");
+    var binding_cut = recovery.Record{ .installed = .{ .term = 1, .index = 3 }, .table = target.table, .fence = left_route, .descriptor = target.descriptor };
+    try recovery.verifyPrimary(&binding_cut, 21, 7, &left);
+    try std.testing.expectError(error.MissingTimelineBaseline, recovery.verifyPrimary(null, 21, 7, &left));
+    try std.testing.expectError(error.InvalidTimelineOwner, recovery.verifyPrimary(&binding_cut, 21, 70, &right));
+    try std.testing.expectError(error.InvalidTimelinePosition, recovery.verifyPrimary(&binding_cut, 21, 3, &left));
+    binding_cut.installed.index = 5;
+    try std.testing.expectError(error.InvalidTimelinePosition, recovery.verifyPrimary(&binding_cut, 21, 7, &left));
     const leader = try left.probeTimeline(timeline.lineage) orelse return error.ExpectedLeaderProbe;
     const proof12: imports.storage_read_consistency.ReadSafetyBarrier.FrozenProof = .{ .incarnation = 77, .term = 2, .applied_index = 7, .local_mount = 5 };
     var admission: @import("../data/statement_close.zig").Admission = .{

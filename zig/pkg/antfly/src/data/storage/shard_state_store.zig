@@ -1370,6 +1370,15 @@ pub fn requireRetainedStatementRoute(store: *docstore.DocStore, group: u64, inco
         return error.InvalidTimelineOwner;
 }
 
+pub fn statementRouteBytes(store: *docstore.DocStore, alloc: std.mem.Allocator, group: u64) ![]u8 {
+    var buf: [160]u8 = undefined;
+    const key = try std.fmt.bufPrint(&buf, route_key_format, .{group});
+    return store.get(alloc, key) catch |err| switch (err) {
+        error.NotFound => error.MissingTimelineBaseline,
+        else => err,
+    };
+}
+
 pub fn statementRouteTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?std.json.Parsed(statement_route.Record) {
     var buf: [160]u8 = undefined;
     const key = try std.fmt.bufPrint(&buf, route_key_format, .{group_id});
@@ -4655,7 +4664,7 @@ test "shard state snapshot recovers the installed statement route after owner re
     try std.testing.expectEqualStrings("docs", binding.table);
     try std.testing.expectEqual(1, binding.descriptor.lsm_root_generation);
     try std.testing.expectEqualDeep(timeline, binding.fence.statement_timeline.?);
-    try @import("raft_apply_store.zig").checkStatementSuffix(&target, &recovered.value);
+    try @import("raft_apply_store.zig").checkStatementSuffix(&target, snapshot, &primary, &recovered.value);
 }
 
 test "shard state snapshot round trips split control state" {

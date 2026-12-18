@@ -3188,9 +3188,24 @@ pub const ProvisionedKernelOwnerSource = struct {
         bytes: []const u8,
         terminal_failure: *const fn (anyerror, db_types.BatchRequest) bool,
     ) !void {
+        var applied = try self.applyReturningStatementAtRaftEntry(alloc, group_id, target, position, bytes, terminal_failure);
+        applied.deinit(alloc);
+    }
+
+    /// Keep the validated row request alive for post-commit invalidation.
+    /// The caller releases it after notifying the write source.
+    pub fn applyReturningStatementAtRaftEntry(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        target: @import("../data/statement_entry.zig").Target,
+        position: db_types.OrderedApplyReceipt,
+        bytes: []const u8,
+        terminal_failure: *const fn (anyerror, db_types.BatchRequest) bool,
+    ) !@import("../data/statement_entry.zig").Owned {
         if (position.term == 0 or position.index == 0 or group_id != target.fence.route.group_id) return error.InvalidTimelinePosition;
         var decoded = try @import("../data/statement_entry.zig").decode(alloc, target, bytes);
-        defer decoded.deinit(alloc);
+        errdefer decoded.deinit(alloc);
         const fence = try std.json.Stringify.valueAlloc(alloc, target.fence.*, .{});
         defer alloc.free(fence);
         const rows = if (decoded.rows) |r| try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(alloc, r.req) else null;
@@ -3204,6 +3219,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             return err;
         };
         lease.entry.apply_handoff_until_ns.store(0, .release);
+        return decoded;
     }
 
     /// Apply one exact committed Raft entry. The provider persists the log
