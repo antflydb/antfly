@@ -429,6 +429,107 @@ class DiagnosticTests(unittest.TestCase):
             result["ingestion_windows"]["interrupted"]["inserted"], 250_000
         )
 
+    def test_short_replay_retains_partial_evidence_without_qualifying(self):
+        self.receipt.update(
+            initial_rows=1_000_000,
+            rows=1_016_384,
+            seed_sha256="seed",
+            oracle_sha256="exact",
+            probe_queries=32,
+            diagnostic_only=True,
+            replay_probe=True,
+            async_witness=True,
+            witness_join_s=0,
+            witness_busy_samples=0,
+            acknowledged=16384,
+            writes_ms=summary([1] * 128),
+        )
+        for rec in self.records:
+            rec["rows"] = 1_016_384
+            rec["dense"]["total_indexed"] = 1_010_000
+            rec["text"]["total_indexed"] = 1_016_384
+        self.save()
+        (self.root / "writes_ms.json").write_text(json.dumps([1] * 128))
+        report = diagnose(self.root, "253:16")
+        self.assertEqual(report["last_backlog_rows"]["dense"], 6384)
+        self.assertEqual(report["rows_per_s"], 16384)
+        with self.assertRaisesRegex(ValueError, "cannot qualify"):
+            read(self.root, "253:16")
+        with self.assertRaisesRegex(ValueError, "incomplete replay"):
+            read(self.root, "253:16", replay_probe=True)
+
+        from vdb_scale import restart_rankings
+
+        def sample(n):
+            return dict(
+                monotonic_ns=n * 10**9,
+                peak=100,
+                memory=50,
+                disk_free=1024,
+                devices={
+                    "253:16": dict.fromkeys(("rbytes", "wbytes", "rios", "wios"), n)
+                },
+            )
+
+        rankings = {"before": ["a" * 64] * 32, "after": ["a" * 64] * 32}
+        for slot in self.samples:
+            if "skip" not in slot:
+                slot["dispatch_ms"] = 0
+        self.receipt.update(
+            probe_finished=True,
+            drain_outcome="ready",
+            drain_budget_s=600,
+            replacement_rankings=restart_rankings(**rankings, count=32),
+            post_drain_witness=dict(
+                row=1016384, term=True, limit=100, rank=1, begin_s=2, end_s=3
+            ),
+            replacement_warm={"n": 128},
+            reopened_warm={"n": 128},
+            timed_write_intervals=True,
+            audit_mode="sample",
+            verified=False,
+            serving_phases=serving_phases(self.samples, 1),
+            dispatch_after_cutoff=0,
+            shutdown=[{"code": "0"}] * 2,
+            recovered_witnesses=1,
+            recall_at_100=0.98,
+            catchup_s=0.8,
+            query_per_s=100,
+            warm_after={},
+            document_s=1,
+            recovered_ready_s=2,
+            recovered_query_s=3,
+            measured_read_rate=2,
+            ordered_sha256="a" * 64,
+            baseline=sample(1),
+            before_restart=sample(5),
+            after_validation=sample(6),
+            validation_s=1,
+            load_and_drain_io=sample(4)["devices"],
+            restart_observations=dict(
+                through_query_devices=sample(1)["devices"],
+                device_sample_s=4,
+                through_search_devices=sample(2)["devices"],
+                search_sample_s=5,
+            ),
+        )
+        for filename, value in (
+            ("summary", self.receipt),
+            ("reads", self.samples),
+            ("restart-rankings", rankings),
+            (
+                "write_intervals_s",
+                [[(i + 1) / 128 - 0.001, (i + 1) / 128] for i in range(128)],
+            ),
+        ):
+            (self.root / (filename + ".json")).write_text(json.dumps(value))
+        _, metrics = read(self.root, "253:16", replay_probe=True)
+        self.assertEqual(metrics["replacement_rankings"]["checked"], 32)
+        self.assertEqual(
+            metrics["load_drain_window"]["checkpoint_overlap"]["build_ns"], 0
+        )
+        self.assertEqual(metrics["search_io"]["observed_total"]["rios"], 7)
+
     def test_truncated_schedule(self):
         self.samples.pop()
         self.save()
@@ -1555,6 +1656,54 @@ class CompareTests(unittest.TestCase):
             self.assertEqual([], issues())
             trials["shipping"][1]["checkpoint_work"] = checkpoint_work(path)
             self.assertIn("unexpected_replay_pressure_control", issues())
+
+    def test_short_replay_requires_same_work_and_reports_order_changes(self):
+        from vdb_compare import replay_probe_comparison, MATCHED_LIMITS
+
+        cap = dict(device="253:16", path="/dev/vdb", riops=300, **MATCHED_LIMITS)
+        trials = [fixture(arm) for arm in ("shipping", "checkpoint_plan")]
+        for r, m in trials:
+            r.update(
+                replay_probe=True,
+                diagnostic_only=True,
+                probe_queries=32,
+                complete=False,
+                async_witness=True,
+                initial_rows=1_000_000,
+                rows=1_016_384,
+                seed_sha256="seed",
+                flags=arm_args(r["arm"]),
+                ordered_sha256="same",
+                profile_scans=False,
+                read_cap=dict.fromkeys(("initial", "pre_restart", "reopened"), cap),
+            )
+            m.update(
+                checkpoints={"written_bytes": 120},
+                checkpoint_work={},
+                load_drain_window={"checkpoint_overlap": {"build_ns": 1}},
+            )
+            m["source_progress"].update(
+                final_rows=r["rows"],
+                final_text_count=r["rows"],
+                final_probe_row=r["rows"],
+            )
+
+        def run():
+            return replay_probe_comparison(trials, "253:16")
+
+        self.assertTrue(run()["diagnostic_only"])
+        self.assertEqual(run()["review"], [])
+        m["load_drain_window"]["checkpoint_overlap"] = {"build_ns": 0}
+        self.assertIn("checkpoint_plan_checkpoint_overlap_unproven", run()["review"])
+        m["checkpoints"]["written_bytes"] = 0
+        self.assertIn("checkpoint_plan_no_checkpoint", run()["review"])
+        r["_ranking_proof"]["after"][0] = "changed"
+        self.assertIn("changed_replacement_rankings", run()["review"])
+        m["skips"] = 2
+        self.assertIn("checkpoint_plan_serving", run()["review"])
+        r["seed_sha256"] = "wrong"
+        with self.assertRaisesRegex(ValueError, "unmatched replay"):
+            run()
 
     def test_checkpoint_policy_isolation(self):
         from vdb_scale import parse_args

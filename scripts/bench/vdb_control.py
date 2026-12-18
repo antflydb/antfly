@@ -63,6 +63,7 @@ def load(path):
 
 def key(receipt):
     check(not receipt.get("trace_inserts"), "write trace is diagnostic only")
+    check(not receipt.get("diagnostic_only"), "diagnostic cannot be a control")
     inserted(receipt)
     cap = receipt.get("read_cap", {}).get("initial")
     check(isinstance(cap, dict), "preflight incomplete, no verified read cap")

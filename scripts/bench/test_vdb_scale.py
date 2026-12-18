@@ -116,6 +116,87 @@ class ScaleTests(unittest.TestCase):
             ):
                 parse_args(args)
 
+    def test_replay_oracle_preserves_query_order_and_cannot_replace_full_truth(self):
+        from vdb_scale import prefix_questions
+        from unittest.mock import patch
+        from vdb_prefix import build
+        import tempfile
+        from pathlib import Path
+        import json
+
+        questions = [([1.0, float(i)], []) for i in range(1000)]
+        batch = (list(range(100)), [[1.0, float(i)] for i in range(100)])
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("vdb_prefix.stage"),
+            patch("vdb_prefix.queries", return_value=questions),
+            patch("vdb_prefix.batches", return_value=[batch]),
+        ):
+            output = Path(tmp) / "oracle.json"
+            build(Path(tmp), 1016384, output, replay_probe=True)
+            data = json.loads(output.read_text())
+
+        def read(probe=True):
+            return prefix_questions(
+                questions, data, 1016384, data["manifest"], replay_probe=probe
+            )
+
+        self.assertEqual([ids[0] for _, ids in read()], list(range(32)))
+        with self.assertRaisesRegex(ValueError, "wrong prefix"):
+            read(False)
+        data["neighbors"].pop()
+        with self.assertRaises(ValueError):
+            read()
+        data["neighbors"][0][0] = -1
+        with self.assertRaisesRegex(ValueError, "invalid neighbors"):
+            read()
+
+    def test_short_replay_requires_an_isolated_exact_prefix(self):
+        import contextlib
+        import io
+        from vdb_scale import parse_args
+
+        base = [
+            "--dataset",
+            "data",
+            "--binary",
+            "bin",
+            "--output",
+            "out",
+            "--arm",
+            "shipping",
+            "--snapshot",
+            "seed",
+            "--rows",
+            "1016384",
+            "--replay-probe",
+            "--async-witness",
+            "--prefix-oracle",
+            "exact",
+            "--read-iops-device",
+            "/dev/vdb",
+        ]
+        for rows in ("1016384", "1032768"):
+            self.assertTrue(parse_args(base + ["--rows", rows]).replay_probe)
+        for args in (
+            base[:-2],
+            base[:-4] + base[-2:],
+            base + ["--rows", "1250000"],
+            base + ["--batch", "64"],
+            base + ["--trace-inserts", "128"],
+            base + ["--recovery-audit", "documents"],
+            base + ["--skip-effort-sweep"],
+            base + ["--scan-interference"],
+            [a for a in base if a != "--async-witness"],
+            [a for a in base if a != "--replay-probe"],
+        ):
+            with (
+                self.subTest(args=args),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                parse_args(args)
+
     def test_pressure_totals(self):
         from vdb_scale import pressure_totals
 

@@ -19,7 +19,7 @@ import argparse
 import json
 from pathlib import Path
 
-from vdb_scale import D, N, queries
+from vdb_scale import D, N, REPLAY_QUERIES, REPLAY_ROWS, queries
 from vdb_scale_inputs import MANIFEST, digest, stage
 
 
@@ -126,12 +126,19 @@ def segment_fixture(output, rows, questions, blocks):
         os.link(f.name, output)
 
 
-def build(root, rows, output):
+def build(root, rows, output, *, replay_probe=False):
+    if replay_probe and rows not in REPLAY_ROWS:
+        raise ValueError("invalid replay prefix")
     if not 100 <= rows < N:
         raise ValueError("invalid prefix")
     stage(root, rows)
-    truth = exact([v for v, _ in queries(root)], batches(root, rows), 100)
+    questions = queries(root)
+    if replay_probe:
+        questions = questions[:REPLAY_QUERIES]
+    truth = exact([v for v, _ in questions], batches(root, rows), 100)
     payload = {"rows": rows, "manifest": digest(MANIFEST), "neighbors": truth}
+    if replay_probe:
+        payload["replay_probe"] = True
     tmp = output.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload))
     tmp.replace(output)
@@ -143,14 +150,20 @@ if __name__ == "__main__":
     p.add_argument("dataset", type=Path)
     p.add_argument("rows", type=int)
     p.add_argument("output", type=Path)
-    p.add_argument(
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--replay-probe",
+        action="store_true",
+        help="Compute exact top 100 only for the 32 fixed diagnostic queries",
+    )
+    mode.add_argument(
         "--segment-queries",
         type=int,
         help="Write a Zig HBC fixture using the first 1–1000 queries",
     )
     a = p.parse_args()
     if a.segment_queries is None:
-        build(a.dataset, a.rows, a.output)
+        build(a.dataset, a.rows, a.output, replay_probe=a.replay_probe)
     else:
         if not 1 <= a.segment_queries <= 1000 or not 400 <= a.rows <= N:
             p.error("segment fixture requires 400–5M rows and 1–1000 queries")
