@@ -1550,7 +1550,10 @@ test "QuePaxa routed rows survive a linked owner restart" {
             const suspended = try second_replica.mount.acquireWork(.none);
             try std.testing.expectEqual(@as(u64, 3), suspended.generation);
             try std.testing.expect(try second_replica.log.matchesCommittedSlotBound(suspended.generation, suspended.decision));
+            try std.testing.expect(table_host.stillAssigned(suspended));
             const replacement = try second_replica.mount.claimWork(suspended.generation, .none);
+            try std.testing.expect(!table_host.stillAssigned(suspended));
+            try std.testing.expect(table_host.stillAssigned(replacement));
             try std.testing.expect(replacement.generation > suspended.generation);
             const publish: app.db.types.BatchRequest = .{
                 .writes = &.{.{ .key = "zulu", .value = "{\"count\":25}" }},

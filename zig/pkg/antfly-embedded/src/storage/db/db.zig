@@ -18658,29 +18658,7 @@ pub const DB = struct {
         defer read.abort();
         const producer_readiness = @import("artifact_producer_readiness.zig");
         if (try @import("artifact_publication.zig").authority(&read) != null) {
-            // Replicated producers track completion against the committed
-            // producer catalog. Require a clean repair summary at that cut.
-            const ready_key = try internal_keys.artifactRepairSummaryReadyKeyAlloc(alloc);
-            defer alloc.free(ready_key);
-            const ready = read.get(ready_key) catch |err| if (err == error.NotFound) return false else return err;
-            if (!std.mem.eql(u8, ready, artifact_repair_summary_ready_marker)) return false;
-            const issues_key = try internal_keys.artifactRepairSummaryIndexKeyAlloc(alloc, intent.index_name);
-            defer alloc.free(issues_key);
-            const issues = read.get(issues_key) catch |err| if (err == error.NotFound) null else return err;
-            if (issues) |raw| {
-                if (raw.len != @sizeOf(u64)) return error.InvalidArtifactPayload;
-                if (std.mem.readInt(u64, raw[0..@sizeOf(u64)], .little) != 0) return false;
-            }
-            const inputs = try range_cardinality.loadOrProveEmptyFromTxn(&read);
-            return producer_readiness.sourcesComplete(
-                alloc,
-                &read,
-                plan.plan(),
-                self.root_incarnation,
-                sources,
-                inputs != null and inputs.? == 0,
-                null,
-            );
+            return self.orderedIndexSourcesComplete(alloc, &read, plan.plan(), intent.index_name, sources);
         }
         for (sources) |source| {
             const scope = try producer_readiness.localScopeAlloc(alloc, intent.index_name, source, plan.plan());
@@ -21904,6 +21882,60 @@ pub const DB = struct {
         return true;
     }
 
+    fn orderedIndexSourcesComplete(self: *DB, alloc: Allocator, read: anytype, plan: anytype, index_name: []const u8, sources: []const []const u8) !bool {
+        // Replicated producers track completion against the committed
+        // producer catalog. Require a clean repair summary at that cut.
+        const ready_key = try internal_keys.artifactRepairSummaryReadyKeyAlloc(alloc);
+        defer alloc.free(ready_key);
+        const ready = read.get(ready_key) catch |err| if (err == error.NotFound) return false else return err;
+        if (!std.mem.eql(u8, ready, artifact_repair_summary_ready_marker)) return false;
+        const issues_key = try internal_keys.artifactRepairSummaryIndexKeyAlloc(alloc, index_name);
+        defer alloc.free(issues_key);
+        const issues = read.get(issues_key) catch |err| if (err == error.NotFound) null else return err;
+        if (issues) |raw| {
+            if (raw.len != @sizeOf(u64)) return error.InvalidArtifactPayload;
+            if (std.mem.readInt(u64, raw[0..@sizeOf(u64)], .little) != 0) return false;
+        }
+        const inputs = try range_cardinality.loadOrProveEmptyFromTxn(read);
+        return @import("artifact_producer_readiness.zig").sourcesComplete(
+            alloc,
+            read,
+            plan,
+            self.root_incarnation,
+            sources,
+            inputs != null and inputs.? == 0,
+            null,
+        );
+    }
+
+    // A follower can rebuild a private graph from generation-bound artifacts
+    // after ordered producers finish. It must never enqueue a source scan,
+    // rebind historical edges, or advance a DAG or TTL authority.
+    fn replicaGraphSourcesComplete(self: *DB, alloc: Allocator, config: types.IndexConfig, intent: index_repair_state.IndexRepairIntent) !bool {
+        if (intent.kind != .graph or config.kind != .graph or intent.work_class != .initial_build or
+            types.indexConfigHash(config) != intent.config_hash or config.coverage_generation == 0) return false;
+        var graph = try index_manager_mod.parseGraphConfig(alloc, config.config_json);
+        defer graph.deinit(alloc);
+        if (graph.artifact_sources.len == 0 or graph.ttl_duration_ns != 0) return false;
+        for (graph.edge_type_configs) |edge| if (edge.topology == .dag) return false;
+        var plan = try self.core.index_manager.acquireWritePlanSnapshot();
+        defer plan.release();
+        const sources = try self.core.index_manager.artifactSourceNamesForIndexAlloc(alloc, intent.index_name);
+        defer {
+            for (sources) |source| alloc.free(source);
+            alloc.free(sources);
+        }
+        if (sources.len == 0) return false;
+        var read = try self.core.store.beginReadTxn();
+        defer read.abort();
+        const authority = (try @import("artifact_publication.zig").authority(&read)) orelse return false;
+        const namespace = @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace);
+        if (!std.mem.eql(u8, &authority.namespace, &namespace)) return false;
+        const generation = try @import("artifact_inventory.zig").sourceGraphGeneration(alloc, &read, namespace, intent.index_name);
+        if (generation != config.coverage_generation) return false;
+        return self.orderedIndexSourcesComplete(alloc, &read, plan.plan(), intent.index_name, sources);
+    }
+
     fn isReplicaLocalIndexRepair(self: *DB, alloc: Allocator, config: types.IndexConfig) !bool {
         if (config.kind != .graph) return index_manager_mod.isReplicaLocalIndex(alloc, config);
         var graph = try index_manager_mod.parseGraphConfig(alloc, config.config_json);
@@ -21946,9 +21978,12 @@ pub const DB = struct {
 
         if (effective_options.replica_local_only) {
             const config = self.core.index_manager.get(entry.intent.index_name);
-            if (entry.intent.source_replay_state != .not_required or config == null or
-                !try self.isReplicaLocalIndexRepair(alloc, config.?.*) or effective_options.activation_check == null)
-            {
+            const local = if (config) |cfg|
+                (entry.intent.source_replay_state == .not_required and try self.isReplicaLocalIndexRepair(alloc, cfg.*)) or
+                    try self.replicaGraphSourcesComplete(alloc, cfg.*, entry.intent)
+            else
+                false;
+            if (!local or effective_options.activation_check == null) {
                 result.deferred = true;
                 return result;
             }
@@ -22084,6 +22119,18 @@ pub const DB = struct {
         }
 
         if (entry.intent.phase == .detected and entry.intent.source_replay_state == .pending) {
+            if (effective_options.replica_local_only) {
+                // The ordered completion proof above replaces producer work
+                // only on this replica. Recheck it on every subsequent turn.
+                try self.updateIndexRepairIntent(alloc, repair_id, .{
+                    .source_replay_state = .complete,
+                    .replace_source_replay_resume_key = true,
+                    .target_sequence = @max(entry.intent.target_sequence, self.core.nextDerivedSequence()),
+                });
+                result.attempted = true;
+                result.deferred = true;
+                return result;
+            }
             // Managed DDL installs the generator for future writes under the
             // synchronous structural fence, but existing-row discovery belongs
             // to this durable bounded owner. Append one primary-store page,
@@ -22299,7 +22346,10 @@ pub const DB = struct {
             return result;
         }
 
-        if (entry.intent.phase == .detected and entry.intent.source_replay_state == .complete) {
+        // Replica-only graph repair already proved ordered completion at
+        // this generation. The producer runs on the assigned node, so the
+        // follower's own enrichment cursor cannot certify that work.
+        if (!effective_options.replica_local_only and entry.intent.phase == .detected and entry.intent.source_replay_state == .complete) {
             // The bounded source-replay phase advances the intent target after
             // every durable page, so its final value is the producer-completion
             // fence. Starting a shadow from artifacts
@@ -100090,6 +100140,42 @@ test "db graph artifact source lifecycle reuses and protects asset enrichments" 
         tmp.deinit(alloc);
     }
     try std.testing.expectEqualStrings("relations", still_present.field);
+}
+
+test "db query repair gate keeps graph source work pending without ordered authority" {
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("graph-follower");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    try db.addIndex(.{
+        .name = "knowledge",
+        .kind = .graph,
+        .coverage_generation = 13,
+        .config_json =
+        \\{
+        \\  "source":{"artifact":"relations","path":"$.relations[*]","format":"extraction_relation"},
+        \\  "artifact":{"name":"relations","kind":"asset","source":{"type":"field","value":"relations"},"content_type":"application/json"}
+        \\}
+        ,
+    });
+    const cfg = db.core.index_manager.get("knowledge") orelse return error.TestUnexpectedResult;
+    const id = try db.createGenerationRepairIntentAtTarget(alloc, cfg.*, .catalog_admission, 0, 0, null, null, .pending, .initial_build);
+    var owner: u8 = 0;
+    const result = try db.advanceIndexRepairIntent(alloc, id, .{
+        .replica_local_only = true,
+        .owner_epoch = 3,
+        .activation_check = .{ .ptr = &owner, .is_current_owner = struct {
+            fn current(_: *anyopaque) !bool {
+                return true;
+            }
+        }.current },
+    });
+    try std.testing.expect(result.deferred and !result.repaired);
+    var entry = try db.loadIndexRepairEntryById(alloc, id);
+    defer entry.deinit(alloc);
+    try std.testing.expectEqual(index_repair_state.SourceReplayState.pending, entry.intent.source_replay_state);
+    try std.testing.expectEqual(@as(u64, 0), entry.intent.source_replay_reprocessed);
 }
 
 test "db query repair gate rejects a resident graph awaiting validation" {

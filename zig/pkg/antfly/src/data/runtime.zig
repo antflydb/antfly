@@ -5863,6 +5863,7 @@ pub const GroupLeadershipSource = struct {
 const IndexRepairOwnershipFence = struct {
     leadership_source: ?GroupLeadershipSource,
     replica_host: ?*@import("quepaxa_shards.zig").Host = null,
+    assignment: ?@import("quepaxa_table.zig").WorkToken = null,
     raft_replica_membership: ?GroupMembershipSource = null,
     write_source: *antfly.public_api.table_writes.ProvisionedTableWriteSource,
     group_id: u64,
@@ -5883,7 +5884,14 @@ const IndexRepairOwnershipFence = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         if (self.write_source.visibleRootGenerationForRepair(self.group_id) != self.root_generation) return false;
         if (self.currentOwnerEpoch() != self.owner_epoch) return false;
-        if (self.replica_host != null) return self.owner_epoch != 0;
+        if (self.replica_host) |host| {
+            if (self.owner_epoch == 0) return false;
+            const assignment = self.assignment orelse return true;
+            return switch (host.route(self.group_id)) {
+                .mounted => |mounted| mounted.stillAssigned(assignment),
+                else => false,
+            };
+        }
         if (self.raft_replica_membership) |source| {
             const membership = source.membership(self.group_id);
             return knownRaftIndexRepairReplica(membership) and membership.raft_term == self.owner_epoch;
@@ -36474,6 +36482,21 @@ pub const DataServer = struct {
                 .root_generation = self.liveRuntimeWriteSource().visibleRootGenerationForRepair(group_id),
                 .owner_epoch = 0,
             };
+            // Take the assignment before opening the writer. Followers can
+            // rebuild private files, but only the assigned worker can drive
+            // a repair that depends on ordered source publication.
+            if (replica_host) |host| {
+                const mounted = switch (host.route(group_id)) {
+                    .mounted => |mounted| mounted,
+                    else => {
+                        found_pending = true;
+                        continue;
+                    },
+                };
+                if (candidate.queued or mounted.workOwnerHint(group_id) == registration.node_id) {
+                    ownership_fence.assignment = self.availableShardWork(mounted, group_id) catch null;
+                }
+            }
             var cancellation_fence = IndexRepairCancellationFence{
                 .server = self,
                 .group_id = group_id,
@@ -36513,7 +36536,7 @@ pub const DataServer = struct {
                     .owner_epoch = ownership_fence.owner_epoch,
                     // A follower can activate its own derived files. The
                     // storage repair lane rejects source or shared effects.
-                    .replica_local_only = replica_host != null or raft_replica_membership != null,
+                    .replica_local_only = (replica_host != null and ownership_fence.assignment == null) or raft_replica_membership != null,
                     .max_activation_gap_sequences = self.provisioned_index_repair_max_activation_gap_sequences,
                     .max_convergence_rounds = self.provisioned_index_repair_max_convergence_rounds,
                     .max_activation_pause_ms = self.provisioned_index_repair_max_activation_pause_ms,

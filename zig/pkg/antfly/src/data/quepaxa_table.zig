@@ -362,6 +362,7 @@ pub const TableHost = struct {
     const Work = struct {
         ptr: *anyopaque,
         owner_hint: *const fn (*anyopaque) ?u64,
+        still_assigned: *const fn (*anyopaque, WorkToken) bool,
         acquire: *const fn (*anyopaque, types.CancellationToken, WorkMode) anyerror!WorkToken,
         claim: *const fn (*anyopaque, u64, types.CancellationToken) anyerror!WorkToken,
         batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, WorkToken, ?*types.OrderedApplyReceipt, ?*const merge_write.OrderedAdmission, ?u64) anyerror!void,
@@ -544,6 +545,14 @@ pub const TableHost = struct {
         const entry = (self.acquire(group) catch return null) orelse return null;
         defer self.release(entry);
         return entry.work.owner_hint(entry.work.ptr);
+    }
+
+    /// Reject a stale local repair after scheduling. This cannot grant
+    /// authority or replace the quorum fence on shared publication.
+    pub fn stillAssigned(self: *TableHost, token: WorkToken) bool {
+        const entry = (self.acquire(token.group) catch return false) orelse return false;
+        defer self.release(entry);
+        return entry.work.still_assigned(entry.work.ptr, token);
     }
 
     pub const WorkPrefix = struct {
@@ -959,7 +968,19 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         };
 
         fn workDispatch(self: *Self) TableHost.Work {
-            return .{ .ptr = self, .owner_hint = mountedWorkOwnerHint, .acquire = acquireMountedWork, .claim = claimMountedWork, .batch = batchMountedWork, .capture_work_prefix = captureMountedWorkPrefix, .schema_replica_id = schemaMountedReplicaId, .schema_control = applyMountedSchemaControl, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
+            return .{ .ptr = self, .owner_hint = mountedWorkOwnerHint, .still_assigned = mountedStillAssigned, .acquire = acquireMountedWork, .claim = claimMountedWork, .batch = batchMountedWork, .capture_work_prefix = captureMountedWorkPrefix, .schema_replica_id = schemaMountedReplicaId, .schema_control = applyMountedSchemaControl, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
+        }
+
+        fn mountedStillAssigned(ptr: *anyopaque, token: WorkToken) bool {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            // Activation runs inside storage. Never wait for a peer that
+            // could itself be waiting for the storage apply lock.
+            if (!self.peer.mutex.tryLock()) return false;
+            defer self.peer.mutex.unlock(self.peer.io);
+            if (!self.publicServing() or self.peer.log.sealed != null) return false;
+            var observed: WorkObservation = .{ .mount = self };
+            observed.open(token.generation) catch return false;
+            return token.equals(self.requireLocalWork(observed) catch return false);
         }
 
         fn mountedWorkOwnerHint(ptr: *anyopaque) ?u64 {
