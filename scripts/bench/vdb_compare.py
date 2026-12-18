@@ -1587,6 +1587,64 @@ def checkpoint_intervals(root, *, repacks=None, attempts=None, reader_blocks=Non
     return merged
 
 
+def saturated_slots(ordered, classify):
+    """Classify the full occupied interval up to each client-limit decision.
+
+    Interpret occupancy only when all eight successful intervals are known.
+    A future that was queued, errored or completed while the driver checked
+    its peers cannot be assumed to have been blocked on server work.
+    """
+    active = []
+    counts = Counter()
+    windows = {}
+    for item in ordered:
+        due = item["i"] * 0.5
+        active = [row for row in active if row[1] > due]
+        if "ms" in item and "dispatch_ms" in item:
+            dispatch, finish = item["dispatch_ms"], item["ms"]
+            check(0 <= dispatch <= finish < math.inf, "invalid occupied interval")
+            switch = item.get("lexical_start_ms")
+            if switch is not None:
+                check(
+                    item["i"] % 8 == 0 and dispatch <= switch <= finish,
+                    "invalid lexical boundary",
+                )
+            active.append(
+                (
+                    due + dispatch / 1000,
+                    due + finish / 1000,
+                    due + switch / 1000 if switch is not None else None,
+                    item["i"] % 8 == 0,
+                )
+            )
+            continue
+        if "skip" not in item or item.get("reason") != "client_limit":
+            continue
+        counts["client_limit"] += 1
+        lag = item.get("lag_ms")
+        if item.get("pending") != 8 or lag is None or not 0 <= lag < 500:
+            counts["unresolved"] += 1
+            continue
+        instant = due + lag / 1000
+        busy = [row for row in active if row[0] <= instant < row[1]]
+        if len(busy) != 8:
+            counts["unresolved"] += 1
+            continue
+        starts = [row[0] for row in busy]
+        state, _, _ = classify(min(starts), instant)
+        bucket = windows.setdefault(state, Counter())
+        bucket["skips"] += 1
+        bucket["all_eight_over_four_s"] += int(instant - max(starts) >= 4)
+        for _, _, switch, lexical in busy:
+            if lexical and switch is None:
+                bucket["unknown_slot_observations"] += 1
+            elif switch is not None and switch <= instant:
+                bucket["lexical_slot_observations"] += 1
+            else:
+                bucket["dense_slot_observations"] += 1
+    return {"counts": counts, "intervals": windows}
+
+
 def worker_windows(root, device, samples, *, terminal=None, write_intervals=None):
     """Attribute only intervals bracketed by two guest monotonic observations."""
     with (root / "progress.jsonl").open() as stream:
@@ -1699,8 +1757,25 @@ def worker_windows(root, device, samples, *, terminal=None, write_intervals=None
             elif start < right:
                 state = "transition"
         bucket = group(state)
-        bucket["windows"] += 1
-        bucket["guest_ns"] += right - left
+        # Attribute whole device samples, even when a long-running request
+        # crossed a boundary. This is separate from occupied-slot analysis.
+        while pos < len(ordered) and ordered[pos]["i"] * 0.5 < begin:
+            group("unbracketed")["samples"].append(ordered[pos])
+            pos += 1
+        stop = pos
+        while stop < len(ordered) and ordered[stop]["i"] * 0.5 < finish:
+            stop += 1
+        missed = sum("skip" in s for s in ordered[pos:stop])
+        status = "skipped" if missed else ("no_skips" if stop > pos else "no_arrivals")
+        subset = bucket.setdefault("by_arrival_status", {}).setdefault(
+            status,
+            {"windows": 0, "guest_ns": 0, "io": Counter(), "arrivals": 0, "skips": 0},
+        )
+        subset["arrivals"] += stop - pos
+        subset["skips"] += missed
+        for target in (bucket, subset):
+            target["windows"] += 1
+            target["guest_ns"] += right - left
         # Count only complete windows. A missing counter is unknown, not zero.
         for source, keys in (
             ("io_pressure_us", ("some", "full")),
@@ -1714,16 +1789,20 @@ def worker_windows(root, device, samples, *, terminal=None, write_intervals=None
                     type(old) is int and type(new) is int and 0 <= old <= new,
                     "invalid worker pressure counter",
                 )
-                counter = bucket.setdefault("pressure", {}).setdefault(
-                    key, {"delta": 0, "covered_ns": 0}
-                )
-                counter["delta"] += new - old
-                counter["covered_ns"] += right - left
+                for target in (bucket, subset):
+                    counter = target.setdefault("pressure", {}).setdefault(
+                        key, {"delta": 0, "covered_ns": 0}
+                    )
+                    counter["delta"] += new - old
+                    counter["covered_ns"] += right - left
         delta = device_difference(a["system"], b["system"]).get(device)
         if delta is None:
             bucket["missing_io"] = True
+            subset["io"] = None
         else:
             bucket["io"].update(delta)
+            if subset["io"] is not None:
+                subset["io"].update(delta)
         if inside_repack(left, right):
             repack_ns += right - left
             if delta is None:
@@ -1745,16 +1824,14 @@ def worker_windows(root, device, samples, *, terminal=None, write_intervals=None
         if cuts and cuts[-1][0] != cut:
             run_start = len(cuts)
         cuts.append((cut, cut_start, cut_stop, run_start))
-        while pos < len(ordered) and ordered[pos]["i"] * 0.5 < finish:
+        while pos < stop:
             item = ordered[pos]
             at = item["i"] * 0.5
-            owner = group("unbracketed" if at < begin else state)
-            owner["samples"].append(item)
-            if at >= begin:
-                if inside_blocks:
-                    reader_group["samples"].append(item)
-                label = cut if cut_start <= at < cut_stop else "unknown"
-                bucket.setdefault("frontier", {}).setdefault(label, []).append(item)
+            bucket["samples"].append(item)
+            if inside_blocks:
+                reader_group["samples"].append(item)
+            label = cut if cut_start <= at < cut_stop else "unknown"
+            bucket.setdefault("frontier", {}).setdefault(label, []).append(item)
             pos += 1
     group("unbracketed")["samples"].extend(ordered[pos:])
     # Bracket dispatch and completion separately. Slow requests may cross
@@ -1876,6 +1953,9 @@ def worker_windows(root, device, samples, *, terminal=None, write_intervals=None
             bucket["frontier"] = {
                 key: arrivals(rows) for key, rows in bucket["frontier"].items()
             }
+    saturation = saturated_slots(ordered, classify)
+    if saturation["counts"]:
+        groups["saturation"] = saturation
     return groups
 
 

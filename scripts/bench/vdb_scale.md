@@ -4790,6 +4790,41 @@ only adjacent samples with both endpoints present. Older receipts can
 lack these counters. They describe the whole server cgroup and cannot
 attribute eviction to a specific file or worker.
 
+### Separating saturated reads from checkpoint overlap
+
+The driver makes a dense request every half second. Every eighth arrival
+also checks a lexical witness in the same client slot. For those requests,
+`lexical_start_ms` records the switch relative to the scheduled arrival.
+Existing receipts lack this timestamp, so their combined slots have
+unknown stage. The timed interval includes client work.
+
+For each client-limit skip, `worker_windows.saturation` reconstructs the
+eight successful requests still occupied at the decision time (due time
+plus observed driver lag). Unresolved cases include queued or failed
+requests without complete timing. Bracket the entire interval from the
+oldest dispatch through the decision against guest-clock checkpoints.
+An outside interval cannot contain a request carried over from a recorded
+worker build. Transition includes uncertainty between clock samples.
+The eight slot observations per resolved skip are time samples. A slow
+request may be counted many times. The four-second age threshold is the
+time to fill all eight slots at two arrivals per second.
+
+Within each worker state, `by_arrival_status` splits whole device samples
+according to whether the bracket contains scheduled skips, successful
+dispatch opportunities without skips, or no arrivals. These counts use
+the scheduled instant alone and can differ from the occupied interval
+counts. Use the actual covered durations for pressure fractions and
+device rates. These observations cannot identify the operation causing
+a stall or exclude competing replay outside checkpoint builds.
+
+On the 1M plus 250K asynchronous `checkpoint_plan` trial at `37e6297d2a`,
+852 of 1,530 client-limit skips fell entirely inside builds, 578 outside
+and 100 in transition. At 660 skip decisions all eight requests had
+run for at least four seconds. Outside builds, windows with skips
+recorded 72.7% full I/O pressure versus 46.8% without skips, at 299.8
+and 299.5 reads/s respectively. These are concurrent serving diagnostics
+from a single trial. They do not establish a treatment effect.
+
 ### Directory admission during a broad delta checkpoint
 
 The shipping 1M snapshot trial on Wolfspider (server `bd24056990`)

@@ -1600,6 +1600,10 @@ def run(a):
                 ids = search("serve", q[i % 32][0], observation=observation)
                 if ids != expected[i % 32]:
                     raise ValueError("ranking changed")
+                # Both operations occupy the same client slot. Record the
+                # boundary so a stalled lexical probe isn't charged to HBC.
+                if i % 8 == 0:
+                    observation["lexical_start_ms"] = 1000 * (clock() - due)
                 if i % 8 == 0 and not lexical("serve", witness):
                     raise ValueError("missing term")
                 finished = clock()

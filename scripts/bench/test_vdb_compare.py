@@ -34,6 +34,7 @@ from vdb_compare import (
     read,
     review_reopen_plan,
     review_source_metadata,
+    saturated_slots,
     source_progress,
     tail_window,
     validation_diagnostics,
@@ -2880,6 +2881,52 @@ class CompareTests(unittest.TestCase):
                 if debt:
                     self.assertEqual(result["request_ms"]["p95"], 10)
 
+    def test_saturation_counts_carried_requests_and_unknown_stages(self):
+        probes = [{"i": i, "dispatch_ms": 0, "ms": 10000} for i in range(8)]
+        skip = {
+            "i": 15,
+            "skip": True,
+            "reason": "client_limit",
+            "pending": 8,
+            "lag_ms": 1,
+        }
+
+        def classify(start, stop):
+            self.assertEqual(start, 0)
+            self.assertAlmostEqual(stop, 7.501)
+            return "transition", 0, 1
+
+        def report():
+            return saturated_slots(probes + [skip], classify)
+
+        window = report()["intervals"]["transition"]
+        self.assertEqual(
+            window,
+            {
+                "skips": 1,
+                "all_eight_over_four_s": 1,
+                "dense_slot_observations": 7,
+                "unknown_slot_observations": 1,
+            },
+        )
+        probes[0]["lexical_start_ms"] = 5000
+        self.assertEqual(
+            report()["intervals"]["transition"]["lexical_slot_observations"], 1
+        )
+        probes[0]["lexical_start_ms"] = 8000
+        self.assertEqual(
+            report()["intervals"]["transition"]["dense_slot_observations"], 8
+        )
+        probes[0]["lexical_start_ms"] = 11000
+        with self.assertRaisesRegex(ValueError, "invalid lexical boundary"):
+            report()
+        probes[0] = {"i": 0, "error": "timeout"}
+        self.assertEqual(report()["counts"]["unresolved"], 1)
+        probes[0] = {"i": 0, "dispatch_ms": 0, "ms": 7500}
+        self.assertEqual(report()["counts"]["unresolved"], 1)
+        skip["reason"] = "scheduler_late"
+        self.assertFalse(report()["counts"])
+
     def test_guest_worker_windows(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2955,7 +3002,16 @@ class CompareTests(unittest.TestCase):
                 if i < 3:
                     rec["system"]["memory_stat"] = {"pgmajfault": i}
             save()
-            pressure = worker_windows(root, "x", samples)["building"]["pressure"]
+            building = worker_windows(root, "x", samples)["building"]
+            grouped = building["by_arrival_status"]
+            self.assertEqual(grouped["skipped"]["skips"], 1)
+            self.assertEqual(grouped["skipped"]["io"]["rios"], 1)
+            self.assertEqual(grouped["no_skips"]["arrivals"], 1)
+            self.assertEqual(
+                grouped["no_skips"]["pressure"]["full"], {"delta": 3, "covered_ns": 10}
+            )
+            self.assertNotIn("pgmajfault", grouped["no_skips"]["pressure"])
+            pressure = building["pressure"]
             self.assertEqual(pressure["full"], {"delta": 6, "covered_ns": 20})
             self.assertEqual(pressure["pgmajfault"], {"delta": 1, "covered_ns": 10})
             records[2]["system"]["io_pressure_us"]["full"] = 0
