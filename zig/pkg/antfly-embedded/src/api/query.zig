@@ -1819,8 +1819,17 @@ fn validateRequestedGraphMetricFanIn(
                 // snapshot rather than read from a published generation, so
                 // their publication state carries no fan-in requirement.
                 if (query.query.seed_nodes.len == 0) {
-                    if (metric_result.status.published_generation == 0) return error.UnsupportedQueryRequest;
-                    try validateGraphMetricPublishedStatus(metric_result.status);
+                    const status = metric_result.status;
+                    if (status.published_generation == 0) {
+                        // A graph can publish before its first edge. Only a
+                        // single shard can prove an empty generation locally.
+                        if (results.len != 1 or metric_result.scores.len != 0 or
+                            status.state != .fresh or status.computed_at_ms == 0 or
+                            status.edge_generation != 0 or status.target_edge_generation != 0 or
+                            status.queued_generation != 0 or status.building_generation != 0)
+                            return error.UnsupportedQueryRequest;
+                        try validateGraphMetricProgress(status);
+                    } else try validateGraphMetricPublishedStatus(status);
                     try validateGraphMetricFreshness(query.query.freshness, metric_result.status);
                 }
             }
@@ -1901,6 +1910,10 @@ fn validateGraphMetricPublishedStatus(status: db_mod.types.GraphMetricStatus) !v
         .not_ready, .disabled => return error.UnsupportedQueryRequest,
     }
     try validateGraphMetricStatusGenerationShape(status);
+    try validateGraphMetricProgress(status);
+}
+
+fn validateGraphMetricProgress(status: db_mod.types.GraphMetricStatus) !void {
     if (!std.math.isFinite(status.progress)) return error.UnsupportedQueryRequest;
     if (status.progress < 0.0 or status.progress > 1.0) return error.UnsupportedQueryRequest;
     if (!std.math.isFinite(status.delta)) return error.UnsupportedQueryRequest;
@@ -6445,6 +6458,21 @@ fn consumerTests() type {
             defer unpublished.deinit();
 
             try std.testing.expectError(error.UnsupportedQueryRequest, mergeSearchResults(alloc, .{ .graph_metric_queries = &graph_metric_queries }, &.{ left, unpublished }, 0, 10));
+
+            const req = db_mod.types.SearchRequest{ .graph_metric_queries = &graph_metric_queries };
+            const status = &unpublished_metrics[0].status;
+            status.state = .fresh;
+            status.edge_generation = 0;
+            status.target_edge_generation = 0;
+            try std.testing.expectError(error.UnsupportedQueryRequest, validateRequestedGraphMetricFanIn(req, &.{unpublished}));
+            status.computed_at_ms = 123;
+            status.maintenance_paused = true;
+            var empty = try mergeSearchResults(alloc, req, &.{unpublished}, 0, 10);
+            defer empty.deinit();
+            try std.testing.expect(empty.graph_metric_results[0].status.maintenance_paused);
+            try std.testing.expectError(error.UnsupportedQueryRequest, validateRequestedGraphMetricFanIn(req, &.{ left, unpublished }));
+            status.edge_generation = 1;
+            try std.testing.expectError(error.UnsupportedQueryRequest, validateRequestedGraphMetricFanIn(req, &.{unpublished}));
         }
 
         test "query merge rejects duplicate direct graph metric score nodes" {
