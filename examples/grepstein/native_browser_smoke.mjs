@@ -55,14 +55,27 @@ try {
   await page.waitForFunction(() => {const p=document.querySelector('audio');return p && p.readyState >= 1;});
   assert.ok(await player.evaluate(p=>Number.isFinite(p.duration) && p.duration>0));
  }
- await cards.first().locator('summary').click();
- assert.ok(await cards.first().locator('pre').isVisible());
- await cards.first().locator('summary').click();
+ const evidence = cards.first().locator('details').filter({has:page.locator('summary', {hasText:/^Source and /})});
+ await evidence.locator('summary').click();
+ assert.ok(await evidence.locator('pre').isVisible());
+ await evidence.locator('summary').click();
  await page.screenshot({path:join(artifacts,'native-'+profile+'.png'),fullPage:true});
  await page.getByRole('textbox', {name:'Search records'}).fill('zzznomatchfixture');
  await page.getByRole('button', {name:'Search',exact:true}).click();
  await page.waitForFunction(()=>document.querySelector('#status').textContent.startsWith('0 results.'));
  assert.equal(await cards.count(),0);
+ if (profile === 'pdf') {
+  const box = page.getByRole('textbox', {name:'Search records'});
+  const submit = page.getByRole('button', {name:'Search',exact:true});
+  assert.ok(await page.locator('#syntax').isVisible());
+  await box.fill('("Native GCS" OR Manhattan) AND extrac*');
+  await submit.click();
+  await page.waitForFunction(()=>document.querySelector('#status').textContent.startsWith('2 results.'));
+  await box.fill('flight OR');
+  await submit.click();
+  await page.waitForFunction(()=>document.querySelector('#status').textContent.includes('Add a word or phrase after OR.'));
+  assert.equal(await cards.count(),0);
+ }
  for (const mode of ['semantic', 'graph']) {
   await page.getByRole('combobox', {name:'Search mode'}).selectOption(mode);
   await page.getByRole('textbox', {name:'Search records'}).fill(query);
