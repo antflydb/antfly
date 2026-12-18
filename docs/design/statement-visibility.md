@@ -470,11 +470,34 @@ leader change and disappears on log truncation without a side table.
 
 After apply, read the checksummed group route and watermark under one
 store lock. Removal and joint exit remain legal. Additions and merge
-acquisition need a new decoder proof and ordered handoff. Production
-currently supplies no install permit. Before enabling it, the apply
-fold must resolve a following stamped entry in the same Ready against
-the newly installed route, even before the raw transaction commits.
-Derive the installation position from the committed entry itself.
+acquisition need a new decoder proof and ordered handoff.
+
+The local append helper rechecks the mount, a completed current-term
+barrier, configuration fingerprint, peer decoder floor, preparation
+digest and deadline. Its permit covers exactly one synchronous proposal
+and is cleared on every return. Each replica derives its own physical
+root from its mount and validates the range against the frozen route.
+The raw projection folds a committed install before later operations
+in the same Ready. These checks do not themselves authorize activation.
+The production coordinator still has to hold the metadata transition
+fence, collect selected placement receipts and commit the activation.
+Keep the decoder readiness flags down until this path is qualified.
+
+The installation envelope carries the frozen preparation, its digest,
+the owner descriptor, the route, the decoder profile and the previous
+ordered primary receipt index. The previous receipt may precede the
+previous Raft index because control entries need not touch the database.
+Use the committed entry for the installation term and index. In one
+Ready, the projection fold uses the new route only for subsequent
+entries. Stage the control with the watermark and all projected effects.
+On retry, skip already projected entries and require their recorded
+identity before native apply. A follower derives its physical database
+root from its own lease and its placement from the local replica catalog.
+Only the selected member may attest the installation. A follower may
+replay the same command but must never adopt the selected member's root.
+The ordered command does not by itself authorize an append. The leader
+must still recheck the pending cut, peer capabilities, mount, term and
+membership under proposal serialization.
 
 ### Replay across owner changes
 

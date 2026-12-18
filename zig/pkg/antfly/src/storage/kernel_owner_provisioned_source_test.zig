@@ -2101,6 +2101,49 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
             .placement = .{ .node = 1, .store = 2, .replica = 21, .version = 1, .root = signer.root_incarnation },
         };
         const intent: migration.Intent = .{ .metadata_group = 1, .table = 7, .incarnation = realm, .generation = 1, .definition = @splat(7), .baseline = 4, .ranges = &.{range} };
+        const control = @import("../data/statement_route.zig");
+        const command = try control.encodeInstall(a, intent, try intent.digest(a), .{
+            .table = "docs",
+            .fence = &fence,
+            .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+        }, 0);
+        defer a.free(command);
+        const parsed = try control.decodeInstall(a, 21, .{ .term = 1, .index = 1 }, command);
+        defer parsed.deinit();
+        var stale = range.placement;
+        stale.version += 1;
+        try std.testing.expectError(error.InvalidTimelineOwner, parsed.applyReplica(a, stale, held));
+        try std.testing.expectError(error.MissingTimelineBaseline, observe(held, timeline.lineage));
+        _ = try parsed.applyReplica(a, range.placement, held);
+        // A different replica replays the same command without the
+        // leader's physical root or a live metadata lookup.
+        {
+            var replica = std.testing.tmpDir(.{});
+            defer replica.cleanup();
+            const local_root = try replica.dir.realPathFileAlloc(std.testing.io, ".", a);
+            defer a.free(local_root);
+            try replica.dir.createDirPath(std.testing.io, "group-21/table-db");
+            const secondary = try imports.storage_db_root_signing_identity.loadOrCreate(a, std.testing.io, local_root);
+            const placement: @TypeOf(range.placement) = .{ .node = 2, .store = 3, .replica = 22, .version = 1, .root = secondary.root_incarnation };
+            {
+                var follower = kernel_owner_source.ProvisionedKernelOwnerSource.init(a, local_root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+                defer follower.deinit();
+                try std.testing.expectError(error.InvalidTimelineOwner, follower.installStatementAtRaftEntry(a, &parsed, range.placement));
+                try follower.installStatementAtRaftEntry(a, &parsed, placement);
+                try follower.installStatementAtRaftEntry(a, &parsed, placement);
+            }
+            const local_path = try std.fs.path.join(a, &.{ local_root, "group-21", "table-db" });
+            defer a.free(local_path);
+            var replica_open = open;
+            replica_open.path = .fromSlice(local_path);
+            var remount = try client.Owner.open(replica_open);
+            defer remount.deinit();
+            const secondary_view = try remount.timelineOwner("docs", 21);
+            const progress = try observe(secondary_view, timeline.lineage) orelse return error.ExpectedTimeline;
+            try std.testing.expect(progress.binding.root != held.binding.root);
+            try std.testing.expectEqual(T.tick(4), progress.progress.closed);
+            try std.testing.expectEqual(1, progress.progress.position.index);
+        }
         const ack = try migration.Ack.install(a, intent, 21, range.placement, held, .{ .term = 1, .index = 1 }, 0, signer);
         try ack.verify(try intent.digest(a), range, signer.public_key);
         const installed = try held.applyOrderedTimelineBaseline(entry, T.tick(4), bounds);

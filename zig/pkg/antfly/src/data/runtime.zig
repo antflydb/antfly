@@ -1501,6 +1501,9 @@ const RaftTableApplyStateMachine = struct {
     /// Borrowed from the managed host, which applies the raw projection first.
     /// Its exact-index arbitration receipt also survives a delegate retry.
     topology_apply_store: ?*DataRaftApplyStore = null,
+    statement_server: ?*DataServer = null,
+    // Borrowed only for one synchronous leader append under data_raft_mutex.
+    statement_permit: ?struct { group: u64, completed: u64, bytes: []const u8 } = null,
 
     applied_mutex: std.atomic.Mutex = .unlocked,
     applied_indexes: std.AutoHashMapUnmanaged(u64, u64) = .empty,
@@ -1540,7 +1543,11 @@ const RaftTableApplyStateMachine = struct {
         if (!try admission.needsObservation(self.alloc, context.proposed_entries)) return;
         const store = self.topology_apply_store orelse return error.MembershipChangeFenced;
         const observation = store.observeMergeMembership(self.alloc, context.group_id) catch return error.MembershipChangeFenced;
-        try admission.check(self.alloc, observation, context);
+        const permit = if (self.statement_permit) |p| blk: {
+            if (context.group_id != p.group or context.applied_index != p.completed) return error.MembershipChangeFenced;
+            break :blk p.bytes;
+        } else null;
+        try admission.checkWithInstall(self.alloc, observation, context, permit);
     }
 
     fn init(
@@ -1932,6 +1939,19 @@ const RaftTableApplyStateMachine = struct {
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         var record = try projection.statementRouteForEntry(self.alloc, group_id, entry.term, entry.index, entry.data);
         defer record.deinit();
+        const control = @import("statement_route.zig");
+        if (control.isInstall(entry.data)) {
+            const install = try control.decodeInstall(self.alloc, group_id, record.value.installed, entry.data);
+            defer install.deinit();
+            const expected = try install.record.encode(self.alloc, group_id);
+            defer self.alloc.free(expected);
+            const projected = try record.value.encode(self.alloc, group_id);
+            defer self.alloc.free(projected);
+            if (!std.mem.eql(u8, expected, projected)) return error.InvalidTimelineOwner;
+            const server = self.statement_server orelse return error.StorageKernelOwnerUnavailable;
+            const member = try server.statementApplyPlacement(group_id);
+            return owner.installStatementAtRaftEntry(self.alloc, &install, member);
+        }
         const target = record.value.target();
         var decoded = try owner.applyReturningStatementAtRaftEntry(self.alloc, group_id, target, .{ .term = entry.term, .index = entry.index }, entry.data, struct {
             fn isTerminal(err: anyerror, batch: antfly.db.types.BatchRequest) bool {
@@ -2273,7 +2293,7 @@ const RaftTableApplyStateMachine = struct {
         for (committed_entries) |entry| {
             if (entry.index > last_index) last_index = entry.index;
             if (entry.index <= completed_index) continue;
-            if (entry.entry_type == .normal and @import("statement_entry.zig").looksLikeEntry(entry.data)) {
+            if (entry.entry_type == .normal and (@import("statement_entry.zig").looksLikeEntry(entry.data) or @import("statement_route.zig").isInstall(entry.data))) {
                 self.applyStatementEntry(group_id, entry) catch |err| switch (@as(anyerror, err)) {
                     error.ArtifactCatalogDrift, error.HistoryFull, error.RowPolicyReadersActive, error.OnlineSourcePinPending => return error.RaftApplyWriterUnavailable,
                     error.SplitSourceProjectionNotReady,
@@ -6384,6 +6404,7 @@ pub const DataServer = struct {
         _ = self.write_source.withStorageMaintenanceSource(owner_source.maintenanceSource());
         if (self.data_raft_apply) |apply_sm| {
             apply_sm.attachKernelOwnerSource(owner_source);
+            apply_sm.statement_server = self;
             _ = apply_sm.write_source.withInitialChildRetirementReader(.{ .ptr = self, .read = readInitialChildRetirementObservation });
         }
         self.kernel_owner_source = owner_source;
@@ -7157,6 +7178,7 @@ pub const DataServer = struct {
             apply_sm.attachProvisionedStorage(&self.provisioned_storage);
             if (comptime linked_storage) {
                 apply_sm.attachKernelOwnerSource(self.kernel_owner_source.?);
+                apply_sm.statement_server = self;
             }
             _ = apply_sm.write_source.withSecretStore(api_server_cfg.secret_store);
             _ = apply_sm.write_source.withDestinationAuthorization(.{
@@ -10791,6 +10813,23 @@ pub const DataServer = struct {
         };
     }
 
+    // Apply runs on followers too. Resolve the local catalog point
+    // without leader checks or recursively acquiring data_raft_mutex.
+    fn statementApplyPlacement(self: *DataServer, group: u64) !antfly.raft.ReadSafetyBarrier.Placement {
+        const raft = self.data_raft orelse return error.InvalidTimelineOwner;
+        const reg = self.store_registration orelse return error.InvalidTimelineOwner;
+        const host = raft.host.http_host.host;
+        if (host.cfg.local_node_id != reg.node_id) return error.InvalidTimelineOwner;
+        var point = (try host.readReplicaCatalogRecord(self.alloc, group)) orelse return error.InvalidTimelineOwner;
+        defer point.deinit(self.alloc);
+        const record = point.record orelse return error.InvalidTimelineOwner;
+        if (point.token.revision == 0 or record.group_id != group or record.local_node_id != reg.node_id)
+            return error.InvalidTimelineOwner;
+        const io = self.dataRaftIo() orelse return error.BackendRuntimeUnavailable;
+        const root = try @import("antfly_local_sources").storage_db_root_identity.load(self.alloc, io, self.write_source.replica_root_dir);
+        return .{ .node = reg.node_id, .store = reg.store_id, .replica = record.replica_id, .version = record.metadata_version, .root = root.incarnation };
+    }
+
     fn retainedStatementPlacement(ptr: *anyopaque, group_id: u64, proof: antfly.raft.ReadSafetyBarrier.FrozenProof) !?antfly.raft.ReadSafetyBarrier.Placement {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (proof.local_mount == null or proof.applied_index == 0 or proof.term == 0) return null;
@@ -10820,12 +10859,70 @@ pub const DataServer = struct {
         return .{ .node = registration.node_id, .store = registration.store_id, .root = root, .replica = record.replica_id, .version = record.metadata_version };
     }
 
+    // The application completion cursor covers both raw projection and
+    // native apply. A legacy database receipt can legitimately be older
+    // than the Raft cursor after a no-op. Use the exact log term, including
+    // the snapshot boundary, to establish the leader's current-term barrier.
+    fn statementBarrierLocked(self: *DataServer, group: u64, earlier: antfly.raft.ReadSafetyBarrier.FrozenProof) !antfly.raft.ReadSafetyBarrier.FrozenProof {
+        const current = try self.captureFrozenReadProofLocked(group);
+        const host = self.data_raft.?.host.http_host.host;
+        const mount = host.runtime_host.group_incarnations.get(group) orelse return error.NotLeader;
+        if (earlier.local_mount == null or current.applied_index == 0 or current.term == 0) return error.ReadUnavailable;
+        try earlier.requireMount(mount);
+        try earlier.validate(current.incarnation, current.term, true, current.applied_index);
+        if (try host.raftTermAt(group, current.applied_index) != current.term) return error.ReadUnavailable;
+        var proof = current;
+        proof.local_mount = mount;
+        return proof;
+    }
+
+    // Caller holds the metadata preparation fence and data_raft_mutex.
+    // All peer RPCs must be complete before entering this critical section.
+    // Never trust a permit passed through a forwarded proposal.
+    fn appendStatementInstallLocked(
+        self: *DataServer,
+        group: u64,
+        earlier: antfly.raft.ReadSafetyBarrier.FrozenProof,
+        preflight: DataRaftBatchProtocolPreflight,
+        prepared_digest: [32]u8,
+        bytes: []const u8,
+        deadline_ns: u64,
+        accepted_index: *?u64,
+    ) !void {
+        const proof = try self.statementBarrierLocked(group, earlier);
+        const host = self.data_raft.?.host.http_host.host;
+        const status = host.raftStatus(group) orelse return error.NotLeader;
+        if (!preflight.admitsStatementInstall(dataRaftConfStateFingerprint(status.conf_state)))
+            return error.UnsupportedRaftBatchProtocolVersion;
+        const apply = self.data_raft_apply orelse return error.NotLeader;
+        if (apply.statement_permit != null or apply.statement_server != self or
+            apply.kernel_owner_source == null or apply.topology_apply_store == null) return error.ReadUnavailable;
+        const protocol = @import("../common/data_raft_protocol.zig");
+        if (try apply.topology_apply_store.?.raftBatchProtocolVersionForRequest(group) < protocol.batch_native_snapshot_protocol_version)
+            return error.NativeSnapshotRequired;
+        if (proof.applied_index == std.math.maxInt(u64)) return error.InvalidTimelinePosition;
+        const install = try @import("statement_route.zig").decodeInstall(self.alloc, group, .{
+            .term = proof.term,
+            .index = proof.applied_index + 1,
+        }, bytes);
+        defer install.deinit();
+        if (!std.meta.eql(install.wire.value.digest, prepared_digest)) return error.InvalidTableTransitionFence;
+        if (self.dataRaftMonotonicNs() >= deadline_ns) return error.DeadlineExceeded;
+        apply.statement_permit = .{ .group = group, .completed = proof.applied_index, .bytes = bytes };
+        defer apply.statement_permit = null;
+        try host.proposeWithReceipt(group, bytes, accepted_index);
+    }
+
     fn captureFrozenReadProof(ptr: *anyopaque, group_id: u64) !antfly.raft.ReadSafetyBarrier.FrozenProof {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         // Never wait for a Raft owner which may itself be waiting for the
         // caller's frozen apply lock. Failure releases the capture immediately.
         if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
         defer self.data_raft_mutex.unlock();
+        return self.captureFrozenReadProofLocked(group_id);
+    }
+
+    fn captureFrozenReadProofLocked(self: *DataServer, group_id: u64) !antfly.raft.ReadSafetyBarrier.FrozenProof {
         const raft = self.data_raft orelse return error.NotLeader;
         const apply_sm = self.data_raft_apply orelse return error.NotLeader;
         if (!raft.host.http_host.host.isLocalLeader(group_id)) return error.NotLeader;
@@ -43458,6 +43555,16 @@ fn consumerTests() type {
             try std.testing.expect(ready.peers_statement_v1);
             try std.testing.expectEqual(linked_storage and @import("../common/data_raft_protocol.zig").statement_v1_ready, ready.admitsStatementInstall(plan.conf_state_fingerprint));
             try std.testing.expect(!ready.admitsStatementInstall(plan.conf_state_fingerprint +% 1));
+            // A positive decoder probe is not leader authority.
+            server.data_raft = null;
+            var accepted: ?u64 = null;
+            try std.testing.expectError(error.NotLeader, server.appendStatementInstallLocked(21, .{
+                .incarnation = 7,
+                .term = 2,
+                .applied_index = 10,
+                .local_mount = 4,
+            }, ready, @splat(5), "stale", deadline, &accepted));
+            try std.testing.expect(accepted == null);
             fake.decoders[0] = Fake.profile + 1;
             try std.testing.expect(!server.dataRaftBatchProtocolPreflight(alloc, plan, required, deadline, null).peers_statement_v1);
         }

@@ -36,6 +36,16 @@ results apply only to the tested revision. **Activation is disabled.**
 
 ## Release evidence and remaining cases
 
+- Starting from main `707abde60c` and v0.3.x `3d3c4d16d9`, verified
+  installation admission, the ordered projection and replica remount
+  using `zig build antfly-data-storage-test antfly-storage-owner-source-test -Dstorage-owner-source-test-filter="compiled timeline owner" -Dstrip=true -j1`
+  in `zig/`. Main passed 137 test executions and v0.3.x passed 128,
+  including repeated filtered cases, with zero reported leaks. The
+  local secondary used a distinct physical root. This does not exercise
+  a live coordinator driving a production transition. The accompanying
+  `zig build antfly-data-runtime-test -Dtest-filter="protocol preflight" -Dtest-filter="data raft apply defers refresh contention" -Dstrip=true -j1`
+  passed four main and three v0.3.x executions without reported leaks.
+
 - Starting from main `ebf37d1bd8` and v0.3.x `b4866b92b3`, the new
   namespace cleanup and membership tests passed in a run of 232 and
   219 executions respectively with no reported leaks. Run
