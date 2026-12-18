@@ -1718,15 +1718,19 @@ pub const TxnManager = struct {
         var read = try self.store.beginRead();
         defer read.abort();
 
+        return hasTopologySensitiveTransactionsInView(self.alloc, &read);
+    }
+
+    pub fn hasTopologySensitiveTransactionsInView(alloc: Allocator, read: anytype) !bool {
         // Resolution normally removes intents and HA outboxes atomically before
         // a transaction becomes quiescent. Check the global prefixes once rather
         // than opening an intent cursor for every retained terminal record.
-        if (try readHasPrefix(&read, intents_prefix) or
-            try readHasPrefix(&read, intent_locks_prefix) or
-            try readHasPrefix(&read, read_guards_prefix) or
-            try readHasPrefix(&read, read_members_prefix) or
-            try readHasPrefix(&read, hot_standby_batch_outbox_prefix) or
-            try readHasPrefix(&read, hot_standby_replay_outbox_prefix))
+        if (try readHasPrefix(read, intents_prefix) or
+            try readHasPrefix(read, intent_locks_prefix) or
+            try readHasPrefix(read, read_guards_prefix) or
+            try readHasPrefix(read, read_members_prefix) or
+            try readHasPrefix(read, hot_standby_batch_outbox_prefix) or
+            try readHasPrefix(read, hot_standby_replay_outbox_prefix))
         {
             return true;
         }
@@ -1751,16 +1755,16 @@ pub const TxnManager = struct {
                         else => return err,
                     };
                     if (legacy != null) {
-                        const members = try resolvedParticipantsInRead(self.alloc, &read, txn_id);
-                        defer freeParticipantList(self.alloc, members);
+                        const members = try resolvedParticipantsInRead(alloc, read, txn_id);
+                        defer freeParticipantList(alloc, members);
                         if (members.len > indexed.enlisted) return error.InvalidTxnRecord;
                         if (members.len != indexed.enlisted) return true;
                     } else if (indexed.resolved != indexed.enlisted) return true;
                     entry = try cursor.next();
                     continue;
                 } else |err| if (err != error.NotFound) return err;
-                const participant_count = try participantListCountInRead(&read, &participant_key);
-                const resolved_count = try participantListCountInRead(&read, &resolved_key);
+                const participant_count = try participantListCountInRead(read, &participant_key);
+                const resolved_count = try participantListCountInRead(read, &resolved_key);
                 if (resolved_count > participant_count) return TxnError.InvalidTxnRecord;
                 // markParticipantResolved only appends unique, enlisted members,
                 // so equal validated counts prove that the participant set is
@@ -3180,7 +3184,7 @@ fn makeParticipantIndexKey(comptime prefix: []const u8, txn_id: TxnId, participa
     return key;
 }
 
-fn resolvedParticipantsInRead(alloc: Allocator, read: *backend_erased.ReadTxn, txn_id: TxnId) ![][]u8 {
+fn resolvedParticipantsInRead(alloc: Allocator, read: anytype, txn_id: TxnId) ![][]u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -3226,7 +3230,7 @@ fn resolvedParticipantsInRead(alloc: Allocator, read: *backend_erased.ReadTxn, t
     return result;
 }
 
-fn readHasPrefix(read: *backend_erased.ReadTxn, prefix: []const u8) !bool {
+fn readHasPrefix(read: anytype, prefix: []const u8) !bool {
     var cursor = try read.openCursor();
     defer cursor.close();
     const entry = (try cursor.seekAtOrAfter(prefix)) orelse return false;
@@ -3234,7 +3238,7 @@ fn readHasPrefix(read: *backend_erased.ReadTxn, prefix: []const u8) !bool {
 }
 
 fn participantListCountInRead(
-    read: *backend_erased.ReadTxn,
+    read: anytype,
     key: []const u8,
 ) !usize {
     const raw = read.get(key) catch |err| switch (err) {
@@ -5188,6 +5192,41 @@ test "docstore statement timeline abort recovers before prepare without consumin
     try std.testing.expect(outcome.logical == null);
     try std.testing.expectEqual(T.tick(3), try range_visibility.reservation(&read, other));
     try std.testing.expectEqual(@as(u64, 4), (try visibility_receipts.readOrderedApplyReceiptTxn(&read)).?.index);
+}
+
+test "docstore statement timeline baseline rejects legacy work before and after prepare" {
+    const a = std.testing.allocator;
+    const path = try tempTestPath(a, "ordered-drain");
+    defer a.free(path);
+    cleanupTestDir(path);
+    defer cleanupTestDir(path);
+    var store = try DocStore.open(a, path, .{});
+    defer store.close();
+    var mgr = try TxnManager.init(a, &store);
+    defer mgr.deinit();
+    const id: TxnId = @splat(7);
+    const entry: range_visibility.Entry = .{ .owner = .{ .lineage = @splat(21), .incarnation = @splat(22) }, .term = 3, .index = 8, .predecessor = 0 };
+    const baseline: range_visibility.Command = .{ .baseline = @import("statement_timeline.zig").Time.tick(9) };
+    try mgr.initTransaction(id, 100);
+    for (0..2) |phase| {
+        if (phase == 1) try mgr.writeIntents(id, &.{.{ .key = "row", .value = "value" }}, &.{});
+        var w = try store.beginWriteTxn();
+        defer w.abort();
+        try std.testing.expectError(error.TimelineDrainRequired, visibility_receipts.stageVisibility(&w, entry, baseline));
+        try std.testing.expect(try visibility_receipts.readOrderedApplyReceiptTxn(&w) == null);
+        try std.testing.expect(try range_visibility.recoveryOwner(&w) == null);
+    }
+    try mgr.resolveIntents(id, .aborted, 200);
+    {
+        var w = try store.beginWriteTxn();
+        errdefer w.abort();
+        try std.testing.expectEqual(visibility_receipts.OrderedApplyDisposition.apply, try visibility_receipts.stageVisibility(&w, entry, baseline));
+        try w.commit();
+    }
+    var retry = try store.beginWriteTxn();
+    defer retry.abort();
+    try std.testing.expectEqual(visibility_receipts.OrderedApplyDisposition.already_applied, try visibility_receipts.stageVisibility(&retry, entry, baseline));
+    try std.testing.expectError(error.InvalidTimelineBaseline, visibility_receipts.stageVisibility(&retry, entry, .{ .baseline = @import("statement_timeline.zig").Time.tick(10) }));
 }
 
 test "docstore statement timeline reserves and resolves with real transaction intents" {

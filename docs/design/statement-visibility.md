@@ -346,7 +346,56 @@ that cannot interpret a close must reject the entry before advancing
 their applied position. Enforce the activated lineage on read admission
 even if every replacement owner omits its window.
 
-Activation is one metadata Raft compare-and-swap on the table definition.
+Activation follows a durable prepare and one metadata Raft
+compare-and-swap on the table definition.
+
+1. Negotiate the timeline decoder independently on all voters, learners
+   and recovery targets. A frontier decoder only handles legacy records.
+   Keep the capability disabled until the durable floor survives restart,
+   downgrade attempts and snapshot installation.
+2. Reserve a nonreusable epoch under the expected metadata incarnation,
+   table generation and definition fingerprint. Replicate a pending fence
+   with the ordered contiguous range cover, owner placements and baseline
+   instant. Stop new legacy admissions. Allow decisions already owed to
+   drain. A successor must resume this intent after a lost reply.
+3. Each owner rechecks legacy transaction debt in the same primary write
+   transaction that installs the baseline and ordered apply receipt.
+   A pending BEGIN is debt even without any rows. A duplicate baseline
+   must match the applied term, index and instant. Later progress cannot
+   attest an earlier baseline. Bind the reply to the prepared route,
+   enrolled root and document namespace.
+4. Revalidate the exact frozen cut, decoder membership and every durable
+   acknowledgment in metadata apply. Replace the fence with the active
+   lineage, retire legacy publication evidence and invalidate cached routes
+   atomically. No partial cut is readable. After the first owner adopts
+   the baseline, recovery must roll forward or explicitly restore to a
+   new lineage. Never clear the fence on timeout.
+
+### Recovering the activation plan
+
+The Raft prepare and activate operations reserve tags 117 and 118. A
+pending record exists only during migration. Its identity binds the
+metadata incarnation, table, definition, transition generation, ordered
+range cover and baseline. Each range binds its logical document identity,
+bounds, placement version and enrolled store root. The signature also
+covers the applied term and index. Validate the current enrolled key at
+apply. A retry with an obsolete owner or an incomplete set of signatures
+must leave the pending fence intact.
+
+Recover the pending record from the metadata owner under a bounded read
+transaction. Check the logical cover even if a signer has moved. Rebind
+with a compare-and-swap on the previous digest and the next placement
+epoch. Require fresh acknowledgments over that digest. A split changes
+the logical cover and must wait. Keep ordinary topology and definition
+edits fenced. Release the fence and remove the intent in the same write
+that activates the table.
+
+An activation record cannot certify a query. It establishes the shared
+lineage once. Each subsequent statement selects a time from the owners'
+readable intervals without recording a query or a successful combination.
+Keep decoder advertisement disabled until owner admission, ordered replay,
+crash recovery and replacement are qualified as a unit.
+
 Persist a server-owned format, monotonic activation epoch and lineage.
 Derive the lineage once from the metadata incarnation, table ID, epoch
 and format. Preserve it across placement changes. A restore that forks

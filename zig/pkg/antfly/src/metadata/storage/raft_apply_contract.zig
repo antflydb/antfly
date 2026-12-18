@@ -343,5 +343,6 @@ pub const CatalogProjectionRequest = union(enum) {
     has_index_alias_lifecycle_state: void,
     statement_base: struct { incarnation: [32]u8, table: u64, ids: []const u64 },
     statement_frontier: u64,
+    statement_preparation: u64,
     policy_create_has_capacity: void,
 };

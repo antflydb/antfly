@@ -128,12 +128,18 @@ test "retained read client search cohort intersects native primary pins after co
     // tick 7. The independent receipt positions deliberately differ.
     for ([_]*db_mod.DB{ &left, &right }, 0..) |database, i| {
         const owner = receipts.visibility.Owner{ .lineage = timeline.lineage, .incarnation = domains[i] };
-        var txn = try database.core.store.beginWriteTxn();
-        errdefer txn.abort();
         const index: u64 = if (i == 0) 3 else 70;
-        _ = try receipts.stageVisibility(&txn, .{ .owner = owner, .term = 1, .index = index, .predecessor = 0 }, .{ .baseline = T.tick(if (i == 0) 4 else 7) });
-        _ = try receipts.stageVisibility(&txn, .{ .owner = owner, .term = 1, .index = index + 1, .predecessor = index }, .{ .close = T.tick(if (i == 0) 7 else 9) });
-        try txn.commit();
+        const entry = receipts.visibility.Entry{ .owner = owner, .term = 1, .index = index, .predecessor = 0 };
+        const instant = T.tick(if (i == 0) 4 else 7);
+        var wrong = entry;
+        wrong.owner.incarnation = domains[1 - i];
+        try std.testing.expectError(error.InvalidTimelineOwner, database.applyOrderedTimelineBaseline(wrong, instant));
+        const ack = try database.applyOrderedTimelineBaseline(entry, instant);
+        try std.testing.expectEqual(instant, ack.progress.closed);
+        try std.testing.expectEqual(index, ack.progress.position.index);
+        try std.testing.expectEqualDeep(ack, try database.applyOrderedTimelineBaseline(entry, instant));
+        try database.applyOrderedTimelineClose(.{ .term = 1, .index = index + 1 }, owner, T.tick(if (i == 0) 7 else 9));
+        try std.testing.expectError(error.InvalidTimelineBaseline, database.applyOrderedTimelineBaseline(entry, instant));
     }
     opts.required_lineage = @as([16]u8, @splat(12));
     try std.testing.expectError(error.CatalogGenerationChanged, sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts));
@@ -1492,6 +1498,12 @@ fn groupedParents(comptime Owner: type, comptime chunks: bool, mode: ParentReduc
         for (winner.chunk_hits, hit.chunk_hits) |expected, actual| try std.testing.expectEqualStrings(expected.id, actual.id);
         try std.testing.expectEqual(meta.aggregation_results.len, observed.aggregation_results.len);
         if (mode == .sum) try std.testing.expectEqualStrings("9", observed.aggregation_results[0].value_json.?);
+        if (mode == .labels) {
+            const stats = try std.json.parseFromSlice(std.json.Value, a, observed.aggregation_results[0].metadata_json.?, .{});
+            defer stats.deinit();
+            try std.testing.expectEqual(@as(i64, 3), stats.value.object.get("fg_doc_count").?.integer);
+            try std.testing.expectEqual(@as(i64, 3), stats.value.object.get("bg_doc_count").?.integer);
+        }
     }
     try std.testing.expect(std.mem.indexOf(u8, winner.stored_data.?, if (unit) "launch" else "amber") != null);
     if (unit and winner.chunk_hits.len != 2) return error.UnexpectedPassageCount;
