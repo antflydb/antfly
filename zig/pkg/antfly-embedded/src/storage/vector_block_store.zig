@@ -5229,18 +5229,24 @@ fn runPositionalReadBatchProfiled(
             };
             // Group workers may finish with error.Canceled independently
             // of their parent. A claimed slot is not proof of a completed read.
-            work.drain() catch {
+            work.drain(true) catch {
                 work.helper_canceled.store(true, .release);
                 return error.Canceled;
             };
         }
 
-        fn drain(work: *@This()) std.Io.Cancelable!void {
+        fn drain(work: *@This(), comptime helper: bool) std.Io.Cancelable!void {
+            const optional = helper and work.class == .replay and work.manager != null and work.manager.?.storage_io.enabled;
             while (true) {
+                // An optional replay helper may exit at any boundary. Acquire
+                // before claiming a request so the caller can drain every
+                // remaining item when a foreground search arrives.
+                var permit: IoBudget.Lease = .{};
+                if (optional) permit = work.manager.?.storage_io.tryReplayHelper() orelse return;
+                defer permit.release();
                 const index = work.next.fetchAdd(1, .monotonic);
                 if (index >= work.requests.len) return;
-                var permit = try IoBudget.acquireControlled(work.manager, work.class, work.wait_io, work.control);
-                defer permit.release();
+                if (!optional) permit = try IoBudget.acquireControlled(work.manager, work.class, work.wait_io, work.control);
                 if (comptime builtin.os.tag == .linux and Request == ExactReadRequest and @TypeOf(context) == *const Opened) {
                     // Only hint after real reads crossed the adaptive latency
                     // threshold. Hot batches finish inline without system calls.
@@ -5258,7 +5264,11 @@ fn runPositionalReadBatchProfiled(
     defer group.cancel(io);
     const dispatch_start = if (stats != null) time.monotonicNs() else 0;
     const ceiling: usize = if (resource_manager) |m| (if (m.dense_read_single_helper and !adaptive) 2 else Opened.positional_read_wave) else Opened.positional_read_wave;
-    const workers = @min(requests.len - completed, ceiling);
+    const lane_limit = if (requests.len - completed > 1 and io_class == .replay and resource_manager != null)
+        resource_manager.?.storage_io.replayParallelism()
+    else
+        std.math.maxInt(usize);
+    const workers = @min(requests.len - completed, ceiling, lane_limit);
     for (1..workers) |_| {
         if (resource_manager) |manager| if (!manager.tryAcquireDenseReadTask()) {
             if (stats) |p| p.denied += 1;
@@ -5273,7 +5283,7 @@ fn runPositionalReadBatchProfiled(
     }
     const caller_start = if (stats != null) time.monotonicNs() else 0;
     if (stats) |p| p.dispatch_ns += caller_start - dispatch_start;
-    try work.drain();
+    try work.drain(false);
     const join_start = if (stats != null) time.monotonicNs() else 0;
     if (stats) |p| p.caller_ns += join_start - caller_start;
     try group.await(io);
@@ -5358,6 +5368,66 @@ test "storage.vector_block_store mapped exact batches validate CRC and retire st
     _ = try opened.readExactIntoBatch(null, &requests);
     try std.testing.expectEqual(error.BufferTooSmall, requests[0].err.?);
     try std.testing.expect(requests[0].value == null);
+}
+
+test "storage.vector_block_store replay helper yields after a foreground arrival" {
+    const Budget = resource_manager_mod.StorageIo;
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.storage_io.enabled = true;
+    const lane = &manager.storage_io;
+    try std.testing.expectEqual(3, lane.replayParallelism());
+    var helper = lane.tryReplayHelper().?;
+    defer helper.release();
+    try std.testing.expectEqual(2, lane.replayParallelism());
+    var reader = try Budget.acquireFor(&manager, .interactive, null);
+    defer reader.release();
+    helper.release();
+    try std.testing.expectEqual(1, lane.replayParallelism());
+    try std.testing.expect(lane.tryReplayHelper() == null);
+    try std.testing.expect(!lane.readPressure());
+    var caller = try Budget.acquireFor(&manager, .replay, null);
+    defer caller.release();
+    reader.release();
+    var resumed = lane.tryReplayHelper().?;
+    defer resumed.release();
+    try std.testing.expectEqual(1, lane.replayParallelism());
+    try std.testing.expect(!lane.readPressure());
+}
+
+test "storage.vector_block_store replay helpers leave the foreground pool available while reads keep arriving" {
+    const Budget = resource_manager_mod.StorageIo;
+    const saved = Budget.current;
+    defer Budget.current = saved;
+    Budget.current = .replay;
+    var runtime = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(8) });
+    defer runtime.deinit();
+    var manager = resource_manager_mod.ResourceManager.init(.{ .dense_read_extra_task_limit = 8 });
+    defer manager.deinit(std.testing.allocator);
+    manager.dense_read_inline = false;
+    manager.dense_read_single_helper = false;
+    manager.dense_read_adaptive = false;
+    const Runner = struct {
+        fn run(_: void, visits: *usize) std.Io.Cancelable!void {
+            visits.* += 1;
+        }
+    };
+    for (0..3) |phase| {
+        manager.storage_io.enabled = phase != 0;
+        var reader = if (phase == 1) try Budget.acquireFor(&manager, .interactive, runtime.io()) else Budget.Lease{};
+        defer reader.release();
+        var requests: [257]usize = @splat(0);
+        var stats: ReadDispatchStats = .{};
+        try runPositionalReadBatchProfiled(usize, {}, runtime.io(), &requests, Runner.run, &manager, &stats);
+        for (requests) |visits| try std.testing.expectEqual(1, visits);
+        try std.testing.expectEqual(0, manager.denseReadTaskStats().active);
+        try std.testing.expectEqual(phase != 0, manager.storage_io.reported_replay_pressure);
+        switch (phase) {
+            0 => try std.testing.expect(stats.helpers > 2),
+            1 => try std.testing.expectEqual(0, stats.helpers),
+            else => try std.testing.expect(stats.helpers > 0 and stats.helpers <= 2),
+        }
+    }
 }
 
 test "storage.vector_block_store read dispatch profiling preserves request ownership and inline policy" {

@@ -6559,6 +6559,19 @@ the paired p95 interval even if early passes are slower. Profiles and
 guest samples can change resource contention. Use unprofiled receipts
 for release qualification.
 
+### Isolate the storage scheduler
+
+Use the same binary and asynchronous witness schedule for `shipping` and
+`storage_io`, then compare with `--policy storage_io`. This enables the
+storage scheduler alone. It tests the combined effect of lane limits,
+checkpoint pacing and replay helper scheduling. Each resource manager logs
+its first observed replay batch constrained by foreground demand. The
+comparator requires an observation between the load baseline and the
+pre-validation guest sample. A missing marker leaves exposure unproven.
+Compare skipped arrivals and latency during both writes and drain, alongside
+time to searchable convergence. This trial cannot attribute a speedup to a
+single scheduler mechanism.
+
 ### Check for deferred reads
 
 `search_io` adds the selected guest device's counters from the load baseline
