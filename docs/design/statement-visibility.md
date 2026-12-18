@@ -416,6 +416,15 @@ requires the same durable baseline. Validate the current enrolled key at
 apply. A retry with an obsolete owner or an incomplete set of signatures
 must leave the pending fence intact.
 
+Apply the ordered baseline to every replica using the member, store
+and physical database resolved under the local apply lease. Match the
+group, shard, range and bounds against the committed plan. A follower
+uses its own incarnation and cannot acknowledge the selected placement.
+When it takes over, rebind the placement in metadata before signing the
+existing receipt. Never transfer a signature or reuse a peer's root.
+Runtime dispatch still needs to retain the authoritative route and
+descriptor at the log position through compaction and replacement.
+
 Recover the pending record from the metadata owner under a bounded read
 transaction. Check the logical cover even if a signer has moved. Rebind
 with a compare-and-swap on the previous digest and the next placement

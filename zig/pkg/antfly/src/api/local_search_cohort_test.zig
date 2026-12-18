@@ -149,6 +149,42 @@ test "retained read client search cohort intersects native primary pins after co
         .ranges = &owners,
     };
     const digest = try intent.digest(a);
+    // A new leader can resume the same committed cut on its own primary.
+    // Until placement CAS succeeds it cannot acknowledge the old plan.
+    {
+        var peer_path = try TestDirectory.init("cold-following-primary");
+        defer peer_path.cleanup();
+        var signing_path = try TestDirectory.init("cold-following-store");
+        defer signing_path.cleanup();
+        const peer_signer = try imports.storage_db_root_signing_identity.loadOrCreate(a, std.testing.io, signing_path.path());
+        var peer = try db_mod.DB.open(a, peer_path.path(), .{ .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 }, .start_optional_runtimes = false, .start_index_workers = false });
+        defer peer.close();
+        var mounted = owners[0];
+        mounted.placement = .{ .node = 8, .store = 9, .replica = 100, .version = 2, .root = peer_signer.root_incarnation };
+        mounted.primary_root = peer.root_incarnation;
+        const receipt = receipts.OrderedApplyReceipt{ .term = 1, .index = 3 };
+        var bad = mounted;
+        bad.bounds[0] ^= 1;
+        try std.testing.expectError(error.InvalidTimelineOwner, intent.installReplica(a, bad, &peer, receipt, 0));
+        bad = mounted;
+        bad.primary_root = owners[0].primary_root;
+        try std.testing.expectError(error.InvalidTimelineOwner, intent.installReplica(a, bad, &peer, receipt, 0));
+        bad = mounted;
+        bad.placement = owners[0].placement;
+        try std.testing.expectError(error.InvalidTimelineOwner, intent.installReplica(a, bad, &peer, receipt, 0));
+        const installed = try intent.installReplica(a, mounted, &peer, receipt, 0);
+        try std.testing.expectEqual(timeline.lineage, installed.progress.owner.lineage);
+        try std.testing.expect(!std.meta.eql(domains[0], installed.progress.owner.incarnation));
+        try std.testing.expectError(error.InvalidTimelineBaseline, migration.Ack.sign(a, intent, 0, installed, peer_signer));
+        var rebound = intent;
+        rebound.previous = digest;
+        rebound.placement_epoch = 1;
+        rebound.ranges = &.{ mounted, owners[1] };
+        try std.testing.expect(rebound.sameCut(intent));
+        const replacement = try migration.Ack.install(a, rebound, 21, mounted.placement, &peer, receipt, 0, peer_signer);
+        try replacement.verify(try rebound.digest(a), mounted, peer_signer.public_key);
+        try std.testing.expectError(error.InvalidTimelineBaseline, replacement.verify(digest, mounted, peer_signer.public_key));
+    }
     for ([_]*db_mod.DB{ &left, &right }, 0..) |database, i| {
         const owner = receipts.visibility.Owner{ .lineage = timeline.lineage, .incarnation = domains[i] };
         const index: u64 = if (i == 0) 3 else 70;
