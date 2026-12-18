@@ -849,7 +849,7 @@ fn exerciseReorderedRestarts(comptime voters: usize, schedules: usize, ticks: us
         reply: struct { from: u8, to: u8, value: Core.Reply },
     };
     const Transport = struct {
-        fn recover(members: [quorum]usize, history: *const [voters]TestWal, branch: *[voters]TestWal, candidate: u64, random: std.Random) !u64 {
+        fn recover(members: [quorum]usize, history: *const [voters]TestWal, branch: *[voters]TestWal, candidate: u64, random: std.Random, delayed: ?*const [voters]?Core.Request) !u64 {
             for (history, branch) |source, *dest| {
                 for (source.rows.items) |frame| _ = try dest.append(frame);
             }
@@ -861,11 +861,18 @@ fn exerciseReorderedRestarts(comptime voters: usize, schedules: usize, ticks: us
                 opened += 1;
             }
             var proposer = try Core.Proposer.init(id, @intCast(members[0]), candidate, &replicas[0]);
-            for (0..64) |_| {
+            for (0..64) |round| {
                 var action: Core.Action = .wait;
                 for (members, &replicas) |voter, *replica| {
                     try std.testing.expectEqual(.wait, action);
                     const request = try proposer.request(voter, random);
+                    // A pre-crash request races the new proposal. Its original
+                    // sender is gone, so only the new reply can be counted.
+                    if (round == 0) {
+                        if (delayed) |traffic| {
+                            if (traffic[voter]) |stale| _ = try Core.Recorder.record(id, stale, replica);
+                        }
+                    }
                     const reply = try Core.Recorder.record(id, request, replica);
                     action = try proposer.receive(voter, reply);
                 }
@@ -888,6 +895,7 @@ fn exerciseReorderedRestarts(comptime voters: usize, schedules: usize, ticks: us
     };
     const a = std.testing.allocator;
     var histories_with_a_decision: usize = 0;
+    var histories_with_delayed_requests: usize = 0;
     var latest_decision_step: u64 = 0;
 
     for (0..schedules) |seed| {
@@ -963,6 +971,24 @@ fn exerciseReorderedRestarts(comptime voters: usize, schedules: usize, ticks: us
         }
         histories_with_a_decision += @intFromBool(chosen != null);
 
+        // Preserve the highest-step undelivered request per destination.
+        // Copying leaves the original schedule and random draws unchanged.
+        var delayed: [voters]?Core.Request = @splat(null);
+        for (pending.items) |packet| switch (packet) {
+            .request => |request| {
+                const previous = delayed[request.to];
+                if (previous == null or previous.?.step < request.value.step)
+                    delayed[request.to] = request.value;
+            },
+            .reply => {},
+        };
+        for (delayed) |packet| {
+            if (packet != null) {
+                histories_with_delayed_requests += 1;
+                break;
+            }
+        }
+
         // Each surviving quorum starts from copies of the same durable
         // history. A recovery in one branch cannot teach another its value.
         for (1..@as(usize, 1) << voters) |mask| {
@@ -982,7 +1008,7 @@ fn exerciseReorderedRestarts(comptime voters: usize, schedules: usize, ticks: us
             }
             var cold_wals: [voters]TestWal = @splat(.{ .allocator = a });
             defer for (&cold_wals) |*wal| wal.deinit();
-            const value = try Transport.recover(members, &wals, &cold_wals, recovery_value, random);
+            const value = try Transport.recover(members, &wals, &cold_wals, recovery_value, random, null);
             try std.testing.expect(value == recovery_value or
                 (value < recovery_value and submitted.isSet(@intCast(value))));
             if (chosen) |selected| try std.testing.expectEqual(selected, value);
@@ -993,15 +1019,18 @@ fn exerciseReorderedRestarts(comptime voters: usize, schedules: usize, ticks: us
             for (members[1..]) |survivor| {
                 errdefer std.debug.print("Sole surviving recorder={d}\n", .{survivor});
                 next_members[quorum - 1] = survivor;
-                var next_wals: [voters]TestWal = @splat(.{ .allocator = a });
-                defer for (&next_wals) |*wal| wal.deinit();
-                var retry_draws = std.Random.DefaultPrng.init(seed ^ mask);
-                try std.testing.expectEqual(value, try Transport.recover(next_members, &cold_wals, &next_wals, recovery_value + 1, retry_draws.random()));
+                for ([_]?*const [voters]?Core.Request{ null, &delayed }) |traffic| {
+                    var next_wals: [voters]TestWal = @splat(.{ .allocator = a });
+                    defer for (&next_wals) |*wal| wal.deinit();
+                    var retry_draws = std.Random.DefaultPrng.init(seed ^ mask);
+                    try std.testing.expectEqual(value, try Transport.recover(next_members, &cold_wals, &next_wals, recovery_value + 1, retry_draws.random(), traffic));
+                }
             }
         }
     }
     // Require decisions deep enough in the protocol for the cold quorum
     // recovery checks to exercise later rounds.
+    try std.testing.expect(histories_with_delayed_requests > 0);
     try std.testing.expect(histories_with_a_decision > schedules * 9 / 10);
     try std.testing.expect(latest_decision_step >= minimum_decision_step);
 }
