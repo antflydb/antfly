@@ -2804,7 +2804,20 @@ The [relay test](e2e/antfly/test_post_quantum_ingress.py) ran the packaged
 CLI and PostgreSQL 18 client through two local HAProxy 3.2.28 processes
 with OpenSSL 3.5.9. Both TLS legs logged the expected group. Invalid
 upstream names, untrusted roots, a weaker group and a classical leaf
-failed. The [local S3 test](e2e/antfly/test_local_s3_transport.py) uses
+failed.
+
+A local rerun with CLI `5c23e3fa7ef8`, PostgreSQL 18, HAProxy 3.5.0
+and OpenSSL 4.1.0 on the relay covered ten configurations on both
+HTTP and pgwire. The client-facing issuer stayed fixed. Both sidecar
+issuers worked during trust overlap. With only the successor trusted,
+queries succeeded through the new leaf and failed through the original
+leaf. The relay also rejected the wrong hostname, unrelated CA,
+P-384 alone, X25519MLKEM768 and a classical leaf. Successful connections
+logged TLS 1.3 and SecP384r1MLKEM1024 on both hops. Each configuration
+started fresh proxies on loopback. Live reload, existing sessions and
+deployed routes still need separate evidence.
+
+The [local S3 test](e2e/antfly/test_local_s3_transport.py) uses
 MinIO and the AWS CLI on PATH with disposable credentials. Point
 `ANTFLY_S3_TEST_TLS_PROXY` to the built [Go fixture](e2e/fixtures/s3_tls_proxy/main.go).
 The control endpoint and the proxy-to-MinIO connection use local HTTP.

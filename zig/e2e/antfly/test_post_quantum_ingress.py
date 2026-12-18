@@ -1487,6 +1487,21 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path):
     ca, _, pem = _tls_certificate(
         upstream, openssl, "ML-DSA-87", issuer="Antfly sidecar CA"
     )
+    successor = tmp_path / "successor"
+    successor.mkdir()
+    new_ca, _, new_pem = _tls_certificate(
+        successor, openssl, "ML-DSA-87", issuer="Antfly successor sidecar CA"
+    )
+    overlap = tmp_path / "overlap.pem"
+    overlap.write_bytes(ca.read_bytes() + b"\n" + new_ca.read_bytes())
+    # The shipping sidecar refuses classical groups. Give the negative
+    # fixture a single classical group without changing the relay policy.
+    sidecar = configs / "antfly-pq.cfg"
+    classical = tmp_path / "classical.cfg"
+    groups = 'ssl-default-bind-curves "$ANTFLY_PQ_TLS_GROUP"'
+    template = sidecar.read_text()
+    assert template.count(groups) == 1
+    classical.write_text(template.replace(groups, "ssl-default-bind-curves P-384"))
     pg_config = tmp_path / "psql.cnf"
     pg_config.write_text(
         "openssl_conf = init\n[init]\nssl_conf = conf\n[conf]\nsystem_default = tls\n"
@@ -1495,19 +1510,22 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path):
     server = harness.StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
     success = False
     try:
-        for case in (
-            "valid",
-            "wrong-host",
-            "wrong-ca",
-            "weaker-group",
-            "classical-signature",
+        # Keep the client-facing chain fixed. Exercise both leaves during
+        # overlap, then change only upstream trust for the retired-leaf probe.
+        for case, upstream_pem, trust, accepted in (
+            ("valid", pem, ca, True),
+            ("overlap-old", pem, overlap, True),
+            ("overlap-new", new_pem, overlap, True),
+            ("successor-only", new_pem, new_ca, True),
+            ("retired-issuer", pem, new_ca, False),
+            ("wrong-host", pem, ca, False),
+            ("wrong-ca", pem, edge_ca, False),
+            ("weaker-group", pem, ca, False),
+            ("classical-group", pem, ca, False),
+            ("classical-signature", pem, ca, False),
         ):
             with harness.LoopbackPortReservations("127.0.0.1") as ports:
                 api, pg, api_up, pg_up = ports.reserve_many(4)
-            upstream_pem = pem
-            trust = ca
-            if case == "wrong-ca":
-                trust = edge_ca
             if case == "classical-signature":
                 rsa = tmp_path / "rsa"
                 rsa.mkdir()
@@ -1561,7 +1579,7 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path):
             with (
                 _local_tls_process(
                     haproxy,
-                    configs / "antfly-pq.cfg",
+                    classical if case == "classical-group" else sidecar,
                     upstream_env,
                     tmp_path / f"{case}-upstream.log",
                     (api_up, pg_up),
@@ -1599,34 +1617,37 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path):
                     timeout=20,
                 )
                 for result in (http, sql):
-                    assert (result.returncode == 0) == (case == "valid"), (
+                    assert (result.returncode == 0) == accepted, (
                         case,
                         result.stderr,
                         log.read_text(),
                     )
-                    assert ("4242" in result.stdout) == (case == "valid")
+                    assert ("4242" in result.stdout) == accepted
 
                 def observed():
                     lines = log.read_text().splitlines()
                     for name in ("api", "pgwire"):
-                        prefix = f"relay {name}~ {name} TLSv1.3 {group.upper()} "
+                        # HAProxy reports uppercase or OpenSSL mixed-case
+                        # group names depending on the library version.
                         matching = [
-                            line[len(prefix) :]
+                            fields
                             for line in lines
-                            if line.startswith(prefix)
+                            if len(fields := line.split()) == 9
+                            and fields[:4] == ["relay", f"{name}~", name, "TLSv1.3"]
+                            and fields[4].upper() == group.upper()
                         ]
                         if not matching:
                             return False
-                        if case == "valid":
+                        if accepted:
                             if not any(
-                                line.startswith(f"TLSv1.3 {group.upper()} ")
-                                and int(line.split()[2]) > 0
-                                for line in matching
+                                fields[5] == "TLSv1.3"
+                                and fields[6].upper() == group.upper()
+                                and int(fields[7]) > 0
+                                for fields in matching
                             ):
                                 return False
-                        else:
-                            if not all(line.split()[2] == "0" for line in matching):
-                                return False
+                        elif not all(fields[7] == "0" for fields in matching):
+                            return False
                     return True
 
                 assert wait_until(observed, timeout_s=4, interval_s=0.1), (
