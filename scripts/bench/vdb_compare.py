@@ -2879,6 +2879,8 @@ def comparison_arms(checkpoint_policies, policy):
             not checkpoint_policies and (policy in POLICY_FLAGS or policy == "layouts"),
             "invalid policy selection",
         )
+        if policy == "checkpoint_stages":
+            return ("shipping", "checkpoint_plan", "flatten_stages", policy)
         if policy == "group_delta_reads":
             return ("shipping", "patch_window", "delta_patch_reads", policy)
         if policy in (
@@ -3111,6 +3113,86 @@ def review_scan_edges(arm, parent, receipts, report):
     return triggered
 
 
+def review_checkpoint_stages(receipts, arm, report):
+    """Require both checkpoint kinds and isolate each planner's marginal benefit."""
+    candidate, metrics = receipts[arm]
+    findings = report["review"]
+    combined = arm == "checkpoint_stages"
+    exercised = True
+    for label, (receipt, stats) in receipts.items():
+        if not combined and label not in ("shipping", arm):
+            continue
+        history = stats.get("checkpoint_work", {})
+        events = history.get("events", {})
+        work = history.get("work", {})
+
+        def total(key, work=work):
+            return work.get("published." + key, {}).get("total", 0)
+
+        for kind in ("full", "delta"):
+            if not total(kind + ".bytes"):
+                findings.append("missing_" + kind + "_publication_" + label)
+                exercised = False
+        for planner in ("scan", "page", "directory"):
+            error = "invalid_" + planner + "_plan"
+            if events.get(error):
+                findings.append(error + "_" + label)
+                exercised = False
+        delta = label in ("checkpoint_plan", "checkpoint_stages")
+        full = label in ("flatten_stages", "checkpoint_stages")
+        if bool(total("delta.page_plan_calls")) != delta:
+            findings.append("unexpected_delta_activity_" + label)
+            exercised = False
+        fields = (
+            "deferred_patches",
+            "scan_plan_calls",
+            "page_plan_calls",
+            "directory_plan_calls",
+        )
+        if (
+            any(bool(total("full." + field)) != full for field in fields)
+            or bool(events.get("combined_full_plans")) != full
+        ):
+            findings.append("unexpected_full_activity_" + label)
+            exercised = False
+        if label == arm:
+            continue
+        if not receipt.get("_ranking_proof") or receipt[
+            "_ranking_proof"
+        ] != candidate.get("_ranking_proof"):
+            findings.append("missing_or_different_order_vs_" + label)
+        if label == "shipping" and combined:
+            # The planners can save device reads without reducing encoded bytes.
+            # Report that distinction even if every subplan fired.
+            if (
+                not 0
+                < metrics["checkpoint_bytes_per_row"]
+                < stats["checkpoint_bytes_per_row"]
+            ):
+                findings.append("no_checkpoint_amplification_saving")
+            if (
+                metrics["rows_per_s_through_catchup"]
+                <= stats["rows_per_s_through_catchup"]
+            ):
+                findings.append("no_faster_searchable_convergence")
+        if label != "shipping":
+            comparison = review(candidate, metrics, stats)
+            report["percent_vs_" + label] = comparison["percent_vs_shipping"]
+            report["review_vs_" + label] = comparison["review"]
+            if comparison["review"]:
+                findings.append("review_vs_" + label)
+        for field in ("guest_reads_per_row", "reads_per_row_through_validation"):
+            if not 0 < metrics.get(field, 0) < stats.get(field, 0):
+                findings.append("no_saving_" + field + "_vs_" + label)
+        for field in (
+            "guest_write_bytes_per_row",
+            "write_bytes_per_row_through_validation",
+        ):
+            if not 0 < metrics.get(field, 0) < stats.get(field, 0) * 1.05:
+                findings.append("write_amplification_" + field + "_vs_" + label)
+    return exercised
+
+
 def compare(receipts, *, checkpoint_policies=False, policy=None):
     arms = comparison_arms(checkpoint_policies, policy)
     check(set(receipts) == set(arms), "unmatched comparison arms")
@@ -3207,7 +3289,9 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     )
         if arm in POLICY_FLAGS:
             counters = m.get("checkpoint_work", {})
-            if arm == "logical_wal":
+            if policy == "checkpoint_stages":
+                triggered = review_checkpoint_stages(receipts, arm, report)
+            elif arm == "logical_wal":
                 triggered = (
                     counters.get("broad_eligible_layouts", {})
                     .get("delta", {})

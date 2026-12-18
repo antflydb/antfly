@@ -19,6 +19,7 @@ from hbc_lifecycle import (
     check_foreground,
     check_lifecycle,
     check_orders,
+    checkpoint_matrix,
     cold_chain,
     compare_interruptions,
     compare_members,
@@ -161,6 +162,26 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(
             compare_replicas(replay, planned, planned=True)["planned"]["patches"], 2
         )
+        plain = (
+            replay.replace("deferred_patches=2", "deferred_patches=0")
+            + "\ncheckpoint_flatten_advice through=20 topology_calls=0 directory_calls=0"
+        )
+        off = "".join(
+            f"\ncheckpoint_delta_advice through={cut} page_plan_calls=0 page_plan_bytes=0"
+            for cut in (14, 16, 18)
+        )
+        on = off.replace("calls=0 page_plan_bytes=0", "calls=1 page_plan_bytes=8192")
+        arms = (plain + off, plain + on, planned + off)
+        self.assertEqual(4, len(checkpoint_matrix(*arms, planned + on)))
+        for invalid in (
+            planned + off,
+            planned + on.replace("through=16 page_plan", "through=14 page_plan"),
+            plain + on,
+            planned.replace("bytes=30 sha256=ab", "bytes=30 sha256=cc") + on,
+        ):
+            with self.assertRaises(ValueError):
+                checkpoint_matrix(*arms, invalid)
+
         with self.assertRaises(ValueError):
             compare_replicas(
                 replay,

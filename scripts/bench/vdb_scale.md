@@ -1419,6 +1419,48 @@ and planned_paired. Keep the driver, seed, binary and witness schedule
 fixed across each group. Neither screen can establish serving performance
 or justify switching production defaults by itself.
 
+### Isolating delta and full checkpoint planning
+
+Use the same cold suffix, hash, eviction and restart settings as the
+3,968-row prefix above. Clear the experiment flags between runs. Compare
+shipping, CHECKPOINT_PAGE_PLAN alone, the four flags in `flatten_stages`
+and their union (`checkpoint_stages`). Run the four arms in reverse order
+for the second repetition. For each repetition use
+
+```sh
+python3 hbc_lifecycle.py shipping.log --checkpoint-matrix delta.log full.log both.log
+```
+
+The comparison checks planner activity on each of three delta checkpoints
+and the final full rewrite, including phase I/O totals. It requires the
+same fixture, WAL size, ordered results across five boundaries, recall
+counts and SHA-256 of the final segment. Each arm reopens the chain
+before the rewrite. The four checkpoint intervals exclude insertions,
+restart and search probes.
+
+| Local Linux Debug, 4,096 synthetic vectors, 1,536 dimensions, 300 read IOPS | Checkpoint reads | Checkpoint seconds |
+| --- | ---: | ---: |
+| Shipping | 2,334 | 7.659–7.700 |
+| Delta planning | 380 | 1.176–1.181 |
+| Full rewrite planning with patch deferral | 2,234–2,235 | 7.348–7.362 |
+| Both | 280 | 0.889–0.927 |
+
+The combined planners saved 100 reads beyond delta planning in both
+orders. The same 13,956,803 segment bytes were emitted in each arm.
+Planning improves read locality. Reducing write amplification requires
+a change in what gets written or how often checkpoints run.
+
+For sustained validation run `vdb_compare.py --require-matched` with
+`--device` set to the guest data device and `--policy checkpoint_stages`.
+Supply trial directories in order of `shipping`, `checkpoint_plan`,
+`flatten_stages` and `checkpoint_stages`. Keep the seed, driver, binary,
+asynchronous witness schedule and recovery audit identical. Compare the
+combined arm with each individual planner through validation. Review
+unchanged or increased checkpoint bytes per row and any failure to
+improve searchable throughput against shipping separately from read I/O.
+Use `vdb_revisions.py compare-bases` for the independent base comparisons.
+The small fixture cannot establish a production default.
+
 ### Cold immutable patch chains
 
 For a focused Linux diagnostic, run the standalone checkpoint layout
