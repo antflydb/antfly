@@ -1655,10 +1655,47 @@ fn AdapterFor(comptime Group: type) type {
                     if (command.action == .begin) return error.UnsupportedOperation;
                     return retryUnapplied(&session, request, submitFkGenerationPublication, .{ a, request, command });
                 },
-                else => {},
+                // A node grant cannot authorize enumeration of a physical
+                // store's tickets. Only the signed page route binds the store.
+                .fk_initial_retirement_page => return error.InitialFkRetirementNotActivated,
+                // Keep this switch exhaustive. A new command must choose its
+                // submission or read path before the server can expose it.
+                .store_report_basis,
+                .write_validation_revision,
+                .write_validation,
+                .query_definition,
+                .table_record_read,
+                .resolve,
+                .resolve_many,
+                .sql_trigger_snapshot,
+                .sql_index_annotations,
+                .sql_catalog_outcome,
+                .sql_population_lineage,
+                .policy_publication_status,
+                .quepaxa_replica_admission,
+                .table_status,
+                .list_tables,
+                .fk_initial_child_decision,
+                .fk_initial_create_status,
+                .fk_generation_table_locked,
+                .fk_initial_create_work,
+                .fk_initial_parent_decision,
+                .fk_generation_publication_status,
+                .fk_generation_publication_work,
+                .fk_generation_publication_decision,
+                .fk_generation_publication_source_decision,
+                .export_snapshot,
+                .graph_authority,
+                .read,
+                => {},
             }
             try reads.authorize(request, input);
-            try read(self, request);
+            // Worker reads must observe the assignment and the catalog at
+            // the same quorum barrier. Ordinary reads need no prefix hash.
+            if (session.catalog_worker != null)
+                try session.ensureLinearizableReadWithContext(request)
+            else
+                try read(self, request);
             const cfg = self.peer.log.config;
             return reads.project(self.store, a, cfg.group, cfg.incarnation, request, input);
         }

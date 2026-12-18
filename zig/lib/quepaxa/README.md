@@ -748,6 +748,16 @@ The catalog and hosted agent voters share the replica host for opening the WAL, 
 
 The hosted catalog can supply the existing authoritative routing HTTP handlers. Each routing projection, change token, owner-readiness check and decision-admission check starts with a quorum read, then reads the existing metadata projection under the caller's budget. The hosted test uses the normal metadata HTTP client after proposer loss and checks that a survivor with a warm projection refuses an authoritative read after losing quorum. [Catalog routing adapter](../../pkg/antfly/src/metadata/quepaxa_catalog_http.zig)
 
+The QuePaxa system catalog dispatches every `Call` variant explicitly.
+Adding a new variant requires choosing a read, a coordinated operation,
+or an explicit rejection. For shared projection reads carrying metadata
+work authority, the quorum read verifies the assignment before opening
+the projection. The [catalog test](../../bench/consensus/metadata_replication_test.zig)
+reads the write-validation revision, reopens a surviving voter and
+transfers ownership. The previous token fails with `NotLeader` and the
+current token returns the same revision as an ordinary quorum read.
+Store retirement tickets still require a signed, store-bound request.
+
 The hosted catalog also supplies the existing table create and drop HTTP handlers. They use the shared topology admission, derive the range and retirement fences from the catalog, and condition each proposal on the applied read cut used for admission. The application profile covers the table lifecycle decoder, including lake index cleanup during drops. Commands that require a newer decoder are rejected before proposal. Success follows exact receipt verification, durable application and projection checks. The HTTP test creates a sharded table, drops it, and recreates it with fresh range identities.
 
 The hosted catalog serves the shared table-retirement workflow for manifest preparation, reservation, work discovery, and exact outcome lookup. Submissions use the existing binary route and administrative grant, with admission fenced by the QuePaxa catalog prefix. The metadata HTTP suite reserves and cancels a retirement on a surviving quorum. A repeated cancellation returns its original receipt. The data worker acquires ordered shard authority before committing a source fence. The catalog publishes the removal after validating the owner receipt against the reserved plan.

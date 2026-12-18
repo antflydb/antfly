@@ -213,6 +213,10 @@ test "QuePaxa HTTP catalog recovers logical replication DDL and slot outcomes" {
     try std.testing.expectEqualStrings("docs_slot", slot_result.slot.reference.name);
 
     const old_owner = try first.claimWork(0);
+    var scoped_read = context;
+    scoped_read.metadata_work = old_owner;
+    const revision: Call = .write_validation_revision;
+    _ = try call(source.ptr, tmp, scoped_read, revision);
     const old_worker = adapter.publicationWorkerSource(&first, old_owner);
     const work_bytes = try old_worker.systemCatalog(tmp, context, .{ .sql_publication_capture_work = .{} });
     const work = try std.json.parseFromSliceLeaky(test_driver.publicationInstallation.Work, tmp, work_bytes, .{});
@@ -248,6 +252,10 @@ test "QuePaxa HTTP catalog recovers logical replication DDL and slot outcomes" {
     const next_owner = try second.claimWork(old_owner.generation);
     const before_stale = try second.readCut();
     try std.testing.expectError(error.Forbidden, recovered_call(survivor.ptr, tmp, context, advance));
+    try std.testing.expectError(error.NotLeader, recovered_call(survivor.ptr, tmp, scoped_read, revision));
+    scoped_read.metadata_work = next_owner;
+    const active_revision = try recovered_call(survivor.ptr, tmp, scoped_read, revision);
+    try std.testing.expectEqualStrings(active_revision, try recovered_call(survivor.ptr, tmp, context, revision));
     const stale_worker = adapter.publicationWorkerSource(&second, old_owner);
     try std.testing.expectError(error.NotLeader, stale_worker.systemCatalog(tmp, context, advance));
     try std.testing.expectEqualDeep(before_stale, try second.readCut());
