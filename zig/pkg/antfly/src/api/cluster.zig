@@ -245,6 +245,12 @@ pub fn fromMetadataStatus(alloc: std.mem.Allocator, status: metadata_api.Metadat
             }),
         };
     }
+    if (status.local_manifest_unreadable) {
+        return .{
+            .health = .degraded,
+            .message = try alloc.dupe(u8, "local storage manifest unreadable, inspect server logs"),
+        };
+    }
     if (status.repair_placement_groups > 0) {
         return .{
             .health = .degraded,

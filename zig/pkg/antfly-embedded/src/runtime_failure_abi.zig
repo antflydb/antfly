@@ -882,7 +882,7 @@ pub const Status = enum(u32) {
     commit_requirement_failed = 922,
     replay_document_not_visible = 923,
     lite_retirement_backlog_exceeded = 1156,
-    // Reserve 1157 for main's InvalidManifest.
+    invalid_manifest = 1157,
     missing_timeline_baseline = 1158,
     incompatible_timeline = 1159,
     invalid_timeline_owner = 1160,
