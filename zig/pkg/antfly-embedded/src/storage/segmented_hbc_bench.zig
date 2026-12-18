@@ -963,6 +963,8 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     const logical_only = platform.env.getenvBool("ANTFLY_BENCH_LOGICAL_DELTAS");
     const evict_suffix = platform.env.getenvBool("ANTFLY_BENCH_EVICT_SUFFIX");
     const reopen_suffix = platform.env.getenvBool("ANTFLY_BENCH_REOPEN_SUFFIX");
+    const prime_suffix = platform.env.getenv("ANTFLY_BENCH_PRIME_SUFFIX");
+    if (prime_suffix != null and !(reopen_suffix and evict_suffix)) return error.InvalidPrimeProfile;
     if (reopen_suffix and !cold_suffix) return error.InvalidLogicalDeltaProfile;
     if ((logical_only or evict_suffix) and !cold_suffix) return error.InvalidLogicalDeltaProfile;
     if (cold_suffix and (!flatten_chain or !platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN"))) return error.InvalidColdSuffixProfile;
@@ -1202,6 +1204,9 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                     if (track_suffix and evict_suffix) _ = try Driver.evictFiles(idx, through, true, "search_evicted");
                     const first_io = if (track_suffix) try IoStart.capture() else null;
                     const search_start = if (track_suffix) now() else 0;
+                    if (track_suffix and round + 1 == rounds) {
+                        if (prime_suffix) |mode| try Driver.primeSuffix(idx, through, mode);
+                    }
                     for (0..count) |q| {
                         const hits = try rank(@as(*[1]hbc.HBCIndex, @ptrCast(idx)), data.queries[q * data.dims ..][0..data.dims], through, 0.5, k);
                         try std.testing.expectEqualSlices(u64, &reference[round][q], &hits);
