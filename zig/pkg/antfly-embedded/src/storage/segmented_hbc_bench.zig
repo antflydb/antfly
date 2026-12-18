@@ -917,6 +917,11 @@ fn checkSchedules(comptime Layout: type, comptime Driver: type, alloc: std.mem.A
     const regroup = if (platform.env.getenv("ANTFLY_BENCH_SCHEDULE_BATCH")) |raw| try std.fmt.parseInt(usize, raw, 10) else 0;
     if (regroup > 8192 or regroup == 128) return error.BadScheduleBatch;
     const journal = streaming and regroup > 128 and regroup % 128 == 0;
+    const cap = if (platform.env.getenv("ANTFLY_BENCH_RECORDS_PER_CAPTURE")) |raw| blk: {
+        const value = try std.fmt.parseInt(usize, raw, 10);
+        if (!journal or value == 0) return error.BadCaptureLimit;
+        break :blk value;
+    } else 0;
     const worker = @import("db/derived/derived_worker.zig");
     const records = (step + 127) / 128;
     const joined = if (journal) try worker.replayCutsForTest(alloc, records, regroup / 128, false) else &.{};
@@ -945,13 +950,6 @@ fn checkSchedules(comptime Layout: type, comptime Driver: type, alloc: std.mem.A
         var offset: usize = 0;
         for (0..5) |cut| {
             const through = base + step * cut;
-            try idx.beginExperimentalPostingMutationCapture();
-            var session_open = false;
-            defer if (session_open) idx.abortStreamingReplaySession();
-            if (streaming) {
-                try idx.beginStreamingReplaySession();
-                session_open = true;
-            }
             const cuts: []const u64 = if (journal and cut != 0 and schedule == .regroup)
                 joined
             else if (cut != 0 and schedule == .records)
@@ -960,26 +958,60 @@ fn checkSchedules(comptime Layout: type, comptime Driver: type, alloc: std.mem.A
                 &.{};
             const start = offset;
             var batch: usize = 0;
-            while (offset < through) : (batch += 1) {
-                const width = if (schedule == .regroup and cut != 0) regroup else 128;
-                const end = @min(through, if (cuts.len == 0) offset + width else start + @as(usize, @intCast(cuts[batch])) * 128);
-                if (end <= offset) return error.InvalidReplayCut;
-                slot.source.visible.store(end, .release);
-                try idx.batchApplyOptions(items[offset..end], &.{}, options);
-                offset = end;
+            const limit = if (schedule == .records and cut != 0) cap else 0;
+            var captures: usize = 0;
+            var route_ns: u64 = 0;
+            var finish_ns: u64 = 0;
+            var persist_ns: u64 = 0;
+            const before = now();
+            while (offset < through) {
+                try idx.beginExperimentalPostingMutationCapture();
+                var session_open = false;
+                defer if (session_open) idx.abortStreamingReplaySession();
+                if (streaming) {
+                    try idx.beginStreamingReplaySession();
+                    session_open = true;
+                }
+                const first = batch;
+                const route_start = now();
+                while (offset < through and (limit == 0 or batch - first < limit)) : (batch += 1) {
+                    const width = if (schedule == .regroup and cut != 0) regroup else 128;
+                    if (cuts.len != 0 and batch >= cuts.len) return error.InvalidReplayCut;
+                    const end = @min(through, if (cuts.len == 0) offset + width else start + @as(usize, @intCast(cuts[batch])) * 128);
+                    if (end <= offset) return error.InvalidReplayCut;
+                    slot.source.visible.store(end, .release);
+                    try idx.batchApplyOptions(items[offset..end], &.{}, options);
+                    offset = end;
+                }
+                const routed = now();
+                if (session_open) {
+                    try idx.finishStreamingReplaySessionWithOptions(.{ .compact = false });
+                    session_open = false;
+                }
+                const finished = now();
+                try idx.persistExperimentalPostingSidecarAtAppliedSequence(offset, .{});
+                const persisted = now();
+                route_ns += routed - route_start;
+                finish_ns += finished - routed;
+                persist_ns += persisted - finished;
+                captures += 1;
+                const frontier = idx.postingFrontier() orelse return error.NoFrontier;
+                if (frontier.durable < offset or frontier.applied != offset or frontier.searchable != offset) return error.UnsearchableSuffix;
             }
-            if (session_open) {
-                try idx.finishStreamingReplaySessionWithOptions(.{ .compact = false });
-                session_open = false;
-            }
-            try idx.persistExperimentalPostingSidecarAtAppliedSequence(through, .{});
+            if (cuts.len != 0 and cuts.len != batch) return error.InvalidReplayCut;
+            const searchable_ns = now() - before;
             const layout: ?Layout = if (cut == 0 or cut == 4) .full else switch (schedule) {
                 .every, .regroup, .records => .full,
                 .final_only => null,
                 .deltas => .delta,
                 .alternate => if (cut == 2) .full else .delta,
             };
-            if (layout) |kind| _ = try Driver.publish(idx, kind, through, false);
+            const cost = if (layout) |kind| try Driver.publish(idx, kind, through, false) else CheckpointCost{};
+            if (journal and cut != 0 and (schedule == .regroup or schedule == .records or schedule == .every)) {
+                std.debug.print("checkpoint_record_cost schedule={s} cut={} inserted={} cap={} captures={} batches={} apply_ns={} finish_ns={} persist_ns={} searchable_ns={} wal={} segment={} build_ns={} publish_ns={}\n", .{
+                    @tagName(schedule), cut, through - start, limit, captures, batch, route_ns, finish_ns, persist_ns, searchable_ns, cost.wal, cost.segment, cost.build_ns, cost.publish_ns,
+                });
+            }
             var digest = std.crypto.hash.sha2.Sha256.init(.{});
             {
                 var txn = try idx.beginRuntimeReadTxn();

@@ -22,7 +22,67 @@ from pathlib import Path
 from hbc_lifecycle import checkpoint_records, require
 
 
-def check_schedule(log):
+def capture_costs(events, step, n, joined):
+    expected = [(a, i) for a in ("every", "regroup", "records") for i in range(1, 5)]
+    require(
+        [(e["schedule"], int(e["cut"])) for e in events] == expected,
+        "incomplete capture costs",
+    )
+    result = {}
+    for arm in ("every", "regroup", "records"):
+        rows = [e for e in events if e["schedule"] == arm]
+        cap = int(rows[0]["cap"])
+        require(cap >= 0 and (arm == "records" or cap == 0), "unexpected capture limit")
+        totals = {}
+        for row in rows:
+            fields = (
+                "inserted",
+                "captures",
+                "batches",
+                "apply_ns",
+                "finish_ns",
+                "persist_ns",
+                "searchable_ns",
+                "wal",
+                "segment",
+                "build_ns",
+                "publish_ns",
+            )
+            require(all(k in row for k in fields), "missing capture counter")
+            values = {key: int(row[key]) for key in fields}
+            require(
+                all(v >= 0 for v in values.values())
+                and min(values[k] for k in ("searchable_ns", "wal", "segment")) > 0,
+                "invalid capture counter",
+            )
+            require(
+                int(row["cap"]) == cap
+                and values["inserted"] == step
+                and values["batches"] == (joined if arm == "regroup" else n)
+                and values["captures"] == ((n + cap - 1) // cap if cap else 1),
+                "unexpected capture boundaries",
+            )
+            require(
+                sum(values[k] for k in ("apply_ns", "finish_ns", "persist_ns"))
+                <= values["searchable_ns"],
+                "overlapping capture stages",
+            )
+            for k, v in values.items():
+                totals[k] = totals.get(k, 0) + v
+        elapsed = totals["searchable_ns"]
+        checkpoint = totals["build_ns"] + totals["publish_ns"]
+        result[arm] = dict(
+            totals,
+            cap=cap,
+            searchable_rows_s=totals["inserted"] * 1e9 / elapsed,
+            with_checkpoint_rows_s=totals["inserted"] * 1e9 / (elapsed + checkpoint),
+            wal_bytes_per_row=totals["wal"] / totals["inserted"],
+            segment_bytes_per_row=totals["segment"] / totals["inserted"],
+        )
+    return result
+
+
+def check_schedule(log, *, require_costs=False):
     records = checkpoint_records(log)
 
     def one(tag):
@@ -91,7 +151,10 @@ def check_schedule(log):
         in log.split("checkpoint_schedule schedule=records cut=4 ")[-1],
         "missing successful reopen",
     )
+    costs = [r for k, r in records if k == "record_cost"]
+    require(costs or not require_costs, "missing capture costs")
     return {
+        "costs": capture_costs(costs, step, n, int(cuts["joined"])) if costs else None,
         "rows": rows,
         "queries": queries,
         "joined_changes": changes,
@@ -103,4 +166,10 @@ def check_schedule(log):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
-    print(json.dumps(check_schedule(parser.parse_args().log.read_text())))
+    parser.add_argument("--require-costs", action="store_true")
+    args = parser.parse_args()
+    print(
+        json.dumps(
+            check_schedule(args.log.read_text(), require_costs=args.require_costs)
+        )
+    )

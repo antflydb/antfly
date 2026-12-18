@@ -7829,3 +7829,57 @@ directly into their final buffer where the backend supports it. The
 separate parser regression compares every active-tail cut with ordinary
 replay and rejects truncated sealed extents, mismatched receipts,
 damaged checksums and repeated batches.
+
+### Split routing across durable captures
+
+Run from `zig/` with the focused benchmark installed. Use a fresh output
+directory on each run.
+
+```sh
+bash ../scripts/bench/run_hbc_replay_cuts.sh zig-out/bin/checkpoint-layout-bench .zig-cache/replay-proof
+```
+
+Append `extended` to exercise 1,536 dimensions and a 28,672-vector
+tree. The tree test requires an internal split to change the parent of
+a leaf without changing its payload. For a published code plane, the
+pre-batch parent can supersede the published parent only when ordered
+membership and centroid bytes still match. Using the published parent
+alone caused an extra exact split and changed three of 16 rankings at
+22,528 rows. The smaller fixture did not expose this case.
+
+The fixture holds the sequence of 128-vector inserts fixed and varies
+how often the replay session finishes. Each suffix contains four records.
+`ANTFLY_BENCH_RECORDS_PER_CAPTURE` limits the number of records per durable
+capture only in the `records` arm. The `every` reference shares a single
+capture across each suffix. The `regroup` negative control also combines
+the routing batches, which can change the tree. The checker requires
+identical placement and hit order relative to each configuration's own
+reference at every cut, with the last ranking checked again after reopen.
+
+The legacy run must reproduce a placement and ranking change on the first
+suffix. Disabling four-bit split reuse is an independent diagnostic.
+With `ANTFLY_EXPERIMENT_CAPTURE_SPLIT_PREFIX=1`, an append-only batch
+temporarily retains the previous membership and revision of changed leaves
+within the current source capture. A clean, matching code plane can then
+supply the split prefix as it would after publication. A deletion, a
+replacement code plane, a row manifest or a failed revision check prevents
+this extra reuse. The split path still verifies the prefix IDs, exact
+suffix and duplicate-heavy fallback. The temporary references expire on
+success and error. No stored representation changes.
+
+Use `hbc_replay_cuts.py --require-costs` to require all twelve suffix
+measurements. The searchable interval covers apply, session finish and
+persistence. The second rate includes checkpoint build and publication.
+Neither rate includes the initial load, exhaustive placement checks,
+query probes or restart. WAL prefix and installed segment bytes are
+logical sizes. Use device counters separately for physical amplification.
+
+For a sustained comparison, `--policy record_prefix_plan` requires
+`shipping`, `record_replay`, `record_prefix`, then `record_prefix_plan`.
+Only the last arm adds planned reads. Each of the last two arms must
+report resolving an in-capture prefix. This reports eligibility before
+the final split checks. The server reports the first occurrence per
+index instance. Because the routing choice can change relative to
+shipping, retain exhaustive recall validation and the ordered comparison
+against shipping. An isolated match between the last two arms alone
+cannot qualify new defaults.

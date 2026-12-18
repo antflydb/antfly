@@ -1259,6 +1259,10 @@ def checkpoint_work(path):
                 )
                 if match:
                     replay_pressure.append(int(match[1]))
+            if re.search(r"dense split capture prefix rows=[1-9]\d*(?=\s|$)", line):
+                counts["capture_prefix_reports"] = (
+                    counts.get("capture_prefix_reports", 0) + 1
+                )
             if "dense replay record boundaries " in line:
                 fields = dict(re.findall(r"(\w+)=(\d+)(?=\s|$)", line))
                 windows = int(fields.get("windows", 0))
@@ -3821,6 +3825,8 @@ POLICY_PARENT = {
     "paired_members": "delta_paired",
     "planned_reserved": "checkpoint_plan",
     "record_plan": "record_replay",
+    "record_prefix": "record_replay",
+    "record_prefix_plan": "record_prefix",
     "planned_paired": "planned_reserved",
     "planned_elastic": "planned_paired",
     "planned_refill": "checkpoint_plan",
@@ -3899,6 +3905,7 @@ def comparison_arms(checkpoint_policies, policy):
             "planned_paired",
             "planned_elastic",
             "paired_members",
+            "record_prefix_plan",
         ):
             return (*comparison_arms(False, POLICY_PARENT[policy]), policy)
         if policy in POLICY_PARENT:
@@ -4508,7 +4515,12 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     )
         if arm in POLICY_FLAGS:
             counters = m.get("checkpoint_work", {})
-            if arm in ("record_replay", "record_plan"):
+            if arm in (
+                "record_replay",
+                "record_plan",
+                "record_prefix",
+                "record_prefix_plan",
+            ):
                 events = counters.get("events", {})
                 triggered = events.get("record_calls", 0)
                 if events.get("invalid_record_calls"):
@@ -4524,28 +4536,48 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     .get("published.delta.page_plan_calls", {})
                     .get("total", 0)
                 )
-                if arm == "record_plan":
-                    prior, prior_metrics = receipts["record_replay"]
+                expects_prefix = arm in ("record_prefix", "record_prefix_plan")
+                if bool(events.get("capture_prefix_reports")) != expects_prefix:
+                    report["review"].append(
+                        "missing_capture_prefix"
+                        if expects_prefix
+                        else "unexpected_capture_prefix"
+                    )
+                if (
+                    control.get("checkpoint_work", {})
+                    .get("events", {})
+                    .get("capture_prefix_reports")
+                ):
+                    report["review"].append("contaminated_prefix_control")
+                if arm in ("record_plan", "record_prefix_plan"):
                     if not calls or events.get("invalid_page_plan"):
                         report["review"].append("missing_valid_record_plan")
-                    if (
-                        not prior_metrics.get("checkpoint_work", {})
-                        .get("events", {})
-                        .get("record_calls")
+                elif calls:
+                    report["review"].append("contaminated_record_plan_control")
+                if arm != "record_replay":
+                    reference_arm = POLICY_PARENT[arm]
+                    prior, prior_metrics = receipts[reference_arm]
+                    prior_events = prior_metrics.get("checkpoint_work", {}).get(
+                        "events", {}
+                    )
+                    if not prior_events.get("record_calls") or prior_events.get(
+                        "invalid_record_calls"
                     ):
                         report["review"].append("missing_record_control")
+                    if bool(prior_events.get("capture_prefix_reports")) != (
+                        reference_arm == "record_prefix"
+                    ):
+                        report["review"].append("invalid_prefix_reference")
                     if not prior.get("_ranking_proof") or not r.get("_ranking_proof"):
                         report["review"].append("missing_record_rankings")
                     else:
-                        report["replacement_drift_vs_record_replay"] = (
+                        report[f"replacement_drift_vs_{reference_arm}"] = (
                             replacement_drift(prior, r)
                         )
                         if prior["_ranking_proof"] != r["_ranking_proof"]:
                             report["review"].append(
-                                "replacement_order_vs_record_replay"
+                                f"replacement_order_vs_{reference_arm}"
                             )
-                elif calls:
-                    report["review"].append("contaminated_record_plan_control")
             elif arm == "source_metadata":
                 triggered = review_source_metadata(receipts, report)
             elif policy in (

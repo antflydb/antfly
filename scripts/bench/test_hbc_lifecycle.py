@@ -95,6 +95,36 @@ class Lifecycle(unittest.TestCase):
                 )
         text = "\n".join(log + ["1 passed; 0 skipped; 0 failed; 0 leaked."])
         self.assertEqual(check_schedule(text)["joined_changes"], [1] * 4)
+        with self.assertRaises(ValueError):
+            check_schedule(text, require_costs=True)
+        events = [
+            f"checkpoint_record_cost schedule={a} cut={i} inserted=512 cap={cap} captures={captures} batches={batches} apply_ns=4 finish_ns=3 persist_ns=2 searchable_ns=10 wal=512 segment=1024 build_ns=7 publish_ns=3"
+            for a, cap, captures, batches in (
+                ("every", 0, 1, 4),
+                ("regroup", 0, 1, 2),
+                ("records", 3, 2, 4),
+            )
+            for i in range(1, 5)
+        ]
+        measured = "\n".join(events + [text])
+        totals = check_schedule(measured, require_costs=True)["costs"]["records"]
+        self.assertEqual(totals["captures"], 8)
+        self.assertEqual(totals["segment_bytes_per_row"], 2)
+        self.assertEqual(
+            totals["searchable_rows_s"], 2 * totals["with_checkpoint_rows_s"]
+        )
+        for bad in (
+            measured.replace("cap=3", "cap=1", 1),
+            measured.replace("batches=2", "batches=4", 1),
+            measured.replace("captures=2", "captures=1", 1),
+            measured.replace("finish_ns=3", "finish_ns=7", 1),
+            measured.replace("wal=512", "wal=0", 1),
+            measured.replace("inserted=512", "inserted=513", 1),
+            measured.replace(events[-1], ""),
+        ):
+            with self.assertRaises(ValueError):
+                check_schedule(bad)
+
         for bad in (
             text.replace("changed=1", "changed=0"),
             text.replace("placement=true", "placement=false"),

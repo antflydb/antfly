@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Run from zig/ after install-checkpoint-layout-bench.
+set -euo pipefail
+mode=${3:-quick}
+[[ $mode == quick || $mode == extended ]] || exit 2
+bin=$1
+out=$2
+mkdir "$out"
+checker="$(dirname "$0")/hbc_replay_cuts.py"
+
+run() {
+  local name=$1 prefix=$2 reuse=$3 limit=$4
+  ANTFLY_BENCH_CHECKPOINT_SCHEDULES=1 ANTFLY_BENCH_DB_POLICY=1 \
+  ANTFLY_BENCH_SCHEDULE_REPLAY=1 ANTFLY_BENCH_SCHEDULE_BATCH=256 \
+  ANTFLY_BENCH_SYNTHETIC_ROWS=4096 ANTFLY_BENCH_RECORDS_PER_CAPTURE="$limit" \
+  ANTFLY_EXPERIMENT_CAPTURE_SPLIT_PREFIX="$prefix" ANTFLY_HBC_SPLIT_REUSE="$reuse" \
+    "$bin" --suite-filter 'segmented HBC compares checkpoint layouts' >"$out/$name.log" 2>&1
+}
+
+# An unrelated error or an insensitive fixture cannot prove the control.
+if run legacy 0 1 1; then
+  echo "Expected capture-dependent routing in the legacy arm" >&2
+  exit 1
+fi
+grep -Eq '^checkpoint_schedule schedule=records cut=1 .*placement=false .*changed=[1-9]' "$out/legacy.log"
+grep -q 'CheckpointScheduleDivergence' "$out/legacy.log"
+run exact 0 0 1
+run single 1 1 1
+run paired 1 1 2
+for name in single paired; do
+  grep -Eq 'dense split capture prefix rows=[1-9]' "$out/$name.log"
+done
+for name in exact single paired; do
+  python3 -B "$checker" --require-costs "$out/$name.log" >"$out/$name.json"
+done
+
+# The small fixture does not reparent the same leaf between appends.
+# Keep this case independent of timing and require the branch to execute.
+if [[ $mode == extended ]]; then
+  extended() {
+    local name=$1 rows=$2 dims=$3 base=$4 width=$5 limit=$6
+    ANTFLY_BENCH_CHECKPOINT_SCHEDULES=1 ANTFLY_BENCH_DB_POLICY=1 \
+    ANTFLY_BENCH_SCHEDULE_REPLAY=1 ANTFLY_BENCH_SCHEDULE_BATCH="$width" \
+    ANTFLY_BENCH_SYNTHETIC_ROWS="$rows" ANTFLY_BENCH_SYNTHETIC_DIMS="$dims" \
+    ANTFLY_CHECKPOINT_PREFIX="$base" ANTFLY_BENCH_RECORDS_PER_CAPTURE="$limit" \
+    ANTFLY_EXPERIMENT_CAPTURE_SPLIT_PREFIX=1 ANTFLY_HBC_SPLIT_REUSE=1 \
+      "$bin" --suite-filter 'segmented HBC compares checkpoint layouts' >"$out/$name.log" 2>&1
+    python3 -B "$checker" --require-costs "$out/$name.log" >"$out/$name.json"
+  }
+  extended wide 2048 1536 1024 256 1
+  extended tree 28672 128 4096 768 4
+  grep -q 'split_capture reparented=true' "$out/tree.log"
+fi

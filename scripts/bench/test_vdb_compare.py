@@ -4558,6 +4558,42 @@ class CompareTests(unittest.TestCase):
                 "no_saving_guest_reads_per_row", issues("flatten_nodes", nodes, reads=2)
             )
 
+    def test_capture_prefix_requires_runtime_evidence_and_matching_plan_order(self):
+        arms = ("shipping", "record_replay", "record_prefix", "record_prefix_plan")
+        self.assertEqual(comparison_arms(False, "record_prefix_plan"), arms)
+        self.assertIn(
+            "ANTFLY_EXPERIMENT_CAPTURE_SPLIT_PREFIX=1", arm_args("record_prefix")
+        )
+        trials = {a: fixture(a) for a in arms}
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            for arm in arms[1:]:
+                log.write_text(
+                    "dense replay record boundaries windows=3 records=3 items=384 apply_ns=145\n"
+                    + (
+                        "dense split capture prefix rows=123\n"
+                        if arm == "record_prefix"
+                        else ""
+                    )
+                )
+                trials[arm][1]["checkpoint_work"] = checkpoint_work(log)
+
+        def review():
+            return compare(trials, policy="record_prefix_plan")["arms"][
+                "record_prefix_plan"
+            ]["review"]
+
+        self.assertIn("missing_capture_prefix", review())
+        self.assertIn("missing_valid_record_plan", review())
+        stats = trials["record_prefix_plan"][1]["checkpoint_work"]
+        stats["events"]["capture_prefix_reports"] = 1
+        stats["work"]["published.delta.page_plan_calls"] = {"total": 2}
+        self.assertNotIn("missing_capture_prefix", review())
+        self.assertNotIn("invalid_prefix_reference", review())
+        self.assertNotIn("missing_valid_record_plan", review())
+        trials["record_prefix"][0]["_ranking_proof"]["before"].reverse()
+        self.assertIn("replacement_order_vs_record_prefix", review())
+
     def test_record_replay_isolates_page_plan_and_retains_shipping_gate(self):
         arms = ("shipping", "record_replay", "record_plan")
         self.assertEqual(comparison_arms(False, "record_plan"), arms)
