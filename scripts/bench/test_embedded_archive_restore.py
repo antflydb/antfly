@@ -113,6 +113,14 @@ def test_merge_samples_are_complete_and_scoped_to_each_idle_drain():
     assert first["completed_merges"] == 3
     assert first["merge_peak_task_alloc_bytes"] == 1234
     assert "completed_merges" not in second
+    scheduling = "skipped_stale_merges=1 deferred_for_pressure=2 pending_segments=4"
+    current = trace.replace(sample, f"{sample} {scheduling}")
+    event = next(e for e in parse_profile(current) if e["phase"] == "runUntilIdle")
+    assert event["skipped_stale_merges"] == 1
+    assert event["deferred_for_pressure"] == 2
+    assert event["pending_segments"] == 4
+    with pytest.raises(ValueError, match="merge counter"):
+        parse_profile(current.replace("pending_segments=4", ""))
     for invalid in ("", "failed_merges=-1"):
         with pytest.raises(ValueError, match="merge counter"):
             parse_profile(trace.replace("failed_merges=0", invalid))
@@ -310,3 +318,145 @@ def test_merge_failure_rejects_trial_even_if_retry_succeeded(capsys):
     with pytest.raises(SystemExit, match="failed text merges"):
         emit_report(row, 10)
     assert json.loads(capsys.readouterr().out)["memory_check"]["passed"] is True
+
+
+def test_vector_restore_probes_match_the_seed_and_do_not_change_source_fields():
+    from embedded_archive_restore import indexed_rows, vector_request
+    from lite_backup_encryption import measure_search_pass
+
+    docs = dict(indexed_rows(5, 32, 128))
+    plain = dict(indexed_rows(5, 32))
+    for key, doc in docs.items():
+        assert {k: v for k, v in doc.items() if k != "_embeddings"} == plain[key]
+
+    class Table:
+        def search(self, request):
+            (name,) = request["indexes"]
+            vector = request["embeddings"][name]
+            ids = [k for k, doc in docs.items() if doc["_embeddings"][name] == vector]
+            assert request["limit"] == 1
+            return {"responses": [{"hits": {"hits": [{"_id": k} for k in ids]}}]}
+
+    for name in ("profiles", "terms"):
+        _, report = measure_search_pass(Table(), range(5), vector_request(name, 128))
+        assert report["latency_samples"] == 5
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"doc_count": 3},
+        {"repair_degraded": True},
+        {"load_error": "failed"},
+        {"kind": "full_text"},
+        {"index_repair_id": 42},
+        {"name": "terms"},
+    ],
+)
+def test_vector_restore_rejects_incomplete_catalogs(change):
+    from embedded_archive_restore import verify_vectors
+
+    class Table:
+        def status(self):
+            return {
+                "stats": {
+                    "indexes": [
+                        {
+                            "name": "profiles",
+                            "kind": "dense_vector",
+                            "doc_count": 4,
+                            "repair_degraded": False,
+                            **change,
+                        },
+                        {
+                            "name": "terms",
+                            "kind": "sparse_vector",
+                            "doc_count": 4,
+                            "repair_degraded": False,
+                        },
+                    ]
+                }
+            }
+
+    with pytest.raises(ValueError, match="incomplete profiles"):
+        verify_vectors(Table(), 4, 128)
+
+
+@pytest.mark.parametrize("retain", [False, True])
+def test_profile_timeout_cleans_only_automatic_destination(
+    tmp_path, monkeypatch, retain
+):
+    from pathlib import Path
+    import subprocess
+    import embedded_archive_restore as bench
+
+    def stall(command, *, timeout, **kwargs):
+        assert timeout == 7
+        target = Path(command[command.index("--destination-dir") + 1])
+        target.mkdir()
+        (target / "partial").write_bytes(b"partial")
+        raise subprocess.TimeoutExpired(command, timeout, stderr=b"worker stalled")
+
+    monkeypatch.setattr(subprocess, "run", stall)
+    destination = tmp_path / "kept" if retain else None
+    with pytest.raises(TimeoutError, match="exceeded 7s"):
+        bench.profiled_restore(tmp_path, destination, timeout=7)
+    if retain:
+        assert (destination / "partial").read_bytes() == b"partial"
+    else:
+        assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_cold_reopen_isolates_database_and_preserves_restore_measurement(
+    tmp_path, monkeypatch, failure
+):
+    import json
+    import subprocess
+    from pathlib import Path
+    import embedded_archive_restore as bench
+
+    key = tmp_path / "recovery.json"
+    calls = []
+
+    def worker(command, *, env, timeout, **kwargs):
+        assert timeout == 9
+        assert env["ANTFLY_LIBRARY"] == "test-library"
+        calls.append(command[2])
+        if command[2] == "restore":
+            target = Path(command[command.index("--destination-dir") + 1])
+            target.mkdir()
+            (target / "target.aflite").write_bytes(b"encrypted")
+            (target / "sidecar").touch()
+            return subprocess.CompletedProcess(
+                command, 0, '{"peak_rss_bytes":12}', profile()
+            )
+        copy = Path(command[3])
+        assert list(copy.parent.iterdir()) == [copy]
+        assert copy.read_bytes() == b"encrypted"
+        assert command[-2:] == ["--file-keyring", str(key)]
+        assert "backup.afe" not in str(command)
+        return subprocess.CompletedProcess(
+            command, int(failure), json.dumps({"peak_rss_bytes": 21}), ""
+        )
+
+    monkeypatch.setattr(subprocess, "run", worker)
+
+    def run():
+        return bench.profiled_restore(
+            tmp_path,
+            file_keyring=key,
+            library="test-library",
+            timeout=9,
+            cold_reopen=True,
+        )
+
+    if failure:
+        with pytest.raises(subprocess.CalledProcessError):
+            run()
+    else:
+        result = run()
+        assert result["peak_rss_bytes"] == 12
+        assert result["cold_reopen"]["peak_rss_bytes"] == 21
+    assert calls == ["restore", "reopen"]
+    assert not list(tmp_path.iterdir())

@@ -1121,6 +1121,31 @@ python3 scripts/bench/embedded_archive_restore.py prepare "$FIXTURE" \
 python3 scripts/bench/embedded_archive_restore.py restore "$FIXTURE"
 ```
 
+To exercise full-text, dense and sparse projections together, add
+`--index-searches 128 --vector-dimensions 128` to `prepare`. Each
+document has an independent dense input, one shared sparse term and a
+row-specific sparse term. The verifier opens the encrypted file again,
+checks index counts and repair state, runs the same distinct probes
+twice against each index and compares every document to the source
+generator. Search timings and verification memory are separate from
+the restore measurements. Authored embeddings retain their artifact
+envelopes. This workload does not measure compact vector batch decoding.
+
+Pass `--timeout-seconds 420` to `restore --profile` or `compare`
+to bound each worker, including verification. The parent cleans up
+automatic destinations on timeout. An explicit `--destination-dir`
+retains the staging output even on failure. Only completed workers with
+successful verification qualify for comparison.
+
+Add `--cold-reopen` to either profiled command to copy just the
+published Lite file into an empty directory on the destination volume.
+A new process repeats the document and index checks with the destination
+keyring. This requires space for one additional copy. Each child gets
+its own timeout. The report records the second process's peak RSS under
+`cold_reopen`, separately from the peak through restore and close.
+The idle phase distinguishes published merges from stale attempts,
+pressure deferrals and segments still awaiting compaction.
+
 For paired measurements, save a copy of the stripped baseline library
 before building the candidate with identical flags. Add `--index-searches 64`
 to the preparation command for the wide indexed fixture. Run the comparison

@@ -92,7 +92,15 @@ def verified_text_count(status, rows):
 MAX_LATENCY_SAMPLES = 4096
 
 
-def measure_search_pass(db, probes):
+def text_request(index):
+    return {
+        "full_text_index": DEFAULT_TEXT_INDEX,
+        "full_text_search": {"match": index_term(index), "field": "term"},
+        "limit": 2,
+    }
+
+
+def measure_search_pass(db, probes, request_for=text_request):
     """Time search calls, including decoding. Batch throughput includes validation."""
     count = len(probes)
     if not count:
@@ -104,11 +112,7 @@ def measure_search_pass(db, probes):
     samples = []
     started = time.monotonic_ns()
     for position, index in enumerate(probes):
-        request = {
-            "full_text_index": DEFAULT_TEXT_INDEX,
-            "full_text_search": {"match": index_term(index), "field": "term"},
-            "limit": 2,
-        }
+        request = request_for(index)
         before = time.monotonic_ns()
         result = db.search(request)
         elapsed = time.monotonic_ns() - before
@@ -120,7 +124,7 @@ def measure_search_pass(db, probes):
         ids = [hit["_id"] for hit in hits]
         if ids != [str(index)]:
             raise ValueError(
-                f"{DEFAULT_TEXT_INDEX} returned {ids} for document {index}"
+                f"{request.get('indexes', DEFAULT_TEXT_INDEX)} returned {ids} for document {index}"
             )
         del hits, result
     seconds = (time.monotonic_ns() - started) / 1e9
@@ -162,7 +166,9 @@ class SearchProbes:
             yield (start + i * step) % self.rows
 
 
-def measure_index_reads(database, rows, searches, keyring=None):
+def measure_index_reads(
+    database, rows, searches, keyring=None, *, request_for=text_request
+):
     import antfly_embedded as af
 
     # Preserve the exact probe order and setup timing for smaller runs.
@@ -180,8 +186,8 @@ def measure_index_reads(database, rows, searches, keyring=None):
         file_keyring=keyring,
     ) as db:
         open_seconds = time.monotonic() - started
-        first_batch_seconds, first = measure_search_pass(db, probes)
-        repeat_batch_seconds, repeat = measure_search_pass(db, probes)
+        first_batch_seconds, first = measure_search_pass(db, probes, request_for)
+        repeat_batch_seconds, repeat = measure_search_pass(db, probes, request_for)
     return {
         "queries_per_batch": searches,
         "open_seconds": open_seconds,

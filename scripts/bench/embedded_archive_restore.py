@@ -24,13 +24,14 @@ import multiprocessing
 import os
 import random
 import resource
+import shutil
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from itertools import islice
 from pathlib import Path
 
@@ -63,23 +64,78 @@ def measure_export(source, source_key, archive, archive_key):
     }
 
 
-def indexed_rows(rows, size):
-    # Match the one-table, searchable workload in lite_backup_encryption.
+def vector_value(name, index, dimensions):
+    if name == "profiles":
+        # Row-local deterministic data allows random probes without a vector cache.
+        return list(random.Random(2011 + index).randbytes(dimensions))
+    if name == "terms":
+        # A shared posting plus a row-specific posting gives a unique top hit.
+        return {"indices": [0, index + 1], "values": [1, 4]}
+    raise ValueError(f"unknown vector index {name}")
+
+
+def vector_request(name, dimensions):
+    def request(index):
+        return {
+            "embeddings": {name: vector_value(name, index, dimensions)},
+            "indexes": [name],
+            "limit": 1,
+        }
+
+    return request
+
+
+def vector_indexes(dimensions):
+    return {
+        "profiles": (
+            "dense_vector",
+            {
+                "field": "embedding",
+                "dims": dimensions,
+                "metric": "l2_squared",
+                "external": True,
+            },
+        ),
+        "terms": ("sparse_vector", {"field": "sparse_embedding", "external": True}),
+    }
+
+
+def verify_vectors(table, rows, dimensions):
+    indexes = table.status()["stats"]["indexes"]
+    for name, (kind, _) in vector_indexes(dimensions).items():
+        matches = [index for index in indexes if index["name"] == name]
+        if (
+            len(matches) != 1
+            or matches[0]["kind"] != kind
+            or matches[0]["doc_count"] != rows
+            or matches[0]["repair_degraded"]
+            or matches[0].get("index_repair_id")
+            or matches[0].get("load_error")
+        ):
+            raise ValueError(f"incomplete {name} index: {matches}")
+
+
+def indexed_rows(rows, size, dimensions=0):
     rng = random.Random(1977)
     for i in range(rows):
-        yield (
-            str(i),
-            {
-                "payload": base64.b64encode(rng.randbytes(size)).decode(),
-                "term": index_term(i),
-            },
-        )
+        doc = {
+            "payload": base64.b64encode(rng.randbytes(size)).decode(),
+            "term": index_term(i),
+        }
+        if dimensions:
+            doc["_embeddings"] = {
+                name: vector_value(name, i, dimensions)
+                for name in vector_indexes(dimensions)
+            }
+        yield str(i), doc
 
 
-def seed_table(table, entries, size, *, indexed):
+def seed_table(table, entries, size, *, indexed, dimensions=0):
     # Cap the encoded payload of a write before the SDK creates JSON and
     # native copies. One larger document still has to fit by itself.
     encoded_size = 4 * ((size + 2) // 3) if indexed else size * 2
+    if dimensions:
+        encoded_size += dimensions * 5 + 256
     count = min(64 if indexed else 32, max(1, (4 << 20) // encoded_size))
     entries = iter(entries)
     while batch := dict(islice(entries, count)):
@@ -88,12 +144,21 @@ def seed_table(table, entries, size, *, indexed):
 
 
 def prepare(
-    root, rows, size, *, encrypted_source=False, without_text=False, index_searches=0
+    root,
+    rows,
+    size,
+    *,
+    encrypted_source=False,
+    without_text=False,
+    index_searches=0,
+    vector_dimensions=0,
 ):
     import antfly_embedded as af
 
     root.mkdir(mode=0o700, parents=True)
     info = {"rows": rows, "value_bytes": size, "without_text": without_text}
+    if vector_dimensions:
+        info["vector_dimensions"] = vector_dimensions
     if index_searches:
         info["index_searches"] = index_searches
     archive_key = write_keyring(root / "archive-key.json", "archive")
@@ -107,7 +172,27 @@ def prepare(
         )
         with af.create(source, file_keyring=source_key) as db:
             if index_searches:
-                seed_table(db, indexed_rows(rows, size), size, indexed=True)
+                if vector_dimensions:
+                    for name, (kind, config) in vector_indexes(
+                        vector_dimensions
+                    ).items():
+                        db.add_index(
+                            {
+                                "name": name,
+                                "kind": kind,
+                                "config_json": json.dumps(config),
+                            }
+                        )
+                seed_table(
+                    db,
+                    indexed_rows(rows, size, vector_dimensions),
+                    size,
+                    indexed=True,
+                    dimensions=vector_dimensions,
+                )
+                if vector_dimensions:
+                    db.run_until_idle()
+                    verify_vectors(db, rows, vector_dimensions)
             else:
                 db.create_table("named", {})
                 with db.open_table("named") as named:
@@ -164,9 +249,20 @@ def verify_restored(path, recovery, info):
         verification["search"] = measure_index_reads(
             path, info["rows"], searches, recovery
         )
+        if dimensions := info.get("vector_dimensions"):
+            for name in vector_indexes(dimensions):
+                verification[f"{name}_search"] = measure_index_reads(
+                    path,
+                    info["rows"],
+                    searches,
+                    recovery,
+                    request_for=vector_request(name, dimensions),
+                )
         verification["peak_through_search_bytes"] = peak_rss_bytes()
     with af.open_readonly(path, file_keyring=recovery) as db:
         if searches:
+            if dimensions := info.get("vector_dimensions"):
+                verify_vectors(db, info["rows"], dimensions)
             verification["segments"] = [verify_index(db, info["rows"])]
             for key, value in indexed_rows(info["rows"], info["value_bytes"]):
                 if db.lookup(key) != value:
@@ -266,6 +362,13 @@ def parse_profile(stderr):
             "merge_output_bytes",
             "merge_peak_task_alloc_bytes",
         )
+        scheduling = (
+            "skipped_stale_merges",
+            "deferred_for_pressure",
+            "pending_segments",
+        )
+        if any(key in fields for key in scheduling):
+            counters += scheduling
         if any(key in fields for key in counters):
             for key in counters:
                 if (
@@ -315,7 +418,15 @@ def native_errors(stderr):
     return failures
 
 
-def profiled_restore(root, destination=None, file_keyring=None, *, library=None):
+def profiled_restore(
+    root,
+    destination=None,
+    file_keyring=None,
+    *,
+    library=None,
+    timeout=None,
+    cold_reopen=False,
+):
     # Use a separate process so native diagnostics and RSS belong to one
     # restore. Its internal timer still excludes startup and verification.
     command = [sys.executable, __file__, "restore", str(root)]
@@ -326,13 +437,49 @@ def profiled_restore(root, destination=None, file_keyring=None, *, library=None)
     env = {**os.environ, "ANTFLY_LITE_RESTORE_PROFILE": "1"}
     if library is not None:
         env.update(ANTFLY_LIBRARY=str(library), ANTFLY_LITE_REQUIRE_LIBRARY="1")
-    result = subprocess.run(
-        command,
-        check=False,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
+    with ExitStack() as cleanup:
+        if destination is None:
+            # The parent must own cleanup even if a timed-out worker is killed.
+            tmp = cleanup.enter_context(tempfile.TemporaryDirectory(dir=root))
+            destination = Path(tmp) / "restore"
+            command.extend(["--destination-dir", str(destination)])
+        try:
+            result = subprocess.run(
+                command,
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=timeout,
+            )
+            cold = None
+            if cold_reopen and not result.returncode:
+                # Keep the encrypted copy on the destination volume. No
+                # sidecars, writer process or archive are part of the copy.
+                with tempfile.TemporaryDirectory(dir=destination) as directory:
+                    isolated = Path(directory) / "copy.aflite"
+                    shutil.copyfile(destination / "target.aflite", isolated)
+                    cold = subprocess.run(
+                        [
+                            sys.executable,
+                            __file__,
+                            "reopen",
+                            str(isolated),
+                            "--fixture",
+                            str(root / "fixture.json"),
+                            "--file-keyring",
+                            str(file_keyring or root / "restore-key.json"),
+                        ],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        timeout=timeout,
+                    )
+        except subprocess.TimeoutExpired as exc:
+            if exc.stderr:
+                sys.stderr.buffer.write(exc.stderr[-4096:])
+            raise TimeoutError(f"restore worker exceeded {timeout}s") from exc
     if result.returncode:
         print(result.stderr, file=sys.stderr, end="")
         result.check_returncode()
@@ -353,6 +500,12 @@ def profiled_restore(root, destination=None, file_keyring=None, *, library=None)
         0, phases[-1]["peak_rss_bytes"] - closed["peak_rss_bytes"]
     )
     report["native_errors"] = native_errors(result.stderr)
+    if cold is not None:
+        if cold.stderr:
+            print(cold.stderr, file=sys.stderr, end="")
+        cold.check_returncode()
+        report["cold_reopen"] = json.loads(cold.stdout)
+        report["native_errors"].extend(native_errors(cold.stderr))
     report["worker_retry_warnings"] = result.stderr.count(
         "derived worker retrying recoverable failure"
     )
@@ -364,7 +517,7 @@ def _digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def compare(root, baseline, candidate, trials):
+def compare(root, baseline, candidate, trials, *, timeout=None, cold_reopen=False):
     """Alternate fresh processes over the same immutable archive and keyrings."""
     if trials < 1:
         raise ValueError("expected a positive trial count")
@@ -391,7 +544,9 @@ def compare(root, baseline, candidate, trials):
             library = libraries[name]
             if _digest(library) != digests[name]:
                 raise ValueError("library changed during comparison")
-            report = profiled_restore(root, library=library)
+            report = profiled_restore(
+                root, library=library, timeout=timeout, cold_reopen=cold_reopen
+            )
             if _digest(library) != digests[name]:
                 raise ValueError("library changed during restore")
             if [_digest(path) for path in files] != original:
@@ -473,6 +628,12 @@ def main():
         default=0,
         help="verify this many distinct single-table searches twice and report first and repeat pass latency and throughput",
     )
+    create.add_argument(
+        "--vector-dimensions",
+        type=int,
+        default=0,
+        help="add external dense and sparse vectors to the --index-searches workload",
+    )
     create.add_argument("--rows", type=int, default=512)
     create.add_argument("--value-bytes", type=int, default=32768)
     paired = commands.add_parser(
@@ -503,6 +664,16 @@ def main():
     )
     for command in (read, paired):
         command.add_argument(
+            "--cold-reopen",
+            action="store_true",
+            help="copy only the restored Lite file and repeat verification in a fresh process",
+        )
+        command.add_argument(
+            "--timeout-seconds",
+            type=int,
+            help="bound each profiled worker including verification (restore --profile or compare)",
+        )
+        command.add_argument(
             "--max-peak-rss-bytes",
             type=int,
             help="fail after reporting if any candidate process exceeds this RSS through close, excluding verification",
@@ -526,6 +697,14 @@ def main():
             parser.error(
                 "index searches require text indexing and a count between zero and rows"
             )
+        if args.vector_dimensions and (
+            not args.index_searches
+            or not 8 <= args.vector_dimensions <= 65535
+            or args.rows > 0xFFFFFFFF
+        ):
+            parser.error(
+                "vectors require --index-searches, 8 to 65535 dimensions and 32-bit row IDs"
+            )
         prepare(
             args.directory,
             args.rows,
@@ -533,6 +712,7 @@ def main():
             encrypted_source=args.encrypted_source,
             without_text=args.without_text,
             index_searches=args.index_searches,
+            vector_dimensions=args.vector_dimensions,
         )
     elif args.command == "reopen":
         info = json.loads(args.fixture.read_text())
@@ -542,11 +722,33 @@ def main():
         if args.max_peak_rss_bytes is not None and args.max_peak_rss_bytes <= 0:
             parser.error("--max-peak-rss-bytes must be positive")
         paired = args.command == "compare"
+        worker_options = {}
+        if args.cold_reopen:
+            if not (paired or args.profile):
+                parser.error("--cold-reopen requires restore --profile or compare")
+            worker_options["cold_reopen"] = True
+        if args.timeout_seconds is not None:
+            if args.timeout_seconds < 1 or not (paired or args.profile):
+                parser.error(
+                    "--timeout-seconds requires a positive value and restore --profile or compare"
+                )
+            worker_options["timeout"] = args.timeout_seconds
         if paired:
-            report = compare(args.directory, args.baseline, args.candidate, args.trials)
+            report = compare(
+                args.directory,
+                args.baseline,
+                args.candidate,
+                args.trials,
+                **worker_options,
+            )
         else:
             run = profiled_restore if args.profile else restore
-            report = run(args.directory, args.destination_dir, args.file_keyring)
+            report = run(
+                args.directory,
+                args.destination_dir,
+                args.file_keyring,
+                **worker_options,
+            )
         emit_report(report, args.max_peak_rss_bytes, paired=paired)
 
 
