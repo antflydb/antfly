@@ -5017,3 +5017,74 @@ output sizes. Both versions issued 30 positional windows and grouped
 from handling isolated leaves. A focused test checks that a single cold
 leaf uses one bounded read, rejects a corrupt payload and falls back to
 mapped access on a warm prefix. Sparse device performance remains open.
+
+### Separating checkpoint installation from cold search
+
+The original cycle driver ran searches on the thread that installed
+the checkpoint. A query that straddled worker completion delayed publication
+and disappeared from the consolidation latency distribution. This happened
+in all three localized delta checkpoints in the initial screen. In that
+run the first query was still reading when each worker finished. Discard
+that screen for timing. The earlier broad screen also used the original
+driver. Keep its observations separate from the pinned-reader series.
+
+The current driver retains a query snapshot before dispatching the worker.
+A separate reader compares each result to the expected ranking, including
+a search that finishes after the new generation is installed. The driver
+stops admitting searches on this reader after installation and waits for
+the in-flight query before starting the next phase. The report distinguishes
+these measurements.
+
+- `to publication ms` sums dispatch through installation.
+- `reader drain ms` sums the remaining time to join the reader.
+- `checkpoint ms` includes both intervals, setup, scheduling and reporting.
+  Device counters span the whole interval, including the reader.
+- `through publication/s` uses capture plus installation time.
+  `incl checkpoint/s` includes the reader tail as well.
+
+Report query counts alongside p95 and maximum. A phase with one slow
+search demonstrates a stall but cannot estimate population p95. Reuse
+controls only within the same driver and sample identity.
+
+To reproduce a localized append workload, use the same public sample,
+binary and device as the broad test. Each new row is a normalized sum
+of one of 16 existing vectors and 1/16 of an independent suffix vector.
+The default leaves all queries unchanged. The second file applies the same
+transformation to held-out queries to probe the updated clusters. Both
+fixtures contain exactly the same training rows. Run each device test
+in a separate slot.
+
+```bash
+for mode in hot near; do
+  args=()
+  if [[ "$mode" == near ]]; then args+=(--cluster-queries); fi
+  uv run --with numpy python scripts/bench/hbc_locality.py \
+    "$out/sample.f32" "$out/$mode.f32" --audit "${args[@]}"
+  bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/$mode-quality" \
+    /dev/vda 254:0 layouts-quality "$out/$mode.f32"
+done
+for profile in layouts layouts-window layouts-refill; do
+  bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/hot-$profile" \
+    /dev/vda 254:0 "$profile" "$out/hot.f32"
+done
+python3 -B scripts/bench/summarize_hbc_nodes.py layouts --localized "$out/hot-layouts"
+for profile in layouts-window layouts-refill; do
+  python3 -B scripts/bench/summarize_hbc_nodes.py "$profile" --localized \
+    "$out/hot-$profile" "$out/hot-layouts"
+done
+```
+
+For the public prefix above, one original query reached any inserted
+row in its exhaustive top ten. The three increments contributed 3, 1
+and 0 hits respectively. All 256 near-cluster queries reached inserted
+rows, with 804, 798 and 787 hits from successive increments. Neither
+sample had a tie at rank ten. This coverage audit measures the exhaustive
+reference set. Report the two ANN recall measurements separately.
+
+The localized report rejects a cycle that changes at least 75% of scan
+keys relative to the visible node count. The refill comparison also
+requires matching binary and sample digests, mutation breadth, sealed WAL
+sizes, output lengths and ordered results for each layout. The refill flag
+requests bounded reads for verified posting pages after eviction. Its
+presence alone cannot establish savings. Compare device operations,
+transferred bytes and warm serving on the same inputs.

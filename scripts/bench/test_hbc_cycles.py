@@ -67,6 +67,55 @@ def receipt():
 
 
 class TestCycles(unittest.TestCase):
+    def test_clustered_inserts_do_not_mutate_input(self):
+        import numpy as np
+        from hbc_locality import cluster
+
+        rows = np.eye(8, dtype=np.float32)
+        localized = cluster(rows, 4, 2)
+        np.testing.assert_array_equal(rows, np.eye(8))
+        np.testing.assert_array_equal(localized.argmax(axis=1), [0, 1, 0, 1])
+        np.testing.assert_allclose(np.linalg.norm(localized, axis=1), 1, atol=1e-6)
+        self.assertEqual(len(np.unique(localized, axis=0)), 4)
+        for bad in (0, 5):
+            with self.assertRaises(ValueError):
+                cluster(rows, 4, bad)
+
+    def test_query_coverage_counts_latest_rows_and_reports_ties(self):
+        import numpy as np
+        from hbc_locality import coverage
+
+        basis = np.eye(6, dtype=np.float32)
+        queries = np.array([basis[3], basis[4], basis[5], basis[0] + basis[5]])
+        metrics = coverage(basis[:3], basis[3:], queries, k=1)
+        self.assertEqual(metrics["hits_by_increment"], [1, 1, 1])
+        self.assertEqual(metrics["queries_reaching_inserts"], 3)
+        self.assertEqual(metrics["cutoff_ties"], 1)
+        with self.assertRaises(ValueError):
+            coverage(basis[:3], basis[3:], np.zeros((1, 6)), k=1)
+
+    def pinned_receipt(self, text):
+        return text.replace(
+            "quick phase=consolidating queries=15 p95_us=102",
+            "quick_publication pinned=true installed_ns=100000000 drain_ns=900000000 queries=1\nquick phase=consolidating queries=1 p95_us=1000000 max_us=1000000",
+        )
+
+    def test_pinned_search_outlives_publication(self):
+        source = self.pinned_receipt(receipt())
+        _, m = parse(source, 1)
+        self.assertEqual(m["reader drain ms"], 2700)
+        self.assertEqual(m["to publication ms"], 300)
+        self.assertEqual(m["3 checkpoint queries"], 1)
+        self.assertEqual(m["3 consolidating max us"], 1000000)
+        self.assertGreater(m["through publication/s"], m["incl checkpoint/s"])
+        for a, b in (
+            ("drain_ns=900000000", "drain_ns=900000001"),
+            ("pinned=true", "pinned=false"),
+            ("queries=1\nquick", "queries=2\nquick"),
+        ):
+            with self.subTest(a=a), self.assertRaises(ValueError):
+                parse(source.replace(a, b, 1), 1)
+
     def budget_receipt(self):
         source = receipt().replace(
             "quick_edges seed=false delta=true",
@@ -247,6 +296,28 @@ class TestCycles(unittest.TestCase):
                 f"info: dense posting checkpoint build started generation=3 sequence={end} wal_prefix_bytes=1600 kind=full chain_deltas=0 trigger=explicit changed_scan_keys=3 node_count=4 attempt=10_1\n"
                 + trigger,
             )
+        with self.assertRaisesRegex(ValueError, "pinned publication reader"):
+            node_trial(source, "full", True, small_delta=True, localized=True)
+        source = self.pinned_receipt(source)
+        with self.assertRaisesRegex(ValueError, "not a localized"):
+            node_trial(source, "full", True, small_delta=True, localized=True)
+        localized = source.replace("changed_scan_keys=3", "changed_scan_keys=2")
+        with self.assertRaises(ValueError):
+            node_trial(
+                localized, "full", True, small_delta=True, localized=True, refill=True
+            )
+        refilled = "refill_evicted=1\n" + localized
+        with self.assertRaisesRegex(ValueError, "unexpected eviction refill"):
+            node_trial(refilled, "full", True, small_delta=True, localized=True)
+        node_trial(
+            refilled, "full", True, small_delta=True, localized=True, refill=True
+        )
+        _, _, local_metrics = node_trial(
+            localized, "full", True, small_delta=True, localized=True
+        )
+        self.assertEqual(local_metrics["cycles"][0]["changed_scan_keys"], 2)
+        with self.assertRaisesRegex(ValueError, "not a broad"):
+            node_trial(localized, "full", True, small_delta=True)
         sample, _, metrics = node_trial(source, "full", True, small_delta=True)
         self.assertEqual(sample, "abc")
         self.assertEqual(metrics["wal_bytes"], 4800)

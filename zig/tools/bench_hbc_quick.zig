@@ -400,27 +400,42 @@ fn apply(idx: *Index, items: []const hbc.BatchInsertItem, through: usize, trace:
         t.* = .{ .wall_ns = done - started, .mutation_ns = mutated - started, .persist_ns = done - mutated, .writer_loads = Source.caller_loads -% loads, .writer_faults = BatchTrace.faults() - initial, .leaf_splits = idx.getWriteProfile().split_leaf_calls -| splits };
     }
 }
-fn checkpoint(idx: *Index, full: bool, expected: ?Order, times: []u64) !void {
-    var latency = Latency.init(times);
+fn checkpoint(io: std.Io, idx: *Index, full: bool, expected: ?Order, times: []u64) !void {
+    // The publisher must never wait for a cold search before installing a
+    // prepared generation. Hold the old view until its last search returns,
+    // even when the entire build fits inside that one query.
+    var reader: Reader = undefined;
+    if (expected) |ref| reader = .{
+        .snapshot = idx.captureQuerySnapshot() orelse return error.MissingSnapshot,
+        .expected = ref,
+        .latency = Latency.init(times),
+    };
+    defer if (expected != null) reader.snapshot.deinit();
+    var task = if (expected != null) try io.concurrent(Reader.run, .{&reader}) else null;
+    defer if (task) |*f| {
+        reader.stop.store(true, .release);
+        f.await(io) catch {};
+    };
+    if (expected != null) while (!reader.started.load(.acquire)) {
+        std.atomic.spinLoopHint();
+    };
     const t = now();
     try hbc.quickStart(idx, full);
     const dispatched = now();
-    if (expected) |ref| {
-        while (!idx.experimentalPostingCheckpointBuildCompleted()) {
-            const i = latency.n % queries;
-            const start = now();
-            const hits = try search(idx, i);
-            const end = now();
-            if (!std.meta.eql(hits, ref[i])) return error.BuildOrderChanged;
-            if (idx.experimentalPostingCheckpointBuildCompleted()) break;
-            latency.add(end - start);
-        }
-    }
     const job = try hbc.quickWait(idx);
     const prepared = now();
     if (!try idx.publishReadyExperimentalPostingCheckpointForRecovery()) return error.NotPublished;
     const installed = now();
-    if (expected != null) latency.report("consolidating");
+    if (task) |*f| {
+        reader.stop.store(true, .release);
+        const result = f.await(io);
+        task = null;
+        try result;
+        const joined = now();
+        if (reader.latency.n == 0) return error.NoOverlap;
+        reader.latency.report("consolidating");
+        std.debug.print("quick_publication pinned=true installed_ns={} drain_ns={} queries={}\n", .{ installed - t, joined - installed, reader.latency.n });
+    }
     // Only the three queue-boundary intervals add up to build_us.
     // The synchronous call can overlap a running or inline worker.
     std.debug.print("quick_boundaries full={} prequeue_ns={} queued_to_done_ns={} postcompletion_ns={} start_call_ns={}\n", .{ full, job.queued_ns -| t, job.completed_ns -| job.queued_ns, prepared -| job.completed_ns, dispatched -| t });
@@ -585,7 +600,7 @@ pub fn main(init: std.process.Init) !void {
         idx.setExperimentalPostingAuthorityTransitionPermitted(true);
         try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
         try apply(&idx, items[0..prefix], prefix, null);
-        try checkpoint(&idx, true, null, times);
+        try checkpoint(init.io, &idx, true, null, times);
         if (seed_override != null) resources.dense_scan_edges = normal_edges;
         if (quality and cycles > 1) {
             // Keep the exhaustive oracle and forced consolidation outside timed trials.
@@ -596,7 +611,7 @@ pub fn main(init: std.process.Init) !void {
                 while (offset < through) : (offset += 128)
                     try apply(&idx, items[offset..][0..128], offset + 128, null);
                 const fragmented = try collect(&idx, through);
-                try checkpoint(&idx, full_cycles, null, times);
+                try checkpoint(init.io, &idx, full_cycles, null, times);
                 const published = try collect(&idx, through);
                 if (!std.meta.eql(fragmented, published)) return error.ChangedOrder;
                 std.debug.print("quick_quality through={} ordered_hash={x}\n", .{ through, std.hash.Wyhash.hash(0, std.mem.asBytes(&published)) });
@@ -686,9 +701,9 @@ pub fn main(init: std.process.Init) !void {
                     if (!std.mem.eql(u8, std.mem.span(raw), "1")) return error.InvalidWritePressure;
                     var lease = resources.beginForegroundWrite();
                     defer lease.release();
-                    try checkpoint(&idx, full_cycles, if (mixed) final else null, times);
+                    try checkpoint(init.io, &idx, full_cycles, if (mixed) final else null, times);
                 } else {
-                    try checkpoint(&idx, full_cycles, if (mixed) final else null, times);
+                    try checkpoint(init.io, &idx, full_cycles, if (mixed) final else null, times);
                 }
                 if (mapped) try src.report("checkpoint", consolidation, now() - begin, prior_loads, false);
                 try src.probe(&idx, final, "published");
