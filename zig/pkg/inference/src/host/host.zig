@@ -1697,6 +1697,7 @@ pub fn linkedInferenceInvokeProvider(context: *const inference_bridge.ProviderIn
                         .target_tokens = cfg.defaultedTargetTokens(),
                         .overlap_tokens = cfg.defaultedOverlapTokens(),
                         .min_chars = cfg.text.min_chars,
+                        .hard_separator = cfg.text.hard_separator,
                         .separator = cfg.defaultedSeparator(),
                     },
                     .audio = .{

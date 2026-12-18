@@ -1829,6 +1829,7 @@ const ListFilterSet = struct {
     resolved: std.ArrayListUnmanaged(struct { list: []const u8, filter: *doc_set.ResolvedDocFilter }) = .empty,
     /// Composed parsed filters, alive as long as the filters resolved from them.
     composed: std.ArrayListUnmanaged(*const filter_predicate.Parsed) = .empty,
+    combined_json: std.ArrayListUnmanaged([]const u8) = .empty,
 
     fn deinit(self: *ListFilterSet) void {
         for (self.resolved.items) |entry| {
@@ -1838,6 +1839,8 @@ const ListFilterSet = struct {
         self.resolved.deinit(self.alloc);
         for (self.composed.items) |parsed| filter_predicate.destroyOwned(self.alloc, parsed);
         self.composed.deinit(self.alloc);
+        for (self.combined_json.items) |json| self.alloc.free(json);
+        self.combined_json.deinit(self.alloc);
     }
 
     fn request(self: *ListFilterSet, executor: anytype, base: types.SearchRequest, list: []const u8) !types.SearchRequest {
@@ -1851,7 +1854,11 @@ const ListFilterSet = struct {
             own
         else
             try std.fmt.allocPrint(self.alloc, "{{\"bool\":{{\"filter\":[{s},{s}]}}}}", .{ self.original.filter_query_json, own });
-        defer if (self.original.filter_query_json.len != 0) self.alloc.free(combined.filter_query_json);
+        if (self.original.filter_query_json.len != 0) {
+            errdefer self.alloc.free(combined.filter_query_json);
+            try self.combined_json.append(self.alloc, combined.filter_query_json);
+        }
+        combined.parsed_filter = null;
         // The combined filter's parsed form, built from the parsed parts.
         const own_parsed = filter_predicate.lookup(self.original.parsed_filters, own);
         const request_parsed = filter_predicate.cachedFor(self.original.parsed_filter, null, self.original.filter_query_json);
@@ -1867,10 +1874,20 @@ const ListFilterSet = struct {
                 combined.parsed_filter = composed;
             }
         }
+        // A chunk-backed member (including grouped match expansion) has
+        // no shared parent document-number space. Keep the predicate on
+        // this component for its parent-aware residual matcher. Start with
+        // base to retain the expansion's source IDs and visibility filters.
+        var resolved_filter = (try resolve(executor.ctx, self.alloc, combined)) orelse {
+            var component = base;
+            component.filter_query_json = combined.filter_query_json;
+            component.parsed_filter = combined.parsed_filter;
+            return component;
+        };
+        errdefer resolved_filter.deinit(self.alloc);
         const filter = try self.alloc.create(doc_set.ResolvedDocFilter);
         errdefer self.alloc.destroy(filter);
-        filter.* = (try resolve(executor.ctx, self.alloc, combined)) orelse return error.UnsupportedQueryRequest;
-        errdefer filter.deinit(self.alloc);
+        filter.* = resolved_filter;
         try self.resolved.append(self.alloc, .{ .list = list, .filter = filter });
         return withFilter(base, filter);
     }
@@ -2273,6 +2290,11 @@ pub const PassageFilter = struct {
     }
 };
 pub threadlocal var passage_filter: ?*PassageFilter = null;
+// Only the post-timing reopen oracle uses this. Adaptive cost observations
+// can otherwise switch a small filtered search between exact and ANN.
+pub threadlocal var passage_selected: ?[]const u8 = null;
+pub threadlocal var passage_route: ?[]const u8 = null;
+pub threadlocal var passage_verify_hbc: bool = false;
 
 test "passage cover retains exclusions and refuses stale generation, predicate or ordinal identity" {
     const a = std.testing.allocator;
@@ -4007,7 +4029,10 @@ fn groupedCandidateBudgetFromRaw(raw: ?[]const u8) u32 {
     return if (parsed == 0) std.math.maxInt(u32) else parsed;
 }
 
+pub threadlocal var test_grouped_candidate_budget: ?u32 = null;
+
 fn groupedCandidateBudget() u32 {
+    if (builtin.is_test) if (test_grouped_candidate_budget) |budget| return budget;
     return groupedCandidateBudgetFromRaw(getenv("ANTFLY_GROUPED_QUERY_CANDIDATE_BUDGET"));
 }
 
@@ -19510,8 +19535,8 @@ fn searchDenseInternal(
             .rerank_factor = resolveRerankFactor(effort),
             .filter_prefix = req.filter_prefix,
             .key_predicate = if (dense_residual) if (req.native_key_predicate) |predicate| .{ .ptr = predicate.ptr, .allows = predicate.allows, .allows_many = predicate.allows_many } else null else null,
-            .distance_over = req.distance_over,
-            .distance_under = req.distance_under,
+            .distance_over = dense.min_distance orelse req.distance_over,
+            .distance_under = dense.max_distance orelse req.distance_under,
             .filter_ids = effective_filter_ids,
             .exclude_ids = effective_exclude_ids,
             .deadline_ns = req.execution_deadline_ns,
@@ -19538,10 +19563,14 @@ fn searchDenseInternal(
             if (target == 0) break :blk 1000;
             break :blk @min(@as(u64, 1000), cache_slice.used_bytes *| 1000 / target);
         } else 1000;
-        const route = if (entry.leann_transient) DenseSearchRoute{
+        var route = if (entry.leann_transient) DenseSearchRoute{
             .exact_native_filter = false,
             .name = "leann",
             .reason = "leann_owns_transient_verification",
+        } else if (builtin.is_test and passage_verify_hbc) DenseSearchRoute{
+            .exact_native_filter = false,
+            .name = "hbc",
+            .reason = "reopen_verification",
         } else denseSearchRouteWithCosts(
             native_constraints.positive_filter,
             effective_native_filter_candidate_count,
@@ -19556,6 +19585,22 @@ fn searchDenseInternal(
             hbc_cache_pressured,
             hbc_cache_residency_permille,
         );
+        // Only the standalone fixture installs this thread-local control.
+        if (builtin.is_test) if (passage_route) |mode| {
+            if (entry.index.leann != null or entry.leann_transient or passage_verify_hbc) return error.InvalidRouteControl;
+            if (std.mem.eql(u8, mode, "exact")) {
+                if (!native_constraints.positive_filter or effective_native_filter_candidate_count == 0 or
+                    effective_native_filter_candidate_count > selectiveExactCandidateWorkBudget(entry.dims)) return error.UnsafeExactControl;
+                route.exact_native_filter = true;
+                route.name = "exact_native_filter";
+                route.reason = "benchmark_exact";
+            } else if (std.mem.eql(u8, mode, "hbc")) {
+                route.exact_native_filter = false;
+                route.name = "hbc";
+                route.reason = "benchmark_hbc";
+            } else if (!std.mem.eql(u8, mode, "auto")) return error.InvalidRouteControl;
+            passage_selected = route.name;
+        };
         if (entry.index.leann == null) entry.index.noteDenseRouteChoice(if (route.exact_native_filter) .exact else .hbc);
         profile.search_route = if (entry.index.leann != null and !route.exact_native_filter) "leann" else route.name;
         profile.route_reason = route.reason;
@@ -19621,6 +19666,10 @@ fn searchDenseInternal(
             if (bench_query_profile) {
                 const h = &profiled.profile;
                 const misses = &h.native_leaf_misses;
+                std.log.info("antfly_bench_dense_artifact_source native_attempts={} native_ns={} block_hits={} block_misses={} primary_keys={} primary_ns={} primary_sequence_mismatch={} primary_no_sequence={}", .{
+                    h.rerank_native_attempts, h.rerank_native_ns,  h.rerank_vector_block_hits,         h.rerank_vector_block_misses,
+                    h.rerank_primary_keys,    h.rerank_primary_ns, h.rerank_primary_sequence_mismatch, h.rerank_primary_no_sequence,
+                });
                 std.log.info("antfly_bench_dense_reopen overlay={d} wal={d} delta={d} no_directory={d} no_row={d} ineligible={d} invalid={d} binding_hits={d} binding_misses={d} physical_reads={d} read_wall_ns={d} key_ns={d} score_ns={d}", .{
                     misses.get(.overlay),         misses.get(.wal),               misses.get(.delta),             misses.get(.no_directory),    misses.get(.no_row),      misses.get(.ineligible),       misses.get(.invalid),
                     h.rerank_member_binding_hits, h.rerank_member_binding_misses, h.rerank_vector_physical_reads, h.rerank_read_worker_wall_ns, h.rerank_artifact_key_ns, h.rerank_artifact_distance_ns,

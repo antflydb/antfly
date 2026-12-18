@@ -9522,6 +9522,8 @@ pub const ApiHttpServer = struct {
                 .backfill_progress = @as(f64, @floatFromInt(index.backfill_progress_millis)) / 1000.0,
                 .replay_applied_sequence = index.replay_applied_sequence,
                 .replay_target_sequence = index.replay_target_sequence,
+                .capacity_blocked = index.capacity_blocked,
+                .floor_shortfall_bytes = index.floor_shortfall_bytes,
                 .replay_catch_up_required = index.replay_catch_up_required,
                 .dense_vector_projection_pending = index.dense_vector_projection_pending,
                 .dense_native_storage_phase = index.dense_native_storage_phase,
@@ -17734,6 +17736,7 @@ pub const ApiHttpServer = struct {
             error.TopologyChanged => return error.TopologyChanged,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityUnavailable,
             error.IndexRebuilding => return error.IndexRebuilding,
+            error.CapacityUnavailable => return error.CapacityUnavailable,
             error.QueryIndexNotFound => return error.QueryIndexNotFound,
             error.SemanticIndexRequired => return error.SemanticIndexRequired,
             error.AmbiguousSemanticIndex => return error.AmbiguousSemanticIndex,
@@ -17915,6 +17918,25 @@ pub const ApiHttpServer = struct {
                 else => return err,
             };
         }
+    }
+
+    /// Storage evaluates the credential filter on the full visible row in the projection snapshot.
+    pub fn lookupVisibleDocument(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        source: table_reads.TableReadSource,
+        table: []const u8,
+        key: []const u8,
+        opts: db_mod.types.LookupOptions,
+        consistency: raft_mod.ReadConsistency,
+        context: api_operation.RequestContext,
+        identity: ?AuthenticatedIdentity,
+    ) !?table_reads.LookupResponse {
+        const filter = try resolveEffectiveRowFilterJson(alloc, identity, table);
+        defer if (filter) |value| alloc.free(value);
+        var options = opts;
+        options.credential_filter_json = filter orelse "";
+        return self.lookupWithReadinessRetry(alloc, source, table, key, options, consistency, context);
     }
 
     /// Point reads use the same bounded cold-runtime readiness policy as
@@ -18193,6 +18215,7 @@ pub const ApiHttpServer = struct {
                 => return err,
                 error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
                 error.IndexRebuilding => return error.IndexRebuilding,
+                error.CapacityUnavailable => return error.CapacityUnavailable,
                 error.QueryIndexNotFound => return error.QueryIndexNotFound,
                 error.SemanticIndexRequired => return error.SemanticIndexRequired,
                 error.AmbiguousSemanticIndex => return error.AmbiguousSemanticIndex,
@@ -18286,6 +18309,7 @@ pub const ApiHttpServer = struct {
             error.CatalogGenerationChanged, error.ReadReceiptGenerationMismatch, error.RetainedQuerySnapshotUnavailable => return err,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.IndexRebuilding => return error.IndexRebuilding,
+            error.CapacityUnavailable => return error.CapacityUnavailable,
             error.QueryIndexNotFound => return error.QueryIndexNotFound,
             error.SemanticIndexRequired => return error.SemanticIndexRequired,
             error.AmbiguousSemanticIndex => return error.AmbiguousSemanticIndex,
@@ -18416,6 +18440,7 @@ pub const ApiHttpServer = struct {
             => return err,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.IndexRebuilding => return error.IndexRebuilding,
+            error.CapacityUnavailable => return error.CapacityUnavailable,
             error.QueryIndexNotFound => return error.QueryIndexNotFound,
             error.SemanticIndexRequired => return error.SemanticIndexRequired,
             error.AmbiguousSemanticIndex => return error.AmbiguousSemanticIndex,
@@ -21065,6 +21090,12 @@ pub const ApiHttpServer = struct {
             else => return error.InternalFailure,
         };
         defer alloc.free(assembled_indexes_json);
+        @import("resolvers.zig").validateNamespaces(self, alloc, table_name, assembled_indexes_json, request) catch |err| switch (err) {
+            error.ResolverMergeNamespaceChange => return error.ResolverMergeNamespaceChange,
+            error.Canceled => return error.Canceled,
+            error.DeadlineExceeded => return error.DeadlineExceeded,
+            else => return error.InternalFailure,
+        };
         // Opportunistically stamp stable producer identities onto legacy
         // executable owners while the API still has the deployment context
         // needed to resolve implicit endpoints.
@@ -21151,6 +21182,7 @@ pub const ApiHttpServer = struct {
         // even when this index is not itself an artifact consumer, so every
         // create-index mutation uses whole-definition compare-and-swap.
         const mutation_stamp = self.source.replaceTableDefinitionStamped(table_before, replacement) catch |err| switch (err) {
+            error.ResolverMergeNamespaceChange => return error.ResolverMergeNamespaceChange,
             error.MetadataMutationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
             error.MetadataMutationNotApplied => return error.MetadataMutationNotApplied,
             error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress => return error.NotLeader,
@@ -22315,10 +22347,11 @@ pub const ApiHttpServer = struct {
         };
 
         const binding = common_config.provider_transport_route.managedDefault(self.configuredInferenceAPIURL(), self.antfly_provider != null) catch return error.InternalFailure;
-        const admitted = indexes_api.addEnrichmentWithProviderBinding(alloc, table_before.indexes_json, artifact_name, enrichment_json, binding) catch |err| {
+        const admitted = indexes_api.addEnrichmentWithProviderBinding(alloc, table_before.indexes_json, artifact_name, enrichment_json, binding, request.create_artifact_only) catch |err| {
+            if (err == error.ArtifactAlreadyExists) return error.ArtifactAlreadyExists;
             std.log.warn("artifact enrichment validation failed stage=assemble_table table={s} artifact={s} err={s} request_id={s}", .{ table_name, artifact_name, @errorName(err), request.request_id });
             switch (err) {
-                error.EnrichmentInUse => return error.Conflict,
+                error.EnrichmentInUse => return error.DependencyConflict,
                 error.InvalidTableIndexMetadata, error.InvalidExtensionEnrichment => return error.InvalidEnrichmentRequest,
                 else => return error.InternalFailure,
             }
@@ -22401,7 +22434,8 @@ pub const ApiHttpServer = struct {
         self.source.replaceTableDefinition(table_before, replacement) catch |err| switch (err) {
             error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress => return error.NotLeader,
             error.TableNotFound => return error.NotFound,
-            error.IndexAliasGraphConflict, error.IndexReferencedByAlias, error.TableTransitionActive, error.TableGenerationChanged, error.ObjectTableDefinitionConflict, error.ImmutableTableStorageSettings => {
+            error.IndexReferencedByAlias => return error.DependencyConflict,
+            error.IndexAliasGraphConflict, error.TableTransitionActive, error.TableGenerationChanged, error.ObjectTableDefinitionConflict, error.ImmutableTableStorageSettings => {
                 std.log.warn("artifact enrichment metadata conflict table={s} artifact={s} err={s} request_id={s}", .{ table_name, artifact_name, @errorName(err), request.request_id });
                 return error.Conflict;
             },
@@ -27032,9 +27066,11 @@ pub const ApiHttpServer = struct {
             break :blk try a.dupe(u8, &std.fmt.bytesToHex(mac, .lower));
         } else "";
         var publication: MemoryPublicationAuthority = .{ .server = self, .alloc = a, .executor = executor, .signature = signature, .payload = grant_payload, .logical = logical, .table = table, .identity = &identity, .request = &request, .required = required };
+        var assertion_index: ?usize = null;
         var rejection: ?module.memory.Rejection = null;
         const context: module.memory.Context = .{
             .rejection = &rejection,
+            .assertion_index = &assertion_index,
             .branch = input.branch,
             .table_id = table_id orelse 0,
             .grant_ptr = &publication,
@@ -27116,6 +27152,10 @@ pub const ApiHttpServer = struct {
         }
         try self.checkMemoryTableAccess(a, request, table, module.memory.mutates(input.action));
         const result = service.execute(self.alloc, input.action, input.id, try @import("antfly-json").stringifyValueAlloc(a, input.body), input.idempotency_key) catch |err| {
+            if (input.action == .assertions or input.action == .observe) {
+                if (try module.assertionFailure(a, input.body, err, assertion_index)) |detail|
+                    return contextual_operations.jsonWithStatus(module.status(err), try std.json.Stringify.valueAlloc(self.alloc, detail, .{ .emit_null_optional_fields = false }), false);
+            }
             if (err == error.MemorySecretDetected) if (rejection) |detail| {
                 return contextual_operations.jsonWithStatus(400, try std.json.Stringify.valueAlloc(self.alloc, .{
                     .code = @errorName(err),
@@ -27598,17 +27638,11 @@ pub const ApiHttpServer = struct {
         defer if (proof) |token| self.alloc.free(token);
         lookup_options.opts.row_policy_principal_proof = proof orelse "";
         lookup_options.opts.row_policy_database = if (proof != null) database else "";
-        var result = (source.lookup(self.alloc, request.table_name, request.key, lookup_options.opts, .read_index) catch |err| switch (err) {
+        var result = (self.lookupVisibleDocument(self.alloc, source, request.table_name, request.key, lookup_options.opts, .read_index, .{}, authenticated_identity) catch |err| switch (err) {
             error.TableNotFound => return try contextual_operations.textAlloc(self.alloc, 404, "not found"),
             else => return err,
         }) orelse return try contextual_operations.textAlloc(self.alloc, 404, "not found");
         defer result.deinit(self.alloc);
-        const row_filter_json = try resolveEffectiveRowFilterJson(self.alloc, authenticated_identity, request.table_name);
-        defer if (row_filter_json) |value| self.alloc.free(value);
-        if (row_filter_json) |value| {
-            if (!(try self.docJsonMatchesRowFilter(request.key, result.json, value)))
-                return try contextual_operations.textAlloc(self.alloc, 404, "not found");
-        }
         return contextual_operations.json(try self.alloc.dupe(u8, result.json), false);
     }
 
@@ -28369,6 +28403,7 @@ pub const ApiHttpServer = struct {
             error.NotFound, error.TableNotFound => try contextual_operations.textAlloc(self.alloc, 404, "not found"),
             error.ModelNotFound => contextual_operations.json(try self.alloc.dupe(u8, "{\"error\":\"MODEL_NOT_FOUND\",\"message\":\"model not found\"}"), false),
             error.DocIdentityNamespaceMismatch => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .doc_identity_unavailable),
+            error.CapacityUnavailable => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .capacity_unavailable),
             error.IndexRebuilding => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .index_rebuilding),
             error.QueryIndexNotFound => blk: {
                 var response = try public_table_http.queryIndexNotFoundOwnedResponse(self.alloc);
@@ -29229,6 +29264,8 @@ pub const ApiHttpServer = struct {
         };
         defer parsed.deinit();
 
+        if (parsed.value.reasons.len != 0 and parsed.value.selection != .needs_review) return try publicOperationTextResponse(self.alloc, 400, "reasons require needs_review");
+        if (parsed.value.selection == .preview_review) return try publicOperationTextResponse(self.alloc, 400, "use dry_run on the bounded reprocess endpoint");
         const encoded = try self.artifact_reprocess_job_store.startJob(self.alloc, table_name, artifact_name, parsed.value);
         defer self.alloc.free(encoded);
         if (parsed.value.advance) {
@@ -29335,6 +29372,7 @@ pub const ApiHttpServer = struct {
             .from_key = if (shard_resumes.len > 0) "" else (running_state.next_key orelse running_state.from_key),
             .to_key = running_state.to_key,
             .selection = running_state.selection,
+            .reasons = running_state.reasons,
             .limit = running_state.limit,
             .shard_cursors = shard_resumes,
         };
@@ -37485,8 +37523,10 @@ test "artifact operations apply source document row filter visibility" {
     };
 
     const FakeReads = struct {
+        reads: usize = 0,
         fn source(self: *@This()) table_reads.TableReadSource {
             return .{
+                .supports_credential_filtered_lookup = true,
                 .ptr = self,
                 .vtable = &.{
                     .lookup = lookup,
@@ -37497,24 +37537,23 @@ test "artifact operations apply source document row filter visibility" {
         }
 
         fn lookup(
-            _: *anyopaque,
+            ptr: *anyopaque,
             inner_alloc: std.mem.Allocator,
             table_name: []const u8,
             key: []const u8,
-            _: db_mod.types.LookupOptions,
+            opts: db_mod.types.LookupOptions,
             _: raft_mod.ReadConsistency,
         ) !?table_reads.LookupResponse {
             if (!std.mem.eql(u8, table_name, "docs")) return null;
-            const json = if (std.mem.eql(u8, key, "doc:public"))
-                "{\"tenant\":\"acme\"}"
-            else if (std.mem.eql(u8, key, "doc:private"))
-                "{\"tenant\":\"other\"}"
+            const fake: *@This() = @ptrCast(@alignCast(ptr));
+            fake.reads += 1;
+            const json = if (std.mem.eql(u8, key, "doc:public")) "{\"tenant\":\"acme\",\"title\":\"example\"}" else if (std.mem.eql(u8, key, "doc:private")) "{\"tenant\":\"other\"}" else return null;
+            if (opts.credential_filter_json.len != 0 and !try search_pattern_filter.storedDocMatchesPatternFilter(inner_alloc, key, json, opts.credential_filter_json)) return null;
+            const selected = if (opts.fields.len != 0 and std.mem.eql(u8, opts.fields[0], "_chunks"))
+                try inner_alloc.dupe(u8, "{\"_chunks\":[]}")
             else
-                return null;
-            return .{
-                .json = try inner_alloc.dupe(u8, json),
-                .version = 1,
-            };
+                (try @import("antfly_local_sources").storage_db_document_query.lookupJsonWithOutput(inner_alloc, inner_alloc, json, opts)).json;
+            return .{ .json = selected, .version = 1 };
         }
 
         fn scan(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: []const u8, _: db_mod.types.ScanOptions, _: raft_mod.ReadConsistency) !?table_reads.ScanResponse {
@@ -37545,6 +37584,21 @@ test "artifact operations apply source document row filter visibility" {
     try std.testing.expect(!try server.sourceDocumentVisibleToIdentity("docs", "doc:private", identity));
     try std.testing.expect(!try server.sourceDocumentVisibleToIdentity("docs", "doc:missing", identity));
     try std.testing.expect(try server.sourceDocumentVisibleToIdentity("docs", "doc:private", null));
+    var unsupported = reads.source();
+    unsupported.supports_credential_filtered_lookup = false;
+    try std.testing.expectError(error.UnsupportedCredentialFilter, server.lookupVisibleDocument(alloc, unsupported, "docs", "doc:public", .{}, .read_index, .{}, identity));
+    const fields: db_mod.types.LookupOptions = .{ .fields = &.{"title"}, .include_all_fields = false };
+    var allowed = (try server.lookupVisibleDocument(alloc, reads.source(), "docs", "doc:public", fields, .read_index, .{}, identity)).?;
+    defer allowed.deinit(alloc);
+    try std.testing.expectEqualStrings("{\"title\":\"example\"}", allowed.json);
+    try std.testing.expect((try server.lookupVisibleDocument(alloc, reads.source(), "docs", "doc:private", fields, .read_index, .{}, identity)) == null);
+    const chunks: db_mod.types.LookupOptions = .{ .fields = &.{"_chunks"}, .include_all_fields = false };
+    const before_lookup = reads.reads;
+    var selected = (try server.lookupVisibleDocument(alloc, reads.source(), "docs", "doc:public", chunks, .read_index, .{}, identity)).?;
+    defer selected.deinit(alloc);
+    try std.testing.expectEqualStrings("{\"_chunks\":[]}", selected.json);
+    try std.testing.expectEqual(before_lookup + 1, reads.reads);
+    try std.testing.expect((try server.lookupVisibleDocument(alloc, reads.source(), "docs", "doc:private", chunks, .read_index, .{}, identity)) == null);
 }
 
 test "join auth applies read permission and row filters to joined tables" {
@@ -51221,6 +51275,7 @@ test "api http server preserves public query availability errors" {
         .{ .query_error = error.StorageReadTemporarilyUnavailable, .status = 503, .body = "", .json = true, .unavailable_code = "storage_read_temporarily_unavailable", .unavailable_message = "storage read temporarily unavailable" },
         .{ .query_error = error.StorageKernelOwnerStaleDescriptor, .status = 503, .body = "", .json = true, .unavailable_code = "storage_read_temporarily_unavailable", .unavailable_message = "storage read temporarily unavailable" },
         .{ .query_error = error.StorageBusy, .status = 503, .body = "", .json = true, .unavailable_code = "storage_read_temporarily_unavailable", .unavailable_message = "storage read temporarily unavailable" },
+        .{ .query_error = error.CapacityUnavailable, .status = 503, .body = "", .json = true, .unavailable_code = "capacity_unavailable", .unavailable_message = "Insufficient disk capacity for the storage reservation. Check available space and the disk safety floor." },
         .{ .query_error = error.IndexRebuilding, .status = 503, .body = "", .json = true, .unavailable_code = "index_rebuilding", .unavailable_message = "required index is rebuilding" },
         .{ .query_error = error.EmbedTransientFailure, .status = 503, .body = "", .json = true, .unavailable_code = "query_embedding_temporarily_unavailable", .unavailable_message = "query embedding temporarily unavailable" },
         .{ .query_error = error.RerankRateLimited, .status = 429, .body = "{\"code\":\"reranker_rate_limited\",\"message\":\"reranker rate limited\",\"retryable\":true}", .json = true, .retry_after = true },

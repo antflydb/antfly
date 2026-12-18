@@ -9888,6 +9888,20 @@ export interface components {
             /** @description Human-readable last extraction or materialization error summary, when available. */
             last_error_message?: string | null;
             reprocess?: components["schemas"]["DocumentArtifactReprocessStatus"];
+            /** @description Document-scoped resolver output when fetched by the configured resolution_artifact name. Reprocessing this alias refreshes its source artifact. */
+            resolution?: {
+                config_generation?: number;
+                skipped_mentions?: number;
+                entities?: {
+                    local_id?: string;
+                    decision?: string;
+                    confidence?: number;
+                    doc_ref?: {
+                        table?: string;
+                        key?: string;
+                    };
+                }[];
+            };
             /** @description Opaque JSON manifest for the artifact units and provenance. Present only for raw detail responses. Newly produced document-extraction generations include the declared execution policy under execution, including on failed generations; it is not a measured provider budget. Older manifests may omit it. */
             manifest_json?: string;
             /** @description Optional opaque JSON state for incremental processing. Present only for raw detail responses. */
@@ -14711,7 +14725,7 @@ export interface components {
              * @enum {string}
              */
             level: "unit" | "member";
-            /** @description Producer name; required for member traversal and omitted for unit traversal. */
+            /** @description Producer name. Required for members. For units, select one extraction producer before paging. */
             artifact?: string;
             /** @description Optional case-sensitive necessary literal for member traversal. The server may omit members only when their published text cannot contain it at the retained cut. Callers verify returned members. Unsupported or unproven plans may return the full traversal. */
             literal_hint?: {
@@ -14719,6 +14733,8 @@ export interface components {
                 field: string;
                 contains: string;
             };
+            /** @description For unit traversal, follow the unique extraction producer of this index alias. Mutually exclusive with artifact. */
+            index_alias?: string;
         };
         /**
          * @description The required public order for sequential hierarchy traversal. Specify
@@ -14809,7 +14825,7 @@ export interface components {
             /** @description Full-text index; defaults to the table's active full-text index. */
             index?: string;
         };
-        /** @description Exactly one of `text` or `vector`. Every semantic retriever in a request shares one query text and the same template, effort and distance bounds. */
+        /** @description Exactly one of `text` or `vector`. Semantic retrievers share one query text, template and effort. Each dense retriever has its own optional, exclusive distance bounds. Omitted bounds are open. Apply bounds before grouping, ranking and fusion. */
         SemanticRetriever: {
             /**
              * @description Embedding index to search. When omitted, Antfly binds the table's only eligible
@@ -14835,12 +14851,12 @@ export interface components {
             effort?: number;
             /**
              * Format: float
-             * @description Exclude results farther than this; replaces `distance_under`.
+             * @description Keep only distances strictly below this value on this dense retriever. For cosine, 0.30 keeps similarity above 0.70.
              */
             max_distance?: number;
             /**
              * Format: float
-             * @description Exclude results closer than this; replaces `distance_over`.
+             * @description Keep only distances strictly above this value on this dense retriever.
              */
             min_distance?: number;
         };
@@ -15043,6 +15059,19 @@ export interface components {
             profile?: boolean;
             value_verification?: components["schemas"]["ValueVerification"];
         };
+        /** @description Exclusive distance bounds in the dense index's native metric. Supply at least one. When both are set, min_distance must be smaller than max_distance. */
+        IndexDistanceBounds: {
+            /**
+             * Format: float
+             * @description Keep only distances strictly below this value. For cosine, 0.30 keeps similarity above 0.70.
+             */
+            max_distance?: number;
+            /**
+             * Format: float
+             * @description Keep only distances strictly above this value.
+             */
+            min_distance?: number;
+        };
         QueryRequest: {
             execution?: components["schemas"]["QueryExecution"];
             read_requirements?: components["schemas"]["ReadRequirements"];
@@ -15119,8 +15148,8 @@ export interface components {
              *     `fusion` combines them. When retrievers are present, `query` decides
              *     membership only and never scores. Replaces `full_text_search`,
              *     `full_text_index`, `semantic_search`, `embeddings`, `indexes`,
-             *     `embedding_template`, `search_effort`, `distance_under`, `distance_over`
-             *     and `graph_metric`, which remain accepted as aliases through v0.4 but may
+             *     `embedding_template`, `search_effort`, `distance_under`, `distance_over`,
+             *     `index_distance_bounds` and `graph_metric`, which remain accepted as aliases through v0.4 but may
              *     not be combined with `retrievers`. Graph operations reference a
              *     retriever's list as `$retrievers.<name>`.
              * @example {
@@ -15495,10 +15524,24 @@ export interface components {
              */
             search_before?: unknown[];
             /**
+             * @description Bounds keyed by selected dense index name for semantic_search or embeddings.
+             *     Apply before grouping, ranking and fusion. Unlisted indexes remain unbounded.
+             *     Cannot be combined with distance_under or distance_over.
+             *     With retrievers, set max_distance or min_distance directly on each semantic retriever instead.
+             * @example {
+             *       "video_visual_vectors_v2": {
+             *         "max_distance": 0.3
+             *       }
+             *     }
+             */
+            index_distance_bounds?: {
+                [key: string]: components["schemas"]["IndexDistanceBounds"];
+            };
+            /**
              * Format: float
              * @deprecated
              * @description Maximum distance threshold for semantic similarity search. Results with distance
-             *     greater than this value are excluded. Lower distances indicate higher similarity.
+             *     greater than or equal to this value are excluded. Lower distances indicate higher similarity.
              *
              *     Useful for filtering out low-confidence matches.
              * @example 0.5
@@ -15508,7 +15551,7 @@ export interface components {
              * Format: float
              * @deprecated
              * @description Minimum distance threshold for semantic similarity search. Results with distance
-             *     less than this value are excluded.
+             *     less than or equal to this value are excluded.
              *
              *     Useful for excluding near-exact duplicates or finding dissimilar documents.
              * @example 0.1
@@ -15955,6 +15998,42 @@ export interface components {
          *     when the request sets `profile: true`.
          */
         QueryProfile: {
+            /** @description Per-index dense search settings and contributions to the returned page. A zero count can also result from fusion or paging. */
+            dense_indexes?: {
+                [key: string]: {
+                    /** Format: int64 */
+                    k?: number;
+                    /** Format: float */
+                    max_distance?: number;
+                    /** Format: float */
+                    min_distance?: number;
+                    /** Format: int64 */
+                    page_hits?: number;
+                    /** @description Dense list contributions recorded at fusion for hits on this page. Omitted when fusion details are unavailable. */
+                    contributions?: {
+                        /**
+                         * Format: int64
+                         * @description One-based position on the returned page.
+                         */
+                        position: number;
+                        /**
+                         * Format: int64
+                         * @description One-based rank within this list before fusion.
+                         */
+                        rank: number;
+                        /**
+                         * Format: double
+                         * @description Raw score in the list.
+                         */
+                        score: number;
+                        /**
+                         * Format: double
+                         * @description Weighted score added by this list before reranking.
+                         */
+                        contribution: number;
+                    }[];
+                };
+            };
             /** @description Aggregation execution path, such as materialized_temporal or scan. Present when the executor reports it. */
             aggregation_execution?: string;
             /** @description Actual logical value verification work, summed across participating shards; plans describe selected physical fields and scan fallback reasons. Budgets remain per shard. */
@@ -18975,15 +19054,17 @@ export interface components {
         TextChunkOptions: {
             /** @description Target number of tokens per chunk. */
             target_tokens?: number;
-            /** @description Number of tokens to overlap between consecutive chunks. Helps maintain context across chunk boundaries. Only used by fixed-size chunkers. */
+            /** @description Fixed text requests default to 50 tokens, or ten percent rounded down for targets of 50 or less. */
             overlap_tokens?: number;
             /**
              * @description Minimum non-whitespace Unicode scalar values in a fixed text chunk. Shorter chunks are omitted before storage and embedding; original source offsets are preserved. Zero disables filtering (default). Does not filter model-aware media windows or image/audio chunks.
              * @default 0
              */
             min_chars?: number;
-            /** @description Separator string for splitting (e.g., '\n\n' for paragraphs). Only used by fixed-size chunkers. */
+            /** @description Preferred split point. Short sections may share a chunk by default. */
             separator?: string;
+            /** @description Prevent packing and overlap across the separator in fixed text chunk requests. */
+            hard_separator?: boolean;
         };
         /** @description Options specific to audio chunking. */
         AudioChunkOptions: {
@@ -20514,6 +20595,7 @@ export interface components {
             /** @description For a single choice, require this gap between the highest and second-highest cosine similarities. For multi_choice, require every score to be at least this distance from its own selection threshold; otherwise abstain. */
             min_margin?: number;
         };
+        /** @description GLiNER reserves parentheses and the schema markers [P], [L], [C], [E], [R], [DESCRIPTION], [EXAMPLE], [OUTPUT], [SEP_TEXT] and [SEP_STRUCT] in names, instructions, choice values and descriptions. Input text is unrestricted. */
         ChoiceDecisionQuestion: {
             /** @enum {string} */
             type: "choice";
@@ -26346,6 +26428,8 @@ export interface components {
             object: "chunk";
             /** @description Position of this chunk object in the response data array. */
             index: number;
+            /** @description Zero-based separator section containing the start of a text chunk, including empty sections. */
+            section_index?: number;
         };
         InferenceRerankRequest: {
             /**
@@ -26498,6 +26582,8 @@ export interface components {
         };
         /** @description Read exactly one of images, documents, or audio using capability-aware reader dispatch, with provenance and completion status. Supported video containers are read from their audio track only. */
         InferenceReadRequest: {
+            /** @description Return document source fingerprints and page counts without processing pages. */
+            metadata_only?: boolean;
             /**
              * @description Explicit reader, ASR, audio-capable generator, named target, or composed document model. ASR storage remains models_dir/transcribers/.
              * @example lightonai/LightOnOCR-3-0.8B

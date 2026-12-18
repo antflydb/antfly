@@ -889,6 +889,9 @@ pub const DeviceWaiter = struct {
 };
 
 pub const AdmissionRequest = struct {
+    /// Only embedding sessions with automatic scratch budgets opt in.
+    /// Shared, physical and intrinsic per-request limits always apply.
+    isolate_from_bulk_scratch: bool = false,
     device_start: DeviceStart = .ordinary,
     backend_class: BackendClass,
     limits: Limits,
@@ -1280,6 +1283,31 @@ pub const AdmissionLease = struct {
     live_settled_bytes: usize = 0,
     live_settled_epoch: u64 = 0,
 
+    /// Borrow an indivisible execution lease until the caller leaves its
+    /// execution scope. No bytes leave the physical or shared ledgers.
+    pub fn scopeBulkScratch(self: *const AdmissionLease) BulkScratchScope {
+        const controller = self.controller.?;
+        const index = backendClassIndex(self.retain_backend_class.?);
+        const bytes = self.amounts_by_backend[index].scratchTotalBytes();
+        spinLockAdmission(&controller.mutex);
+        defer controller.mutex.unlock();
+        controller.bulk_scratch[index] += bytes;
+        std.debug.assert(controller.bulk_scratch[index] <= controller.admitted_by_backend[index].scratchTotalBytes());
+        return .{ .controller = controller, .index = index, .bytes = bytes };
+    }
+
+    pub const BulkScratchScope = struct {
+        controller: *AdmissionController,
+        index: usize,
+        bytes: usize,
+
+        pub fn end(self: @This()) void {
+            spinLockAdmission(&self.controller.mutex);
+            defer self.controller.mutex.unlock();
+            self.controller.bulk_scratch[self.index] -= self.bytes;
+        }
+    };
+
     /// Exclusively borrows the source until commit/abort. Preparation can
     /// allocate shared-token metadata but changes no owned amounts or quota.
     /// Several DIFFERENT lease members can prepare before an atomic commit.
@@ -1510,6 +1538,7 @@ pub const AdmissionController = struct {
     /// shared physical domain, while workload/device policy is enforced against
     /// the matching backend bucket below.
     admitted: AdmissionAmounts = .{},
+    bulk_scratch: [backend_class_count]usize = @splat(0),
     admitted_by_backend: [backend_class_count]AdmissionAmounts =
         emptyAdmissionAmountsByBackend(),
     shared_limits: SharedAdmissionLimits = .{},
@@ -1859,6 +1888,13 @@ pub const AdmissionController = struct {
         pressure.* = null;
         const plan = try AdmissionPlan.init(requests);
         try plan.validateDomains(self, requests, null, failure);
+        // A mixed plan must honor the strictest caller. GLiNER can raise
+        // its own automatic floor above an embedding session's whole
+        // scratch allowance. Count peer embeddings against that allowance
+        // while retaining the full physical charge for every workload.
+        const isolate_bulk = for (requests) |request| {
+            if (!request.isolate_from_bulk_scratch) break false;
+        } else true;
         const amounts_by_backend = plan.amounts_by_backend;
         const limits_by_backend = plan.limits_by_backend;
         const active_backends = plan.active_backends;
@@ -1995,7 +2031,7 @@ pub const AdmissionController = struct {
                 );
                 try checkAdmissionLimitWithPressure(
                     domain_request_scratch,
-                    next_scratch,
+                    if (isolate_bulk) next_scratch - self.bulk_scratch[index] else next_scratch,
                     limits.scratch_limit_bytes,
                     .{ .domain_scratch = backend_class },
                     pressure,
@@ -7172,4 +7208,31 @@ test "read admission preflight includes required residency and leaves occupancy 
     try std.testing.expect(accepted.denial == null);
     try controller.validateRequests(&.{request});
     try std.testing.expectEqual(AdmissionAmounts{}, controller.snapshot());
+}
+
+test "automatic embedding admission isolates bulk scratch without bypassing shared or peer limits" {
+    var controller: AdmissionController = .{};
+    const limits: Limits = .{ .scratch_limit_bytes = gib(2), .combined_limit_bytes = gib(8) };
+    var extraction = try controller.tryAcquire(.gpu, .{ .scratch_limit_bytes = gib(3) }, .{ .backend_scratch_bytes = gib(3) }, false);
+    defer extraction.release();
+    const query: AdmissionRequest = .{ .backend_class = .gpu, .limits = limits, .amounts = .{ .host_scratch_bytes = 65536 }, .isolate_from_bulk_scratch = true };
+    {
+        const scope = extraction.scopeBulkScratch();
+        defer scope.end();
+        var lease = try controller.tryAcquireRequests(&.{query}, false);
+        defer lease.release();
+        try std.testing.expectEqual(gib(3) + 65536, controller.snapshot().scratchTotalBytes());
+        try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquire(.gpu, limits, query.amounts, false));
+        var peer = query;
+        peer.amounts = .{ .backend_scratch_bytes = gib(2) };
+        try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquireRequests(&.{peer}, false));
+        peer.amounts.backend_scratch_bytes += 1;
+        try std.testing.expectError(error.ResourceLimitExceeded, controller.tryAcquireRequests(&.{peer}, false));
+        controller.tightenInvocationQuotas(.{ .scratch_limit_bytes = gib(3) + 65536 });
+        try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquireRequests(&.{query}, false));
+    }
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquireRequests(&.{query}, false));
+    extraction.release();
+    var after = try controller.tryAcquireRequests(&.{query}, false);
+    defer after.release();
 }

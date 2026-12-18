@@ -27,6 +27,7 @@ pub fn chunkText(alloc: Allocator, text: []const u8, cfg: chunking_types.Config)
         .target_tokens = cfg.defaultedTargetTokens(),
         .overlap_tokens = cfg.defaultedOverlapTokens(),
         .max_chunks = cfg.max_chunks, // 0 = unlimited
+        .hard_separator = cfg.text.hard_separator,
         .separator = cfg.defaultedSeparator(),
         .min_chars = cfg.text.min_chars,
     });

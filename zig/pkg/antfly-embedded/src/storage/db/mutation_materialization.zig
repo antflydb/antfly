@@ -1019,6 +1019,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             total.hbc_split_internal_ns += profileDelta(after.split_internal_ns, before.split_internal_ns);
             total.hbc_refresh_quantized_ns += profileDelta(after.refresh_quantized_ns, before.refresh_quantized_ns);
             total.hbc_quantized_vector_load_ns += profileDelta(after.quantized_vector_load_ns, before.quantized_vector_load_ns);
+            total.hbc_quantized_append_load_ns += profileDelta(after.quantized_append_load_ns, before.quantized_append_load_ns);
             total.hbc_quantized_compute_ns += profileDelta(after.quantized_compute_ns, before.quantized_compute_ns);
             total.hbc_quantized_store_ns += profileDelta(after.quantized_store_ns, before.quantized_store_ns);
             total.hbc_quantized_encode_ns += profileDelta(after.quantized_encode_ns, before.quantized_encode_ns);
@@ -8871,17 +8872,19 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         defer alloc.free(unit_key);
                         const bytes = (try S.ownerField(db, "core").*.getStoreValue(alloc, unit_key)) orelse return error.ArtifactSeedNotAccepted;
                         defer alloc.free(bytes);
-                        const page_header = try std.json.parseFromSlice(struct { provenance: struct { page_bbox: ?[4]f64 = null, page_rotation: ?i32 = null, extraction_status: ?[]const u8 = null, source_sha256: ?[]const u8 = null } }, alloc, bytes, .{ .ignore_unknown_fields = true });
+                        const page_header = try std.json.parseFromSlice(struct { provenance: struct { page_bbox: ?[4]f64 = null, page_rotation: ?i32 = null, quality: ?struct { version: u8, status: []const u8 } = null, extraction_status: ?[]const u8 = null, source_sha256: ?[]const u8 = null } }, alloc, bytes, .{ .ignore_unknown_fields = true });
                         defer page_header.deinit();
                         const header = page_header.value.provenance;
                         const bounds = header.page_bbox orelse return error.ArtifactSeedNotAccepted;
                         if (page.review) |review| {
-                            if (!std.mem.eql(u8, header.extraction_status orelse "", "failed_ocr")) return error.ArtifactSeedNotAccepted;
+                            if (!std.mem.eql(u8, header.extraction_status orelse "", "failed_ocr") and !(header.quality != null and header.quality.?.version == 1 and std.mem.eql(u8, header.quality.?.status, "needs_review"))) return error.ArtifactSeedNotAccepted;
                             for (review.fragments) |fragment| {
                                 _ = @import("enrichment/pdf_page_review.zig").pageBox(fragment.bbox, bounds, header.page_rotation orelse 0) orelse return error.ArtifactSeedNotAccepted;
                             }
                             if (header.source_sha256) |digest| {
                                 if (!std.mem.eql(u8, digest, review.pdf_sha256)) return error.ArtifactSeedNotAccepted;
+                            } else if ((try completion.snapshot(alloc, existing_manifest.?)).pdf_sha256) |hash| {
+                                if (!std.mem.eql(u8, &hash, review.pdf_sha256)) return error.ArtifactSeedNotAccepted;
                             } else if (config.checksum_algorithm != null and config.checksum.len != 0) {
                                 if (!std.ascii.eqlIgnoreCase(config.checksum, review.pdf_sha256)) return error.ArtifactSeedNotAccepted;
                             } else if (metadata_fingerprint != null and !std.mem.startsWith(u8, source_url, "data:")) {
@@ -9148,23 +9151,40 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             };
             defer extraction.deinit(document_extraction_alloc);
             extraction.execution_json = request.execution_json;
+            var repair_record: ?[]const u8 = null;
+            defer if (repair_record) |bytes| alloc.free(bytes);
+            var repair_parsed: ?std.json.Parsed(std.json.Value) = null;
+            defer if (repair_parsed) |parsed| parsed.deinit();
+            var repair_units: []artifact_seeds.ExtractionUnit = &.{};
+            defer artifact_seeds.freeExtractionUnits(document_extraction_alloc, repair_units);
+            var by_number: std.AutoHashMapUnmanaged(u32, *const artifact_seeds.ExtractionUnit) = .empty;
+            defer by_number.deinit(document_extraction_alloc);
             if (extraction_seed == null and source_is_pdf) {
                 const key = try artifact_seed_chunks.repairKeyAlloc(alloc, request.doc_key, artifact_name);
                 defer alloc.free(key);
                 const record = try S.ownerField(db, "core").*.getStoreValue(alloc, key);
-                defer if (record) |bytes| alloc.free(bytes);
+                repair_record = record;
                 if (try artifact_seed_chunks.repairSeed(record, source_url, config_json)) |json| {
-                    var parsed = try std.json.parseFromSlice(std.json.Value, document_extraction_alloc, json, .{ .parse_numbers = false });
-                    defer parsed.deinit();
+                    const parsed = try std.json.parseFromSlice(std.json.Value, document_extraction_alloc, json, .{ .parse_numbers = false });
+                    repair_parsed = parsed;
                     const guard = (try artifact_seeds.extractionRepair(parsed.value)) orelse return error.InvalidArtifactSeed;
                     if (std.mem.eql(u8, guard.source_fingerprint, source_fingerprint)) {
-                        const pages = try artifact_seeds.decodeExtractionUnitsAlloc(document_extraction_alloc, parsed.value);
-                        defer artifact_seeds.freeExtractionUnits(document_extraction_alloc, pages);
-                        var by_number: std.AutoHashMapUnmanaged(u32, *const artifact_seeds.ExtractionUnit) = .empty;
-                        defer by_number.deinit(document_extraction_alloc);
+                        const pages = try artifact_seeds.decodeStoredRepairUnitsAlloc(document_extraction_alloc, parsed.value);
+                        repair_units = pages;
+                        var pdf_hash: ?[64]u8 = null;
                         for (pages) |*page| try by_number.put(document_extraction_alloc, page.page_number.?, page);
                         for (extraction.units) |*unit| {
                             const page = by_number.get(unit.page_number orelse continue) orelse continue;
+                            // The source metadata can stay unchanged while bytes change.
+                            if (page.review) |decision| {
+                                if (pdf_hash == null) {
+                                    var digest: [32]u8 = undefined;
+                                    std.crypto.hash.sha2.Sha256.hash(downloaded_mut.data, &digest, .{});
+                                    pdf_hash = std.fmt.bytesToHex(digest, .lower);
+                                }
+                                if (!std.mem.eql(u8, &pdf_hash.?, decision.pdf_sha256)) return error.ArtifactSeedNotAccepted;
+                                continue;
+                            }
                             const fixed = try @import("enrichment/seeded_extraction_units.zig").repairedUnitAlloc(document_extraction_alloc, page.*, unit.*);
                             unit.deinit(document_extraction_alloc);
                             unit.* = fixed;
@@ -9201,6 +9221,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             } else if (document_extraction_mod.ocrEnabledForRoute(config, extraction.route_type) or config.transcription_enabled) {
                 return error.MissingAssetProducer;
             }
+            // Apply the human suffix only after generation has finished.
+            if (by_number.count() != 0) for (extraction.units) |*unit| {
+                const page = by_number.get(unit.page_number orelse continue) orelse continue;
+                if (page.review) |decision| try @import("enrichment/pdf_page_review.zig").replayOwned(document_extraction_alloc, decision, page.review_generation, unit);
+            };
             document_extraction_mod.rebaseUnitCharOffsets(extraction.units);
             // Unit-scoped chunk seeds of this extraction's consumers become
             // those units' chunks, recorded with the unit text they were
@@ -10424,6 +10449,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
             try appendJsonFieldUsize(alloc, &out, &first, "unit_count", extraction.units.len);
             try appendJsonFieldUsize(alloc, &out, &first, "chunk_count", chunk_keys.len);
+            var quality_counts: document_extraction_mod.QualityCounts = .{};
             var ocr_attempted_count: usize = 0;
             var ocr_selected_count: usize = 0;
             var ocr_retained_embedded_count: usize = 0;
@@ -10431,6 +10457,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var failed_pages: [32]u32 = undefined;
             var failed_pages_len: usize = 0;
             for (extraction.units) |unit| {
+                quality_counts.record(unit);
                 if (!unit.ocr_attempted) continue;
                 ocr_attempted_count += 1;
                 if (unit.ocr_used) ocr_selected_count += 1;
@@ -10445,6 +10472,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
                 }
             }
+            const quality_json = try std.json.Stringify.valueAlloc(alloc, quality_counts.summary, .{});
+            defer alloc.free(quality_json);
+            try appendJsonFieldName(alloc, &out, &first, "quality_counts");
+            try out.appendSlice(alloc, quality_json);
             try appendJsonFieldUsize(alloc, &out, &first, "ocr_attempted_count", ocr_attempted_count);
             try appendJsonFieldUsize(alloc, &out, &first, "ocr_selected_count", ocr_selected_count);
             try appendJsonFieldUsize(alloc, &out, &first, "ocr_retained_embedded_count", ocr_retained_embedded_count);

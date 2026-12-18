@@ -29,6 +29,17 @@ pub fn enabledOverride(name: [*:0]const u8) ?bool {
     return std.mem.eql(u8, std.mem.span(value), "1");
 }
 
+/// The cold path grows a 256 KiB buffer only for a longer contiguous
+/// range of selected postings. Keep the benchmark control explicit so
+/// its receipt and the actual reader always resolve the same limit.
+pub fn orderedPostingSpan() usize {
+    if (@import("builtin").is_test) {
+        if (enabledOverride("ANTFLY_BENCH_WIDE_POSTINGS")) |wide|
+            return if (wide) 1024 * 1024 else 256 * 1024;
+    }
+    return 1024 * 1024;
+}
+
 // The fixture configures these before opening its read-only DB. Production
 // builds fold the selectors away and retain their usual point-read advice.
 pub const FrozenMappingAdvice = struct {

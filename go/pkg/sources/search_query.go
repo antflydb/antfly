@@ -47,13 +47,7 @@ type SearchRequest struct {
 	Matches         int                 `json:"matches,omitempty"`
 }
 
-func BuildSearchQuery(binding Binding, request SearchRequest) ([]byte, error) {
-	if err := ValidateSearchBindings(binding.SearchVersion, binding.Streams, binding.Artifacts); err != nil {
-		return nil, err
-	}
-	if binding.SearchVersion != SearchVersion {
-		return nil, fmt.Errorf("ranked stream retrieval requires search_version=2")
-	}
+func selectRankedStream(binding Binding, request SearchRequest) (*SearchStream, error) {
 	var selected *SearchStream
 	for i := range binding.Streams {
 		stream := &binding.Streams[i]
@@ -77,6 +71,20 @@ func BuildSearchQuery(binding Binding, request SearchRequest) ([]byte, error) {
 	}
 	if selected == nil || selected.Retrieval == nil {
 		return nil, fmt.Errorf("unknown or unavailable stream")
+	}
+	return selected, nil
+}
+
+func BuildSearchQuery(binding Binding, request SearchRequest) ([]byte, error) {
+	if err := ValidateSearchBindings(binding.SearchVersion, binding.Streams, binding.Artifacts); err != nil {
+		return nil, err
+	}
+	if binding.SearchVersion != SearchVersion {
+		return nil, fmt.Errorf("ranked stream retrieval requires search_version=2")
+	}
+	selected, err := selectRankedStream(binding, request)
+	if err != nil {
+		return nil, err
 	}
 	stream := *selected
 	if request.Limit == 0 {
@@ -182,6 +190,11 @@ func BuildSearchQuery(binding Binding, request SearchRequest) ([]byte, error) {
 // convergence immediately before querying; clients still inspect the returned
 // native consistency/policy context and must not treat this as a snapshot lease.
 func (p *Publisher) Search(ctx context.Context, binding Binding, request SearchRequest) ([]byte, error) {
+	return SearchIndexed(ctx, p, binding, request)
+}
+
+// SearchIndexed shares the native generation and publication checks with hosted clients.
+func SearchIndexed(ctx context.Context, p IndexedSearchClient, binding Binding, request SearchRequest) ([]byte, error) {
 	ctx = scopedSearchContext(ctx, binding)
 	if binding.Status != "searchable" || binding.ValidUntil == nil || time.Now().Unix() >= *binding.ValidUntil {
 		return nil, fmt.Errorf("source acquisition/access is not searchable")
@@ -190,20 +203,9 @@ func (p *Publisher) Search(ctx context.Context, binding Binding, request SearchR
 	if err != nil {
 		return nil, err
 	}
-	// The builder has already rejected ambiguous defaults.
-	var selected SearchStream
-	for _, stream := range binding.Streams {
-		if stream.Name == request.Stream {
-			selected = stream
-			break
-		}
-		if request.Stream == "" && stream.Retrieval != nil {
-			r := stream.Retrieval
-			if request.Mode == "semantic" && r.Semantic != nil && r.Semantic.Default || request.Mode == "full_text" && r.FullText != nil && r.FullText.Default {
-				selected = stream
-				break
-			}
-		}
+	selected, err := selectRankedStream(binding, request)
+	if err != nil {
+		return nil, err
 	}
 	indexName := ""
 	semantic := request.Mode == "semantic"
@@ -221,7 +223,7 @@ func (p *Publisher) Search(ctx context.Context, binding Binding, request SearchR
 		if err != nil {
 			return [32]byte{}, err
 		}
-		if err = checkNativeStream(selected, index, semantic); err != nil {
+		if err = checkNativeStream(*selected, index, semantic); err != nil {
 			return [32]byte{}, err
 		}
 		if !index.Status.Readiness.Complete || !index.Status.Readiness.Queryable {
@@ -295,6 +297,7 @@ func SearchConsistency(raw []byte) (string, error) {
 			RemoteSnapshot string          `json:"remote_snapshot"`
 			LiveRead       bool            `json:"live_read"`
 		} `json:"responses"`
+		Status         int             `json:"status"`
 		RemoteSnapshot string          `json:"remote_snapshot"`
 		LiveRead       bool            `json:"live_read"`
 		Error          json.RawMessage `json:"error"`
@@ -302,7 +305,7 @@ func SearchConsistency(raw []byte) (string, error) {
 	if err := json.Unmarshal(raw, &response); err != nil {
 		return "unknown", err
 	}
-	if len(response.Error) > 0 && string(response.Error) != "null" {
+	if response.Status >= 400 || len(response.Error) > 0 && string(response.Error) != "null" {
 		return "unknown", fmt.Errorf("native query failed")
 	}
 	if len(response.Responses) > 0 {

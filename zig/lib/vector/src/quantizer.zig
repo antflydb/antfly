@@ -348,15 +348,46 @@ pub const RaBitQuantizer = struct {
         qs.ex_codes = try resizeSlice(u64, self.alloc, qs.ex_codes, total * w);
         qs.ex_factors = try resizeSlice(f32, self.alloc, qs.ex_factors, total * 2);
         qs.ex_bits = self.ex_bits;
-        for (0..count) |i| {
+        _ = try self.encodeExtendedRows(qs, units, start, count, codec, w, self.ex_bits == 4 and count >= 16 and self.dims >= 128);
+    }
+
+    // A single invocation has one origin and one codec. Only encodeUnit's
+    // outputs are interchangeable. Distances and document rows stay separate.
+    fn encodeExtendedRows(self: *const RaBitQuantizer, qs: *proto.RaBitQuantizedVectorSet, units: []const f32, start: usize, count: usize, codec: rqx.Codec, w: usize, reuse: bool) !usize {
+        // Two ways keep interleaved duplicates from evicting each other
+        // on the first collision, with 1 KiB of batch-local scratch.
+        var slots: [128][2]u32 = undefined;
+        if (reuse) @memset(&slots, .{ 0, 0 });
+        var hits: usize = 0;
+        rows: for (0..count) |i| {
             const row = start + i;
             const words = qs.ex_codes[row * w ..][0..w];
+            const unit = units[i * self.dims ..][0..self.dims];
+            if (reuse and i < std.math.maxInt(u32)) {
+                const bytes = std.mem.sliceAsBytes(unit);
+                const slot = &slots[@as(u7, @truncate(std.hash.Wyhash.hash(0, bytes[0..16])))];
+                for (slot.*) |stored| {
+                    if (stored == 0) break;
+                    const prev: usize = stored - 1;
+                    const other = units[prev * self.dims ..][0..self.dims];
+                    if (std.mem.eql(u8, bytes, std.mem.sliceAsBytes(other))) {
+                        const src = start + prev;
+                        @memcpy(words, qs.ex_codes[src * w ..][0..w]);
+                        @memcpy(qs.ex_factors[row * 2 ..][0..2], qs.ex_factors[src * 2 ..][0..2]);
+                        hits += 1;
+                        continue :rows;
+                    }
+                }
+                slot[1] = slot[0];
+                slot[0] = @intCast(i + 1);
+            }
             @memset(words, 0);
             const code = std.mem.sliceAsBytes(words)[0..codec.codeBytes()];
-            const f = try codec.encodeUnit(self.alloc, units[i * self.dims ..][0..self.dims], code);
+            const f = try codec.encodeUnit(self.alloc, unit, code);
             qs.ex_factors[row * 2] = f.inv;
             qs.ex_factors[row * 2 + 1] = f.cos;
         }
+        return hits;
     }
 
     fn clearEx(self: *const RaBitQuantizer, qs: *proto.RaBitQuantizedVectorSet) void {
@@ -1388,6 +1419,77 @@ test "RaBitQuantizer multi-bit quantize frees each buffer once on allocation fai
                 if (!failing.has_induced_failure) break;
             } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
         }
+    }
+}
+
+test "four-bit duplicate residuals preserve extended codes and append offsets" {
+    const fast = @import("builtin").mode == .fast;
+    const alloc = if (fast) std.heap.smp_allocator else std.testing.allocator;
+    const d = if (fast) 768 else 131;
+    const n = if (fast) 512 else 64;
+    var q = try RaBitQuantizer.init(alloc, d, 42, .cosine);
+    defer q.deinit();
+    q.ex_bits = 4;
+    var prng = std.Random.DefaultPrng.init(42);
+    const rand = prng.random();
+    const data = try alloc.alloc(f32, n * d);
+    defer alloc.free(data);
+    const centroid: [d]f32 = @splat(0);
+    const codec = try rqx.Codec.init(d, 4, .cosine);
+    const w = proto.RaBitQuantizedVectorSet.exWordsPerRow(d, 4);
+    // Zero denotes distinct rows with forced fingerprint collisions.
+    // Two alternates between two different rows using the same slot.
+    for ([_]usize{ n, n / 7, 1, 0, 2 }) |unique| {
+        for (0..n) |i| {
+            const row = data[i * d ..][0..d];
+            if (unique != 0 and i >= unique) {
+                @memcpy(row, data[(i % unique) * d ..][0..d]);
+            } else {
+                for (row) |*x| x.* = rand.floatNorm(f32);
+                if (unique == 0 or unique == 2) @memset(row[0..4], 0);
+                _ = vec.normalize(row);
+            }
+        }
+        var set = try q.quantize(&centroid, data[0..d], 1);
+        defer set.deinit(alloc);
+        const prefix = try alloc.dupe(u64, set.ex_codes);
+        defer alloc.free(prefix);
+        try q.quantizeWithSet(&set, data, n);
+        if (!fast) {
+            // One-row calls bypass reuse. Check all encoded columns before
+            // benchmarking the extended encoder in isolation.
+            var scalar = try q.quantize(&centroid, data[0..d], 1);
+            defer scalar.deinit(alloc);
+            for (0..n) |i| try q.quantizeWithSet(&scalar, data[i * d ..][0..d], 1);
+            const want = try scalar.encode(alloc);
+            defer alloc.free(want);
+            const got = try set.encode(alloc);
+            defer alloc.free(got);
+            try std.testing.expectEqualSlices(u8, want, got);
+        }
+        const reference = try alloc.alloc(u64, (n + 1) * w);
+        defer alloc.free(reference);
+        const factors = try alloc.alloc(f32, (n + 1) * 2);
+        defer alloc.free(factors);
+        var control = proto.RaBitQuantizedVectorSet{ .ex_codes = reference, .ex_factors = factors };
+        var hits: usize = 0;
+        var elapsed = [_]i128{ 0, 0 };
+        for (0..if (fast) 12 else 1) |run| {
+            for (0..2) |j| {
+                const mode = (run + j) % 2;
+                const begin = std.Io.Clock.awake.now(std.testing.io);
+                const saved = try q.encodeExtendedRows(if (mode == 1) &set else &control, data, 1, n, codec, w, mode == 1);
+                elapsed[mode] += std.Io.Clock.awake.now(std.testing.io).nanoseconds - begin.nanoseconds;
+                if (mode == 1) hits = saved;
+            }
+            try std.testing.expectEqualSlices(u64, prefix, set.ex_codes[0..w]);
+            try std.testing.expectEqualSlices(u64, reference[w..], set.ex_codes[w..]);
+            try std.testing.expectEqualSlices(f32, factors[2..], set.ex_factors[2..]);
+        }
+        if (unique == 1) try std.testing.expectEqual(n - 1, hits);
+        if (unique == 2) try std.testing.expectEqual(n - 2, hits);
+        if (unique == 0 or unique == n) try std.testing.expectEqual(0, hits);
+        if (fast) std.debug.print("extended unique={} reused={} control_ns={} adaptive_ns={}\n", .{ unique, hits, elapsed[0], elapsed[1] });
     }
 }
 

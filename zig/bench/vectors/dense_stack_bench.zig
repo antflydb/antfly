@@ -14,13 +14,15 @@
 
 const std = @import("std");
 const antfly = @import("antfly-zig");
-const capi_mod = @import("antfly_capi");
-const capi_db = capi_mod.db;
-const capi = capi_mod.types;
+const capi_db = @import("local").capi_db;
+const capi = @import("local").capi_types;
 const platform_time = antfly.platform_time;
 const resource_manager_mod = antfly.resource_manager;
 
 const db_mod = antfly.db;
+
+// The C API reopens this same directory with its native source identity.
+const benchmark_namespace: db_mod.DocIdentityNamespace = .{ .table_id = 1, .shard_id = 1, .range_id = 1 };
 
 const Workload = enum {
     explicit_dense,
@@ -428,6 +430,8 @@ fn seedDenseDB(
 ) !IngestSummary {
     var deterministic_dense = db_mod.embedder.DeterministicDenseEmbedder{};
     var db = try db_mod.DB.open(alloc, path, .{
+        .identity_namespace = benchmark_namespace,
+        .online_source_authority = .native,
         .start_index_workers = !cfg.inline_derived,
         .enrichment = switch (cfg.workload) {
             .explicit_dense => .{},
@@ -724,7 +728,7 @@ fn writeBatchProfileJson(
         },
     );
     try writer.print(
-        ",\"hbc_insert_transform_ns\":{d},\"hbc_insert_store_vector_ns\":{d},\"hbc_insert_find_leaf_ns\":{d},\"hbc_insert_mutate_leaf_ns\":{d},\"hbc_insert_flush_metadata_ns\":{d},\"hbc_insert_commit_ns\":{d},\"hbc_save_node_ns\":{d},\"hbc_save_split_range_ns\":{d},\"hbc_update_parent_ns\":{d},\"hbc_split_leaf_ns\":{d},\"hbc_split_internal_ns\":{d},\"hbc_refresh_quantized_ns\":{d},\"hbc_quantized_vector_load_ns\":{d},\"hbc_quantized_compute_ns\":{d},\"hbc_quantized_store_ns\":{d},\"hbc_quantized_encode_ns\":{d},\"hbc_quantized_put_ns\":{d},\"hbc_bulk_build_store_ns\":{d},\"hbc_bulk_build_tree_ns\":{d}}}\n",
+        ",\"hbc_insert_transform_ns\":{d},\"hbc_insert_store_vector_ns\":{d},\"hbc_insert_find_leaf_ns\":{d},\"hbc_insert_mutate_leaf_ns\":{d},\"hbc_insert_flush_metadata_ns\":{d},\"hbc_insert_commit_ns\":{d},\"hbc_save_node_ns\":{d},\"hbc_save_split_range_ns\":{d},\"hbc_update_parent_ns\":{d},\"hbc_split_leaf_ns\":{d},\"hbc_split_internal_ns\":{d},\"hbc_refresh_quantized_ns\":{d},\"hbc_quantized_vector_load_ns\":{d},\"hbc_quantized_append_load_ns\":{d},\"hbc_quantized_compute_ns\":{d},\"hbc_quantized_store_ns\":{d},\"hbc_quantized_encode_ns\":{d},\"hbc_quantized_put_ns\":{d},\"hbc_bulk_build_store_ns\":{d},\"hbc_bulk_build_tree_ns\":{d}}}\n",
         .{
             profile.hbc_insert_transform_ns,
             profile.hbc_insert_store_vector_ns,
@@ -739,6 +743,7 @@ fn writeBatchProfileJson(
             profile.hbc_split_internal_ns,
             profile.hbc_refresh_quantized_ns,
             profile.hbc_quantized_vector_load_ns,
+            profile.hbc_quantized_append_load_ns,
             profile.hbc_quantized_compute_ns,
             profile.hbc_quantized_store_ns,
             profile.hbc_quantized_encode_ns,
@@ -933,7 +938,11 @@ fn encodeGeneratedChunkedDenseDocJson(alloc: std.mem.Allocator, body: []const u8
 
 fn runBench(alloc: std.mem.Allocator, path: []const u8, cfg: Config, queries: []const f32) !Result {
     var resource_manager = resource_manager_mod.ResourceManager.init(.{});
-    var db = try db_mod.DB.open(alloc, path, .{ .resource_manager = &resource_manager });
+    var db = try db_mod.DB.open(alloc, path, .{
+        .identity_namespace = benchmark_namespace,
+        .online_source_authority = .native,
+        .resource_manager = &resource_manager,
+    });
     var db_closed = false;
     defer if (!db_closed) db.close();
 
@@ -1186,7 +1195,9 @@ fn sliceBytes(bytes: []const u8) capi.Slice {
 }
 
 fn expectOk(code: capi.ErrorCode) !void {
-    if (code != .ok) return error.Internal;
+    if (code == .ok) return;
+    std.debug.print("dense stack C API error {s} ({s})\n", .{ @tagName(code), std.mem.span(capi_db.antfly_last_error_detail()) });
+    return error.Internal;
 }
 
 fn bytesToMiB(bytes: u64) f64 {

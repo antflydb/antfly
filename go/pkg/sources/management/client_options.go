@@ -27,7 +27,7 @@ import (
 // Options supplies request credentials and an optional HTTP client.
 type Options struct {
 	// HTTPClient is shallow-copied; redirects are always disabled.
-	// Nil uses a client with a 30-second timeout.
+	// Nil uses a 30-second timeout, or 55 seconds for source inference.
 	HTTPClient *http.Client
 
 	// Token is required and is called once per request.
@@ -52,7 +52,13 @@ func NewClientWithOptions(base string, opts Options) (*Client, error) {
 		client = *opts.HTTPClient
 	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &Client{base: strings.TrimRight(base, "/"), token: opts.Token, http: &client}, nil
+	c := &Client{base: strings.TrimRight(base, "/"), token: opts.Token, http: &client}
+	if opts.HTTPClient == nil {
+		inference := client
+		inference.Timeout = 55 * time.Second
+		c.inferenceHTTP = &inference
+	}
+	return c, nil
 }
 
 // TransportError reports a failure without exposing URLs or credentials.

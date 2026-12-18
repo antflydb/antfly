@@ -42,6 +42,7 @@ pub const TextChunkOptions = struct {
     target_tokens: u32 = 0,
     overlap_tokens: u32 = 0,
     min_chars: u32 = 0,
+    hard_separator: bool = false,
     separator: []const u8 = "",
 
     pub fn clone(self: TextChunkOptions, alloc: Allocator) !TextChunkOptions {
@@ -49,6 +50,7 @@ pub const TextChunkOptions = struct {
             .target_tokens = self.target_tokens,
             .overlap_tokens = self.overlap_tokens,
             .min_chars = self.min_chars,
+            .hard_separator = self.hard_separator,
             .separator = if (self.separator.len > 0) try alloc.dupe(u8, self.separator) else "",
         };
     }
@@ -255,6 +257,7 @@ fn textChunkOptionsFromOpenApi(alloc: Allocator, generated: ?api_openapi.TextChu
             std.math.cast(u32, minimum) orelse return error.InvalidChunkerConfig
         else
             0,
+        .hard_separator = value.hard_separator orelse false,
         .separator = if (value.separator) |separator| try alloc.dupe(u8, separator) else "",
     } else .{};
 }
@@ -296,10 +299,11 @@ fn openApiFromConfig(cfg: Config) CombinedChunkerConfig {
     return .{
         .max_chunks = if (cfg.max_chunks > 0) cfg.max_chunks else null,
         .threshold = cfg.threshold,
-        .text = if (cfg.text.target_tokens > 0 or cfg.text.overlap_tokens > 0 or cfg.text.min_chars > 0 or cfg.text.separator.len > 0) .{
+        .text = if (cfg.text.target_tokens > 0 or cfg.text.overlap_tokens > 0 or cfg.text.min_chars > 0 or cfg.text.hard_separator or cfg.text.separator.len > 0) .{
             .target_tokens = if (cfg.text.target_tokens > 0) cfg.text.target_tokens else null,
             .overlap_tokens = if (cfg.text.overlap_tokens > 0) cfg.text.overlap_tokens else null,
             .min_chars = if (cfg.text.min_chars > 0) cfg.text.min_chars else null,
+            .hard_separator = if (cfg.text.hard_separator) true else null,
             .separator = if (cfg.text.separator.len > 0) cfg.text.separator else null,
         } else null,
         .audio = if (cfg.audio.window_duration_ms > 0 or cfg.audio.overlap_duration_ms > 0) .{
@@ -378,4 +382,17 @@ test "chunker minimum content survives normalization clone and serialization" {
     defer decoded.deinit(a);
     try std.testing.expectEqual(@as(u32, 16), decoded.text.min_chars);
     try std.testing.expectError(error.InvalidChunkerConfig, parseConfigFromSlice(a, "{\"provider\":\"antfly\",\"text\":{\"min_chars\":1000001}}"));
+}
+
+test "hard separator survives without other text options" {
+    const a = std.testing.allocator;
+    var cfg = try parseConfigFromSlice(a, "{\"provider\":\"antfly\",\"text\":{\"hard_separator\":true}}");
+    defer cfg.deinit(a);
+    var copy = try cfg.clone(a);
+    defer copy.deinit(a);
+    const encoded = try stringifyAlloc(a, copy);
+    defer a.free(encoded);
+    var decoded = try parseConfigFromSlice(a, encoded);
+    defer decoded.deinit(a);
+    try std.testing.expect(decoded.text.hard_separator);
 }

@@ -121,10 +121,18 @@ pub const UninterruptibleGuard = struct {
     }
 };
 
+pub const DocumentDiagnostic = struct {
+    page_count: ?usize = null,
+    page_number: ?usize = null,
+    output_bytes: usize = 0,
+    max_output_bytes: usize = 0,
+};
+
 /// Request-scoped execution contract. `deadline_ns` is always in the process
 /// monotonic clock domain. The legacy check hook is retained so existing
 /// callers can migrate without weakening cancellation coverage.
 pub const InferenceExecutionControl = struct {
+    document_diagnostic: ?*DocumentDiagnostic = null,
     /// False only for Node-owned startup/offline work with no request waiter.
     request_owned: bool = true,
     /// Borrowed only by structured request work. Coalesced loads use their own

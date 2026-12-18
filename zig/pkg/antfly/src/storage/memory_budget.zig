@@ -165,8 +165,17 @@ pub const SmartResourceBudgets = struct {
     memory_limit_source: MemoryLimitSource = .unavailable,
 };
 
-pub fn smartResourceBudgets(process_memory_limit_bytes: usize) SmartResourceBudgets {
+fn serverResourceOptions() resource_manager_mod.Options {
     var options = resource_manager_mod.Options{};
+    const env = @import("antfly_platform").env;
+    options.disk_safety_floor_bytes = env.getenvU64("ANTFLY_DISK_SAFETY_FLOOR_BYTES") orelse options.disk_safety_floor_bytes;
+    options.disk_safety_floor_divisor = env.getenvU64("ANTFLY_DISK_SAFETY_FLOOR_DIVISOR") orelse options.disk_safety_floor_divisor;
+    options.disk_safety_floor_max_bytes = env.getenvU64("ANTFLY_DISK_SAFETY_FLOOR_MAX_BYTES") orelse options.disk_safety_floor_max_bytes;
+    return options;
+}
+
+pub fn smartResourceBudgets(process_memory_limit_bytes: usize) SmartResourceBudgets {
+    var options = serverResourceOptions();
     const explicit: ?u64 = if (process_memory_limit_bytes == 0) null else @intCast(process_memory_limit_bytes);
     const effective = resolveEffectiveMemoryLimit(explicit, detectedMemoryLimit()) orelse {
         const lsm_cache_budget = lsm_backend.DefaultCacheSizeBytes;
@@ -189,7 +198,7 @@ pub fn smartResourceBudgetsResolved(
 ) SmartResourceBudgets {
     if (process_memory_limit_bytes == 0) {
         const lsm_cache_budget = lsm_backend.DefaultCacheSizeBytes;
-        var options = resource_manager_mod.Options{};
+        var options = serverResourceOptions();
         options.budgets[@backingInt(resource_manager_mod.Slice.lsm_block_table_cache)] = resourceBudget(3, @intCast(lsm_cache_budget));
         return .{
             .options = options,
@@ -210,7 +219,7 @@ pub fn safeManagedHostMemory(total: u64) u64 {
 }
 
 pub fn smartResourceBudgetsForTotal(total: u64) SmartResourceBudgets {
-    var options = resource_manager_mod.Options{};
+    var options = serverResourceOptions();
     options.memory_budget = resourceBudget(3, safeManagedHostMemory(total));
 
     const lsm_hard = adaptiveSliceHardLimit(total, 4, MinSmartLsmCacheBytes, MaxSmartLsmCacheBytes);

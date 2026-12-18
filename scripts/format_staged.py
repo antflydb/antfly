@@ -59,6 +59,17 @@ def run(args, *, cwd, data=None, env=None):
                 time.sleep(INDEX_LOCK_RETRY_INTERVAL)
                 continue
             sys.stderr.buffer.write(error.stderr or b"")
+            # pnpm reports dependency failures on stdout, which otherwise
+            # contains formatted source and must not be echoed on failure.
+            if "pnpm" in args and any(
+                b"ERR_PNPM_VERIFY_DEPS_BEFORE_RUN" in (stream or b"")
+                for stream in (error.stdout, error.stderr)
+            ):
+                raise HookError(
+                    "pnpm could not verify TypeScript dependencies. Run "
+                    "'cd ts && node scripts/run-pinned-toolchain.mjs pnpm install "
+                    "--frozen-lockfile' in this worktree, then retry."
+                ) from error
             raise HookError(f"Command failed: {' '.join(args)}") from error
 
 
@@ -125,6 +136,10 @@ def format_staged(root, format_blob=None):
     def git(*args, data=None, env=None):
         return run(["git", "--literal-pathspecs", *args], cwd=root, data=data, env=env)
 
+    def git_path(name):
+        path = Path(os.fsdecode(git("rev-parse", "--git-path", name).rstrip(b"\n")))
+        return path if path.is_absolute() else Path(root) / path
+
     # Work only against a private index until every formatter has succeeded.
     # Git generates the patch, so renames, quoting, file modes, and new files
     # keep their normal Git semantics. Never restage the working-tree file.
@@ -136,21 +151,34 @@ def format_staged(root, format_blob=None):
         # concurrent `git add` cannot mix two versions of the index. Reading
         # a copy also never takes the real index's lock (`write-tree`
         # refreshes the index it reads).
-        real_index = Path(os.fsdecode(git("rev-parse", "--git-path", "index").strip()))
-        if not real_index.is_absolute():
-            real_index = Path(root) / real_index
+        real_index = git_path("index")
         snapshot = real_index.read_bytes()
         temporary_index.write_bytes(snapshot)
-        paths = git(
-            "diff",
-            "--cached",
-            "--no-color",
-            "--name-only",
-            "--diff-filter=ACMR",
-            "-z",
-            env=env,
-        ).split(b"\0")
-        paths = [os.fsdecode(path) for path in paths if path]
+
+        def changed_paths(*parent):
+            return git(
+                "diff",
+                "--cached",
+                "--no-color",
+                "--no-renames",
+                "--name-only",
+                "--diff-filter=ACMR",
+                "-z",
+                *parent,
+                "--",
+                env=env,
+            ).split(b"\0")
+
+        paths = [path for path in changed_paths() if path]
+        # The default diff compares only against HEAD. During a merge, an
+        # incoming file can be unchanged from another parent. Format only
+        # resolutions and edits that differ from every parent at that path.
+        merge_head = git_path("MERGE_HEAD")
+        if merge_head.exists():
+            for parent in merge_head.read_text().splitlines():
+                changed = set(changed_paths(parent))
+                paths = [path for path in paths if path in changed]
+        paths = [os.fsdecode(path) for path in paths]
         selected = [(path, formatter(root, path)) for path in paths]
         selected = [(path, command) for path, command in selected if command]
         if not selected:

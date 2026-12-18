@@ -109,6 +109,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_repair_failure;
     _ = @import("antfly_local_sources").storage_source_authority;
     _ = @import("antfly_local_sources").storage_committed_frame;
+    _ = @import("antfly_local_sources").storage_control_field_defaults;
     _ = @import("antfly_local_sources").storage_committed_history;
     _ = @import("antfly_local_sources").storage_history_admission_wire;
     _ = @import("antfly_local_sources").storage_history_decision_wire;

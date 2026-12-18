@@ -106,18 +106,13 @@ pub const SegmentData = union(enum) {
         return switch (self) {
             .native => |value| segment_mod.SegmentReader.initSource(allocator, value),
             .mmap, .artifact => blk: {
-                var reader = if (@import("antfly_platform").env.getenvBool("ANTFLY_EXPERIMENT_MAPPED_TEXT_PAGES"))
-                    try segment_mod.SegmentReader.initMapped(allocator, self.bytes())
-                else
-                    try segment_mod.SegmentReader.init(allocator, self.bytes());
+                const env = @import("antfly_platform").env;
+                var hints = false;
                 if (builtin.os.tag == .linux) {
-                    const env = @import("antfly_platform").env;
-                    // Only the checksum winner advises pages. A busy budget or
-                    // failed hint falls back to the same full verification.
-                    reader.mapped_crc_hints = env.getenvBoolDefault("ANTFLY_EXPERIMENT_MAPPED_TEXT_CRC", true);
-                    if (builtin.is_test) reader.mapped_crc_hints = env.getenvBoolDefault("ANTFLY_BENCH_TEXT_CRC_HINTS", reader.mapped_crc_hints);
+                    hints = env.getenvBoolDefault("ANTFLY_EXPERIMENT_MAPPED_TEXT_CRC", true);
+                    if (builtin.is_test) hints = env.getenvBoolDefault("ANTFLY_BENCH_TEXT_CRC_HINTS", hints);
                 }
-                break :blk reader;
+                break :blk segment_mod.SegmentReader.initLocalMapping(allocator, self.bytes(), env.getenvBool("ANTFLY_EXPERIMENT_MAPPED_TEXT_PAGES"), hints);
             },
             else => segment_mod.SegmentReader.init(allocator, self.bytes()),
         };
@@ -5736,6 +5731,37 @@ fn mapTestSegment(segment_bytes: []const u8) !SegmentData {
     );
     @memcpy(mapped, segment_bytes);
     return SegmentData.fromMapped(mapped);
+}
+
+test "mapped text CRC admission rejects late stored metadata corruption with and without hints" {
+    const a = std.testing.allocator;
+    var writer = segment_mod.SegmentWriter.init(a);
+    defer writer.deinit();
+    const id = try a.alloc(u8, 1024);
+    defer a.free(id);
+    @memset(id, 'x');
+    for (0..600) |i| {
+        std.mem.writeInt(u32, id[0..4], @intCast(i), .little);
+        try writer.addStoredDoc(id, "value");
+    }
+    const encoded = try writer.build();
+    defer a.free(encoded);
+    var data = try mapTestSegment(encoded);
+    defer data.deinit(a);
+    data.madviseAccessPattern();
+    const end = encoded.len;
+    const start = std.mem.readInt(u64, encoded[end - 48 ..][0..8], .big);
+    const len = std.mem.readInt(u64, encoded[end - 32 ..][0..8], .big);
+    try std.testing.expect(len > 512 * 1024);
+    const last: usize = @intCast(start + len - 1);
+    for ([_]bool{ false, true }) |hints| {
+        var reader = try segment_mod.SegmentReader.initLocalMapping(a, data.bytes(), false, hints);
+        defer reader.deinit();
+        try std.testing.expectEqual(600, reader.doc_count);
+        data.mmap[last] ^= 1;
+        defer data.mmap[last] ^= 1;
+        try std.testing.expectError(error.CrcMismatch, segment_mod.SegmentReader.initLocalMapping(a, data.bytes(), false, hints));
+    }
 }
 
 test "mapped text CRC verifies later windows and leaves heap readers unchanged" {

@@ -49,8 +49,8 @@ func exploreCmd(args []string) error {
 	if err := f.Parse(args); err != nil {
 		return err
 	}
-	// The hosted process uses a table-scoped read key. It never exposes that key
-	// or accepts arbitrary API paths, query bodies, or mutation operations.
+	// Ordinary exploration needs only table read access. Authenticated
+	// reviews opt into a fixed set of guarded journal and projection writes.
 	configured, err := parseExplorerCollections(*endpoint, *table, *collections)
 	if err != nil {
 		return err
@@ -80,10 +80,15 @@ func explorerHandler(tableURL string, client *http.Client) http.Handler {
 	return explorerHandlerWithStorage(tableURL, client, os.Getenv("GREPSTEIN_BUCKET"), gcsReadClient)
 }
 func explorerHandlerWithStorage(tableURL string, client *http.Client, bucket string, storageClient func(context.Context) (*http.Client, error)) http.Handler {
-	return boundExplorerRequests(explorerCollectionHandler(tableURL, "pdf", client, bucket, storageClient), 4)
+	return boundExplorerRequests(explorerCollection{tableURL: tableURL, Profile: "pdf"}.handler(client, bucket, storageClient), 4)
 }
-func explorerCollectionHandler(tableURL, profile string, client *http.Client, bucket string, storageClient func(context.Context) (*http.Client, error)) http.Handler {
+func (c explorerCollection) handler(client *http.Client, bucket string, storageClient func(context.Context) (*http.Client, error)) http.Handler {
+	tableURL, profile := c.tableURL, c.Profile
 	mux := http.NewServeMux()
+	if handler := reviewHandler(tableURL, client); profile == "pdf" && handler != nil {
+		mux.HandleFunc("GET /api/reviews", handler)
+		mux.HandleFunc("POST /api/reviews", handler)
+	}
 	mux.HandleFunc("GET /explorer.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -98,7 +103,9 @@ func explorerCollectionHandler(tableURL, profile string, client *http.Client, bu
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-src 'self'")
 		fmt.Fprint(w, explorerHTML)
 	})
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok") })
+	health := func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok") }
+	mux.HandleFunc("GET /healthz", health)
+	mux.HandleFunc("GET /api/health", health)
 	mux.HandleFunc("GET /api/search", func(w http.ResponseWriter, r *http.Request) {
 		q := strings.TrimSpace(r.URL.Query().Get("q"))
 		mode := r.URL.Query().Get("mode")
@@ -106,7 +113,7 @@ func explorerCollectionHandler(tableURL, profile string, client *http.Client, bu
 			http.Error(w, "Enter a query of at most 2048 bytes", 400)
 			return
 		}
-		payload, err := explorerProfileQuery(q, mode, profile)
+		payload, err := c.query(q, mode)
 		if err != nil {
 			http.Error(w, err.Error(), 400)
 			return
@@ -150,6 +157,10 @@ func explorerCollectionHandler(tableURL, profile string, client *http.Client, bu
 		}
 		if nested, ok := doc["_source"].(map[string]any); ok {
 			doc = nested
+		}
+		if expected := r.URL.Query().Get("version"); expected != "" && doc["version"] != expected {
+			http.Error(w, "Source version changed", 409)
+			return
 		}
 		original, _ := doc["original_url"].(string)
 		u, err := url.Parse(original)
@@ -217,7 +228,7 @@ func explorerCollectionHandler(tableURL, profile string, client *http.Client, bu
 func boundExplorerRequests(next http.Handler, limit int) http.Handler {
 	active := make(chan struct{}, limit)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/pdf" && r.URL.Path != "/original" {
+		if r.URL.Path == "/api/health" || (!strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/pdf" && r.URL.Path != "/original") {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -261,13 +272,18 @@ func writeExplorerSearchError(w http.ResponseWriter, err error) {
 }
 
 func explorerQuery(q, mode string) (map[string]any, error) {
-	return explorerProfileQuery(q, mode, "pdf")
+	return explorerCollection{Profile: "pdf"}.query(q, mode)
 }
-func explorerProfileQuery(q, mode, profile string) (map[string]any, error) {
-	payload := map[string]any{"limit": 20, "fields": []string{"title", "original_url", "metadata"}}
+func (c explorerCollection) query(q, mode string) (map[string]any, error) {
+	profile := c.Profile
+	payload := map[string]any{"limit": 20, "fields": []string{"title", "original_url", "metadata", "version"}}
 	switch mode {
 	case "", "text":
-		payload["full_text_index"] = corpusTextIndex
+		index := c.TextIndex
+		if index == "" {
+			index = corpusTextIndex
+		}
+		payload["full_text_index"] = index
 		payload["full_text_search"] = map[string]any{"match": q, "field": "text"}
 	case "semantic":
 		payload["semantic_search"] = q

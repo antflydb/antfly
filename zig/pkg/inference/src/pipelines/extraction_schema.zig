@@ -687,10 +687,16 @@ fn optionalText(obj: Object, name: []const u8, classification: bool) !?[]const u
 fn clean(value: Value, classification: bool) ![]const u8 {
     const str = try text(value);
     if (std.mem.trim(u8, str, " \t\r\n").len == 0 or !std.unicode.utf8ValidateSlice(str)) return error.InvalidExtractionName;
-    for ([_][]const u8{ "[P]", "[L]", "[C]", "[E]", "[R]", "[DESCRIPTION]", "[EXAMPLE]", "[OUTPUT]", "[SEP_TEXT]", "[SEP_STRUCT]" }) |marker|
-        if (std.mem.indexOf(u8, str, marker) != null) return error.ReservedExtractionMarker;
-    if (classification and (std.mem.indexOfScalar(u8, str, '(') != null or std.mem.indexOfScalar(u8, str, ')') != null)) return error.ReservedExtractionMarker;
+    if (reservedMarker(str, classification) != null) return error.ReservedExtractionMarker;
     return str;
+}
+pub fn reservedMarker(str: []const u8, classification: bool) ?[]const u8 {
+    for ([_][]const u8{ "[P]", "[L]", "[C]", "[E]", "[R]", "[DESCRIPTION]", "[EXAMPLE]", "[OUTPUT]", "[SEP_TEXT]", "[SEP_STRUCT]" }) |marker|
+        if (std.mem.indexOf(u8, str, marker) != null) return marker;
+    if (classification) for ([_][]const u8{ "(", ")" }) |token| {
+        if (std.mem.indexOf(u8, str, token) != null) return token;
+    };
+    return null;
 }
 fn unique(names: []const []const u8, name: []const u8) !void {
     for (names) |old| if (std.mem.eql(u8, name, old)) return error.DuplicateExtractionLabel;

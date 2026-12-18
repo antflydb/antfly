@@ -469,6 +469,22 @@ fn ensureIndexDefinitionScoped(
     if (existing) |existing_cfg| {
         if (replica_local_only and !try index_manager.isReplicaLocalIndex(alloc, existing_cfg)) return;
         if (existing_cfg.kind == .graph and kind == .graph) {
+            // A drop and recreate may coalesce before either targeted
+            // activation or full catalog reconciliation. Only an explicit
+            // incarnation change authorizes retirement. Replay only calls
+            // this helper for absent indexes.
+            if (existing_cfg.coverage_generation != desired.coverage_generation and
+                coverage_policy.incarnation(config_value) != null and config_value.object.contains("artifact"))
+            {
+                const previous = try std.json.parseFromSlice(std.json.Value, alloc, existing_cfg.config_json, .{});
+                defer previous.deinit();
+                if (previous.value == .object and previous.value.object.contains("artifact")) {
+                    if (try db.retireGraphGeneration(name, existing_cfg.coverage_generation)) summary.removed += 1;
+                    summary.pending += 1;
+                    summary.missing_graph_index = true;
+                    return;
+                }
+            }
             if (existing_cfg.coverage_generation == desired.coverage_generation and
                 !std.mem.eql(u8, existing_cfg.config_json, desired.config_json) and
                 try @import("../api/index_metadata.zig").isDagPromotion(alloc, existing_cfg.config_json, desired.config_json))

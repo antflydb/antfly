@@ -130,9 +130,6 @@ pub const RepairPagesSink = struct {
         const page = if (unit.page_number) |number| self.pages.fetchRemove(number) else null;
         const seed = page orelse return self.inner.on_unit(self.inner.ptr, unit);
         if (seed.value.review) |review| {
-            // A fresh OCR pass selects its own output. Only a retained, failed
-            // page of these exact PDF bytes accepts a fragment overlay.
-            if (!std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr")) return error.ArtifactSeedNotAccepted;
             var arena = std.heap.ArenaAllocator.init(self.alloc);
             defer arena.deinit();
             var observed = unit.*;

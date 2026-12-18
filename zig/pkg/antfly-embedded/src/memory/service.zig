@@ -194,6 +194,7 @@ fn rejectedEvidence(a: A, body: []const u8, policy: screening.Config) !?Rejectio
 }
 
 pub const Context = struct {
+    assertion_index: ?*?usize = null,
     rejection: ?*?Rejection = null,
     branch: []const u8 = "",
     table_id: u64 = 0,
@@ -3035,7 +3036,10 @@ const Run = struct {
         const claims = try self.screenTyped([]const t.Assertion, input);
         if (self.intake_report.redactions != before) for (claims) |claim| if (claim.embedding != null) return error.MemoryEmbeddingMismatch;
         if (claims.len > self.state.config.max_output_items) return error.MemoryInputTooLarge;
-        for (claims) |original| {
+        for (claims, 0..) |original, index| {
+            errdefer if (!generated) {
+                if (self.service.context.assertion_index) |out| out.* = index;
+            };
             var claim = original;
             if (!generated and std.mem.startsWith(u8, claim.producer, "managed:")) return error.MemoryProducerConflict;
             if (generated) claim.producer = try std.fmt.allocPrint(self.a, "managed:{d}", .{self.state.config.generation});

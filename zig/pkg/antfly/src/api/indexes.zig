@@ -379,7 +379,7 @@ pub fn addEnrichmentToTableIndexesJson(
     enrichment_name: []const u8,
     enrichment_json: []const u8,
 ) ![]u8 {
-    const admitted = try addEnrichmentWithProviderBinding(alloc, current_indexes_json, enrichment_name, enrichment_json, null);
+    const admitted = try addEnrichmentWithProviderBinding(alloc, current_indexes_json, enrichment_name, enrichment_json, null, false);
     alloc.free(admitted.enrichment_json);
     return admitted.indexes_json;
 }
@@ -395,6 +395,7 @@ pub fn addEnrichmentWithProviderBinding(
     enrichment_name: []const u8,
     enrichment_json: []const u8,
     binding: ?@import("httpx").EquivalentRoute,
+    create_only: bool,
 ) !AdmittedEnrichment {
     try @import("antfly_local_sources").privacy_catalog.ensureUserMutation(alloc, current_indexes_json, enrichment_name);
     try @import("antfly_local_sources").privacy_catalog.validateUserConfiguration(alloc, enrichment_json);
@@ -409,6 +410,18 @@ pub fn addEnrichmentWithProviderBinding(
         else => return error.InvalidTableIndexMetadata,
     };
     if (config.value != .object) return error.InvalidExtensionEnrichment;
+    // Check the exact snapshot used as the expected value for catalog CAS.
+    // Inline declarations and table-level declarations share a namespace.
+    if (create_only) {
+        var entries = root.iterator();
+        while (entries.next()) |entry| {
+            const value = entry.value_ptr.*;
+            const definitions = if (value == .object) value.object.get("enrichments") else if (std.mem.eql(u8, entry.key_ptr.*, "enrichments")) value else null;
+            if (definitions) |items| if (items == .array) {
+                for (items.array.items) |item| if (enrichmentValueNameEquals(item, enrichment_name)) return error.ArtifactAlreadyExists;
+            };
+        }
+    }
     try validateEmbeddingCardinality(root, enrichment_name, config.value);
     try @import("enrichment_catalog_update.zig").inheritProducer(config.arena.allocator(), root, enrichment_name, &config.value);
     const inherited_producer = try inheritedInlineEmbeddingProducerAlloc(alloc, root, enrichment_name, config.value);
@@ -563,7 +576,7 @@ pub fn encodeArtifactEnrichmentList(
     const scratch = arena.allocator();
     const parsed = try std.json.parseFromSlice(std.json.Value, scratch, encoded, .{});
     const artifacts = parsed.value.object.getPtr("artifacts").?;
-    for (artifacts.array.items) |*artifact| {
+    for (artifacts.array.items, enrichments[0..unique_len]) |*artifact, config| {
         if (artifact.object.get("chunker_json")) |legacy| {
             if (legacy == .string and legacy.string.len > 0) {
                 const chunker = std.json.parseFromSlice(std.json.Value, scratch, legacy.string, .{}) catch null;
@@ -578,6 +591,8 @@ pub fn encodeArtifactEnrichmentList(
         try appendPublicConfigValue(scratch, &public, artifact.*, null, .enrichment);
         var projected = try std.json.parseFromSlice(std.json.Value, scratch, public.items, .{});
         _ = projected.value.object.orderedRemove("chunker_json");
+        if (try @import("ocr_policy.zig").describe(scratch, config.producer_json)) |policy|
+            try projected.value.object.put(scratch, "ocr_policy", policy);
         artifact.* = projected.value;
     }
     return try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
@@ -2354,6 +2369,8 @@ const AggregatedIndexStatus = struct {
     replay_target_sequence: u64 = 0,
     source_replay: [64]db_mod.types.IndexSourceReplayStatus = @as([64]db_mod.types.IndexSourceReplayStatus, @splat(.{ .artifact_name = "" })),
     source_replay_count: usize = 0,
+    capacity_blocked: bool = false,
+    floor_shortfall_bytes: ?u64 = null,
     replay_catch_up_required: bool = false,
     // All observed physical consumers retain their own checkpoint fence;
     // shard-wide producer telemetry cannot establish this proof.
@@ -2975,6 +2992,10 @@ fn aggregateIndexStatusIndexed(
         aggregate.replay_applied_sequence += public_item.replay_applied_sequence;
         aggregate.replay_target_sequence += public_item.replay_target_sequence;
         for (public_item.source_replay) |source| accumulateSourceReplayStatus(&aggregate, source);
+        if (item.capacity_blocked) {
+            aggregate.capacity_blocked = true;
+            if (item.floor_shortfall_bytes) |n| aggregate.floor_shortfall_bytes = @max(aggregate.floor_shortfall_bytes orelse 0, n);
+        }
         if (public_item.replay_catch_up_required) aggregate.replay_catch_up_required = true;
         if (item.enrichment_failed) aggregate.enrichment_failed = true;
         if (item.repair_degraded) aggregate.repair_degraded = true;
@@ -4141,12 +4162,12 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
         (if (readiness_enrichment) |stats| stats.worker_failed else false);
     const terminal_load_failure = load_error != null and raw_load_error_matches_desired_incarnation;
     // Progress is a completion fraction, not merely a pulse from an active
-    // worker. Full-text runtime snapshots can legitimately retain their last
+    // worker. Graph and full-text snapshots can retain their last
     // cursor value after the worker settles; once the exact incarnation is
     // authoritative and every lifecycle fence is clear, expose the completed
     // state as 1.0. This keeps `ready`, indexed cardinality, and progress
     // mutually consistent for CLI/UI consumers.
-    if (index_type == .full_text and
+    if ((index_type == .full_text or (index_type == .graph and !item.graph_counts_pending)) and
         readiness_observation.completionFencesClear() and
         !backfill_active and
         !replay_catch_up_required and
@@ -4198,6 +4219,14 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
     try out.append(alloc, ',');
     try appendJsonString(alloc, out, "backfill_active");
     try out.appendSlice(alloc, if (backfill_active) ":true" else ":false");
+    if (@hasField(@TypeOf(item), "capacity_blocked") and item.capacity_blocked) {
+        try out.appendSlice(alloc, ",\"blocked_reason\":\"CapacityUnavailable\"");
+        if (item.floor_shortfall_bytes) |n| {
+            const amount = try std.fmt.allocPrint(alloc, ",\"floor_shortfall_bytes\":{d}", .{n});
+            defer alloc.free(amount);
+            try out.appendSlice(alloc, amount);
+        }
+    }
     try out.appendSlice(alloc, ",\"backfill_progress\":");
     const progress = try std.fmt.allocPrint(alloc, "{d:.3}", .{backfill_progress});
     defer alloc.free(progress);
@@ -8766,7 +8795,7 @@ fn consumerTests() type {
             const new = "{\"type\":\"document_extraction\",\"config\":{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"" ++ pinned ++ "\"}}}}";
             const replacement = try std.json.Stringify.valueAlloc(a, .{ .name = "units", .kind = "asset", .field = "url", .producer_json = new }, .{});
             defer a.free(replacement);
-            const result = try addEnrichmentWithProviderBinding(a, catalog, "units", replacement, try @import("httpx").EquivalentRoute.init("https://public.test/ai/v1", "https://private.test/ai/v1"));
+            const result = try addEnrichmentWithProviderBinding(a, catalog, "units", replacement, try @import("httpx").EquivalentRoute.init("https://public.test/ai/v1", "https://private.test/ai/v1"), false);
             defer a.free(result.indexes_json);
             defer a.free(result.enrichment_json);
             var local = try std.json.parseFromSlice(std.json.Value, a, result.enrichment_json, .{});

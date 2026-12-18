@@ -995,7 +995,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             extracted_rows,
                             generatedPrecomputeMode(req),
                             opts.force_generated_artifact_names,
-                            opts.force_only_incomplete_assets,
+                            opts.extraction_selection,
                             &preparation.generated_plan.?,
                             generated_memo,
                         );
@@ -1093,7 +1093,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         extracted_rows[0..extracted_rows_initialized],
                         generatedPrecomputeMode(effective_req),
                         opts.force_generated_artifact_names,
-                        opts.force_only_incomplete_assets,
+                        opts.extraction_selection,
                         null,
                         generated_memo,
                     );
@@ -1171,7 +1171,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (req.commit_requires != .direct_enrichments) return error.InvalidBatchRequest;
                 if (preparation.write_plan == null) preparation.write_plan = try S.ownerField(self, "core").*.index_manager.acquireWritePlanSnapshot();
                 if (preparation.generated == null and preparation.document_generated == null)
-                    preparation.document_generated = try prepareGeneratedEnrichments(self, preparation_alloc, effective_req, &.{}, .direct, &.{}, false, null, generated_memo);
+                    preparation.document_generated = try prepareGeneratedEnrichments(self, preparation_alloc, effective_req, &.{}, .direct, &.{}, .all, null, generated_memo);
                 try capturePreparedEnrichments(self, capture, effective_req, preparation.write_plan.?.plan(), if (preparation.generated) |*generated| generated else &preparation.document_generated.?);
                 errdefer if (capture.json) |json| {
                     capture.alloc.free(json);
@@ -2828,7 +2828,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         extracted[0..extracted_initialized],
                         generatedPrecomputeMode(effective_req),
                         opts.force_generated_artifact_names,
-                        opts.force_only_incomplete_assets,
+                        opts.extraction_selection,
                         null,
                         generated_memo,
                     );
@@ -4875,7 +4875,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (opts.checked_native_atomic == null and opts.prepared_commit_disposition != null) &opts.prepared_commit_disposition.?.deferred_source else null,
                 ) catch |err| {
                     if (opts.prepared_commit_disposition) |d| {
-                        if (d.deferred_source != null) d.source_mutation = snapshot_mutation.retain();
+                        if (d.deferred_source != null) {
+                            d.source_mutation = snapshot_mutation.retain();
+                            if (err == error.VectorPayloadAdmissionPending and !elide_semantic_noop_replay) {
+                                if (profile) |active_profile| active_profile.deferred_source_reservations += 1;
+                            }
+                        }
                     }
                     stage_span.end();
                     return err;

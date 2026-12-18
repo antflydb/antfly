@@ -306,3 +306,37 @@ test "native memory graph join rejects ambiguous table namespaces" {
         \\{"graph_results":{"links":{"nodes":[{"key":"a","table":"entities"},{"key":"a","table":"documents"}]}}}
     , "links"));
 }
+
+const AssertionFailure = struct {
+    code: []const u8,
+    @"error": []const u8,
+    retryable: bool = false,
+    assertion_index: usize,
+    path: []const u8,
+    conflicting_id: ?[]const u8 = null,
+    allowed_values: ?[]const []const u8 = null,
+};
+
+// Only expose the submitted ID on an authorized conflict. Never serialize claim values.
+pub fn assertionFailure(a: std.mem.Allocator, body: std.json.Value, err: anyerror, index: ?usize) !?AssertionFailure {
+    if (body != .object) return null;
+    const items = body.object.get("assertions") orelse return null;
+    if (items != .array) return null;
+    for (items.array.items, 0..) |item, n| {
+        if (item != .object) continue;
+        if (err == error.MemoryAssertionConflict and index == n) {
+            const id = item.object.get("id") orelse return null;
+            if (id != .string) return null;
+            return .{ .code = @errorName(err), .@"error" = "assertion ID already has different content", .assertion_index = n, .path = try std.fmt.allocPrint(a, "/assertions/{d}/id", .{n}), .conflicting_id = id.string };
+        }
+        for (item.object.keys(), item.object.values()) |key, value| {
+            if (err == error.UnknownField and std.meta.stringToEnum(std.meta.FieldEnum(memory.types.Assertion), key) == null) {
+                const escaped = try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, key, "~", "~0"), "/", "~1");
+                return .{ .code = @errorName(err), .@"error" = "unknown assertion field", .assertion_index = n, .path = try std.fmt.allocPrint(a, "/assertions/{d}/{s}", .{ n, escaped }) };
+            }
+            if (err == error.InvalidEnumTag and std.mem.eql(u8, key, "kind") and value == .string and std.meta.stringToEnum(memory.types.Kind, value.string) == null)
+                return .{ .code = @errorName(err), .@"error" = "unsupported assertion kind", .assertion_index = n, .path = try std.fmt.allocPrint(a, "/assertions/{d}/kind", .{n}), .allowed_values = std.meta.fieldNames(memory.types.Kind) };
+        }
+    }
+    return null;
+}

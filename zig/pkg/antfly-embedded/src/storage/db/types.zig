@@ -1248,6 +1248,7 @@ pub const DocumentArtifactManifest = struct {
     unsupported_reason: ?[]u8 = null,
     unit_count: usize = 0,
     chunk_count: usize = 0,
+    quality_counts: ?QualitySummary = null,
     ocr_attempted_count: usize = 0,
     ocr_selected_count: usize = 0,
     ocr_retained_embedded_count: usize = 0,
@@ -1555,6 +1556,10 @@ pub const TextQuery = union(enum) {
 pub const DenseKnnQuery = struct {
     vector: []const f32,
     k: u32 = 10,
+    /// Exclusive native distances for this list. Null inherits the legacy
+    /// request-wide option, which public callers cannot mix with local bounds.
+    min_distance: ?f32 = null,
+    max_distance: ?f32 = null,
 };
 
 pub const SparseKnnQuery = struct {
@@ -1729,6 +1734,8 @@ pub const LookupOptions = struct {
     /// Private metadata-coordinator probe. Public HTTP lookup parsing must
     /// never populate this field; it exposes no row data.
     row_policy_receipt: ?RowPolicyReceipt = null,
+    /// Resolved credential filter; evaluated on the full visible document before field projection.
+    credential_filter_json: []const u8 = "",
     /// Private optimistic observation: captures version and SHA256 of the
     /// exact primary bytes from one snapshot, regardless of JSON projection.
     include_primary_digest: bool = false,
@@ -2050,10 +2057,50 @@ pub const DocumentArtifactReprocessShardResume = struct {
     limit: u32 = 0,
 };
 
-pub const ArtifactReprocessSelection = enum { all, incomplete };
+pub const ReviewReason = enum(u3) {
+    footer_only,
+    uncovered_text_regions,
+    identifier_disagreement,
+    identifier_unverified,
+    low_confidence,
+    garbled_text,
+    redaction_marker,
+    table_fragment,
+    pub fn mask(items: []const ReviewReason) u8 {
+        var result: u8 = 0;
+        for (items) |item| result |= @as(u8, 1) << @backingInt(item);
+        return result;
+    }
+    pub fn matches(reason: ReviewReason, bits: u8) bool {
+        return bits == 0 or bits & (@as(u8, 1) << @backingInt(reason)) != 0;
+    }
+};
+pub const QualitySummary = struct {
+    version: u8 = 1,
+    accepted: usize = 0,
+    recovered: usize = 0,
+    needs_review: usize = 0,
+    unresolved: usize = 0,
+    failed: usize = 0,
+    unknown: usize = 0,
+    retryable_pages: usize = 0,
+    partial_reviews: usize = 0,
+    by_reason: [8]usize = @splat(0),
+    pub fn selected(self: @This(), bits: u8) usize {
+        if (self.version != 1) return 0;
+        if (bits == 0) return self.retryable_pages;
+        var n: usize = 0;
+        for (self.by_reason, 0..) |count, i| if (ReviewReason.matches(@fromBackingInt(@intCast(i)), bits)) {
+            n +|= count;
+        };
+        return n;
+    }
+};
+pub const ArtifactReprocessSelection = enum { all, incomplete, needs_review, preview_review };
 
 pub const DocumentArtifactTableReprocessRequest = struct {
     selection: ArtifactReprocessSelection = .all,
+    reasons: []const ReviewReason = &.{},
     from_key: []const u8 = "",
     to_key: []const u8 = "",
     limit: u32 = 100,
@@ -2067,7 +2114,7 @@ pub const DocumentArtifactTableReprocessRequest = struct {
         // Preserve the legacy initial-request envelope. Only actual resumes
         // add the marker; an empty cursor remains distinct from an open bound.
         inline for (comptime std.meta.fieldNames(@This())) |name| {
-            const emit = if (comptime std.mem.eql(u8, name, "resume_from_key")) self.resume_from_key else if (comptime std.mem.eql(u8, name, "selection")) self.selection != .all else true;
+            const emit = if (comptime std.mem.eql(u8, name, "resume_from_key")) self.resume_from_key else if (comptime std.mem.eql(u8, name, "selection")) self.selection != .all else if (comptime std.mem.eql(u8, name, "reasons")) self.reasons.len != 0 else true;
             if (emit) {
                 try writer.objectField(name);
                 try writer.write(@field(self, name));
@@ -2103,7 +2150,14 @@ pub const DocumentArtifactReprocessShardCursor = struct {
     }
 };
 
+pub const ReviewPreview = struct {
+    documents: usize = 0,
+    pages: usize = 0,
+    reused_ocr_pages: usize = 0,
+    unknown_documents: usize = 0,
+};
 pub const DocumentArtifactTableReprocessResult = struct {
+    review_preview: ?ReviewPreview = null,
     scanned: usize = 0,
     reprocessed: usize = 0,
     skipped: usize = 0,
@@ -2943,6 +2997,7 @@ pub fn canonicalHierarchyChildrenRequestIsValid(req: SearchRequest) bool {
     @setEvalBranchQuota(100_000);
     comptime auditHierarchyChildrenSearchRequestFields();
     const children = req.hierarchy_children orelse return !req.hierarchy_parent_admitted;
+    if (children.unit_artifact_name) |name| if (name.len == 0 or children.artifact_name != null) return false;
     if (children.literal_hint) |hint| if (children.artifact_name == null or !hint.valid()) return false;
     if (req.hierarchy_parent_admitted and children.artifact_name == null) return false;
     if (children.parent_level != .source or children.level != .unit) return false;
@@ -3182,6 +3237,9 @@ pub const MemberLiteralHint = struct {
     }
 };
 pub const HierarchyChildrenRequest = struct {
+    /// Optional scope for ordered extraction units. artifact_name selects
+    /// the distinct member scan with its own cursor and admission rules.
+    unit_artifact_name: ?[]const u8 = null,
     literal_hint: ?MemberLiteralHint = null,
     artifact_name: ?[]const u8 = null,
     parent_id: []const u8 = "",
@@ -3823,10 +3881,8 @@ pub fn cloneIndexScores(alloc: Allocator, scores: []const fusion_mod.IndexScore)
         alloc.free(cloned);
     }
     for (scores, 0..) |score, i| {
-        cloned[i] = .{
-            .index_name = try alloc.dupe(u8, score.index_name),
-            .score = score.score,
-        };
+        cloned[i] = score;
+        cloned[i].index_name = try alloc.dupe(u8, score.index_name);
         initialized += 1;
     }
     return cloned;
@@ -5799,6 +5855,8 @@ pub const DBIndexStats = struct {
     replay_target_sequence: u64 = 0,
     source_replay: []IndexSourceReplayStatus = &.{},
     checkpoint_replay_tail_sequence_count: u64 = 0,
+    capacity_blocked: bool = false,
+    floor_shortfall_bytes: ?u64 = null,
     replay_catch_up_required: bool = false,
     catch_up_active: bool = false,
     catch_up_phase: DenseCatchUpStats.Phase = .idle,

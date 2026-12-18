@@ -4276,6 +4276,8 @@ pub const DocumentArtifactManifest = struct {
     unit_count: i64,
     /// Number of indexable chunks derived from the units.
     chunk_count: i64,
+    /// Versioned page quality counts for this generation. Missing legacy evidence is unknown.
+    quality_counts: OpenApiOptionalNullable(std.json.ArrayHashMap(std.json.Value)) = .absent,
     /// Number of pages for which OCR was attempted.
     ocr_attempted_count: ?i64 = null,
     /// Number of pages where OCR text was selected over embedded text.
@@ -4307,6 +4309,8 @@ pub const DocumentArtifactManifest = struct {
     /// Human-readable last extraction or materialization error summary, when available.
     last_error_message: OpenApiOptionalNullable([]const u8) = .absent,
     reprocess: ?DocumentArtifactReprocessStatus = null,
+    /// Document-scoped resolver output when fetched by the configured resolution_artifact name. Reprocessing this alias refreshes its source artifact.
+    resolution: ?std.json.Value = null,
     /// Opaque JSON manifest for the artifact units and provenance. Present only for raw detail responses. Newly produced document-extraction generations include the declared execution policy under execution, including on failed generations; it is not a measured provider budget. Older manifests may omit it.
     manifest_json: ?[]const u8 = null,
     /// Optional opaque JSON state for incremental processing. Present only for raw detail responses.
@@ -4326,6 +4330,7 @@ pub const DocumentArtifactManifest = struct {
         .{ "unsupported_reason", "unsupported_reason", false },
         .{ "unit_count", "unit_count", false },
         .{ "chunk_count", "chunk_count", false },
+        .{ "quality_counts", "quality_counts", false },
         .{ "ocr_attempted_count", "ocr_attempted_count", true },
         .{ "ocr_selected_count", "ocr_selected_count", true },
         .{ "ocr_retained_embedded_count", "ocr_retained_embedded_count", true },
@@ -4342,6 +4347,7 @@ pub const DocumentArtifactManifest = struct {
         .{ "last_error_code", "last_error_code", false },
         .{ "last_error_message", "last_error_message", false },
         .{ "reprocess", "reprocess", true },
+        .{ "resolution", "resolution", true },
         .{ "manifest_json", "manifest_json", true },
         .{ "state_json", "state_json", false },
     };
@@ -4389,6 +4395,17 @@ pub const DocumentArtifactManifest = struct {
         try jw.write(self.unit_count);
         try jw.objectField("chunk_count");
         try jw.write(self.chunk_count);
+        switch (self.quality_counts) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("quality_counts");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("quality_counts");
+                try jw.write(value);
+            },
+        }
         if (self.ocr_attempted_count) |value| {
             try jw.objectField("ocr_attempted_count");
             try jw.write(value);
@@ -4453,6 +4470,10 @@ pub const DocumentArtifactManifest = struct {
             try jw.objectField("reprocess");
             try jw.write(value);
         }
+        if (self.resolution) |value| {
+            try jw.objectField("resolution");
+            try jw.write(value);
+        }
         if (self.manifest_json) |value| {
             try jw.objectField("manifest_json");
             try jw.write(value);
@@ -4495,7 +4516,9 @@ pub const DocumentArtifactReprocessFailure = struct {
 };
 
 pub const DocumentArtifactReprocessJob = struct {
-    /// all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+    /// Select pages matching any reason. Only valid for needs_review.
+    reasons: ?[]const []const u8 = null,
+    /// all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
     selection: ?[]const u8 = null,
     /// Server-assigned durable repair job identifier.
     job_id: u64,
@@ -4544,6 +4567,7 @@ pub const DocumentArtifactReprocessJob = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "reasons", "reasons", true },
         .{ "selection", "selection", true },
         .{ "job_id", "job_id", false },
         .{ "attempt_id", "attempt_id", false },
@@ -4579,6 +4603,10 @@ pub const DocumentArtifactReprocessJob = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.reasons) |value| {
+            try jw.objectField("reasons");
+            try jw.write(value);
+        }
         if (self.selection) |value| {
             try jw.objectField("selection");
             try jw.write(value);
@@ -4651,7 +4679,9 @@ pub const DocumentArtifactReprocessJob = struct {
 
 /// Request to create a durable table artifact reprocess job.
 pub const DocumentArtifactReprocessJobStartRequest = struct {
-    /// all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+    /// Select pages matching any reason. Only valid for needs_review.
+    reasons: ?[]const []const u8 = null,
+    /// all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
     selection: ?[]const u8 = null,
     /// Exclusive lower bound source document key.
     from_key: ?[]const u8 = null,
@@ -4664,6 +4694,7 @@ pub const DocumentArtifactReprocessJobStartRequest = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "reasons", "reasons", true },
         .{ "selection", "selection", true },
         .{ "from_key", "from_key", true },
         .{ "to_key", "to_key", true },
@@ -4681,6 +4712,10 @@ pub const DocumentArtifactReprocessJobStartRequest = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.reasons) |value| {
+            try jw.objectField("reasons");
+            try jw.write(value);
+        }
         if (self.selection) |value| {
             try jw.objectField("selection");
             try jw.write(value);
@@ -5003,7 +5038,11 @@ pub const DocumentArtifactRetryBacklog = struct {
 
 /// Bounded request for reprocessing a derived artifact across source rows in key order.
 pub const DocumentArtifactTableReprocessRequest = struct {
-    /// all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+    /// With needs_review, inspect retained quality evidence without scheduling work or calling inference.
+    dry_run: ?bool = null,
+    /// Select pages matching any reason. Only valid for needs_review.
+    reasons: ?[]const []const u8 = null,
+    /// all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
     selection: ?[]const u8 = null,
     /// Exclusive lower bound source document key. Use the prior response next_key to continue.
     from_key: ?[]const u8 = null,
@@ -5016,6 +5055,8 @@ pub const DocumentArtifactTableReprocessRequest = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "dry_run", "dry_run", true },
+        .{ "reasons", "reasons", true },
         .{ "selection", "selection", true },
         .{ "from_key", "from_key", true },
         .{ "to_key", "to_key", true },
@@ -5033,6 +5074,14 @@ pub const DocumentArtifactTableReprocessRequest = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.dry_run) |value| {
+            try jw.objectField("dry_run");
+            try jw.write(value);
+        }
+        if (self.reasons) |value| {
+            try jw.objectField("reasons");
+            try jw.write(value);
+        }
         if (self.selection) |value| {
             try jw.objectField("selection");
             try jw.write(value);
@@ -5058,8 +5107,9 @@ pub const DocumentArtifactTableReprocessRequest = struct {
 };
 
 pub const DocumentArtifactTableReprocessResponse = struct {
-    /// Indicates that reprocessing was accepted.
+    /// Indicates acceptance or a read-only estimate.
     reprocess: []const u8,
+    review_preview: OpenApiOptionalNullable(std.json.Value) = .absent,
     /// Completion state for this bounded pass. `in_progress` means the caller should persist the returned cursor(s) and schedule another pass; `complete` means no continuation cursor remains.
     reprocess_status: []const u8,
     /// Name of the derived artifact that was reprocessed.
@@ -5086,6 +5136,17 @@ pub const DocumentArtifactTableReprocessResponse = struct {
         try jw.beginObject();
         try jw.objectField("reprocess");
         try jw.write(self.reprocess);
+        switch (self.review_preview) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("review_preview");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("review_preview");
+                try jw.write(value);
+            },
+        }
         try jw.objectField("reprocess_status");
         try jw.write(self.reprocess_status);
         try jw.objectField("artifact_name");
@@ -6001,7 +6062,7 @@ pub const GlobalStatefulQueryRequest = struct {
     text: ?[]const u8 = null,
     /// Shorthand for one semantic retriever named `vector` over the table's only embeddings index of the vector's dimension (400 `semantic_index_required` when none fits, `ambiguous_semantic_index` when several do). May not be combined with `retrievers`; to name the index, use the `retrievers` form.
     vector: ?[]const f64 = null,
-    /// Named ranked sources. Each retriever produces one ranked list; with several, `fusion` combines them. When retrievers are present, `query` decides membership only and never scores. Replaces `full_text_search`, `full_text_index`, `semantic_search`, `embeddings`, `indexes`, `embedding_template`, `search_effort`, `distance_under`, `distance_over` and `graph_metric`, which remain accepted as aliases through v0.4 but may not be combined with `retrievers`. Graph operations reference a retriever's list as `$retrievers.<name>`.
+    /// Named ranked sources. Each retriever produces one ranked list; with several, `fusion` combines them. When retrievers are present, `query` decides membership only and never scores. Replaces `full_text_search`, `full_text_index`, `semantic_search`, `embeddings`, `indexes`, `embedding_template`, `search_effort`, `distance_under`, `distance_over`, `index_distance_bounds` and `graph_metric`, which remain accepted as aliases through v0.4 but may not be combined with `retrievers`. Graph operations reference a retriever's list as `$retrievers.<name>`.
     retrievers: ?std.json.ArrayHashMap(QueryRetriever) = null,
     fusion: ?QueryFusion = null,
     /// Ordered stages over the fused candidates, each at most once, run in the order given: a `graph_metric` blend, a `model` cross-encoder and an `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the candidate window of `evaluate`.
@@ -6054,9 +6115,11 @@ pub const GlobalStatefulQueryRequest = struct {
     search_after: ?[]const std.json.Value = null,
     /// Cursor for backward pagination. Pass the `_sort` values from the first hit of the current page exactly, including the appended `_id` tie-breaker. Values preserve their JSON types; for example numbers remain numbers, booleans remain booleans, and strings remain strings. Cursor values must be replayable JSON scalars; nulls, arrays, objects, and non-finite numbers are rejected. Mutually exclusive with `offset`. When `order_by` is omitted, Antfly uses `_id` ascending as the effective order and the cursor tuple must contain exactly one `_id` string. Supported for exact text-backed, match_all, and filter-only requests; not supported for semantic_search or count-only requests.
     search_before: ?[]const std.json.Value = null,
-    /// Maximum distance threshold for semantic similarity search. Results with distance greater than this value are excluded. Lower distances indicate higher similarity. Useful for filtering out low-confidence matches.
+    /// Bounds keyed by selected dense index name for semantic_search or embeddings. Apply before grouping, ranking and fusion. Unlisted indexes remain unbounded. Cannot be combined with distance_under or distance_over. With retrievers, set max_distance or min_distance directly on each semantic retriever instead.
+    index_distance_bounds: ?std.json.ArrayHashMap(IndexDistanceBounds) = null,
+    /// Maximum distance threshold for semantic similarity search. Results with distance greater than or equal to this value are excluded. Lower distances indicate higher similarity. Useful for filtering out low-confidence matches.
     distance_under: ?f32 = null,
-    /// Minimum distance threshold for semantic similarity search. Results with distance less than this value are excluded. Useful for excluding near-exact duplicates or finding dissimilar documents.
+    /// Minimum distance threshold for semantic similarity search. Results with distance less than or equal to this value are excluded. Useful for excluding near-exact duplicates or finding dissimilar documents.
     distance_over: ?f32 = null,
     /// Configuration for merging full-text and semantic search results. Only applies when both `full_text_search` and `semantic_search` are specified.
     merge_config: ?antfly_indexes_openapi.MergeConfig = null,
@@ -6123,6 +6186,7 @@ pub const GlobalStatefulQueryRequest = struct {
         .{ "order_by", "order_by", true },
         .{ "search_after", "search_after", true },
         .{ "search_before", "search_before", true },
+        .{ "index_distance_bounds", "index_distance_bounds", true },
         .{ "distance_under", "distance_under", true },
         .{ "distance_over", "distance_over", true },
         .{ "merge_config", "merge_config", false },
@@ -6299,6 +6363,10 @@ pub const GlobalStatefulQueryRequest = struct {
         }
         if (self.search_before) |value| {
             try jw.objectField("search_before");
+            try jw.write(value);
+        }
+        if (self.index_distance_bounds) |value| {
+            try jw.objectField("index_distance_bounds");
             try jw.write(value);
         }
         if (self.distance_under) |value| {
@@ -7376,10 +7444,12 @@ pub const HierarchyChildren = struct {
     parent: HierarchyChildParent,
     /// Child level to enumerate. Unit traversal reads the versioned extraction hierarchy rather than a relevance index, so empty and failed units are included. Member traversal requires artifact and seeks that producer's native storage prefixes within the selected source or parent.ids batch (up to 100). One global cursor orders the selected members; it includes generic assets and chunks. Scalar member payloads are returned as {"$": value} in _source so every query hit retains an object-shaped projection. Continuation requires the remote_snapshot returned with the first page.
     level: []const u8,
-    /// Producer name; required for member traversal and omitted for unit traversal.
+    /// Producer name. Required for members. For units, select one extraction producer before paging.
     artifact: ?[]const u8 = null,
     /// Optional case-sensitive necessary literal for member traversal. The server may omit members only when their published text cannot contain it at the retained cut. Callers verify returned members. Unsupported or unproven plans may return the full traversal.
     literal_hint: ?std.json.Value = null,
+    /// For unit traversal, follow the unique extraction producer of this index alias. Mutually exclusive with artifact.
+    index_alias: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -7387,6 +7457,7 @@ pub const HierarchyChildren = struct {
         .{ "level", "level", false },
         .{ "artifact", "artifact", true },
         .{ "literal_hint", "literal_hint", true },
+        .{ "index_alias", "index_alias", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -7409,6 +7480,10 @@ pub const HierarchyChildren = struct {
         }
         if (self.literal_hint) |value| {
             try jw.objectField("literal_hint");
+            try jw.write(value);
+        }
+        if (self.index_alias) |value| {
+            try jw.objectField("index_alias");
             try jw.write(value);
         }
         try jw.endObject();
@@ -7749,6 +7824,41 @@ pub const HighlightSpan = struct {
 pub const IncompleteDetails = struct {
     /// Why the agent stopped: - max_internal_iterations: Hit the configured max_internal_iterations limit - max_tokens: LLM output was truncated - no_tools: No tools were available for agentic mode - clarification_required: The agent needs a user decision before it can continue
     reason: []const u8,
+};
+
+/// Exclusive distance bounds in the dense index's native metric. Supply at least one. When both are set, min_distance must be smaller than max_distance.
+pub const IndexDistanceBounds = struct {
+    /// Keep only distances strictly below this value. For cosine, 0.30 keeps similarity above 0.70.
+    max_distance: ?f32 = null,
+    /// Keep only distances strictly above this value.
+    min_distance: ?f32 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "max_distance", "max_distance", true },
+        .{ "min_distance", "min_distance", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.max_distance) |value| {
+            try jw.objectField("max_distance");
+            try jw.write(value);
+        }
+        if (self.min_distance) |value| {
+            try jw.objectField("min_distance");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
 };
 
 pub const IndexEmbedderConfig = antfly_embeddings_openapi.IndexEmbedderConfig;
@@ -10545,6 +10655,8 @@ pub const QueryHitsTotal = struct {
 
 /// Detailed execution profiling for a query. Present in the response when the request sets `profile: true`.
 pub const QueryProfile = struct {
+    /// Per-index dense search settings and contributions to the returned page. A zero count can also result from fusion or paging.
+    dense_indexes: ?std.json.ArrayHashMap(std.json.Value) = null,
     /// Aggregation execution path, such as materialized_temporal or scan. Present when the executor reports it.
     aggregation_execution: ?[]const u8 = null,
     /// Actual logical value verification work, summed across participating shards; plans describe selected physical fields and scan fallback reasons. Budgets remain per shard.
@@ -10564,6 +10676,7 @@ pub const QueryProfile = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "dense_indexes", "dense_indexes", true },
         .{ "aggregation_execution", "aggregation_execution", true },
         .{ "value_verification", "value_verification", true },
         .{ "shards", "shards", true },
@@ -10584,6 +10697,10 @@ pub const QueryProfile = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.dense_indexes) |value| {
+            try jw.objectField("dense_indexes");
+            try jw.write(value);
+        }
         if (self.aggregation_execution) |value| {
             try jw.objectField("aggregation_execution");
             try jw.write(value);
@@ -10635,7 +10752,7 @@ pub const QueryRequest = struct {
     text: ?[]const u8 = null,
     /// Shorthand for one semantic retriever named `vector` over the table's only embeddings index of the vector's dimension (400 `semantic_index_required` when none fits, `ambiguous_semantic_index` when several do). May not be combined with `retrievers`; to name the index, use the `retrievers` form.
     vector: ?[]const f64 = null,
-    /// Named ranked sources. Each retriever produces one ranked list; with several, `fusion` combines them. When retrievers are present, `query` decides membership only and never scores. Replaces `full_text_search`, `full_text_index`, `semantic_search`, `embeddings`, `indexes`, `embedding_template`, `search_effort`, `distance_under`, `distance_over` and `graph_metric`, which remain accepted as aliases through v0.4 but may not be combined with `retrievers`. Graph operations reference a retriever's list as `$retrievers.<name>`.
+    /// Named ranked sources. Each retriever produces one ranked list; with several, `fusion` combines them. When retrievers are present, `query` decides membership only and never scores. Replaces `full_text_search`, `full_text_index`, `semantic_search`, `embeddings`, `indexes`, `embedding_template`, `search_effort`, `distance_under`, `distance_over`, `index_distance_bounds` and `graph_metric`, which remain accepted as aliases through v0.4 but may not be combined with `retrievers`. Graph operations reference a retriever's list as `$retrievers.<name>`.
     retrievers: ?std.json.ArrayHashMap(QueryRetriever) = null,
     fusion: ?QueryFusion = null,
     /// Ordered stages over the fused candidates, each at most once, run in the order given: a `graph_metric` blend, a `model` cross-encoder and an `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the candidate window of `evaluate`.
@@ -10688,9 +10805,11 @@ pub const QueryRequest = struct {
     search_after: ?[]const std.json.Value = null,
     /// Cursor for backward pagination. Pass the `_sort` values from the first hit of the current page exactly, including the appended `_id` tie-breaker. Values preserve their JSON types; for example numbers remain numbers, booleans remain booleans, and strings remain strings. Cursor values must be replayable JSON scalars; nulls, arrays, objects, and non-finite numbers are rejected. Mutually exclusive with `offset`. When `order_by` is omitted, Antfly uses `_id` ascending as the effective order and the cursor tuple must contain exactly one `_id` string. Supported for exact text-backed, match_all, and filter-only requests; not supported for semantic_search or count-only requests.
     search_before: ?[]const std.json.Value = null,
-    /// Maximum distance threshold for semantic similarity search. Results with distance greater than this value are excluded. Lower distances indicate higher similarity. Useful for filtering out low-confidence matches.
+    /// Bounds keyed by selected dense index name for semantic_search or embeddings. Apply before grouping, ranking and fusion. Unlisted indexes remain unbounded. Cannot be combined with distance_under or distance_over. With retrievers, set max_distance or min_distance directly on each semantic retriever instead.
+    index_distance_bounds: ?std.json.ArrayHashMap(IndexDistanceBounds) = null,
+    /// Maximum distance threshold for semantic similarity search. Results with distance greater than or equal to this value are excluded. Lower distances indicate higher similarity. Useful for filtering out low-confidence matches.
     distance_under: ?f32 = null,
-    /// Minimum distance threshold for semantic similarity search. Results with distance less than this value are excluded. Useful for excluding near-exact duplicates or finding dissimilar documents.
+    /// Minimum distance threshold for semantic similarity search. Results with distance less than or equal to this value are excluded. Useful for excluding near-exact duplicates or finding dissimilar documents.
     distance_over: ?f32 = null,
     /// Configuration for merging full-text and semantic search results. Only applies when both `full_text_search` and `semantic_search` are specified.
     merge_config: ?antfly_indexes_openapi.MergeConfig = null,
@@ -10752,6 +10871,7 @@ pub const QueryRequest = struct {
         .{ "order_by", "order_by", true },
         .{ "search_after", "search_after", true },
         .{ "search_before", "search_before", true },
+        .{ "index_distance_bounds", "index_distance_bounds", true },
         .{ "distance_under", "distance_under", true },
         .{ "distance_over", "distance_over", true },
         .{ "merge_config", "merge_config", false },
@@ -10925,6 +11045,10 @@ pub const QueryRequest = struct {
         }
         if (self.search_before) |value| {
             try jw.objectField("search_before");
+            try jw.write(value);
+        }
+        if (self.index_distance_bounds) |value| {
+            try jw.objectField("index_distance_bounds");
             try jw.write(value);
         }
         if (self.distance_under) |value| {
@@ -17475,7 +17599,7 @@ pub const SeedPlanResponse = struct {
     seeds: []const SeedOutcome,
 };
 
-/// Exactly one of `text` or `vector`. Every semantic retriever in a request shares one query text and the same template, effort and distance bounds.
+/// Exactly one of `text` or `vector`. Semantic retrievers share one query text, template and effort. Each dense retriever has its own optional, exclusive distance bounds. Omitted bounds are open. Apply bounds before grouping, ranking and fusion.
 pub const SemanticRetriever = struct {
     /// Embedding index to search. When omitted, Antfly binds the table's only eligible embeddings index: for `text`, a non-external index with an `embedder`, dense before sparse; for `vector`, an index whose `dimension` matches the vector. No eligible index is 400 `semantic_index_required`; several are 400 `ambiguous_semantic_index` listing `candidates`. Antfly never guesses between indexes and never falls back to full-text scoring. Embedded Lite binds the same way.
     index: ?[]const u8 = null,
@@ -17489,9 +17613,9 @@ pub const SemanticRetriever = struct {
     template: ?[]const u8 = null,
     /// Recall and latency tradeoff; replaces `search_effort`.
     effort: ?f32 = null,
-    /// Exclude results farther than this; replaces `distance_under`.
+    /// Keep only distances strictly below this value on this dense retriever. For cosine, 0.30 keeps similarity above 0.70.
     max_distance: ?f32 = null,
-    /// Exclude results closer than this; replaces `distance_over`.
+    /// Keep only distances strictly above this value on this dense retriever.
     min_distance: ?f32 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.

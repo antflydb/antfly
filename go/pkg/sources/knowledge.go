@@ -345,7 +345,10 @@ func BuildKnowledgeQuery(b Binding, request KnowledgeRequest, audience string) (
 // QueryKnowledge requires an operator-provided audience. That is a deployment
 // assertion, not a claim that row ACLs can secure a mixed-audience graph. The
 // native/gateway policy still authorizes current access, including historical queries.
-type KnowledgeQueryClient interface {
+type KnowledgeQueryClient = IndexedSearchClient
+
+// IndexedSearchClient supplies scoped native queries with bounded index inspection.
+type IndexedSearchClient interface {
 	SearchIndexClient
 	Query(context.Context, string, []byte) ([]byte, error)
 }

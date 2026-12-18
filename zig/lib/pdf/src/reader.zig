@@ -13525,6 +13525,11 @@ pub const Reader = struct {
         // In that valid case, use the substitute face's metrics instead of
         // treating the descriptor parser's sentinel zero as a real advance.
         if (font_obj.get("FontDescriptor") == null) substitute.pdf_missing_width = null;
+        // The standard Courier family has a fixed 600-unit advance. Using
+        // proportional substitute metrics inserts spaces after narrow glyphs
+        // when the PDF places each character with an absolute text matrix.
+        if (standard14_bold != null and std.mem.startsWith(u8, base_font, "Courier") and substitute.pdf_widths == null)
+            substitute.pdf_missing_width = 600;
         // Bundled faces are immutable process-lifetime data. Every substitute
         // owns only its parsed directory/mappings, not another ~100 KiB copy.
         substitute.owns_bytes = false;

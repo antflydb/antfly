@@ -55,6 +55,7 @@ pub const CatchUpStats = struct {
     last_applied_sequence: u64 = 0,
     window_collect_ns: u64 = 0,
     apply_ns: u64 = 0,
+    applied_items: usize = 0,
     /// The call stopped inside a record and saved a resume point; that record
     /// still has unapplied items.
     partial_yields: u64 = 0,
@@ -202,7 +203,7 @@ fn logCatchUpError(
     if (catch_up_policy.isRecoverableAdmissionError(err)) return;
     if (err == error.ReplayDocumentNotVisible) return;
     if (err == error.ArtifactRepairRequired) return;
-    if (err == error.CatchUpDeadlineExceeded) return;
+    if (err == error.CatchUpDeadlineExceeded or err == error.WorkerStopping) return;
     // Superseded snapshots retain replay debt for a later maintenance turn.
     // A source fence can observe that supersession while opening or applying
     // its journal cursor; it is the same retry, not an index failure.
@@ -469,6 +470,7 @@ pub fn catchUpIndexFromMatchingCursor(
         if (applied) {
             stats.apply_ns += monotonicTimeNs() - apply_started_ns;
             stats.applied_entries += 1;
+            stats.applied_items +|= builder.item_count;
             stats.last_applied_sequence = chunk_stats.last_sequence;
         } else {
             stats.apply_ns += monotonicTimeNs() - apply_started_ns;

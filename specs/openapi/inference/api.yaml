@@ -2533,6 +2533,9 @@ components:
             index:
               type: integer
               description: Position of this chunk object in the response data array.
+            section_index:
+              type: integer
+              description: Zero-based separator section containing the start of a text chunk, including empty sections.
     RerankRequest:
       type: object
       additionalProperties: false
@@ -3034,6 +3037,9 @@ components:
       description: Read exactly one of images, documents, or audio using capability-aware reader dispatch, with provenance and completion status. Supported video containers are read from their audio track only.
       x-antfly-exactly-one-of: [images, documents, audio]
       properties:
+        metadata_only:
+          type: boolean
+          description: Return document source fingerprints and page counts without processing pages.
         model:
           type: string
           description: Explicit reader, ASR, audio-capable generator, named target, or composed document model. ASR storage remains models_dir/transcribers/.
@@ -5434,10 +5440,13 @@ components:
           description: Target number of tokens per chunk.
         overlap_tokens:
           type: integer
-          description: Number of tokens to overlap between consecutive chunks. Helps maintain context across chunk boundaries. Only used by fixed-size chunkers.
+          description: Fixed text requests default to 50 tokens, or ten percent rounded down for targets of 50 or less.
         separator:
           type: string
-          description: Separator string for splitting (e.g., '\n\n' for paragraphs). Only used by fixed-size chunkers.
+          description: Preferred split point. Short sections may share a chunk by default.
+        hard_separator:
+          type: boolean
+          description: Prevent packing and overlap across the separator in fixed text chunk requests.
     TextContent:
       type: object
       description: Text content with character offsets.

@@ -13,23 +13,24 @@ T = TypeVar("T", bound="TextChunkOptions")
 
 @_attrs_define
 class TextChunkOptions:
-    r"""Options specific to text chunking.
+    """Options specific to text chunking.
 
     Attributes:
         target_tokens (int | Unset): Target number of tokens per chunk.
-        overlap_tokens (int | Unset): Number of tokens to overlap between consecutive chunks. Helps maintain context
-            across chunk boundaries. Only used by fixed-size chunkers.
+        overlap_tokens (int | Unset): Fixed text requests default to 50 tokens, or ten percent rounded down for targets
+            of 50 or less.
         min_chars (int | Unset): Minimum non-whitespace Unicode scalar values in a fixed text chunk. Shorter chunks are
             omitted before storage and embedding; original source offsets are preserved. Zero disables filtering (default).
             Does not filter model-aware media windows or image/audio chunks. Default: 0.
-        separator (str | Unset): Separator string for splitting (e.g., '\n\n' for paragraphs). Only used by fixed-size
-            chunkers.
+        separator (str | Unset): Preferred split point. Short sections may share a chunk by default.
+        hard_separator (bool | Unset): Prevent packing and overlap across the separator in fixed text chunk requests.
     """
 
     target_tokens: int | Unset = UNSET
     overlap_tokens: int | Unset = UNSET
     min_chars: int | Unset = 0
     separator: str | Unset = UNSET
+    hard_separator: bool | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -40,6 +41,8 @@ class TextChunkOptions:
         min_chars = self.min_chars
 
         separator = self.separator
+
+        hard_separator = self.hard_separator
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
@@ -52,6 +55,8 @@ class TextChunkOptions:
             field_dict["min_chars"] = min_chars
         if separator is not UNSET:
             field_dict["separator"] = separator
+        if hard_separator is not UNSET:
+            field_dict["hard_separator"] = hard_separator
 
         return field_dict
 
@@ -66,11 +71,14 @@ class TextChunkOptions:
 
         separator = d.pop("separator", UNSET)
 
+        hard_separator = d.pop("hard_separator", UNSET)
+
         text_chunk_options = cls(
             target_tokens=target_tokens,
             overlap_tokens=overlap_tokens,
             min_chars=min_chars,
             separator=separator,
+            hard_separator=hard_separator,
         )
 
         text_chunk_options.additional_properties = d

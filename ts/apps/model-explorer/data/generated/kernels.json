@@ -3250,6 +3250,14 @@
    }
   },
   {
+   "name": "antfly_prefill_split_heads_f16_pages",
+   "family": "other",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
    "name": "antfly_q1_0_linear",
    "family": "matvec",
    "generated": true,

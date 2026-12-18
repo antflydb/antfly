@@ -220,6 +220,11 @@ func (c *CollaborationConnector) enumerateMicrosoft(ctx context.Context, r Reque
 	if err != nil || (c.ContentStore == nil && !r.Preview && !c.MicrosoftDirectHydration) {
 		return inventory, err
 	}
+	// A streaming consumer may already have received chunks under this revision.
+	return c.hydrateMicrosoftInventory(ctx, r, config, inventory, c.OnAcquired == nil && inventory.Authoritative)
+}
+
+func (c *CollaborationConnector) hydrateMicrosoftInventory(ctx context.Context, r Request, config CollaborationConfig, inventory Inventory, allowRescan bool) (Inventory, error) {
 	prior := map[string]Item{}
 	if c.Baseline != nil {
 		for _, item := range c.Baseline.Objects {
@@ -236,6 +241,7 @@ func (c *CollaborationConnector) enumerateMicrosoft(ctx context.Context, r Reque
 	inventory.Coverage = &CoverageReport{Complete: inventory.Authoritative, Selection: c.hydrationSelection(r), RunKey: inventory.SourceRevision, CheckedAt: time.Now().Unix()}
 	var total int64
 	var included []Item
+	rescan := false
 	chunks := newMicrosoftAcquisitionChunks(c, r, config, inventory)
 	for _, item := range inventory.Objects {
 		previous, exists := prior[item.ID]
@@ -269,6 +275,14 @@ func (c *CollaborationConnector) enumerateMicrosoft(ctx context.Context, r Reque
 		}
 		normalized, err := c.microsoftHydrateItem(ctx, r, config, item, baseline)
 		if err != nil {
+			// A first download can change an Office file's stored representation.
+			// Finish visiting this inventory so several such files need only one
+			// fresh scan. Never publish this pass or relax the pinned read checks.
+			var changed *RevisionChangedError
+			if allowRescan && errors.As(err, &changed) {
+				rescan = true
+				continue
+			}
 			var failure *microsoftItemFailure
 			if !errors.As(err, &failure) {
 				return Inventory{}, err
@@ -301,6 +315,16 @@ func (c *CollaborationConnector) enumerateMicrosoft(ctx context.Context, r Reque
 		if r.Preview && len(included) >= 3 {
 			break
 		}
+	}
+	if rescan {
+		fresh, err := c.scanMicrosoftInventory(ctx, r, config, true, true)
+		if err != nil {
+			return Inventory{}, err
+		}
+		if !fresh.Authoritative {
+			return Inventory{}, ErrInventoryIncomplete
+		}
+		return c.hydrateMicrosoftInventory(ctx, r, config, fresh, false)
 	}
 	inventory.Objects = included
 	if len(inventory.Coverage.Entries) > 0 {

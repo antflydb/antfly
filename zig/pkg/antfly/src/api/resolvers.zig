@@ -347,6 +347,24 @@ fn configs(a: std.mem.Allocator, indexes_json: []const u8) ![]const Config {
     return curation.joinMetadata(a, definitions.items, metadata);
 }
 
+/// Validate the assembled definition against retained identities before
+/// consensus. The caller commits with a compare-and-swap on this catalog.
+pub fn validateNamespaces(server: anytype, allocator: std.mem.Allocator, table_name: []const u8, indexes: []const u8, request: operation.RequestContext) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const desired = try configs(a, indexes);
+    if (desired.len == 0 or !server.source.vtable.supports_resolver_catalog_read) return;
+    // Native authority can retain retired identities outside indexes_json.
+    const page = try readResolverCatalog(server, a, .{ .table_name = table_name, .projection_names = &.{}, .query_execution = false }, request);
+    const prior = page.configs orelse try configs(a, page.executionIndexes());
+    for (desired) |cfg| {
+        if (cfg.retired) continue;
+        const old = findConfig(prior, cfg.name) catch continue;
+        if (!std.mem.eql(u8, old.table, cfg.table) or !std.mem.eql(u8, old.key_template, cfg.key_template)) return error.ResolverMergeNamespaceChange;
+    }
+}
+
 fn findConfig(all: []const Config, name: []const u8) !Config {
     for (all) |cfg| if (std.mem.eql(u8, cfg.name, name)) return cfg;
     return error.ResolverNotFound;

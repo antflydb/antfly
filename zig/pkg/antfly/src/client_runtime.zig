@@ -154,6 +154,15 @@ fn runConfigured(init: std.process.Init, command: []const u8, args: *std.process
         cli.output.progress(io, "command_finished", started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds());
     }
 
+    if (@import("source_models.zig").handles(command)) {
+        if (helpRequested(args)) {
+            std.debug.print("{s}", .{@import("source_models.zig").usage});
+            return;
+        }
+        if (options.url != null) return error.InvalidArguments;
+        return @import("source_models.zig").run(init, io, command, args);
+    }
+
     // Dispatch offline inspection before global configuration, credentials,
     // HTTP setup, or catalog-scope argument processing.
     if (std.mem.eql(u8, command, "backup")) {

@@ -7550,6 +7550,7 @@ const SessionLoadHost = struct {
         const manager: *ModelManager = @ptrCast(@alignCast(context));
         try attachSessionRunAdmission(manager.allocator, session, manager.admissionController(), backend_runtime, try manager.admissionLimitsForSession(backend_runtime, session.*), resident, man);
         if (session.run_admission) |*admission| {
+            admission.isolate_from_bulk_scratch = manager.admission_limit_overrides.scratch_limit_bytes == 0 and man != null and man.?.model_type == .embedder;
             admission.denial_observer = .{ .context = manager, .record = ModelManager.observeSessionAdmissionDenied };
             admission.idle_reclaimer = .{ .context = manager, .reclaim = reclaimIdleForRun };
         }

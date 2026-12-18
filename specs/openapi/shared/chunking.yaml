@@ -78,7 +78,7 @@ components:
           type: integer
           minimum: 0
           maximum: 1000000
-          description: "Number of tokens to overlap between consecutive chunks. Helps maintain context across chunk boundaries. Only used by fixed-size chunkers."
+          description: Fixed text requests default to 50 tokens, or ten percent rounded down for targets of 50 or less.
         min_chars:
           type: integer
           minimum: 0
@@ -91,7 +91,10 @@ components:
             Does not filter model-aware media windows or image/audio chunks.
         separator:
           type: string
-          description: "Separator string for splitting (e.g., '\\n\\n' for paragraphs). Only used by fixed-size chunkers."
+          description: Preferred split point. Short sections may share a chunk by default.
+        hard_separator:
+          type: boolean
+          description: Prevent packing and overlap across the separator in fixed text chunk requests.
 
     AudioChunkOptions:
       type: object

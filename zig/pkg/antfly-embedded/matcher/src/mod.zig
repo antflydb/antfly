@@ -228,9 +228,13 @@ pub const FeatureStats = struct {
 };
 
 pub const Scorer = struct {
+    pub const Blocking = struct { index: []const u8, field: []const u8 };
+
     arena: std.heap.ArenaAllocator,
     comparisons: []const Comparison,
     bias: f64,
+    blocking: ?Blocking = null,
+    ambiguity_margin: f64 = 0,
     match_threshold: f64,
     review_threshold: f64,
 
@@ -262,10 +266,15 @@ pub const Scorer = struct {
             }
         }
 
+        var margin: f64 = 0;
         var match_threshold: f64 = 0.5;
         var review_threshold: f64 = 0.5;
         if (obj.get("decision")) |dv| {
             if (dv == .object) {
+                if (dv.object.get("ambiguity_margin")) |v| {
+                    margin = valueToF64(v) orelse return error.InvalidConfig;
+                    if (!(margin >= 0 and margin <= 1)) return error.InvalidConfig;
+                }
                 if (dv.object.get("match")) |mv| match_threshold = valueToF64(mv) orelse 0.5;
                 // Review band exists in the data model; the human-in-the-loop
                 // workflow that consumes it is phase 2 (see RESOLUTION.md).
@@ -276,10 +285,17 @@ pub const Scorer = struct {
             }
         }
 
+        const blocking = if (obj.get("blocking")) |value| blk: {
+            const b = try std.json.parseFromValueLeaky(Blocking, a, value, .{ .allocate = .alloc_always });
+            if (b.index.len == 0 or b.field.len == 0) return error.InvalidConfig;
+            break :blk b;
+        } else null;
         return .{
             .arena = arena,
             .comparisons = comparisons,
             .bias = bias,
+            .blocking = blocking,
+            .ambiguity_margin = margin,
             .match_threshold = match_threshold,
             .review_threshold = review_threshold,
         };

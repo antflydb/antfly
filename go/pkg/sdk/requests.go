@@ -120,6 +120,9 @@ const (
 	HierarchyGroupByLevelUnit                                = oapi.HierarchyGroupByLevelUnit
 )
 
+// IndexDistanceBounds selects an exclusive distance interval in a dense index's native metric.
+type IndexDistanceBounds = oapi.IndexDistanceBounds
+
 // QueryRequest represents a query request with strongly-typed query fields.
 // This is the SDK-friendly version of oapi.QueryRequest with Query types instead of json.RawMessage.
 type QueryRequest struct {
@@ -178,6 +181,13 @@ type QueryRequest struct {
 	//
 	// Deprecated: v0.4 alias; use a semantic retriever's max_distance.
 	DistanceUnder *float32 `json:"distance_under,omitempty"`
+
+	// Profile includes execution details and per-index contributions in the response.
+	Profile bool `json:"profile,omitempty"`
+
+	// IndexDistanceBounds limits candidates before grouping and fusion. Keys
+	// are selected dense index names. Omit DistanceUnder and DistanceOver.
+	IndexDistanceBounds map[string]IndexDistanceBounds `json:"index_distance_bounds,omitempty"`
 
 	// Embeddings supplies dense or sparse vectors directly. Its keys select indexes
 	// when Indexes is omitted; Indexes may select or order an explicit subset.
@@ -299,35 +309,37 @@ func (q QueryRequest) MarshalJSON() ([]byte, error) {
 	}
 	// Convert SDK QueryRequest to oapi.QueryRequest
 	oapiReq := oapi.QueryRequest{
-		Table:          q.Table,
-		Count:          q.Count,
-		DistanceOver:   q.DistanceOver,
-		DistanceUnder:  q.DistanceUnder,
-		Embeddings:     q.Embeddings,
-		Aggregations:   q.Aggregations,
-		Fields:         nil,
-		FilterPrefix:   q.FilterPrefix,
-		FullTextIndex:  q.FullTextIndex,
-		Indexes:        q.Indexes,
-		Limit:          q.Limit,
-		MergeConfig:    q.MergeConfig,
-		Offset:         q.Offset,
-		OrderBy:        q.OrderBy,
-		SearchAfter:    q.SearchAfter,
-		SearchBefore:   q.SearchBefore,
-		Reranker:       q.Reranker,
-		Pruner:         q.Pruner,
-		SemanticSearch: q.SemanticSearch,
-		GraphQueries:   q.GraphQueries,
-		Hierarchy:      q.Hierarchy,
-		ForeignSources: q.ForeignSources,
-		Text:           q.Text,
-		Vector:         q.Vector,
-		Query:          q.Query,
-		Retrievers:     q.Retrievers,
-		Rerank:         q.Rerank,
-		PostFilter:     q.PostFilter,
-		Graph:          q.Graph,
+		Table:               q.Table,
+		Count:               q.Count,
+		DistanceOver:        q.DistanceOver,
+		DistanceUnder:       q.DistanceUnder,
+		Profile:             q.Profile,
+		IndexDistanceBounds: q.IndexDistanceBounds,
+		Embeddings:          q.Embeddings,
+		Aggregations:        q.Aggregations,
+		Fields:              nil,
+		FilterPrefix:        q.FilterPrefix,
+		FullTextIndex:       q.FullTextIndex,
+		Indexes:             q.Indexes,
+		Limit:               q.Limit,
+		MergeConfig:         q.MergeConfig,
+		Offset:              q.Offset,
+		OrderBy:             q.OrderBy,
+		SearchAfter:         q.SearchAfter,
+		SearchBefore:        q.SearchBefore,
+		Reranker:            q.Reranker,
+		Pruner:              q.Pruner,
+		SemanticSearch:      q.SemanticSearch,
+		GraphQueries:        q.GraphQueries,
+		Hierarchy:           q.Hierarchy,
+		ForeignSources:      q.ForeignSources,
+		Text:                q.Text,
+		Vector:              q.Vector,
+		Query:               q.Query,
+		Retrievers:          q.Retrievers,
+		Rerank:              q.Rerank,
+		PostFilter:          q.PostFilter,
+		Graph:               q.Graph,
 	}
 	if q.Fusion != nil {
 		oapiReq.Fusion = *q.Fusion
@@ -429,6 +441,8 @@ func (q *QueryRequest) UnmarshalJSON(data []byte) error {
 	q.Count = oapiReq.Count
 	q.DistanceOver = oapiReq.DistanceOver
 	q.DistanceUnder = oapiReq.DistanceUnder
+	q.Profile = oapiReq.Profile
+	q.IndexDistanceBounds = oapiReq.IndexDistanceBounds
 	q.Embeddings = oapiReq.Embeddings
 	q.Aggregations = oapiReq.Aggregations
 	q.Fields = nil

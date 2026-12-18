@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/antflydb/antfly/go/pkg/sources/management"
 	"github.com/gofrs/flock"
 	"io"
 	"log/slog"
@@ -40,6 +41,8 @@ import (
 // Service is a single-operator source companion. Deploy one per credential trust
 // boundary. It reuses Runner and exposes scoped media capabilities to Antfly.
 type Service struct {
+	hybridView                HybridView
+	liveTargets               func(context.Context) ([]SearchTarget, error)
 	knowledgeAudience         string
 	ctx                       context.Context
 	stop                      context.CancelFunc
@@ -60,7 +63,14 @@ type Service struct {
 	fetchSlots                chan struct{}
 }
 
+// HybridView returns a live view and a stable identity mapping for a
+// published stream. A nil mapping leaves the stream indexed only.
+type HybridView func(context.Context, management.RankedSource) (SearchTarget, func(string, management.RankedHit) string, error)
+
 type ServiceOptions struct {
+	HybridView HybridView
+	// LiveTargets supplies authorized request-bound providers for this single-admin runtime.
+	LiveTargets func(context.Context) ([]SearchTarget, error)
 	// KnowledgeAudience enables only deployments isolated to one audience across all native data and APIs.
 	KnowledgeAudience string
 	Profile           Profile
@@ -97,7 +107,7 @@ func NewService(o ServiceOptions) (*Service, error) {
 	if err := ValidateEndpoint(o.PublicURL); err != nil {
 		return nil, err
 	}
-	s := &Service{knowledgeAudience: o.KnowledgeAudience, profile: cloneProfile(o.Profile), directory: o.StateDir, baseURL: strings.TrimRight(o.PublicURL, "/"), token: o.AdminToken, mediaKey: bytes.Clone(o.MediaKey), factory: o.Factory, fetchSlots: make(chan struct{}, 4)}
+	s := &Service{hybridView: o.HybridView, liveTargets: o.LiveTargets, knowledgeAudience: o.KnowledgeAudience, profile: cloneProfile(o.Profile), directory: o.StateDir, baseURL: strings.TrimRight(o.PublicURL, "/"), token: o.AdminToken, mediaKey: bytes.Clone(o.MediaKey), factory: o.Factory, fetchSlots: make(chan struct{}, 4)}
 	s.ctx, s.stop = context.WithCancel(context.Background())
 	if s.factory == nil {
 		s.factory = CredentialFactory(s.resolveSecret)

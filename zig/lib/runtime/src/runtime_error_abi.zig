@@ -35,11 +35,11 @@ test "proved aborted graph policy denial retains its stable boundary identity" {
 test "identified batch failures preserve meaning across API and data callbacks" {
     const unsupported = statusFromError(error.IdentifiedBatchUnsupported);
     try std.testing.expectEqual(@backingInt(Code.unsupported), unsupported.code);
-    try std.testing.expectEqual(@as(c_int, 1230), unsupported.detail);
+    try std.testing.expectEqual(@as(c_int, 1235), unsupported.detail);
     try std.testing.expectEqual(error.IdentifiedBatchUnsupported, errorFromStatus(unsupported));
     const conflict = statusFromError(error.RequestConflict);
     try std.testing.expectEqual(@backingInt(Code.conflict), conflict.code);
-    try std.testing.expectEqual(@as(c_int, 1231), conflict.detail);
+    try std.testing.expectEqual(@as(c_int, 1236), conflict.detail);
     try std.testing.expectEqual(error.RequestConflict, errorFromStatus(conflict));
 }
 
@@ -1338,6 +1338,8 @@ pub const Detail = enum(c_int) {
     identified_batch_unsupported = 1235,
     request_conflict = 1236,
     sql_dependent_objects_exist = 1237,
+    capacity_unavailable = 1238,
+    resolver_merge_namespace_change = 1239,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2662,6 +2664,8 @@ pub fn statusFromError(err: anyerror) Status {
         error.GraphConstraintNotValidated => status(.retryable, .graph_constraint_not_validated),
         error.GraphConstraintAlreadyExists => status(.conflict, .graph_constraint_already_exists),
         error.TransactionPrepareAbortedGraphCycle => status(.conflict, .transaction_prepare_aborted_graph_cycle),
+        error.CapacityUnavailable => status(.unavailable, .capacity_unavailable),
+        error.ResolverMergeNamespaceChange => status(.conflict, .resolver_merge_namespace_change),
         error.SqlDependentObjectsExist => status(.conflict, .sql_dependent_objects_exist),
 
         else => blk: {
@@ -3136,6 +3140,8 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .graph_constraint_not_validated => "GraphConstraintNotValidated",
         .graph_constraint_already_exists => "GraphConstraintAlreadyExists",
         .transaction_prepare_aborted_graph_cycle => "TransactionPrepareAbortedGraphCycle",
+        .capacity_unavailable => "CapacityUnavailable",
+        .resolver_merge_namespace_change => "ResolverMergeNamespaceChange",
         .sql_dependent_objects_exist => "SqlDependentObjectsExist",
         .sql_invalid_power_argument => "SqlInvalidPowerArgument",
         .invalid_schema_reader_requirements => "InvalidSchemaReaderRequirements",
@@ -4629,7 +4635,7 @@ test "materialized view mutation rejection retains exact runtime boundary identi
 test "dependent catalog objects retain their conflict across runtime callbacks" {
     const result = statusFromError(error.SqlDependentObjectsExist);
     try std.testing.expectEqual(@backingInt(Code.conflict), result.code);
-    try std.testing.expectEqual(@as(c_int, 1232), result.detail);
+    try std.testing.expectEqual(@as(c_int, 1237), result.detail);
     try std.testing.expectEqual(error.SqlDependentObjectsExist, errorFromStatus(result));
 }
 
@@ -4923,4 +4929,10 @@ test "native lock recovery receives the external decision conflict across archiv
     const value = statusFromError(error.ExternalTransactionDecisionChanged);
     try std.testing.expectEqual(@backingInt(Code.conflict), value.code);
     try std.testing.expectEqual(error.ExternalTransactionDecisionChanged, errorFromStatus(value));
+}
+
+test "storage capacity and resolver namespace errors survive compiled callbacks" {
+    inline for (.{ error.CapacityUnavailable, error.ResolverMergeNamespaceChange }) |err| {
+        try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
+    }
 }

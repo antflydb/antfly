@@ -58,6 +58,9 @@ pub const Transform = struct {
     }
 };
 pub const Region = struct {
+    font_size: ?f64 = null,
+    bold: ?bool = null,
+    italic: ?bool = null,
     id: usize,
     text: []const u8,
     bbox: ?[4]f64 = null,

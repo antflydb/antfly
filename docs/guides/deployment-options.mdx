@@ -63,6 +63,28 @@ Pick Server when the data is shared: an application tier with several instances,
 
 Server is also where you operate availability yourself. [Secure a self-hosted Antfly](/docs/guides/access-control) covers what to do before exposing it beyond loopback.
 
+### Reserving disk space for maintenance
+
+The server protects the larger of 1 GiB and 5% of volume capacity, capping
+the percentage component at 16 GiB. Set these environment variables on each
+storage process before startup. Values are unsigned integers.
+
+| Variable | Default | Meaning |
+| --- | ---: | --- |
+| `ANTFLY_DISK_SAFETY_FLOOR_BYTES` | 1073741824 | Absolute minimum |
+| `ANTFLY_DISK_SAFETY_FLOOR_DIVISOR` | 20 | Divide volume capacity by this value. Zero disables the proportional component. |
+| `ANTFLY_DISK_SAFETY_FLOOR_MAX_BYTES` | 17179869184 | Cap on the proportional component. Zero removes the cap. |
+
+For a fixed 4 GiB reserve, set the minimum to `4294967296` and the divisor
+to `0`. A lower reserve leaves less room for recovery and other writers.
+When replay is waiting for disk space, check index status for
+`blocked_reason` of `CapacityUnavailable`. The `floor_shortfall_bytes`
+value measures the current deficit after existing reservations where the
+volume is known. A new reservation can require more space than this deficit.
+Free space and retry a query that returns HTTP 503. The worker retries
+automatically. Monitor `antfly_resource_disk_domain_floor_shortfall_bytes`
+alongside `antfly_resource_disk_domain_observation_known`.
+
 ### Hot Standby
 
 For availability, run a hot standby: a primary streams its write-ahead log to one or more read-only standbys, which can serve reads and take over as primary. `antfly standby` manages it.

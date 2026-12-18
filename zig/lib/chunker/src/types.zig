@@ -79,6 +79,7 @@ pub const Chunk = struct {
     id: u32,
     mime_type: []const u8,
     text: ?[]const u8 = null,
+    section_index: ?u32 = null,
     start_char: ?u32 = null,
     end_char: ?u32 = null,
     data: ?[]const u8 = null,
@@ -154,6 +155,7 @@ pub const FixedTextConfig = struct {
     /// 0 = unlimited: chunk the entire unit. An explicit value is still
     /// bounded by `max_chunk_results` in `validate()`.
     max_chunks: usize = 0,
+    hard_separator: bool = false,
     separator: []const u8 = "\n\n",
 
     pub fn validate(self: @This()) !void {

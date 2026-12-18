@@ -717,7 +717,7 @@ fn printResult(
         },
     );
     try writer.print(
-        ",\"insert_flush_metadata_ns\":{d},\"insert_commit_ns\":{d},\"save_node_ns\":{d},\"save_split_range_ns\":{d},\"update_parent_ns\":{d},\"refresh_quantized_ns\":{d},\"quantized_vector_load_ns\":{d},\"quantized_compute_ns\":{d},\"quantized_store_ns\":{d},\"quantized_encode_ns\":{d},\"quantized_put_ns\":{d},\"split_leaf_vector_load_ns\":{d},\"split_leaf_partition_ns\":{d},\"split_leaf_finalize_ns\":{d}",
+        ",\"insert_flush_metadata_ns\":{d},\"insert_commit_ns\":{d},\"save_node_ns\":{d},\"save_split_range_ns\":{d},\"update_parent_ns\":{d},\"refresh_quantized_ns\":{d},\"quantized_vector_load_ns\":{d},\"quantized_append_load_ns\":{d},\"quantized_compute_ns\":{d},\"quantized_store_ns\":{d},\"quantized_encode_ns\":{d},\"quantized_put_ns\":{d},\"split_leaf_vector_load_ns\":{d},\"split_leaf_partition_ns\":{d},\"split_leaf_finalize_ns\":{d}",
         .{
             profile.insert_flush_metadata_ns,
             profile.insert_commit_ns,
@@ -726,6 +726,7 @@ fn printResult(
             profile.update_parent_ns,
             profile.refresh_quantized_ns,
             profile.quantized_vector_load_ns,
+            profile.quantized_append_load_ns,
             profile.quantized_compute_ns,
             profile.quantized_store_ns,
             profile.quantized_encode_ns,

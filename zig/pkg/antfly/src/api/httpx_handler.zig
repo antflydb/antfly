@@ -3281,6 +3281,7 @@ pub const AntflyApiHandler = struct {
     /// this is only the shared wire projection at the `httpx` boundary.
     fn sharedInternalHttpErrorSpec(err: anyerror) ?InternalHttpErrorSpec {
         return switch (err) {
+            error.CapacityUnavailable => .{ .status = 503, .message = "CapacityUnavailable" },
             error.IndexRebuilding => .{ .status = 503, .message = "IndexRebuilding" },
             error.IncompletePublishedSnapshot => .{ .status = 503, .message = "IncompletePublishedSnapshot" },
             error.ResourceBudgetExceeded => .{ .status = 413, .message = "inspection limit exceeded" },
@@ -4047,7 +4048,7 @@ pub const AntflyApiHandler = struct {
             }
         }
         switch (input.value.operation) {
-            .lookup => return self.internalGroupLookupKey(ctx, params.group_id, params.table_name, key, input.value.query),
+            .lookup => return self.internalGroupLookupKey(ctx, params.group_id, params.table_name, key, input.value.query, input.value.credential_filter_json orelse ""),
             .manifest => {
                 var result = self.internalGroupOperations().documentArtifactManifest(ctx.allocator, manifest_context, params.group_id, params.table_name, key, input.value.artifact_name) catch |err| return internalGroupErrorResponse(ctx, err);
                 defer result.deinit(ctx.allocator);
@@ -4068,14 +4069,15 @@ pub const AntflyApiHandler = struct {
         const key = (try decodePathParamOrBadRequest(ctx, encoded_key)) orelse
             return textResponse(ctx, 400, "invalid path parameter");
         defer ctx.allocator.free(key);
-        return self.internalGroupLookupKey(ctx, params.group_id, params.table_name, key, ctx.request.uri.query orelse "");
+        return self.internalGroupLookupKey(ctx, params.group_id, params.table_name, key, ctx.request.uri.query orelse "", "");
     }
 
     const seed_plan_max_body_bytes: usize = 64 * 1024 * 1024;
 
-    fn internalGroupLookupKey(self: *AntflyApiHandler, ctx: *httpx.Context, group_id: u64, table_name: []const u8, key: []const u8, query: []const u8) !httpx.Response {
+    fn internalGroupLookupKey(self: *AntflyApiHandler, ctx: *httpx.Context, group_id: u64, table_name: []const u8, key: []const u8, query: []const u8, credential_filter: []const u8) !httpx.Response {
         var lookup_options = http_route_helpers.parseInternalLookupOptions(ctx.allocator, query) catch return textResponse(ctx, 400, "invalid lookup options");
         defer lookup_options.deinit(ctx.allocator);
+        lookup_options.opts.credential_filter_json = credential_filter;
         if (ctx.request.method == .POST and !@import("http_routes.zig").isInternalDocumentReadPath(ctx.request.uri.path)) {
             const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
             var identity = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
@@ -4112,7 +4114,7 @@ pub const AntflyApiHandler = struct {
             if (!service_identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
             const token = policy_token orelse return textResponse(ctx, 400, "missing policy principal");
             const database = policy_database orelse return textResponse(ctx, 400, "missing policy database");
-            if (token.len == 0 or token.len > policy_authority.maximum_token_bytes or database.len == 0 or database.len > 3 * policy_authority.maximum_name_bytes or !db_mod.types.supportsIntegrityReadProof(lookup_options.opts.include_primary_digest, lookup_options.opts.relational_integrity_jobs_json))
+            if (token.len == 0 or token.len > policy_authority.maximum_token_bytes or database.len == 0 or database.len > 3 * policy_authority.maximum_name_bytes or (credential_filter.len == 0 and !db_mod.types.supportsIntegrityReadProof(lookup_options.opts.include_primary_digest, lookup_options.opts.relational_integrity_jobs_json)))
                 return textResponse(ctx, 400, "invalid policy observation authority");
             decoded_policy_database = (try decodePathParamOrBadRequest(ctx, database)) orelse return textResponse(ctx, 400, "invalid policy database");
             if (decoded_policy_database.?.len == 0 or decoded_policy_database.?.len > policy_authority.maximum_name_bytes)
@@ -4120,7 +4122,7 @@ pub const AntflyApiHandler = struct {
             lookup_options.opts.row_policy_principal_proof = token;
             lookup_options.opts.row_policy_database = decoded_policy_database.?;
         }
-        if (lookup_options.opts.include_json_null_fields or lookup_options.opts.privacy_original or lookup_options.opts.privacy_policy_version != null or @import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(lookup_options.opts.relational_topology_json) or std.mem.eql(u8, lookup_options.opts.relational_topology_json, "{\"mode\":\"generation_handoff_install\"}") or
+        if (credential_filter.len != 0 or lookup_options.opts.include_json_null_fields or lookup_options.opts.privacy_original or lookup_options.opts.privacy_policy_version != null or @import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(lookup_options.opts.relational_topology_json) or std.mem.eql(u8, lookup_options.opts.relational_topology_json, "{\"mode\":\"generation_handoff_install\"}") or
             std.mem.eql(u8, lookup_options.opts.relational_topology_json, "{\"mode\":\"generation_handoff_identity\"}"))
         {
             // These controls require a service credential even on the legacy
@@ -4161,6 +4163,7 @@ pub const AntflyApiHandler = struct {
         ) catch |err| return internalLookupErrorResponse(ctx, err);
         defer result.deinit(ctx.allocator);
         try privacyFenceAck(ctx, lookup_options.opts.privacy_policy_version);
+        if (credential_filter.len != 0) try ctx.setHeader("X-Antfly-Credential-Filter-Applied", "1");
         var version_buf: [20]u8 = undefined;
         const version = try std.fmt.bufPrint(&version_buf, "{d}", .{result.version});
         try ctx.setHeader("X-Antfly-Version", version);
@@ -4605,7 +4608,8 @@ pub const AntflyApiHandler = struct {
         const pending_shards = if (result.shard_cursors.len > 0) result.shard_cursors.len else if (result.next_key != null) @as(usize, 1) else 0;
         _ = ctx.status(202);
         return ctx.json(.{
-            .reprocess = "triggered",
+            .review_preview = result.review_preview,
+            .reprocess = if (result.review_preview != null) "preview" else "triggered",
             .reprocess_status = if (pending_shards == 0) "complete" else "in_progress",
             .artifact_name = artifact_name,
             .scanned = result.scanned,
@@ -12987,7 +12991,7 @@ pub const AntflyApiHandler = struct {
             return respondOwnedContextualResponse(ctx, &response, self.api_server.alloc);
         }
 
-        var result = (self.api_server.lookupWithReadinessRetry(
+        var result = (self.api_server.lookupVisibleDocument(
             alloc,
             source,
             decoded_table_name,
@@ -12995,6 +12999,7 @@ pub const AntflyApiHandler = struct {
             lookup_opts.opts,
             consistency,
             operationContext(ctx, authenticated_identity),
+            authenticated_identity,
         ) catch |err| switch (err) {
             error.TableNotFound => {
                 binding.validateAbsence(self.api_server, alloc, operationContext(ctx, authenticated_identity)) catch |binding_err| {
@@ -13068,14 +13073,6 @@ pub const AntflyApiHandler = struct {
         };
         defer result.deinit(alloc);
 
-        const row_filter_json = try http_server_mod.resolveEffectiveRowFilterJson(alloc, authenticated_identity, decoded_table_name);
-        defer if (row_filter_json) |value| alloc.free(value);
-        if (row_filter_json) |value| {
-            if (!(try self.api_server.docJsonMatchesRowFilter(decoded_key, result.json, value))) {
-                _ = ctx.status(404);
-                return ctx.text("not found");
-            }
-        }
         try ctx.setHeader("content-type", "application/json");
         const version = try std.fmt.allocPrint(alloc, "{d}", .{result.version});
         defer alloc.free(version);
@@ -14071,7 +14068,12 @@ pub const AntflyApiHandler = struct {
         defer alloc.free(decoded_artifact_name);
         if (try self.privacyCatalogMutationBlocked(ctx, decoded_table_name, decoded_artifact_name)) |response| return response;
         const body_data = (try ctx.body()) orelse "";
-        var resp = try public_table_http.handlePutArtifactEnrichment(alloc, decoded_table_name, decoded_artifact_name, body_data, self.api_server.tableApi(tableMutationContext(ctx, &authenticated_identity)));
+        var mutation = tableMutationContext(ctx, &authenticated_identity);
+        if (ctx.header("if-none-match")) |condition| {
+            if (!std.mem.eql(u8, std.mem.trim(u8, condition, " \t"), "*")) return jsonErrorResponse(ctx, 400, "artifact creation expects If-None-Match: *");
+            mutation.create_artifact_only = true;
+        }
+        var resp = try public_table_http.handlePutArtifactEnrichment(alloc, decoded_table_name, decoded_artifact_name, body_data, self.api_server.tableApi(mutation));
         return respondOwnedApiResponse(ctx, &resp);
     }
 
@@ -15591,7 +15593,7 @@ const SchemaReconcileWriteSource = struct {
 };
 
 test "typed internal HTTP errors preserve conflict semantics" {
-    for ([_]anyerror{ error.IndexRebuilding, error.IncompletePublishedSnapshot }) |failure| {
+    for ([_]anyerror{ error.CapacityUnavailable, error.IndexRebuilding, error.IncompletePublishedSnapshot }) |failure| {
         const availability = AntflyApiHandler.sharedInternalHttpErrorSpec(failure).?;
         try std.testing.expectEqual(@as(u16, 503), availability.status);
         try std.testing.expectEqualStrings(@errorName(failure), availability.message);
@@ -18065,15 +18067,17 @@ pub const RecoveryDocumentProbe = struct {
         self.auth.store.deinit();
     }
 
-    pub fn checkStorageBusy(self: *@This()) !void {
+    pub fn checkStorageBusy(self: *@This(), id: []const u8, query: []const u8) !void {
         const alloc = std.testing.allocator;
         var handler = AntflyApiHandler{ .api_server = &self.server };
-        var request = try httpx.Request.init(alloc, .GET, "http://127.0.0.1/db/v1/tables/docs/documents/last");
+        const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1/db/v1/tables/docs/documents/{s}{s}", .{ id, query });
+        defer alloc.free(url);
+        var request = try httpx.Request.init(alloc, .GET, url);
         defer request.deinit();
         try request.headers.append("authorization", self.headers[0].?);
         var ctx = httpx.Context.init(alloc, undefined, &request);
         defer ctx.deinit();
-        var result = try handler.lookupKey(&ctx, "docs", "last", .{});
+        var result = try handler.lookupKey(&ctx, "docs", id, .{});
         defer result.deinit();
         try std.testing.expectEqual(@as(u16, 503), result.status.code);
         try std.testing.expectEqualStrings(public_table_http.storage_read_temporarily_unavailable_body, result.body.?);

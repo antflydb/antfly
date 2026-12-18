@@ -767,6 +767,9 @@ pub const ManagedIndexCandidate = struct {
 };
 
 pub const BatchProfile = struct {
+    // Positions reserved by earlier attempts that yielded to source WAL
+    // admission before their primary transaction could commit.
+    deferred_source_reservations: u64 = 0,
     source_sequence: u64 = 0,
     total_ns: u64 = 0,
     apply_lock_wait_ns: u64 = 0,
@@ -882,6 +885,7 @@ pub const BatchProfile = struct {
     hbc_split_internal_ns: u64 = 0,
     hbc_refresh_quantized_ns: u64 = 0,
     hbc_quantized_vector_load_ns: u64 = 0,
+    hbc_quantized_append_load_ns: u64 = 0,
     hbc_quantized_compute_ns: u64 = 0,
     hbc_quantized_store_ns: u64 = 0,
     hbc_quantized_encode_ns: u64 = 0,
@@ -1359,7 +1363,7 @@ pub const BatchExecutionOptions = struct {
     /// retained by asynchronous publication or shared across retries.
     prepared_commit_disposition: ?*PreparedCommitDisposition = null,
     force_generated_artifact_names: []const []const u8 = &.{},
-    force_only_incomplete_assets: bool = false,
+    extraction_selection: ExtractionSelection = .all,
     /// Attempt-local result populated from the stamped intent in this write.
     reprocess_sequence_out: ?*u64 = null,
     document_child_range_dispatcher: ?DocumentArtifactChildRangeDispatcher = null,
@@ -2265,6 +2269,10 @@ pub const GeneratedEmbeddingMemo = struct {
         _ = try self.adoptSparse(key_value, .{ .indices = indices, .values = values });
     }
 };
+
+/// Range retries skip complete manifests. Index repair must republish even a
+/// complete manifest to establish a new consumer completion fence.
+pub const ExtractionSelection = union(enum) { all, incomplete, repair, needs_review: u8 };
 
 pub const GeneratedPrecomputeMode = enum {
     none,

@@ -120,7 +120,8 @@ fn chunkTextWithTokenizer(alloc: Allocator, text: []const u8, cfg: types.FixedTe
     const max_chunks = cfg.max_chunks;
     const separator = if (cfg.separator.len > 0) cfg.separator else "\n\n";
 
-    const initial_sections = try splitSections(alloc, text, separator);
+    var primary_split = false;
+    const initial_sections = try splitSections(alloc, text, separator, &primary_split);
     defer alloc.free(initial_sections);
     const sections = try flattenOversizedSections(alloc, tokenizer, initial_sections, target_tokens);
     defer alloc.free(sections);
@@ -134,18 +135,26 @@ fn chunkTextWithTokenizer(alloc: Allocator, text: []const u8, cfg: types.FixedTe
     var previous_start: usize = 0;
     var chunk_id: u32 = 0;
 
+    // Both cursors advance monotonically through original section offsets.
+    // Fallback splits within a single primary section keep index zero.
+    const originals = initial_sections[0..if (primary_split) initial_sections.len else 1];
+    var section_index: usize = 0;
+    var chunk_section: usize = 0;
     for (sections) |section| {
         // Empty and tokenizer-empty sections (such as whitespace) are only
         // boundaries. They must not anchor a span or emit a chunk artifact.
         if (section.tokens == 0) continue;
+        while (section_index + 1 < originals.len and originals[section_index + 1].start <= section.start) section_index += 1;
+        const boundary = cfg.hard_separator and chunk_section != section_index;
         const section_tokens = section.tokens;
         // Count the actual source span, including separators between sections.
-        const candidate_tokens = if (current.items.len > 0)
+        const candidate_tokens = if (!boundary and current.items.len > 0)
             try countTokens(alloc, tokenizer, text[current.items[0].start .. section.start + section.text.len])
         else
             section_tokens;
-        if (current.items.len > 0 and candidate_tokens > target_tokens) {
-            const chunk = buildChunk(text, current.items, chunk_id);
+        if (current.items.len > 0 and (boundary or candidate_tokens > target_tokens)) {
+            var chunk = buildChunk(text, current.items, chunk_id);
+            chunk.section_index = @intCast(chunk_section);
             if (hasMinimumContent(chunk.text.?, cfg.min_chars)) {
                 try chunks.append(alloc, chunk);
                 chunk_id += 1;
@@ -156,7 +165,7 @@ fn chunkTextWithTokenizer(alloc: Allocator, text: []const u8, cfg: types.FixedTe
             previous_text = chunk.text.?;
             current.clearRetainingCapacity();
 
-            if (overlap_tokens > 0 and previous_text.len > 0) {
+            if (!boundary and overlap_tokens > 0 and previous_text.len > 0) {
                 // A full-size next section leaves no room for overlap.
                 const overlap_budget = @min(overlap_tokens, target_tokens -| section_tokens);
                 const overlap_start = try computeOverlapStart(alloc, tokenizer, previous_text, overlap_budget);
@@ -164,6 +173,7 @@ fn chunkTextWithTokenizer(alloc: Allocator, text: []const u8, cfg: types.FixedTe
                 if (overlap_text.len > 0) {
                     const overlap_candidate_tokens = try countTokens(alloc, tokenizer, text[previous_start + overlap_start .. section.start + section.text.len]);
                     if (overlap_candidate_tokens <= target_tokens) {
+                        while (chunk_section < section_index and originals[chunk_section + 1].start <= previous_start + overlap_start) chunk_section += 1;
                         try current.append(alloc, .{
                             .text = overlap_text,
                             .start = previous_start + overlap_start,
@@ -173,6 +183,7 @@ fn chunkTextWithTokenizer(alloc: Allocator, text: []const u8, cfg: types.FixedTe
             }
         }
 
+        if (current.items.len == 0) chunk_section = section_index;
         try current.append(alloc, .{
             .text = section.text,
             .start = section.start,
@@ -181,16 +192,18 @@ fn chunkTextWithTokenizer(alloc: Allocator, text: []const u8, cfg: types.FixedTe
     }
 
     if (current.items.len > 0 and (max_chunks == 0 or chunks.items.len < max_chunks)) {
-        const chunk = buildChunk(text, current.items, chunk_id);
+        var chunk = buildChunk(text, current.items, chunk_id);
+        chunk.section_index = @intCast(chunk_section);
         if (hasMinimumContent(chunk.text.?, cfg.min_chars)) try chunks.append(alloc, chunk);
     }
 
     return try chunks.toOwnedSlice(alloc);
 }
 
-fn splitSections(alloc: Allocator, text: []const u8, separator: []const u8) ![]PositionedSection {
+fn splitSections(alloc: Allocator, text: []const u8, separator: []const u8, primary_split: *bool) ![]PositionedSection {
     const primary = if (separator.len > 0) separator else "\n\n";
     var sections = try splitBySeparator(alloc, text, primary);
+    primary_split.* = sections.len > 1;
     if (sections.len <= 1 and !std.mem.eql(u8, primary, "\n")) {
         alloc.free(sections);
         sections = try splitBySeparator(alloc, text, "\n");

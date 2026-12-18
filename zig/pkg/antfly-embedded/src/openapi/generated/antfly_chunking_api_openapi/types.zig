@@ -1501,12 +1501,14 @@ pub const MediaChunkPolicy = struct {
 pub const TextChunkOptions = struct {
     /// Target number of tokens per chunk.
     target_tokens: ?i64 = null,
-    /// Number of tokens to overlap between consecutive chunks. Helps maintain context across chunk boundaries. Only used by fixed-size chunkers.
+    /// Fixed text requests default to 50 tokens, or ten percent rounded down for targets of 50 or less.
     overlap_tokens: ?i64 = null,
     /// Minimum non-whitespace Unicode scalar values in a fixed text chunk. Shorter chunks are omitted before storage and embedding; original source offsets are preserved. Zero disables filtering (default). Does not filter model-aware media windows or image/audio chunks.
     min_chars: ?i64 = null,
-    /// Separator string for splitting (e.g., '\n\n' for paragraphs). Only used by fixed-size chunkers.
+    /// Preferred split point. Short sections may share a chunk by default.
     separator: ?[]const u8 = null,
+    /// Prevent packing and overlap across the separator in fixed text chunk requests.
+    hard_separator: ?bool = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -1514,6 +1516,7 @@ pub const TextChunkOptions = struct {
         .{ "overlap_tokens", "overlap_tokens", true },
         .{ "min_chars", "min_chars", true },
         .{ "separator", "separator", true },
+        .{ "hard_separator", "hard_separator", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -1540,6 +1543,10 @@ pub const TextChunkOptions = struct {
         }
         if (self.separator) |value| {
             try jw.objectField("separator");
+            try jw.write(value);
+        }
+        if (self.hard_separator) |value| {
+            try jw.objectField("hard_separator");
             try jw.write(value);
         }
         try jw.endObject();

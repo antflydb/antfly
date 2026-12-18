@@ -2626,15 +2626,49 @@ fn extractWriteFromParsedPrepared(
                 for (edges_value.array.items) |edge_item| {
                     if (edge_item != .object) return error.InvalidGraphEdges;
 
+                    for (edge_item.object.keys()) |field| {
+                        for ([_][]const u8{ "target", "target_table", "edge_id", "weight", "metadata" }) |allowed| {
+                            if (std.mem.eql(u8, field, allowed)) break;
+                        } else return error.InvalidGraphEdges;
+                    }
                     const target_value = edge_item.object.get("target") orelse return error.InvalidGraphEdges;
-                    if (target_value != .string) return error.InvalidGraphEdges;
+                    var target_table = edge_item.object.get("target_table");
+                    const target = switch (target_value) {
+                        .string => target_value.string,
+                        .object => |identity| blk: {
+                            if (identity.count() != 2 or target_table != null) return error.InvalidGraphEdges;
+                            target_table = identity.get("table") orelse return error.InvalidGraphEdges;
+                            const id = identity.get("key") orelse return error.InvalidGraphEdges;
+                            if (id != .string) return error.InvalidGraphEdges;
+                            break :blk id.string;
+                        },
+                        else => return error.InvalidGraphEdges,
+                    };
+                    if (target.len == 0) return error.InvalidGraphEdges;
 
                     const edge_id: []const u8 = if (edge_item.object.get("edge_id")) |value| blk: {
                         if (value != .string or value.string.len == 0) return error.InvalidGraphEdges;
                         break :blk value.string;
                     } else "";
                     var metadata_json: []const u8 = "";
-                    if (edge_item.object.get("metadata")) |metadata_value| {
+                    const metadata = edge_item.object.get("metadata");
+                    if (metadata) |value| if (value == .object) {
+                        if (value.object.get("target_table")) |tag| {
+                            if (target_table != null or tag != .string or tag.string.len == 0) return error.InvalidGraphEdges;
+                        }
+                    };
+                    if (target_table) |tag| {
+                        if (tag != .string or tag.string.len == 0) return error.InvalidGraphEdges;
+                        var routed: std.json.Value = .{ .object = .empty };
+                        defer routed.object.deinit(alloc);
+                        if (metadata) |value| {
+                            if (value != .object) return error.InvalidGraphEdges;
+                            var fields = value.object.iterator();
+                            while (fields.next()) |field| try routed.object.put(alloc, field.key_ptr.*, field.value_ptr.*);
+                        }
+                        try routed.object.put(alloc, "target_table", tag);
+                        metadata_json = try std.json.Stringify.valueAlloc(alloc, routed, .{});
+                    } else if (metadata) |metadata_value| {
                         metadata_json = try std.json.Stringify.valueAlloc(alloc, metadata_value, .{});
                     }
                     errdefer if (metadata_json.len > 0) alloc.free(@constCast(metadata_json));
@@ -2642,7 +2676,7 @@ fn extractWriteFromParsedPrepared(
                     const borrowed: types.GraphEdgeWrite = .{
                         .index_name = index_name,
                         .source = key,
-                        .target = target_value.string,
+                        .target = target,
                         .edge_type = edge_type,
                         .edge_id = edge_id,
                         .weight = if (edge_item.object.get("weight")) |weight_value| try jsonNumberToF64(weight_value) else 1.0,
@@ -7834,4 +7868,18 @@ test "trigger prepared DOM owns one row authority for encoding hashing and defer
     };
     try Fault.run(std.testing.allocator);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Fault.run, .{});
+}
+
+test "document mapper normalizes qualified direct edges and rejects ambiguous routing" {
+    const a = std.testing.allocator;
+    var write = try extractWrite(a, "task",
+        \\{"_edges":{"g":{"assigned":[{"target":{"table":"people","key":"ada"},"metadata":{"rank":2}},{"target":"ada","target_table":"people"}]}}}
+    );
+    defer write.deinit(a);
+    try std.testing.expectEqualStrings("ada", write.graph_writes[0].target);
+    try std.testing.expectEqualStrings("{\"rank\":2,\"target_table\":\"people\"}", write.graph_writes[0].metadata_json);
+    try std.testing.expectEqualStrings("{\"target_table\":\"people\"}", write.graph_writes[1].metadata_json);
+    try std.testing.expectError(error.InvalidGraphEdges, extractWrite(a, "task",
+        \\{"_edges":{"g":{"assigned":[{"target":"ada","target_table":"people","metadata":{"target_table":"tasks"}}]}}}
+    ));
 }

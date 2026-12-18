@@ -9311,6 +9311,11 @@ pub const Node = struct {
         };
     }
 
+    fn imageCompletion(a: std.mem.Allocator, text: []const u8, completion: readers_api.Completion) !readers_api.Completion {
+        if (completion != .complete) return completion;
+        return if (try @import("antfly_documents").tabular.unresolvedOcr(a, text)) .unresolved else .complete;
+    }
+
     fn structuredGridRead(a: std.mem.Allocator, result: GenerativeImageReadResult, index: usize) !api.ReadObject {
         var item = try borrowApiReadObject(a, .{ .allocator = a, .text = result.text, .completion = if (result.truncated) .length else .complete }, index);
         if (result.truncated) return item;
@@ -9319,7 +9324,7 @@ pub const Node = struct {
         const tables = try a.alloc(api.DocumentTable, existing.len + 1);
         @memcpy(tables[0..existing.len], existing);
         const cells = try a.alloc(api.DocumentTableCell, grid.count);
-        for (grid.cells[0..grid.count], cells) |span, *cell| cell.* = .{ .row = @intCast(span.cell.row), .column = @intCast(span.cell.column), .text = result.text[span.start..span.end] };
+        for (grid.cells[0..grid.count], cells) |span, *cell| cell.* = .{ .row = @intCast(span.cell.row), .column = @intCast(span.cell.column), .column_span = if (span.cell.column_span > 1) @intCast(span.cell.column_span) else null, .text = result.text[span.start..span.end] };
         tables[existing.len] = .{ .id = @intCast(existing.len), .rows = @intCast(grid.rows), .columns = @intCast(grid.columns), .cells = cells, .origin = "native" };
         item.tables = tables;
         return item;
@@ -9329,6 +9334,23 @@ pub const Node = struct {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         return std.json.Stringify.valueAlloc(a, try structuredGridRead(arena.allocator(), result, index), .{ .emit_null_optional_fields = false });
+    }
+
+    // Derive the wire and in-process status from the same parse. Keep the
+    // caller's text ownership unchanged until serialization succeeds.
+    fn imageReport(a: std.mem.Allocator, result: GenerativeImageReadResult, index: usize, item: *readers_api.Result) !void {
+        if (result.truncated) {
+            item.completion = .length;
+            return;
+        }
+        if (result.grid != null) {
+            item.completion = try imageCompletion(a, result.text, .complete);
+            item.document_json = try gridDocument(a, result, index);
+        } else {
+            const report = try @import("antfly_documents").tabular.checkedReportAlloc(a, result.text, index);
+            item.document_json = report.json;
+            item.completion = if (report.complete) .complete else .unresolved;
+        }
     }
 
     fn qwen3VlEncodedReadBatchResult(
@@ -9349,7 +9371,7 @@ pub const Node = struct {
             item.item_id = if (image.item_id.len > 0) try allocator.dupe(u8, image.item_id) else "";
             item.source_fingerprint = if (image.source_fingerprint) |value| try allocator.dupe(u8, value) else null;
             item.page_number = image.page_number;
-            if (!result.truncated) item.document_json = if (result.grid != null) try gridDocument(allocator, result, i) else try @import("antfly_documents").tabular.reportAlloc(allocator, result.text, i);
+            try imageReport(allocator, result, i, item);
         }
         const usage = try readers_api.measuredUsage(out);
         const execution = try qwenReadExecution(allocator, results);
@@ -10525,6 +10547,8 @@ pub const Node = struct {
         if (scope.failure) |err| return err;
         var result = scope.result.?;
         errdefer result.deinit(std.heap.smp_allocator);
+        if (result.truncated and readers_api.repetitiveTail(result.text))
+            std.log.warn("OCR truncated with repeating suffix completion_tokens={d}", .{result.completion_tokens});
         if (result.truncated and !allow_incomplete) return readTruncation(result.completion_tokens);
         return result;
     }
@@ -10933,6 +10957,36 @@ pub const Node = struct {
         }
     };
 
+    // The request owns the checkpoint until every worker has unregistered
+    // its page and joined. A failed batch must not cancel other requests
+    // sharing the same decoder epoch.
+    const ReaderBatchControl = struct {
+        owner: InferenceExecutionControl,
+        stopped: std.atomic.Value(bool) = .init(false),
+
+        fn checkpoint(raw: ?*anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.stopped.load(.acquire)) return error.Cancelled;
+            if (self.owner.check_fn != null) try self.owner.check();
+        }
+
+        fn pageControl(self: *@This()) InferenceExecutionControl {
+            return self.owner.withCheckpoint(self, checkpoint);
+        }
+    };
+
+    test "LightOnOCR3 active windows stop only siblings of a failed batch" {
+        const owner = InferenceExecutionControl{};
+        var first = ReaderBatchControl{ .owner = owner };
+        var other = ReaderBatchControl{ .owner = owner };
+        const active = first.pageControl();
+        try active.check();
+        first.stopped.store(true, .release);
+        try std.testing.expectError(error.Cancelled, active.check());
+        try other.pageControl().check();
+        try owner.check();
+    }
+
     fn readLightOnContinuousImages(self: *Node, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, model_path: []const u8, images: []const []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, allow_incomplete: bool) ![]GenerativeImageReadResult {
         const a = std.heap.smp_allocator;
         const values = try a.alloc(?GenerativeImageReadResult, images.len);
@@ -10954,39 +11008,42 @@ pub const Node = struct {
             offset: usize,
             stride: usize,
             next_image: *std.atomic.Value(usize),
-            capacity_refused: *std.atomic.Value(bool),
+            batch: *ReaderBatchControl,
             static_assignment: bool,
             fn run(task: *@This()) void {
                 // Short pages immediately claim the next pending page. Results
                 // retain their original indices regardless of completion order.
                 var i = if (task.static_assignment) task.offset else task.next_image.fetchAdd(1, .monotonic);
                 while (i < task.images.len) : (i = if (task.static_assignment) i + task.stride else task.next_image.fetchAdd(1, .monotonic)) {
-                    if (task.capacity_refused.load(.acquire)) return;
+                    if (task.batch.stopped.load(.acquire)) return;
                     var failure = runtime.tier.memory.AdmissionFailure.Capture.init(task.control.admission_failure);
                     var page_control = task.control;
                     page_control.admission_failure = failure.sink();
                     task.values[i] = task.node.readLightOnContinuousPage(task.model, task.model_path, task.images[i], task.prompt, task.max_tokens, page_control, task.allow_incomplete) catch |err| {
+                        if (err == error.Cancelled and task.batch.stopped.load(.acquire)) return;
                         task.failures.report(i, err, &failure);
-                        // This request cannot publish a partial response.
-                        // Let active pages retire and leave the rest unplanned.
-                        if (err == error.ResourceTemporarilyUnavailable or err == error.ResourceLimitExceeded) {
-                            task.capacity_refused.store(true, .release);
-                            return;
-                        }
-                        continue;
+                        // Only a returned page value can carry an item-level
+                        // failure. An error makes this request unpublishable.
+                        task.batch.stopped.store(true, .release);
+                        return;
                     };
                 }
             }
         };
         var next_image = std.atomic.Value(usize).init(0);
-        var capacity_refused = std.atomic.Value(bool).init(false);
+        var batch = ReaderBatchControl{ .owner = control };
         var tasks: [reader_execution_pool.Pool.max_capacity]Task = undefined;
         var threads: [reader_execution_pool.Pool.max_capacity]std.Thread = undefined;
         var spawned: usize = 0;
         const count = lightOnContinuousWorkerCount(images.len, self.lightOnReaderWindow());
-        defer for (threads[0..spawned]) |thread| thread.join();
+        defer {
+            batch.stopped.store(true, .release);
+            for (threads[0..spawned]) |thread| thread.join();
+        }
         for (0..count) |i| {
-            tasks[i] = .{ .node = self, .model = model, .model_path = model_path, .images = images, .prompt = prompt, .max_tokens = max_tokens, .control = control, .allow_incomplete = allow_incomplete, .values = values, .failures = &failures, .offset = i, .stride = count, .next_image = &next_image, .capacity_refused = &capacity_refused, .static_assignment = platform.env.getenvBool("ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT") };
+            try control.check();
+            if (batch.stopped.load(.acquire)) break;
+            tasks[i] = .{ .node = self, .model = model, .model_path = model_path, .images = images, .prompt = prompt, .max_tokens = max_tokens, .control = if (count > 1) batch.pageControl() else control, .allow_incomplete = allow_incomplete, .values = values, .failures = &failures, .offset = i, .stride = count, .next_image = &next_image, .batch = &batch, .static_assignment = platform.env.getenvBool("ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT") };
             // The request thread owns one worker, including the singleton case.
             if (i + 1 == count) {
                 tasks[i].run();
@@ -10997,6 +11054,7 @@ pub const Node = struct {
         }
         for (threads[0..spawned]) |thread| thread.join();
         spawned = 0;
+        try control.check();
         try failures.finish();
         const output = try allocator.alloc(GenerativeImageReadResult, images.len);
         var copied: usize = 0;
@@ -11816,8 +11874,8 @@ pub const Node = struct {
                 allocator.free(out);
             }
             for (qwen_results, 0..) |*result, i| {
-                out[i] = .{ .text = result.text, .completion = if (result.truncated) .length else .complete };
-                if (!result.truncated) out[i].document_json = if (result.grid != null) try gridDocument(allocator, result.*, i) else try @import("antfly_documents").tabular.reportAlloc(allocator, result.text, i);
+                out[i] = .{ .text = result.text };
+                try imageReport(allocator, result.*, i, &out[i]);
                 result.text = "";
                 initialized += 1;
             }
@@ -11857,6 +11915,7 @@ pub const Node = struct {
         for (results, 0..) |result, i| {
             var item: readers_api.Result = .{ .text = try allocator.dupe(u8, result.text) };
             errdefer readers_api.deinitResult(allocator, &item);
+            item.completion = try imageCompletion(allocator, result.text, result.completion);
             item.fields_json = try readerFieldsJsonAlloc(allocator, result.fields);
             item.regions_json = try readerRegionsJsonAlloc(allocator, result.regions);
             out[i] = item;
@@ -11949,6 +12008,7 @@ pub const Node = struct {
         defer result.deinit(work);
         if (cancellation.failure()) |failure| return failure;
         try control.check();
+        if (!request.allow_incomplete) try readers_api.requireComplete(result.items);
         return cloneReaderBatchResult(allocator, result);
     }
 
@@ -14422,6 +14482,11 @@ pub const Node = struct {
                     return err;
                 };
             }
+            const bulk = if (device_lease != null and self.config.generation_budget_overrides.scratch_limit_bytes == 0)
+                device_lease.?.scopeBulkScratch()
+            else
+                null;
+            defer if (bulk) |scope| scope.end();
             // Keep the existing model lock through CB and workspace-view
             // cleanup. Every retry first unlocks and releases both permits.
             if (execution_mutex) |mutex| try effective.lock(mutex);
@@ -14663,6 +14728,11 @@ pub const Node = struct {
             device_lease = try self.model_manager.acquireRunResourceAmounts(if (gpu) .gpu else .cpu, device_limits, .{ .backend_scratch_bytes = device_bytes, .host_scratch_bytes = additional_host_bytes });
         }
 
+        const bulk = if (device_lease != null and self.config.generation_budget_overrides.scratch_limit_bytes == 0)
+            device_lease.?.scopeBulkScratch()
+        else
+            null;
+        defer if (bulk) |scope| scope.end();
         if (backend == .pjrt) {
             options.compiled_session = loaded.session;
             // Session.run owns provider admission and its execution lane. Do not
@@ -17132,6 +17202,7 @@ pub const Node = struct {
                 .id = @intCast(chunk.id),
                 .mime_type = chunk.mime_type,
                 .text = chunk.text,
+                .section_index = if (chunk.section_index) |n| @intCast(n) else null,
                 .start_char = if (chunk.start_char) |v| @intCast(v) else null,
                 .end_char = if (chunk.end_char) |v| @intCast(v) else null,
                 .data = encoded_data,
@@ -24710,6 +24781,10 @@ pub const Node = struct {
         var batch = supplied;
         errdefer batch.deinit(allocator);
         try control.check();
+        for (batch.items) |*item| {
+            // Generative readers already validated their structured reports.
+            if (item.document_json == null) item.completion = try imageCompletion(allocator, item.text, item.completion);
+        }
         if (selection.publication == null) return batch;
         for (batch.items) |item| {
             if (item.completion == .complete) break;
@@ -25712,7 +25787,13 @@ pub const Node = struct {
                 prompt_tokens = std.math.add(i64, prompt_tokens, usage.prompt_tokens) catch return ctx.status(502).json(.{ .@"error" = "INVALID_READER_USAGE" });
                 completion_tokens = std.math.add(i64, completion_tokens, usage.completion_tokens) catch return ctx.status(502).json(.{ .@"error" = "INVALID_READER_USAGE" });
             } else measured = false;
-            result.* = .{ .object = "read", .status = "complete", .index = @intCast(index), .text = reply.items[0].text };
+            const page = reply.items[0];
+            result.* = .{ .object = "read", .status = switch (page.completion) {
+                .complete => "complete",
+                .length => "truncated",
+                .unresolved => "unresolved",
+            }, .index = @intCast(index), .text = page.text };
+            if (page.completion != .complete) continue;
             addTranscriptionStructure(structure_arena.allocator(), wire_allocator, result) catch |err| {
                 if (err == error.OutOfMemory and wire_quota.exceeded)
                     return ctx.status(502).json(.{ .@"error" = "READER_WORKING_LIMIT_EXCEEDED" });
@@ -25853,7 +25934,16 @@ pub const Node = struct {
                     }
                 }
                 if (httpInferenceExecutionControl(self, ctx).document_store.configured() or (self.isDocumentOperation(ctx.allocator, parsed_document.value, .read, &probed_reader) catch |err| return documentFailureResponse(ctx, err))) {
-                    const result = self.readDocumentsJsonWithControl(ctx.allocator, raw, httpInferenceExecutionControl(self, ctx)) catch |err| return documentFailureResponse(ctx, err);
+                    var diagnostic = @import("../execution_control.zig").DocumentDiagnostic{};
+                    var ctl = httpInferenceExecutionControl(self, ctx);
+                    ctl.document_diagnostic = &diagnostic;
+                    const result = self.readDocumentsJsonWithControl(ctx.allocator, raw, ctl) catch |err| {
+                        if (err == error.InvalidDocumentSelection and diagnostic.page_count != null)
+                            return ctx.status(400).json(.{ .@"error" = @errorName(err), .message = "Selected page exceeds the source page count", .page_count = diagnostic.page_count });
+                        if (err == error.DocumentOutputTooLarge and diagnostic.max_output_bytes != 0)
+                            return ctx.status(413).json(.{ .@"error" = @errorName(err), .message = "Read smaller page ranges", .limit = .{ .name = "max_output_bytes", .maximum = diagnostic.max_output_bytes }, .page_count = diagnostic.page_count, .page_number = diagnostic.page_number, .output_bytes = diagnostic.output_bytes });
+                        return documentFailureResponse(ctx, err);
+                    };
                     defer ctx.allocator.free(result);
                     try ctx.setHeader("content-type", "application/json");
                     _ = ctx.response.body(result);
@@ -26164,7 +26254,7 @@ pub const Node = struct {
                 max_tokens,
                 &reserved_units,
                 execution_control,
-                false,
+                readers_api.itemCompletionRequested(attachment_envelope != null, ctx.header(readers_api.completion_header)),
             ) catch |err| switch (err) {
                 error.ReadOutputTruncated => return ctx.status(400).json(.{
                     .@"error" = "OUTPUT_TRUNCATED",
@@ -26202,7 +26292,7 @@ pub const Node = struct {
                 prompt_tokens = std.math.add(usize, prompt_tokens, result.prompt_tokens) catch std.math.maxInt(usize);
                 completion_tokens = std.math.add(usize, completion_tokens, result.completion_tokens) catch std.math.maxInt(usize);
                 results_out[i] = try structuredGridRead(alloc, result, i);
-                if (!result.truncated) results_out[i].reader_attribution = reader_attribution;
+                if (std.mem.eql(u8, results_out[i].status.?, "complete")) results_out[i].reader_attribution = reader_attribution;
                 filled = i + 1;
             }
             return ctx.json(api.ReadResponse{
@@ -26285,7 +26375,7 @@ pub const Node = struct {
         for (results, 0..) |result, i| {
             completion_tokens += estimateTextTokens(result.text);
             results_out[i] = try borrowApiReadObject(alloc, result, i);
-            if (result.completion == .complete) results_out[i].reader_attribution = reader_attribution;
+            if (std.mem.eql(u8, results_out[i].status.?, "complete")) results_out[i].reader_attribution = reader_attribution;
             filled = i + 1;
         }
 
@@ -26399,6 +26489,7 @@ pub const Node = struct {
         result.tables = tables;
         result.blocks = blocks;
         result.findings = findings;
+        result.status = structure.status(result.text);
     }
 
     // Both HTTP routes retain the reader results through synchronous JSON serialization.
@@ -28763,7 +28854,7 @@ pub const Node = struct {
         }
         if (request.model_identity != null) return error.UnsupportedDecideModel;
         for (public_request.policies) |policy| if (policy.embedding_configured or policy.kind == .multi_choice) return error.UnsupportedDecideModel;
-        for (request.questions) |question| for (question.examples) |examples| if (examples.len != 0) return error.UnsupportedDecideModel;
+        for (request.questions) |question| for (question.examples) |examples| if (examples.len != 0) return if (owner == .http_route) error.UnsupportedDecideExamples else error.UnsupportedDecideModel;
         if (manifest.glide_declared) {
             // GLiDE truncates (encoder) or rejects (decoder) long prompts itself.
             if (request.long_document.mode == .window) return error.UnsupportedDecisionWindowing;
@@ -29427,6 +29518,12 @@ pub const Node = struct {
             if (failure.limit != null) return extractionV2FailureResponse(ctx, err, failure);
             if (err == error.UnsupportedEmbeddingDecisionKind)
                 return unsupportedFeatureResponse(ctx, request_json, err, .{}, "INVALID_REQUEST", "Embedding similarity supports single and multi label sets");
+            if (err == error.InvalidDecideRequest or err == error.UnsupportedDecideExamples or err == error.ReservedExtractionMarker) {
+                var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+                defer arena.deinit();
+                if (try @import("decision_diagnostics.zig").diagnose(arena.allocator(), request_json, err)) |problem|
+                    return ctx.status(400).json(problem);
+            }
             return decideFailureResponse(ctx, err);
         };
         defer ctx.allocator.free(response_json);
@@ -32304,6 +32401,7 @@ test {
     _ = @import("../documents/executor.zig");
     _ = @import("../documents/artifacts.zig");
     _ = @import("../documents/service.zig");
+    _ = @import("decision_diagnostics.zig");
     _ = @import("antfly_documents").ooxml;
     _ = @import("antfly_cloudflare");
     _ = @import("gliner_boundary_service_test.zig");
@@ -43404,7 +43502,10 @@ fn applyFixedChunkConfig(config: *lib_chunker.FixedChunkConfig, raw: api.ChunkCo
         if (text.overlap_tokens) |value| {
             if (value < 0 or value > max_chunk_target_tokens) return error.InvalidChunkOverlapTokens;
             candidate.text.overlap_tokens = @intCast(value);
+        } else if (candidate.text.overlap_tokens >= candidate.text.target_tokens) {
+            candidate.text.overlap_tokens = candidate.text.target_tokens / 10;
         }
+        if (text.hard_separator) |enabled| candidate.text.hard_separator = enabled;
         if (text.min_chars) |value| {
             if (value < 0 or value > max_chunk_target_tokens) return error.InvalidChunkMinChars;
             candidate.text.min_chars = @intCast(value);
@@ -52764,6 +52865,19 @@ test "hosted image reader response size respects finite work capacity" {
 }
 
 test "hosted image reader routes the inference API alias to chat completions" {
+    try checkHostedOcr(@import("antfly_documents").fixtures.get("inventory-ocr.md"), "complete");
+}
+
+test "standalone OCR rejects empty and shifted pages over HTTP" {
+    try checkHostedOcr("", "unresolved");
+    try checkHostedOcr("A|B\n---|---\nMonday", "unresolved");
+    try checkHostedOcr("A|B\n---|---\n||Monday|", "complete");
+    try checkHostedOcr("  \n\t", "unresolved");
+    try checkHostedOcr("<table><tr><th>A</th><th>B</th></tr><tr><td>B</td></tr></table>", "unresolved");
+    try checkHostedOcr("<table><tr><th>A</th><th>B</th></tr><tr><td></td><td>B</td></tr></table>", "complete");
+}
+
+fn checkHostedOcr(source: []const u8, expected_status: []const u8) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const Fixture = struct {
@@ -52783,7 +52897,7 @@ test "hosted image reader routes the inference API alias to chat completions" {
             for (0..2) |_| server.handleOne() catch return;
         }
     };
-    const source = @import("antfly_documents").fixtures.get("inventory-ocr.md");
+
     const body_json = try std.json.Stringify.valueAlloc(a, .{
         .choices = .{.{ .message = .{ .content = source }, .finish_reason = "stop" }},
         .usage = .{ .prompt_tokens = 5, .completion_tokens = 3, .total_tokens = 8 },
@@ -52871,6 +52985,7 @@ test "hosted image reader routes the inference API alias to chat completions" {
         try std.testing.expectEqualDeep(expected.value.blocks.?, page.blocks.?);
         try std.testing.expectEqualDeep(expected.value.findings.?, page.findings.?);
     }
+    for (reply.value.data) |page| try std.testing.expectEqualStrings(expected_status, page.status.?);
     try std.testing.expectEqual(@as(usize, 2), reply.value.data.len);
     try std.testing.expectEqual(@as(i64, 1), reply.value.data[1].index);
     try std.testing.expectEqual(@as(i64, 16), reply.value.usage.?.total_tokens);
@@ -63311,7 +63426,7 @@ test "reader OCR typed structure preserves the generated API wire representation
 
 test "dense ruled form reports native shape and cell text through the read API" {
     var grid = Node.ruled_form.Result{ .rows = 47, .columns = 6, .count = 1 };
-    grid.cells[0] = .{ .cell = .{ .row = 7, .column = 0 }, .start = 0, .end = 5 };
+    grid.cells[0] = .{ .cell = .{ .row = 7, .column = 0, .column_span = 6 }, .start = 0, .end = 5 };
     const transcript = "27.50\nFORM01234567".*;
     const result = Node.GenerativeImageReadResult{ .grid = &grid, .text = &transcript, .prompt_tokens = 0, .completion_tokens = 0 };
     const json = try Node.gridDocument(std.testing.allocator, result, 0);
@@ -63324,6 +63439,7 @@ test "dense ruled form reports native shape and cell text through the read API" 
     try std.testing.expectEqualStrings("native", table.get("origin").?.string);
     const cell = table.get("cells").?.array.items[0].object;
     try std.testing.expectEqual(@as(i64, 7), cell.get("row").?.integer);
+    try std.testing.expectEqual(@as(i64, 6), cell.get("column_span").?.integer);
     try std.testing.expectEqualStrings("27.50", cell.get("text").?.string);
 }
 
@@ -63744,4 +63860,25 @@ test "diarization frame classifiers cannot enter text classification without a t
     model.manifest = .{ .allocator = std.testing.allocator, .model_type = .classifier, .native_arch_hint = .nemotron3_diarization };
     try std.testing.expect(!model.supportsClassification());
     try std.testing.expectError(error.UnsupportedClassificationExtraction, requireLegacyClassification(model.manifest));
+}
+
+test "standalone OCR preserves truncation and rejects empty or ragged generative responses" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "", " \t", "<table><tr><td>A<td>B<tr><td>B</table>", "ok" }) |text| {
+        for ([_]bool{ true, false }) |truncated| {
+            const item = try Node.structuredGridRead(a, .{ .text = text, .prompt_tokens = 1, .completion_tokens = 1, .truncated = truncated }, 0);
+            const expected: []const u8 = if (truncated) "truncated" else if (std.mem.eql(u8, text, "ok")) "complete" else "unresolved";
+            try std.testing.expectEqualStrings(expected, item.status.?);
+            try std.testing.expectEqualStrings(text, item.text);
+            var linked = readers_api.Result{ .text = text };
+            try Node.imageReport(a, .{ .text = text, .prompt_tokens = 1, .completion_tokens = 1, .truncated = truncated }, 0, &linked);
+            try std.testing.expectEqual(if (truncated) readers_api.Completion.length else if (std.mem.eql(u8, text, "ok")) readers_api.Completion.complete else readers_api.Completion.unresolved, linked.completion);
+            if (!truncated) {
+                const wire = try std.json.parseFromSliceLeaky(std.json.Value, a, linked.document_json.?, .{});
+                try std.testing.expectEqualStrings(expected, wire.object.get("status").?.string);
+            }
+        }
+    }
 }

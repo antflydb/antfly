@@ -57,6 +57,7 @@ const BenchResult = struct {
     save_node_ns: u64,
     refresh_quantized_ns: u64,
     quantized_vector_load_ns: u64,
+    quantized_append_load_ns: u64,
     quantized_compute_ns: u64,
     quantized_store_ns: u64,
     quantized_encode_ns: u64,
@@ -213,7 +214,7 @@ fn parseNextU64(args: *std.process.Args.Iterator, flag: []const u8) !u64 {
 
 fn printResult(result: BenchResult) void {
     std.debug.print(
-        "{s}: insert={d:.3}ms xform={d:.3}ms store={d:.3}ms find_leaf={d:.3}ms mutate={d:.3}ms flush={d:.3}ms commit={d:.3}ms insert_calls={d} save={d:.3}ms({d}) quant={d:.3}ms(load={d:.3} compute={d:.3} store={d:.3} encode={d:.3} put={d:.3}) split_range={d:.3}ms update_parent={d:.3}ms({d}) split_leaf={d:.3}ms({d}) split_internal={d:.3}ms({d})\n",
+        "{s}: insert={d:.3}ms xform={d:.3}ms store={d:.3}ms find_leaf={d:.3}ms mutate={d:.3}ms flush={d:.3}ms commit={d:.3}ms insert_calls={d} save={d:.3}ms({d}) quant={d:.3}ms(load={d:.3} append_load={d:.3} compute={d:.3} store={d:.3} encode={d:.3} put={d:.3}) split_range={d:.3}ms update_parent={d:.3}ms({d}) split_leaf={d:.3}ms({d}) split_internal={d:.3}ms({d})\n",
         .{
             result.label,
             @as(f64, @floatFromInt(result.insert_ns)) / 1e6,
@@ -228,6 +229,7 @@ fn printResult(result: BenchResult) void {
             result.save_node_calls,
             @as(f64, @floatFromInt(result.refresh_quantized_ns)) / 1e6,
             @as(f64, @floatFromInt(result.quantized_vector_load_ns)) / 1e6,
+            @as(f64, @floatFromInt(result.quantized_append_load_ns)) / 1e6,
             @as(f64, @floatFromInt(result.quantized_compute_ns)) / 1e6,
             @as(f64, @floatFromInt(result.quantized_store_ns)) / 1e6,
             @as(f64, @floatFromInt(result.quantized_encode_ns)) / 1e6,
@@ -473,6 +475,7 @@ fn runBench(
         .save_node_ns = write_profile.save_node_ns,
         .refresh_quantized_ns = write_profile.refresh_quantized_ns,
         .quantized_vector_load_ns = write_profile.quantized_vector_load_ns,
+        .quantized_append_load_ns = write_profile.quantized_append_load_ns,
         .quantized_compute_ns = write_profile.quantized_compute_ns,
         .quantized_store_ns = write_profile.quantized_store_ns,
         .quantized_encode_ns = write_profile.quantized_encode_ns,

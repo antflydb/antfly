@@ -487,6 +487,7 @@ pub const RunAdmission = struct {
     /// Preserve explicit caller envelopes unless the producer identifies a
     /// replaceable estimate (for example the model loader's weight-size guess).
     static_workspace_bytes: usize,
+    isolate_from_bulk_scratch: bool = false,
     static_workspace_kind: enum { mandatory, estimate } = .mandatory,
     /// Independent extra scratch outside both owned payload and legacy allowance.
     opaque_workspace_bytes: usize = 0,
@@ -560,6 +561,7 @@ pub const RunAdmission = struct {
         return self.controller.tryAcquireRequestsWithPressure(&.{.{
             .backend_class = self.backend_class,
             .device_start = start,
+            .isolate_from_bulk_scratch = self.isolate_from_bulk_scratch,
             .limits = self.limits,
             .amounts = amounts,
             .required_residency = required,
@@ -10939,4 +10941,24 @@ test "Gemma4 CUDA host PLE split receipts cannot become duplicate run credit" {
     try std.testing.expectError(error.InvalidAdmissionLeaseReduction, session.admitSupplementPair(&base, &peer, .{ .backend_scratch_bytes = 120 }));
     try std.testing.expectError(error.InvalidAdmissionLeaseReduction, session.admitSupplementPair(&base, &borrowed_before_split, .{ .backend_scratch_bytes = 120 }));
     try std.testing.expectEqual(@as(usize, 100), controller.snapshot().backend_scratch_bytes);
+}
+
+test "automatic embedding admission preserves preprocessing during extraction" {
+    var controller: memory.AdmissionController = .{};
+    var session = Session{ .ptr = undefined, .vtable = undefined, .run_admission = .{
+        .controller = &controller,
+        .backend_class = .gpu,
+        .limits = .{ .scratch_limit_bytes = 128 * 1024 },
+        .static_workspace_bytes = 0,
+        .check_live_memory = false,
+    } };
+    var extraction = try controller.tryAcquire(.gpu, .{}, .{ .backend_scratch_bytes = 256 * 1024 }, false);
+    defer extraction.release();
+    const scope = extraction.scopeBulkScratch();
+    defer scope.end();
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, session.admitHostPreprocess(65536));
+    session.run_admission.?.isolate_from_bulk_scratch = true;
+    var permit = try session.admitHostPreprocess(65536);
+    defer permit.deinit();
+    try std.testing.expectEqual(@as(usize, 320 * 1024), controller.snapshot().scratchTotalBytes());
 }

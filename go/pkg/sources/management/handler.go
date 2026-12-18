@@ -40,7 +40,16 @@ type Backend interface {
 	CancelRun(context.Context, string, string) (Run, error)
 }
 
-// ProcessingBackend is optional for older runtimes implementing acquisition only.
+// RankedService is optional for older runtimes implementing acquisition only.
+type RankedService interface {
+	RankedCatalog(context.Context, int, string) (RankedCatalog, error)
+	RankedSearch(context.Context, RankedRequest) (RankedResponse, error)
+}
+type InferenceBackend interface {
+	ManageInference(context.Context, *InferenceChange) (InferenceSettings, error)
+}
+type RankedBackend interface{ Federation() RankedService }
+
 type KnowledgeBackend interface {
 	QueryKnowledge(context.Context, string, KnowledgeRequest) (json.RawMessage, error)
 }
@@ -167,8 +176,49 @@ func Handler(b Backend) http.Handler {
 		var err error
 		status := 200
 		switch {
+		case r.URL.Path == "/inference" && (r.Method == "GET" || r.Method == "POST"):
+			backend, ok := b.(InferenceBackend)
+			if !ok {
+				err = Failure(501, "inference_unsupported")
+				break
+			}
+			var change *InferenceChange
+			if r.Method == "POST" {
+				change = new(InferenceChange)
+				if err = Decode(w, r, change); err != nil {
+					break
+				}
+				if change.Action == "" {
+					err = Failure(400, "missing_action")
+					break
+				}
+			}
+			result, err = backend.ManageInference(r.Context(), change)
 		case r.URL.Path == "/capabilities" && r.Method == http.MethodGet:
 			result, err = b.Capabilities(r.Context())
+		case r.URL.Path == "/search/catalog" && r.Method == http.MethodGet, r.URL.Path == "/search" && r.Method == http.MethodPost:
+			backend, ok := b.(RankedBackend)
+			if !ok {
+				err = Failure(501, "federation_unsupported")
+				break
+			}
+			if r.Method == http.MethodGet {
+				n, c, e := page(r)
+				if e != nil {
+					err = e
+					break
+				}
+				result, err = backend.Federation().RankedCatalog(r.Context(), n, c)
+			} else {
+				var input RankedRequest
+				if err = Decode(w, r, &input); err == nil {
+					response, searchErr := backend.Federation().RankedSearch(r.Context(), input)
+					result, err = response, searchErr
+					if err != nil && len(response.Outcomes) == 1 && response.Outcomes[0].RetryAfter > 0 {
+						w.Header().Set("Retry-After", strconv.Itoa(response.Outcomes[0].RetryAfter))
+					}
+				}
+			}
 		case r.URL.Path == "/sources" && r.Method == http.MethodGet:
 			n, c, e := page(r)
 			if e != nil {

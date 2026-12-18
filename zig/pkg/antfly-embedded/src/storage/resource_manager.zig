@@ -665,6 +665,7 @@ pub const CapacityDomainStats = struct {
     last_available_bytes: ?u64 = null,
     last_capacity_bytes: ?u64 = null,
     last_safety_floor_bytes: u64 = 0,
+    floor_shortfall_bytes: ?u64 = null,
     last_observed_at_ns: u64 = 0,
 };
 
@@ -2179,6 +2180,17 @@ pub const ResourceManager = struct {
         return out;
     }
 
+    /// Attribute the deficit to an index only when the volume is unambiguous.
+    pub fn singleDomainFloorShortfall(self: *ResourceManager) ?u64 {
+        lockAtomic(&self.mutex);
+        defer self.mutex.unlock();
+        if (self.capacity_domains.count() != 1) return null;
+        var it = self.capacity_domains.valueIterator();
+        const domain = it.next().?;
+        const free = domain.last_available_bytes orelse return null;
+        return (domain.last_safety_floor_bytes +| domain.reserved_bytes) -| free;
+    }
+
     pub fn capacityDomainStats(self: *ResourceManager, alloc: std.mem.Allocator) ![]CapacityDomainStats {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
@@ -2198,6 +2210,7 @@ pub const ResourceManager = struct {
                 .last_available_bytes = domain.last_available_bytes,
                 .last_capacity_bytes = domain.last_capacity_bytes,
                 .last_safety_floor_bytes = domain.last_safety_floor_bytes,
+                .floor_shortfall_bytes = if (domain.last_available_bytes) |free| (domain.last_safety_floor_bytes +| domain.reserved_bytes) -| free else null,
                 .last_observed_at_ns = domain.last_observed_at_ns,
             };
         }
@@ -5181,6 +5194,11 @@ test "capacity percentage safety floor is capped on large volumes" {
     defer std.testing.allocator.free(domains);
     try std.testing.expectEqual(@as(usize, 1), domains.len);
     try std.testing.expectEqual(@as(u64, 30), domains[0].last_safety_floor_bytes);
+    try std.testing.expectEqual(@as(?u64, 0), domains[0].floor_shortfall_bytes);
+    try std.testing.expectError(error.CapacityUnavailable, admitted.revalidate(.{ .available_bytes = 80, .capacity_bytes = 1000 }, 0));
+    const under = try manager.capacityDomainStats(std.testing.allocator);
+    defer std.testing.allocator.free(under);
+    try std.testing.expectEqual(@as(?u64, 20), under[0].floor_shortfall_bytes);
 }
 
 test "resource manager owns capacity domains independently of consumer allocator" {

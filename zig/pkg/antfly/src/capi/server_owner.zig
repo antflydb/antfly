@@ -897,6 +897,7 @@ pub const StorageOwnerRuntimeHooks = struct {
         consume: db_mod.CandidateSource.Consume,
     ) anyerror!void {
         const self: *StorageOwnerRuntimeHooks = @ptrCast(@alignCast(ptr));
+        if (query.lexical != null) return error.NearestUnsupported;
         const callback = self.config.resolution_candidates.nearest_fn orelse return error.NearestUnsupported;
         var bridge = CandidateConsumerBridge{ .ctx = ctx, .consume = consume };
         try kernel_error_identity.statusToError(callback(
