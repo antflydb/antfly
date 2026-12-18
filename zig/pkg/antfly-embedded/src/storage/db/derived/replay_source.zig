@@ -86,8 +86,16 @@ test "privacy scoped readiness requires primary and artifact replay markers" {
 pub const PendingDocumentGroup = struct {
     // A newer targeted retry cannot suppress an earlier source write.
     coalesced: bool = false,
+    first_target_sequence: u64 = 0,
+
     sequence: u64,
     doc_key: []const u8,
+
+    pub fn targets(self: PendingDocumentGroup, generation: u64) bool {
+        if (generation == 0) return false;
+        if (self.first_target_sequence == 0) return !self.coalesced and generation == self.sequence;
+        return generation >= self.first_target_sequence and generation <= self.sequence;
+    }
 };
 
 pub const StopReplayChunk = error{StopReplayChunk};
@@ -718,13 +726,25 @@ const EnrichmentGroupContext = struct {
             const record = try change_journal_mod.decodeBinaryRecordBorrowedScratchSelected(ctx.alloc, payload, ctx.scratch, .{
                 .deleted_doc_keys = false,
                 .overwritten_doc_keys = false,
-                .changed_artifact_keys = false,
+                .receipts_only = true,
             });
             defer ctx.scratch.trimRetainedCapacity(ctx.alloc, 64 * 1024);
             if (!recordHasEnrichmentHint(record)) return;
             // Retain only the returned group's unique keys; input payloads
             // and scratch descriptors are borrowed through this callback.
-            for (record.changed_doc_keys) |key| try appendPendingDocumentGroup(ctx.alloc, ctx.pending, sequence, key);
+            // Forced extraction writes exactly one guarded row. Any
+            // ordinary write in the same group requires the full plan.
+            const owner = if (record.changed_artifact_keys.len == 1)
+                try internal_keys.decodeDocumentComponentAlloc(ctx.alloc, record.changed_artifact_keys[0])
+            else
+                null;
+            defer if (owner) |doc| ctx.alloc.free(doc);
+            for (record.changed_doc_keys) |key| {
+                const targeted = owner != null and std.mem.eql(u8, owner.?, key);
+                const first = if (!targeted) 0 else if (ctx.pending.get(key)) |prev| prev.first_target_sequence else sequence;
+                try appendPendingDocumentGroup(ctx.alloc, ctx.pending, sequence, key);
+                if (targeted) ctx.pending.getPtr(key).?.first_target_sequence = first;
+            }
         } else {
             var record = try change_journal_mod.decodeRecord(ctx.alloc, payload);
             defer record.deinit();
@@ -769,6 +789,7 @@ fn appendPendingDocumentGroup(
     if (pending.count() >= load_limit) {
         if (pending.getPtr(doc_key)) |existing| {
             existing.coalesced = existing.coalesced or existing.sequence != sequence;
+            existing.first_target_sequence = 0;
             existing.sequence = sequence;
             return;
         }
