@@ -6678,6 +6678,48 @@ const FlattenPagePlan = struct {
     }
 };
 
+// A full rewrite consumes both streams of the base vector directory,
+// including overridden IDs. Its validated block descriptors are contiguous.
+// Advance with the actual block cursor, never with the output row count
+// (which can be dominated by inserts or omit many tombstones).
+const FlattenDirectoryPlan = struct {
+    const window = 256 * 1024;
+    start: usize,
+    end: usize,
+    through: usize,
+    calls: usize = 0,
+    bytes: usize = 0,
+
+    fn init(payload: []const u8, directory: []const u8) ?@This() {
+        const start = @intFromPtr(directory.ptr) -% @intFromPtr(payload.ptr);
+        if (start > payload.len or directory.len > payload.len - start or directory.len <= std.heap.pageSize()) return null;
+        return .{ .start = start, .end = start + directory.len, .through = start };
+    }
+
+    fn next(self: *const @This(), consumed: usize) ?PostingPagePlan.Range {
+        const cursor = self.start +| consumed;
+        if (self.through >= self.end or cursor >= self.end or cursor +| (window / 2) < self.through) return null;
+        const start = std.mem.alignBackward(usize, @max(self.through, cursor), std.heap.pageSize());
+        return .{ .segment = 0, .start = start, .end = @min(self.end, start +| window) };
+    }
+
+    fn consumedBytes(stream: *const ExperimentalVectorKindMergeIterator) usize {
+        const block = stream.base.descriptor_value orelse return 0;
+        return block.index_offset + block.index_len;
+    }
+
+    fn prime(self: *@This(), root: *ExperimentalPostingReadState, rows: *const ExperimentalVectorRowIterator, scan: *PostingCheckpointScan) void {
+        const span = self.next(@max(consumedBytes(&rows.leaves), consumedBytes(&rows.metadata))) orelse return;
+        if (!PostingPagePlan.tryBegin(root)) return;
+        defer PostingPagePlan.active.unlock();
+        const stats = PostingPagePlan.issue(root, &.{span}, window, scan, 0, false);
+        if (stats.pending.len != 0) return;
+        self.through = span.end;
+        self.calls += stats.calls;
+        self.bytes += stats.bytes;
+    }
+};
+
 const checkpointInterruption = if (@hasDecl(@This(), "quickCheckpointInterruption")) @This().quickCheckpointInterruption else struct {
     fn mode() u8 {
         return 0;
@@ -15177,6 +15219,12 @@ pub const HBCIndex = struct {
             return error.OutOfMemory;
         try directory_writer.reserveEntries(directory_entry_bound);
         var rows = ExperimentalVectorRowIterator.init(base_directory, vector_overrides.items);
+        var directory_plan: ?FlattenDirectoryPlan = if (builtin.os.tag == .linux and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_DIRECTORY_PLAN"))
+            FlattenDirectoryPlan.init(root.segments[0].payloadBytes(), base_directory.data)
+        else
+            null;
+        if (directory_plan) |*plan| plan.prime(root, &rows, &scan);
         var directory_items: usize = 0;
         while (try rows.next()) |row| {
             directory_items += 1;
@@ -15184,11 +15232,13 @@ pub const HBCIndex = struct {
                 base_reclaimer.reclaimObserved();
                 if (check) |active| try active(context.?);
                 try yieldExperimentalCheckpointForForeground(foreground_manager, pacing);
+                if (directory_plan) |*plan| plan.prime(root, &rows, &scan);
             }
             try directory_writer.appendRow(&directory_sink, row.id, row.leaf, row.metadata);
             if (row.leaf) |value| base_reclaimer.observe(value);
             if (row.metadata) |value| base_reclaimer.observe(value);
         }
+        if (directory_plan) |plan| std.log.info("dense_flatten_directory sequence={} calls={} hint_bytes={}", .{ covered_source_sequence, plan.calls, plan.bytes });
         const vector_directory_finish = try directory_writer.finish(&directory_sink);
         std.log.info(
             "dense vector directory staged format=v2 rows={} leaves={} metadata={} blocks={} bytes={} values={} index={} root={}",
@@ -30608,6 +30658,31 @@ test "checkpoint patch window retains only unissued hints on read pressure" {
     try std.testing.expectEqual(1, pages.resumed_calls);
     try std.testing.expectEqual(2, pages.calls);
     try std.testing.expectEqual(CheckpointPagePlan.budget - 4 * page, pages.remaining);
+}
+
+test "checkpoint patch window full directory plans bounded nonoverlapping windows from the live cursor" {
+    const alloc = std.testing.allocator;
+    const window = FlattenDirectoryPlan.window;
+    const payload = try alloc.alloc(u8, 5 * window);
+    defer alloc.free(payload);
+    try std.testing.expect(FlattenDirectoryPlan.init(payload[128..], payload) == null);
+    try std.testing.expect(FlattenDirectoryPlan.init(payload[0..window], payload[1..]) == null);
+    try std.testing.expect(FlattenDirectoryPlan.init(payload, payload[0..100]) == null);
+    var plan = FlattenDirectoryPlan.init(payload, payload[37 .. 4 * window + 100]) orelse return error.MissingPlan;
+    const first = plan.next(0).?;
+    try std.testing.expectEqual(0, first.start);
+    try std.testing.expectEqual(window, first.end);
+    plan.through = first.end;
+    try std.testing.expect(plan.next(0) == null);
+    const second = plan.next(window / 2).?;
+    try std.testing.expectEqual(first.end, second.start);
+    try std.testing.expectEqual(2 * window, second.end);
+    plan.through = second.end;
+    const last = plan.next(3 * window + std.heap.pageSize()).?;
+    try std.testing.expect(last.start > second.end);
+    try std.testing.expectEqual(4 * window + 100, last.end);
+    plan.through = last.end;
+    try std.testing.expect(plan.next(4 * window) == null);
 }
 
 test "checkpoint patch window full rewrite plans only live base dependencies" {
