@@ -63,6 +63,53 @@ fn tokens(comptime lang: Lang, comptime text: []const u8) []const u8 {
     }
 }
 
+/// The E2M1, E4M3 and E8M0 decoders, named `<prefix>e2m1` and so on, so a
+/// source that cannot share another's definitions renders its own copy of
+/// the same formulas.
+pub fn decoders(comptime lang: Lang, comptime prefix: []const u8) []const u8 {
+    comptime {
+        const text = tokens(lang,
+            \\// E2M1 as an exact float.
+            \\$QUAL float antfly_decode_e2m1(unsigned code) {
+            \\    constexpr float magnitude[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+            \\    const float value = magnitude[code & 7u];
+            \\    return (code & 8u) == 0 ? value : -value;
+            \\}
+            \\
+            \\// E2M1 doubled, as an exact integer, for integer block dot products.
+            \\$QUAL int antfly_decode_e2m1_twice(unsigned code) {
+            \\    const unsigned mag = code & 7u;
+            \\    const int value = mag < 4u ? (int)mag : (2 + (int)(mag & 1u)) << ((mag >> 1) - 1);
+            \\    return code & 8u ? -value : value;
+            \\}
+            \\
+            \\$QUAL float antfly_decode_e4m3(unsigned code) {
+            \\    const unsigned mag = code & 127u;
+            \\    const unsigned exp = mag >> 3;
+            \\    const unsigned fraction = mag & 7u;
+            \\    if (mag == 127u) return $BITS_TO_FLOAT(0x7fc00000u);
+            \\    const float value = exp == 0u
+            \\        ? (float)fraction * (1.0f / 512.0f)
+            \\        : $BITS_TO_FLOAT(((exp + 120u) << 23) | (fraction << 20));
+            \\    return code & 128u ? -value : value;
+            \\}
+            \\
+            \\$QUAL float antfly_decode_e8m0(unsigned exponent) {
+            \\    if (exponent == 255u) return $BITS_TO_FLOAT(0x7fc00000u);
+            \\    return $BITS_TO_FLOAT(exponent == 0u ? 0x00400000u : exponent << 23);
+            \\}
+            \\
+        );
+        var out: []const u8 = "";
+        var rest: []const u8 = text;
+        while (std.mem.indexOf(u8, rest, "antfly_decode_")) |at| {
+            out = out ++ rest[0..at] ++ prefix;
+            rest = rest[at + "antfly_decode_".len ..];
+        }
+        return out ++ rest;
+    }
+}
+
 /// Format decoders and the capped SwiGLU over the dialect's own `tanh` and
 /// sigmoid.
 pub fn fragments(comptime lang: Lang) []const u8 {
@@ -87,38 +134,7 @@ pub fn fragments(comptime lang: Lang) []const u8 {
         \\}
         \\
     ;
-    return tokens(lang,
-        \\// E2M1 as an exact float.
-        \\$QUAL float antfly_decode_e2m1(unsigned code) {
-        \\    constexpr float magnitude[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-        \\    const float value = magnitude[code & 7u];
-        \\    return (code & 8u) == 0 ? value : -value;
-        \\}
-        \\
-        \\// E2M1 doubled, as an exact integer, for integer block dot products.
-        \\$QUAL int antfly_decode_e2m1_twice(unsigned code) {
-        \\    const unsigned mag = code & 7u;
-        \\    const int value = mag < 4u ? (int)mag : (2 + (int)(mag & 1u)) << ((mag >> 1) - 1);
-        \\    return code & 8u ? -value : value;
-        \\}
-        \\
-        \\$QUAL float antfly_decode_e4m3(unsigned code) {
-        \\    const unsigned mag = code & 127u;
-        \\    const unsigned exp = mag >> 3;
-        \\    const unsigned fraction = mag & 7u;
-        \\    if (mag == 127u) return $BITS_TO_FLOAT(0x7fc00000u);
-        \\    const float value = exp == 0u
-        \\        ? (float)fraction * (1.0f / 512.0f)
-        \\        : $BITS_TO_FLOAT(((exp + 120u) << 23) | (fraction << 20));
-        \\    return code & 128u ? -value : value;
-        \\}
-        \\
-        \\$QUAL float antfly_decode_e8m0(unsigned exponent) {
-        \\    if (exponent == 255u) return $BITS_TO_FLOAT(0x7fc00000u);
-        \\    return $BITS_TO_FLOAT(exponent == 0u ? 0x00400000u : exponent << 23);
-        \\}
-        \\
-    ) ++ math ++ tokens(lang,
+    return decoders(lang, "antfly_decode_") ++ math ++ tokens(lang,
         \\$QUAL float antfly_capped_swiglu(float gate, float up, float gate_cap, float up_cap) {
         \\    return (antfly_softcap(gate, gate_cap) * antfly_sigmoid(gate)) * antfly_softcap(up, up_cap);
         \\}
