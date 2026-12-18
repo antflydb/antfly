@@ -1472,7 +1472,20 @@ def installed_worker_windows(attempts, observed, cuts):
         row["prefix_bytes"] += prefix
         row["tail_bytes"] += tail
         # Policy threshold only. This does not establish a capacity stall.
-        row["prefix_plus_tail_ge_256_mib"] += int(prefix + tail >= 256 * 2**20)
+        wal = prefix + tail
+        row["prefix_plus_tail_ge_256_mib"] += int(wal >= 256 * 2**20)
+        # The 256 MiB promotion threshold and 512 MiB format limit
+        # have different consequences. Replay can continue after promotion.
+        row["prefix_plus_tail_ge_512_mib"] += int(wal >= 512 * 2**20)
+        row["peak_prefix_plus_tail_bytes"] = max(
+            row["peak_prefix_plus_tail_bytes"], wal
+        )
+        if start.get("trigger") == "wal":
+            # Sensitivity only. A delayed build can change the actual tail.
+            row["below_full_threshold"] += int(prefix < 192 * 2**20)
+            row["additional_promotions_at_fixed_tail"] += int(
+                wal < 256 * 2**20 <= 192 * 2**20 + tail
+            )
     return {
         "groups": groups,
         "matched": matched,
@@ -4570,6 +4583,10 @@ def replay_probe_series(trials, device):
         "inserted": reports[0]["inserted"],
         "queries": REPLAY_QUERIES,
         "review": issues,
+        "checkpoint_output_vs_shipping": {
+            arm: report["checkpoint_output_change"]
+            for arm, report in zip(labels[1:], reports, strict=True)
+        },
         "changed_vs_previous": changes,
         "changed_vs_shipping": {
             arm: report["changed_queries"]
@@ -4679,6 +4696,7 @@ def replay_probe_comparison(trials, device):
         "inserted": inserted(base),
         "queries": REPLAY_QUERIES,
         "changed_queries": changes,
+        "checkpoint_output_change": checkpoint_output_change(control, trial),
         "review": issues,
         "phase_skip_rates": {
             label: {
@@ -5643,6 +5661,9 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
         if parent in receipts:
             ref = receipts[parent][1]
             isolated = review(r, m, ref)
+            report[f"checkpoint_output_vs_{parent}"] = isolated[
+                "checkpoint_output_vs_shipping"
+            ]
             report[f"percent_vs_{parent}"] = isolated["percent_vs_shipping"]
             report[f"review_vs_{parent}"] = isolated["review"]
             if isolated["review"]:
@@ -7135,6 +7156,33 @@ def serving_progress_review(r, m):
     return flags
 
 
+def checkpoint_output_change(reference, candidate):
+    """Split logical output change symmetrically across count and mean size."""
+
+    def output(metrics):
+        report = metrics.get("checkpoints", {})
+        count, size = report.get("count"), report.get("written_bytes")
+        if not all(type(v) is int and v > 0 for v in (count, size)):
+            return None
+        return count, size
+
+    before, after = output(reference), output(candidate)
+    if not before or not after:
+        return {"unavailable": "missing positive checkpoint count or output"}
+    n, x = before
+    m, y = after
+    # Average both counterfactual orders (change count first or size first).
+    # Use integer products before dividing, including for near-equal means.
+    return {
+        "change_bytes": y - x,
+        "count_effect_bytes": (m - n) * (x * m + y * n) / (2 * m * n),
+        "mean_size_effect_bytes": (m + n) * (y * n - x * m) / (2 * m * n),
+        "reference_mean_bytes": x / n,
+        "candidate_mean_bytes": y / m,
+        "largest_count_below_reference_at_candidate_mean": (x * m - 1) // y,
+    }
+
+
 def review(r, m, control):
     flags = []
     changes = {}
@@ -7211,6 +7259,7 @@ def review(r, m, control):
     flags.extend(serving_progress_review(r, m))
     return {
         "review": flags,
+        "checkpoint_output_vs_shipping": checkpoint_output_change(control, m),
         "percent_vs_shipping": changes,
         "paired_warm_p95": paired,
         "metrics": m,
