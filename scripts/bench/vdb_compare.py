@@ -4451,12 +4451,84 @@ def replay_effect(metrics, effect):
     return bool(bounds and any(bounds[0] < t < bounds[1] for t in events))
 
 
+def record_probe_review(label, metrics):
+    events = metrics["checkpoint_work"].get("events", {})
+    if label == "shipping":
+        return (
+            ["contaminated_record_control"]
+            if any(
+                value
+                for key, value in events.items()
+                if key.startswith(
+                    ("record_", "invalid_record_", "capture_prefix_", "sliced_")
+                )
+            )
+            else []
+        )
+    issues = []
+    bg = record_publications(events)["background"]
+    if (
+        not bg["publications"]
+        or not publication_counts_match(events)
+        or events.get("invalid_record_calls")
+        or events.get("invalid_record_publications")
+        or bg["handoffs"]
+    ):
+        issues.append(label + "_invalid_publications")
+    shared = "DENSE_REPLAY_SLICES" in POLICY_FLAGS[label]
+    if bool(bg["shared"]) != shared or bool(events.get("sliced_calls")) != shared:
+        issues.append(label + "_unproven_sharing_contrast")
+    if bool(events.get("capture_prefix_reports")) != (
+        "CAPTURE_SPLIT_PREFIX" in POLICY_FLAGS[label]
+    ):
+        issues.append(label + "_unproven_prefix_contrast")
+    return issues
+
+
+def record_contrast(control, treatment):
+    """Hold source-record routing fixed across different capture schedules."""
+    (a, am), (b, bm) = control, treatment
+
+    def totals(metrics):
+        lanes = record_publications(
+            metrics.get("checkpoint_work", {}).get("events", {})
+        )
+        return {
+            key: sum(lane[key] for lane in lanes.values())
+            for key in ("callbacks", "items", "publications")
+        }
+
+    x, y = totals(am), totals(bm)
+    issues = []
+    if (
+        not x["callbacks"]
+        or not x["items"]
+        or any(x[k] != y[k] for k in ("callbacks", "items"))
+    ):
+        issues.append("unmatched_persisted_record_work")
+    if y["publications"] >= x["publications"]:
+        issues.append("no_record_publication_saving")
+    drift = None
+    if not a.get("_ranking_proof") or not b.get("_ranking_proof"):
+        issues.append("missing_record_rankings")
+    else:
+        drift = replacement_drift(a, b)
+        if a["_ranking_proof"] != b["_ranking_proof"]:
+            issues.append("replacement_order_vs_record_replay")
+    return {"individual": x, "shared_prefix": y, "drift": drift, "review": issues}
+
+
 def replay_probe_series(trials, device):
-    labels = comparison_arms(False, "paced_replay")
+    records = tuple(r["arm"] for r, _ in trials) == comparison_arms(
+        False, "record_shared_prefix"
+    )
+    labels = comparison_arms(
+        False, "record_shared_prefix" if records else "paced_replay"
+    )
     check(
         tuple(r["arm"] for r, _ in trials) == labels
         and not any(r.get("quiet_drain") for r, _ in trials),
-        "expected shipping, storage_io, query_scope and paced_replay in order",
+        "expected the paced_replay or record_shared_prefix series in order",
     )
     # Reuse the same baseline and require an identical clock cap, seed,
     # workload, binary, driver and serving digest for every treatment.
@@ -4476,6 +4548,9 @@ def replay_probe_series(trials, device):
                 )
                 for phase in ("before", "after")
             }
+        if records:
+            issues.extend(record_probe_review(label, metrics))
+            continue
         for start, effect in enumerate(
             ("replay_pressure", "query_gap", "replay_paced"), 1
         ):
@@ -4483,7 +4558,14 @@ def replay_probe_series(trials, device):
                 issues.append(label + "_unexpected_" + effect)
             if i == start and not replay_effect(metrics, effect):
                 issues.append(label + "_no_ingestion_" + effect)
+    extra = {}
+    if records:
+        contrast = record_contrast(trials[1], trials[3])
+        issues.extend(contrast["review"])
+        extra["record_contrast"] = contrast
+        extra["negative_control_changed"] = any(changes["record_shared"].values())
     return {
+        **extra,
         "diagnostic_only": True,
         "inserted": reports[0]["inserted"],
         "queries": REPLAY_QUERIES,
@@ -5677,6 +5759,12 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                             report["review"].append(
                                 f"replacement_order_vs_{reference_arm}"
                             )
+                    if arm == "record_shared_prefix":
+                        contrast = record_contrast(
+                            receipts["record_replay"], receipts[arm]
+                        )
+                        report["record_contrast"] = contrast
+                        report["review"].extend(contrast["review"])
                     if arm == "record_shared_logical":
                         if not prior_events.get(
                             "record_background_shared"

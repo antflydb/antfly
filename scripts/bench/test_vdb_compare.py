@@ -2387,6 +2387,47 @@ class CompareTests(unittest.TestCase):
             if effect:
                 m1["checkpoint_work"][effect + "_ns"] = [200]
             series.append((r1, m1))
+        records = []
+        for i, label in enumerate(comparison_arms(False, "record_shared_prefix")):
+            rr, mm = deepcopy(series[0])
+            rr.update(arm=label, flags=arm_args(label))
+            if i:
+                pubs = 2 if i == 1 else 1
+                mm["checkpoint_work"]["events"] = dict(
+                    record_calls=pubs,
+                    record_records=2,
+                    record_items=256,
+                    record_background_publications=pubs,
+                    record_background_callbacks=2,
+                    record_background_items=256,
+                    record_background_shared=2 - pubs,
+                    sliced_calls=2 - pubs,
+                    capture_prefix_reports=int(i == 3),
+                )
+            records.append((rr, mm))
+
+        def assess():
+            return replay_probe_series(records, "253:16")
+
+        self.assertEqual(assess()["review"], [])
+        records[2][0]["_ranking_proof"]["before"].reverse()
+        self.assertTrue(assess()["negative_control_changed"])
+        self.assertEqual(assess()["record_contrast"]["review"], [])
+        records[3][0]["_ranking_proof"]["before"].reverse()
+        self.assertIn("replacement_order_vs_record_replay", assess()["review"])
+        events = records[3][1]["checkpoint_work"]["events"]
+        events["record_background_items"] = 128
+        self.assertIn("unmatched_persisted_record_work", assess()["review"])
+        events["capture_prefix_reports"] = 0
+        self.assertIn(
+            "record_shared_prefix_unproven_prefix_contrast", assess()["review"]
+        )
+        events["record_background_shared"] = 0
+        self.assertIn(
+            "record_shared_prefix_unproven_sharing_contrast", assess()["review"]
+        )
+        records[0][1]["checkpoint_work"]["events"] = {"record_calls": 1}
+        self.assertIn("contaminated_record_control", assess()["review"])
         report = replay_probe_series(series, "253:16")
         self.assertTrue(report["diagnostic_only"])
         self.assertEqual(report["review"], [])
