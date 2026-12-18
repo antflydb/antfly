@@ -246,13 +246,60 @@ def _wait_for_terminal_restore_job(
     accepted = response.json()
     job_id = accepted["job_id"]
 
-    def terminal() -> dict | None:
-        job = backup_api.get(f"/restore/jobs/{job_id}")
-        return job if job.get("phase") in {"succeeded", "failed", "cancelled"} else None
+    # Poll only the accepted ID. A temporarily unavailable metadata read
+    # never authorizes submitting the restore mutation again.
+    deadline = time.monotonic() + timeout_s
+    delay = float(response.headers.get("Retry-After", "0"))
+    last = "accepted"
+    while time.monotonic() < deadline:
+        time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+        if time.monotonic() >= deadline:
+            break
+        try:
+            job = backup_api.get(f"/restore/jobs/{job_id}")
+        except requests.HTTPError as exc:
+            if exc.response is None or exc.response.status_code != 503:
+                raise
+            last = "HTTP 503"
+            delay = max(0.1, float(exc.response.headers.get("Retry-After", "1")))
+            continue
+        last = job["phase"]
+        if last in {"succeeded", "failed", "cancelled"}:
+            return job
+        delay = 0.1
+    raise AssertionError(f"restore job {job_id} did not finish, last status {last}")
 
-    job = wait_until(terminal, timeout_s=timeout_s, interval_s=0.1)
-    assert job is not None
-    return job
+
+def test_restore_job_poll_retries_only_unavailable_reads(monkeypatch):
+    accepted = requests.Response()
+    accepted.status_code = 202
+    accepted._content = b'{"job_id":"42"}'
+    accepted.headers["Retry-After"] = "1"
+    delays = []
+    monkeypatch.setattr(time, "sleep", delays.append)
+
+    class Jobs:
+        def __init__(self, status):
+            self.status = status
+            self.calls = 0
+
+        def get(self, path):
+            assert path == "/restore/jobs/42"
+            self.calls += 1
+            if self.calls == 1:
+                response = requests.Response()
+                response.status_code = self.status
+                response.headers["Retry-After"] = "2"
+                response.raise_for_status()
+            return {"phase": "succeeded"}
+
+    jobs = Jobs(503)
+    assert _wait_for_terminal_restore_job(jobs, accepted)["phase"] == "succeeded"
+    assert delays == [1, 2]
+    jobs = Jobs(500)
+    with pytest.raises(requests.HTTPError):
+        _wait_for_terminal_restore_job(jobs, accepted)
+    assert jobs.calls == 1
 
 
 def _lookup_doc(stateful_api, table_name: str, key: str) -> dict | None:

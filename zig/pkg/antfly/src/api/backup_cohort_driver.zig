@@ -295,16 +295,18 @@ pub fn Session(comptime Source: type) type {
             switch (state.phase) {
                 .freezing => {
                     self.control(owner, .begin) catch |err| switch (err) {
-                        // Admission can wait for producer drain or for the
-                        // routing snapshot. Keep the exact fence and cursor
-                        // until the owner accepts it. Unknown outcomes escape.
-                        error.IntegrityTopologyBusy, error.CatalogRoutingSnapshotTimeout => return .retry_freeze,
+                        // A newly placed shard can serve a committed document
+                        // before its topology reader is ready. Retry admission
+                        // with the same fence and cursor under the request
+                        // deadline. Never replay an unknown commit outcome.
+                        error.IntegrityTopologyBusy, error.CatalogRoutingSnapshotTimeout, error.StorageReadTemporarilyUnavailable => return .retry_freeze,
                         else => return err,
                     };
                     try self.next(.draining, null);
                 },
                 .draining => {
                     var response = (self.read.topologyStatus(self.alloc, owner.table_name, owner.range_start, "{\"mode\":\"status\"}") catch |err| {
+                        if (err == error.StorageReadTemporarilyUnavailable) return .waiting;
                         self.logFailure("drain_status", err);
                         return err;
                     }) orelse return error.TableNotFound;
@@ -408,6 +410,11 @@ test "backup cohort admission waits for producer drain without advancing or repl
             if (self.failure) |err| return err;
             return {};
         }
+        fn lookup(_: *anyopaque, _: A, _: []const u8, _: []const u8, opts: @import("antfly_local_sources").storage_db_types.LookupOptions, consistency: @import("../raft/read_gate.zig").ReadConsistency) !?reads.LookupResponse {
+            try std.testing.expectEqual(.read_index, consistency);
+            try std.testing.expect(opts.relational_topology_json.len != 0);
+            return error.StorageReadTemporarilyUnavailable;
+        }
         fn compareAndSetBackupCohort(self: *@This(), _: A, req: anytype, _: operation.RequestContext) !void {
             self.checkpoints += 1;
             try std.testing.expectEqual(self.expected_revision, req.expected_revision);
@@ -431,30 +438,40 @@ test "backup cohort admission waits for producer drain without advancing or repl
     var fake: Fake = .{};
     var write_vtable: writes.TableWriteSource.VTable = undefined;
     write_vtable.batch = Fake.batch;
-    var session: Session(*Fake) = .{ .alloc = a, .source = &fake, .read = undefined, .write = .{ .ptr = &fake, .vtable = &write_vtable }, .request = .{}, .parsed = try std.json.parseFromSlice(cohort.Job, a, json, .{}), .seal_capacity = &.{}, .plan_digest = try job.planDigest(a) };
+    var read_vtable: reads.TableReadSource.VTable = undefined;
+    read_vtable.lookup = Fake.lookup;
+    read_vtable.privacy_policy_version = null;
+    var session: Session(*Fake) = .{ .alloc = a, .source = &fake, .read = .{ .ptr = &fake, .vtable = &read_vtable }, .write = .{ .ptr = &fake, .vtable = &write_vtable }, .request = .{}, .parsed = try std.json.parseFromSlice(cohort.Job, a, json, .{}), .seal_capacity = &.{}, .plan_digest = try job.planDigest(a) };
     defer session.deinit();
     try std.testing.expectEqual(.retry_freeze, try session.prepareSlice());
     try std.testing.expectEqual(@as(u64, 1), session.parsed.value.revision);
     try std.testing.expectEqual(.freezing, session.parsed.value.state.phase);
     try std.testing.expectEqual(@as(usize, 0), fake.checkpoints);
-    fake.failure = error.CatalogRoutingSnapshotTimeout;
-    try std.testing.expectEqual(.retry_freeze, try session.prepareSlice());
-    try std.testing.expectEqual(@as(u64, 1), session.parsed.value.revision);
-    try std.testing.expectEqual(.freezing, session.parsed.value.state.phase);
-    try std.testing.expectEqual(@as(usize, 0), fake.checkpoints);
+    for ([_]anyerror{ error.CatalogRoutingSnapshotTimeout, error.StorageReadTemporarilyUnavailable }) |failure| {
+        fake.failure = failure;
+        try std.testing.expectEqual(.retry_freeze, try session.prepareSlice());
+        try std.testing.expectEqual(@as(u64, 1), session.parsed.value.revision);
+        try std.testing.expectEqual(.freezing, session.parsed.value.state.phase);
+        try std.testing.expectEqual(@as(usize, 0), session.parsed.value.state.cursor);
+        try std.testing.expectEqual(@as(usize, 0), fake.checkpoints);
+    }
     fake.failure = error.CommitDecisionUnknown;
     try std.testing.expectError(error.CommitDecisionUnknown, session.prepareSlice());
-    try std.testing.expectEqual(@as(usize, 3), fake.actions);
+    try std.testing.expectEqual(@as(usize, 4), fake.actions);
     try std.testing.expectEqual(@as(usize, 0), fake.checkpoints);
     fake.failure = null;
     try std.testing.expectEqual(.advanced, try session.prepareSlice());
-    try std.testing.expectEqual(@as(usize, 4), fake.actions);
+    try std.testing.expectEqual(@as(usize, 5), fake.actions);
     try std.testing.expectEqual(@as(usize, 1), fake.checkpoints);
     try std.testing.expectEqual(.draining, session.parsed.value.state.phase);
+    try std.testing.expectEqual(.waiting, try session.prepareSlice());
+    try std.testing.expectEqual(.draining, session.parsed.value.state.phase);
+    try std.testing.expectEqual(@as(u64, 2), session.parsed.value.revision);
+    try std.testing.expectEqual(@as(usize, 1), fake.checkpoints);
     var canceled: std.atomic.Value(bool) = .init(true);
     session.request.cancellation = .fromAtomic(&canceled);
     try std.testing.expectError(error.Canceled, session.prepareSlice());
-    try std.testing.expectEqual(@as(usize, 4), fake.actions);
+    try std.testing.expectEqual(@as(usize, 5), fake.actions);
 
     session.request = .{};
     var mismatched = job;
@@ -468,7 +485,7 @@ test "backup cohort admission waits for producer drain without advancing or repl
     try session.checkpoint(.capturing, 0, null, null);
     try std.testing.expectEqual(@as(u64, 3), session.parsed.value.revision);
     try std.testing.expectEqual(.capturing, session.parsed.value.state.phase);
-    try std.testing.expectEqual(@as(usize, 4), fake.actions);
+    try std.testing.expectEqual(@as(usize, 5), fake.actions);
 
     // A leadership change before the catalog accepts the CAS is retryable.
     session.parsed.value.state.phase = .freezing;
@@ -490,7 +507,7 @@ test "backup cohort admission waits for producer drain without advancing or repl
     fake.checkpoint_failures = &.{ error.MetadataMutationOutcomeUnknown, error.NotLeader, error.ProposalDropped };
     try session.checkpoint(.capturing, 0, null, null);
     try std.testing.expectEqual(@as(u64, 5), session.parsed.value.revision);
-    try std.testing.expectEqual(@as(usize, 4), fake.actions);
+    try std.testing.expectEqual(@as(usize, 5), fake.actions);
 
     session.parsed.value.revision = 6;
     session.parsed.value.state.phase = .cancelling;

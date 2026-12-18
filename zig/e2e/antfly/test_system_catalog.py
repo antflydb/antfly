@@ -45,6 +45,7 @@ from test_backup_restore import (
     _quepaxa_backend,
     _replication_backends,
     _seed_cluster_docs_when_writable,
+    _wait_for_terminal_restore_job,
     both_replication_backends,
 )
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
@@ -2852,7 +2853,14 @@ def _assert_table_restore(api, *, cluster=None, scoped=True, long_names=False):
             "location": Path(directory).resolve().as_uri(),
             "connection": "e2e-backups",
         }
-        api.post(path + "/source/backup", body)
+        try:
+            api.post(path + "/source/backup", body)
+        except requests.HTTPError as exc:
+            # The public response deliberately omits the internal error.
+            # Preserve the server's failure class before fixture teardown.
+            if cluster is not None and exc.response.status_code == 500:
+                raise AssertionError(cluster.debug_logs()) from exc
+            raise
         control = api
         if cluster is not None:
             if cluster.backend == "raft":
@@ -2878,12 +2886,7 @@ def _assert_table_restore(api, *, cluster=None, scoped=True, long_names=False):
             f"{database}.public.{destination}" if scoped else destination
         )
 
-        def terminal():
-            job = control.get("/restore/jobs/" + accepted["job_id"])
-            return job if job["phase"] in {"succeeded", "failed", "cancelled"} else None
-
-        completed = wait_until(terminal, timeout_s=60, interval_s=0.1)
-        assert completed is not None, (cluster or api).debug_logs()
+        completed = _wait_for_terminal_restore_job(control, response, timeout_s=60)
         assert completed["phase"] == "succeeded", (
             json.dumps(completed) + (cluster or api).debug_logs()
         )
