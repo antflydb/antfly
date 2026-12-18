@@ -1269,6 +1269,77 @@ Patch windows covered 127 records. Forced eviction makes old-base I/O
 a larger share here than in the server observation. These single runs
 do not establish a server speedup or qualify a change of defaults.
 
+### Checking where cold reads move across checkpoint stages
+
+Use the Linux checkpoint-layout benchmark in separate disposable containers
+with 4 CPUs, 8 GiB memory, swap disabled and 300 read IOPS. These synthetic
+Debug diagnostics use 4,096 rows and a 3,840-row prefix. They measure guest
+device operations. The controller permits short bursts. Do not extrapolate
+these times to sustained throughput.
+
+For the four-delta profile set `ANTFLY_BENCH_COLD_PATCH_CHAIN=1`,
+`ANTFLY_BENCH_TIGHT_SCAN_EDGES=1`, `ANTFLY_BENCH_DB_POLICY=1`,
+`ANTFLY_BENCH_SYNTHETIC_DIMS=384`, `ANTFLY_BENCH_SYNTHETIC_ROWS=4096`,
+`ANTFLY_CHECKPOINT_PREFIX=3840`, `ANTFLY_BENCH_RESTART_PATH=fixture` and
+`ANTFLY_BENCH_DENSE_IO_DEVICE` to the volume device number. Run the
+`segmented HBC compares checkpoint layouts` test. Use the same binary and
+device for every arm. Compare the three logs with
+`python3 hbc_lifecycle.py shipping.log --member-chain delta_paired.log paired_members.log`.
+Use the flags from `vdb_scale.arm_args` for each policy. The tight profile
+caps retained edge hints at 384 KiB per delta for this fixture.
+
+| Four cold deltas | Patch reads | Scan and seal | Reader setup | Total reads | First eight searches after reopen |
+|---|---:|---:|---:|---:|---:|
+| shipping | 1,173 | 41 | 161 | 1,375 | 25 |
+| delta_paired | 1,173 | 41 | 19 | 1,233 | 18 |
+| paired_members | 1,173 | 1 | 59 | 1,233 | 18 |
+| checkpoint_plan | 84 | 41 | 161 | 286 | 25 |
+| planned_reserved | 84 | 41 | 19 | 144 | 18 |
+| planned_paired | 84 | 41 | 19 | 144 | 18 |
+| planned_paired plus INHERIT_DELTA_SCANS | 84 | 41 | 12 | 137 | 18 |
+| Previous row plus DELTA_MEMBER_HINT | 84 | 1 | 12 | 97 | 18 |
+
+Both trials of each configuration agreed on read counts. Publication and
+reopen itself each recorded zero additional reads. All 16 trials matched
+the ordered IDs at five boundaries and after reopen, with 522 of 800
+exhaustive top-100 hits. The four segments totaled 4,551,942 bytes plus
+128 bytes when pairing was enabled. Pairing showed no extra read saving
+over planned reservation here. Without reader inheritance, caching the
+23 membership decisions moved 40 reads to the next stage. With inheritance
+it saved 40 reads, but the two elapsed times overlapped the control.
+These results support testing planned reservation first.
+
+For full rewrites, set `ANTFLY_BENCH_FLATTEN_STAGES=1` when running
+`run_hbc_flatten.sh BINARY DEVICE MAJOR:MINOR NEW_DIRECTORY`. The optional
+profile replaces the private scan window arm with topology, scan and
+vector-directory planning together. It compares two runs in opposite
+orders, checks the ordered results, recall, WAL and rewritten size and
+reconciles the five phase counters against the whole cold rewrite.
+An I/O attributed to a phase can include work requested earlier.
+
+| Full rewrite policy | 384 dimensions, reads | Wall ms | 1,536 dimensions, reads | Wall ms |
+|---|---:|---:|---:|---:|
+| shipping | 134 | 432–448 | 149 | 338–474 |
+| flatten_defer | 134 | 443–448 | 149 | 256–297 |
+| flatten_scans | 129 | 349–358 | 149 | 325–466 |
+| flatten_stages | 80 | 236–241 | 91 | 99–325 |
+
+For each dimension both repetitions agreed on reads. Within each fixture
+the four policies matched on ordered results, recovery probes and bytes
+read and written. At 1,536 dimensions the combined plan reduced directory
+reads from 18 to 1. Topology and scans together fell from 99 to 58.
+Elapsed time overlapped deferral alone. The 1,478,656 bytes read and
+5,316,608 bytes written for each rewrite show no write amplification
+improvement. The fixture forces the rewrite and does not measure frequency.
+
+For a separate sustained run use `--policy flatten_stages` with all four
+arms listed above. The comparator requires actual topology, scan and
+directory hints in the same full publication. For deltas use
+`--policy planned_paired` with shipping, checkpoint_plan, planned_reserved
+and planned_paired. Keep the driver, seed, binary and witness schedule
+fixed across each group. Neither screen can establish serving performance
+or justify switching production defaults by itself.
+
 ### Cold immutable patch chains
 
 For a focused Linux diagnostic, run the standalone checkpoint layout

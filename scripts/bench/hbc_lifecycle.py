@@ -678,6 +678,111 @@ def cold_chain(log):
     }
 
 
+def member_chain(log):
+    """Reconcile membership work with four actual checkpoint and reopen windows."""
+    result = cold_chain(log)
+    records = checkpoint_records(log)
+    members = [r for k, r in records if k == "members"]
+    require(
+        [int(r["through"]) for r in members] == result["boundaries"],
+        "missing membership boundary",
+    )
+    require(
+        all(
+            0 <= int(r["hints"]) <= int(r["checked"])
+            and int(r["discovery_ns"]) >= 0
+            and int(r["padding_bytes"]) >= 0
+            for r in members
+        ),
+        "invalid membership accounting",
+    )
+    require(len({r["tight"] for r in members}) == 1, "changed retention budget")
+    layouts = [r for k, r in records if k == "layout" and r["layout"] == "delta"]
+    require(
+        all(int(r["scan_edge_bytes"]) >= 0 for r in layouts), "invalid retained bytes"
+    )
+    require(all(w > 0 for w in result["wal_by_cut"]), "missing WAL")
+    (recall,) = result["recall"]
+    require(0 <= recall[0] <= recall[1] and recall[1] > 0, "invalid recall")
+    (suffix,) = [r for k, r in records if k == "suffix" and r["arm"] == "delta"]
+    require(
+        int(suffix["written"]) == result["segment_bytes"]
+        and int(suffix["wal"]) == sum(result["wal_by_cut"]),
+        "incorrect suffix totals",
+    )
+    result.update(
+        tight=members[0]["tight"],
+        checked_by_cut=[int(r["checked"]) for r in members],
+        member_hits=sum(int(r["hints"]) for r in members),
+        discovery_ns=sum(int(r["discovery_ns"]) for r in members),
+        padding_by_cut=[int(r["padding_bytes"]) for r in members],
+        scan_edges_by_cut=[int(r["scan_edge_bytes"]) for r in layouts],
+        checkpoint_reads=sum(r["reads"] for r in result["phases"].values()),
+        reopen_ns=int(suffix["reopen_ns"]),
+    )
+    for phase in ("reopen", "reopened_search"):
+        (io,) = [
+            r
+            for k, r in records
+            if k == "device" and r["arm"] == "delta" and r["phase"] == phase
+        ]
+        result[phase] = {
+            field: int(io[field])
+            for field in ("reads", "read_bytes", "writes", "write_bytes")
+        }
+        require(min(result[phase].values()) >= 0, "negative recovery counter")
+    return result
+
+
+def compare_members(base, paired, hinted):
+    for name in (
+        "fixture",
+        "order",
+        "boundaries",
+        "wal_by_cut",
+        "recall",
+        "tight",
+        "checked_by_cut",
+    ):
+        require(
+            base[name] == paired[name] == hinted[name],
+            "unmatched membership trial " + name,
+        )
+    require(
+        not any(base["scan_edges_by_cut"]) and not any(base["padding_by_cut"]),
+        "expected ordinary layout",
+    )
+    require(
+        any(paired["scan_edges_by_cut"])
+        and paired["scan_edges_by_cut"] == hinted["scan_edges_by_cut"],
+        "unmatched retained scan bytes",
+    )
+    require(
+        any(paired["padding_by_cut"])
+        and paired["padding_by_cut"] == hinted["padding_by_cut"],
+        "unmatched paired placement",
+    )
+    require(
+        not base["member_hits"]
+        and not paired["member_hits"]
+        and hinted["member_hits"] > 0,
+        "missing membership treatment",
+    )
+    require(
+        paired["segment_by_cut"] == hinted["segment_by_cut"]
+        and len(base["segment_by_cut"])
+        == len(paired["padding_by_cut"])
+        == len(paired["segment_by_cut"])
+        == 4
+        and all(
+            paired["segment_by_cut"][i] - base["segment_by_cut"][i] == pad
+            for i, pad in enumerate(paired["padding_by_cut"])
+        ),
+        "unexpected storage change",
+    )
+    return {"diagnostic_only": True, "base": base, "paired": paired, "hinted": hinted}
+
+
 def compare_node_budget(control, candidate):
     for field in ("fixture", "boundaries", "order", "wal_by_cut", "recall"):
         require(control[field] == candidate[field], "unmatched node trial " + field)
@@ -1937,7 +2042,18 @@ if __name__ == "__main__":
         metavar="CANDIDATE",
         help="Compare cold classic and native checkpoints without a lifecycle verdict",
     )
+    parser.add_argument(
+        "--member-chain", type=Path, nargs=2, metavar=("PAIRED", "HINTED")
+    )
     args = parser.parse_args()
+    if args.member_chain:
+        if any(v for k, v in vars(args).items() if k not in ("log", "member_chain")):
+            parser.error("membership diagnostics require three standalone logs")
+        runs = [
+            member_chain(path.read_text()) for path in (args.log, *args.member_chain)
+        ]
+        print(json.dumps(compare_members(*runs), indent=2))
+        raise SystemExit(0)
     if args.mixed_checkpoint:
         if any(
             v for k, v in vars(args).items() if k not in ("log", "mixed_checkpoint")
