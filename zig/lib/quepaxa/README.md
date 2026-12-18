@@ -179,6 +179,8 @@ If the seal reply is lost, the coordinator retries once against the same node
 with the same fence and deadline. A lost export reply leaves the attempt
 reserved for reconciliation. The [backup fault tests](../../e2e/antfly/test_online_merge_recovery.py)
 check both outcomes for portable and native backups on Raft and QuePaxa.
+They also drop the successful release reply and verify that the original
+owner durably recorded the handle digest and removed the pinned directory.
 
 The shared host enrollment binds a fresh disk to an independently authorized
 successor configuration and sealed predecessor cut. Its directory claim and

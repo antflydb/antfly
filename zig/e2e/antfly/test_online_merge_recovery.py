@@ -1355,22 +1355,36 @@ class BackupReplyFault(OwnerLinkFault):
     def __init__(self, window):
         super().__init__(window)
         self.replies = []
+        self.seals = []
 
     def matches(self, body):
         # Pin control and artifact export share the same HTTP route.
-        field = "seal" if self.window == "backup_pin_reply" else "backup_id"
+        field = {
+            "backup_pin_reply": "seal",
+            "backup_shard_reply": "backup_id",
+            "backup_release_reply": "release",
+        }[self.window]
         return field in body and body.get("_fault_path", "").endswith("/backup-shard")
 
     def observe_response(self, index, body, response):
         super().observe_response(index, body, response)
-        if self.matches(body) and response.status_code == 200:
+        if response.status_code == 200 and body.get("_fault_path", "").endswith(
+            "/backup-shard"
+        ):
             with self.lock:
-                self.replies.append((index, body, response.json()))
+                if "seal" in body:
+                    self.seals.append((index, response.json()))
+                if self.matches(body):
+                    self.replies.append((index, body, response.json()))
 
 
 @pytest.fixture
 def owner_link_fault(request, monkeypatch):
-    if request.param in ("backup_shard_reply", "backup_pin_reply"):
+    if request.param in (
+        "backup_shard_reply",
+        "backup_pin_reply",
+        "backup_release_reply",
+    ):
         fault_type = BackupReplyFault
     elif request.param.startswith("cdc_"):
         fault_type = CdcUploadFault
@@ -1626,7 +1640,9 @@ def faulted_merge_cluster(owner_link_fault, three_by_three_backup_cluster):
 
 @backups.both_replication_backends
 @pytest.mark.parametrize(
-    "owner_link_fault", ["backup_shard_reply", "backup_pin_reply"], indirect=True
+    "owner_link_fault",
+    ["backup_shard_reply", "backup_pin_reply", "backup_release_reply"],
+    indirect=True,
 )
 @pytest.mark.parametrize("backup_format", ["portable", "native"])
 def test_backup_recovers_lost_owner_reply(
@@ -1653,7 +1669,7 @@ def test_backup_recovers_lost_owner_reply(
             if item.is_file()
         }
 
-    pin = owner_link_fault.window == "backup_pin_reply"
+    pin = owner_link_fault.window != "backup_shard_reply"
     with requests.Session() as session, ExitStack() as stack:
         backups._create_cluster_table_when_admitted(
             cluster, session, table, {"num_shards": 1}
@@ -1693,8 +1709,30 @@ def test_backup_recovers_lost_owner_reply(
         outcome = backups._check_response(response)
         if pin:
             assert outcome["status"] == "completed", outcome
-            first, replay = owner_link_fault.replies
-            assert first == replay, "pin retry changed the source, fence or handle"
+            first = owner_link_fault.replies[0]
+            if owner_link_fault.window == "backup_pin_reply":
+                _, replay = owner_link_fault.replies
+                assert first == replay, "pin retry changed the source, fence or handle"
+                handle = first[2]
+            else:
+                handle = first[1]["release"]
+
+            assert owner_link_fault.seals[0] == (first[0], handle)
+            node_id = cluster.data_node_ids[first[0]]
+            owner_root = cluster.root / f"data-{node_id}-replicas"
+
+            # Only the node that supplied the pin may reclaim it. Check the
+            # durable release digest even if its acknowledgement was lost.
+            def released():
+                markers = list(cluster.root.rglob("cohort-pin-*.released"))
+                return (
+                    len(markers) == 1
+                    and markers[0].is_relative_to(owner_root)
+                    and markers[0].read_bytes() == bytes(handle["digest"])
+                    and not markers[0].with_suffix("").exists()
+                )
+
+            assert wait_until(released, timeout_s=30), cluster.debug_logs()
             aggregate = json.loads(
                 (repository / "lost-shard-reply-cluster-metadata.json").read_bytes()
             )
