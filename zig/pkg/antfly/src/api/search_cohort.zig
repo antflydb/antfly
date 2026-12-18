@@ -915,43 +915,60 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     errdefer alloc.free(readers);
     var pinned: usize = 0;
     errdefer releaseReaders(Pin, readers[0..pinned]);
-    const fences = try alloc.alloc(Fence, participants.len);
-    defer alloc.free(fences);
-    var held: usize = 0;
-    defer releaseFences(fences, &held);
     for (participants) |part| {
         try opts.check();
         if (opts.capture_turn) |turn| turn.enter(.admit, part.group_id);
         try part.admit(part.ctx);
     }
-    for (participants, fences) |part, *fence| {
+    if (opts.required_lineage != null) {
+        // A catalog-bound timeline proves visibility at the intersection
+        // of immutable windows. Each range needs only its own capture
+        // fence. Never infer this mode from an untrusted first reply.
+        for (participants, readers) |part, *entry| {
+            try opts.check();
+            entry.* = try repin(Pin, alloc, part, opts);
+            pinned += 1;
+            if (entry.proof.schema_version != readers[0].proof.schema_version) return error.CatalogGenerationChanged;
+            entry.fenced = .{
+                .revision = entry.proof.target_revision,
+                .identity = try entry.proof.fencedIdentity(),
+            };
+        }
+    } else {
+        // Legacy physical positions require an overlapping cut.
+        const fences = try alloc.alloc(Fence, participants.len);
+        defer alloc.free(fences);
+        var held: usize = 0;
+        defer releaseFences(fences, &held);
+        for (participants, fences) |part, *fence| {
+            try opts.check();
+            if (opts.capture_turn) |turn| turn.enter(.fence, part.group_id);
+            fence.* = (try part.capture(part.ctx, alloc)) orelse return error.Backpressured;
+            held += 1;
+        }
+        for (participants, fences, readers) |part, fence, *entry| {
+            try opts.check();
+            if (opts.capture_turn) |turn| turn.enter(.pin, part.group_id);
+            entry.* = try part.pin(part.ctx, alloc, fence);
+            entry.remote = fence.remote;
+            pinned += 1;
+            try entry.proof.check(opts, part.group_id);
+            if (entry.proof.schema_version != readers[0].proof.schema_version) return error.CatalogGenerationChanged;
+        }
+        for (participants, fences) |part, fence| {
+            try opts.check();
+            if (opts.capture_turn) |turn| turn.enter(.validate, part.group_id);
+            try fence.validate_fn(fence.ptr);
+        }
         try opts.check();
-        if (opts.capture_turn) |turn| turn.enter(.fence, part.group_id);
-        fence.* = (try part.capture(part.ctx, alloc)) orelse return error.Backpressured;
-        held += 1;
+        for (readers) |*entry| {
+            entry.fenced = .{
+                .revision = entry.proof.target_revision,
+                .identity = try entry.proof.fencedIdentity(),
+            };
+        }
+        releaseFences(fences, &held);
     }
-    for (participants, fences, readers) |part, fence, *entry| {
-        try opts.check();
-        if (opts.capture_turn) |turn| turn.enter(.pin, part.group_id);
-        entry.* = try part.pin(part.ctx, alloc, fence);
-        entry.remote = fence.remote;
-        pinned += 1;
-        try entry.proof.check(opts, part.group_id);
-        if (entry.proof.schema_version != readers[0].proof.schema_version) return error.CatalogGenerationChanged;
-    }
-    for (participants, fences) |part, fence| {
-        try opts.check();
-        if (opts.capture_turn) |turn| turn.enter(.validate, part.group_id);
-        try fence.validate_fn(fence.ptr);
-    }
-    try opts.check();
-    for (readers) |*entry| {
-        entry.fenced = .{
-            .revision = entry.proof.target_revision,
-            .identity = try entry.proof.fencedIdentity(),
-        };
-    }
-    releaseFences(fences, &held);
     // Replay, durable proof lookup and query execution are independent.
     if (opts.capture_turn) |turn| {
         turn.enter(.visibility, 0);
@@ -1098,18 +1115,22 @@ fn consumeReservation(comptime Pin: type, entry: *Reader(Pin), target: u64) !boo
 fn repin(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), opts: Options) !Reader(Pin) {
     var pinned: ?Reader(Pin) = null;
     errdefer if (pinned) |*entry| entry.value.deinit();
+    if (opts.capture_turn) |turn| turn.enter(.fence, part.group_id);
     const fence = (try part.capture(part.ctx, alloc)) orelse return error.Backpressured;
     defer fence.release_fn(fence.ptr);
     try opts.check();
+    if (opts.capture_turn) |turn| turn.enter(.pin, part.group_id);
     pinned = try part.pin(part.ctx, alloc, fence);
     pinned.?.remote = fence.remote;
     try pinned.?.proof.check(opts, part.group_id);
+    if (opts.capture_turn) |turn| turn.enter(.validate, part.group_id);
     try fence.validate_fn(fence.ptr);
     try opts.check();
     return pinned.?;
 }
 
 const Fixture = struct {
+    independent: bool = false,
     drop_placement: bool = false,
     successor: ?*CaptureQueue.Turn = null,
     frontier: ?*Frontier = null,
@@ -1164,6 +1185,10 @@ const Fixture = struct {
                 try std.testing.expect(state.alignment != .none);
                 try std.testing.expectEqual(0, state.held);
             } else try std.testing.expectEqual(state.width, state.admitted);
+            if (state.independent) {
+                try std.testing.expectEqual(0, state.held);
+                try std.testing.expectEqual(state.validated, state.pinned);
+            }
             if (state.fault == .busy and state.held == 1) return null;
             state.held += 1;
             return .{ .ptr = ptr, .release_fn = release, .validate_fn = validate };
@@ -1177,8 +1202,8 @@ const Fixture = struct {
                 if (state.alignment == .lost) return error.ReadUnavailable;
                 return;
             }
-            try std.testing.expectEqual(state.width, state.held);
-            try std.testing.expectEqual(state.width, state.pinned);
+            try std.testing.expectEqual(if (state.independent) @as(usize, 1) else state.width, state.held);
+            try std.testing.expectEqual(if (state.independent) state.validated + 1 else state.width, state.pinned);
             state.validated += 1;
             if (state.fault == .lost and state.validated == 2) return error.ReadUnavailable;
         }
@@ -1190,7 +1215,7 @@ const Fixture = struct {
             const state = owner.state;
             try std.testing.expectEqual(ptr, fence.ptr);
             const reacquiring = state.validated >= state.width;
-            try std.testing.expectEqual(@as(usize, if (reacquiring) 1 else state.width), state.held);
+            try std.testing.expectEqual(@as(usize, if (reacquiring or state.independent) 1 else state.width), state.held);
             const revision = owner.initial orelse owner.id * 123;
             var proof: Proof = .{ .table_id = 7, .group_id = owner.id, .topology_epoch = 8, .schema_version = 9, .read_revision = revision, .target_revision = revision, .identity_generation = owner.id };
             proof.publication = @splat(@intCast(owner.id));
@@ -1289,17 +1314,22 @@ test "retained read client search cohort selects a cold logical cut across unrel
     var opts = Fixture.options;
     opts.required_lineage = @splat(1);
     opts.frontier = &frontier;
-    state = .{};
+    state = .{ .independent = true };
     try std.testing.expectError(error.CatalogGenerationChanged, acquire(Fixture.Pin, a, &parts, opts));
     try std.testing.expectEqual(0, state.pinned);
     try std.testing.expectEqual(0, state.held);
-    state = .{ .windows = original };
+    state = .{ .independent = true, .windows = original };
     for (&state.windows.?) |*window| window.lineage = @splat(9);
     try std.testing.expectError(error.CatalogGenerationChanged, acquire(Fixture.Pin, a, &parts, opts));
     try std.testing.expectEqual(0, frontier.observations.count());
     try std.testing.expectEqual(0, state.pinned);
     try std.testing.expectEqual(0, state.held);
-    state = .{ .windows = original };
+    state = .{ .independent = true, .windows = original };
+    state.fault = .lost;
+    try std.testing.expectError(error.ReadUnavailable, acquire(Fixture.Pin, a, &parts, opts));
+    try std.testing.expectEqual(0, state.held);
+    try std.testing.expectEqual(0, state.pinned);
+    state = .{ .independent = true, .windows = original };
     var prior = try acquire(Fixture.Pin, a, &parts, opts);
     opts.floor_domain = prior.revision_domain;
     opts.required_lineage = null;

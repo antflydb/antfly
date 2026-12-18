@@ -277,6 +277,20 @@ transaction debt at the native owner. Report lock and transaction causes
 separately from coordinator queue delay. These signals diagnose admission.
 A reader still needs a valid visibility interval on every participant.
 
+### Independent capture after activation
+
+The catalog fixes the lineage before contacting any owner. Admit all
+participants, then capture, pin and validate each range in turn. Release
+its fence before contacting the next range. Only immutable readers cross
+that boundary. Check schema and namespace, intersect the proven logical
+intervals and apply the requested revision floors. If a later validation
+fails, unwind the current fence and every previously acquired reference.
+An absent or foreign window on an activated route is a hard failure.
+
+This path bypasses the table-wide capture queue. Keep overlapping fences
+on legacy routes even if a participant unexpectedly returns a window.
+A reader cannot choose independent acquisition based on a partial reply.
+
 ### Admission from a pinned range
 
 Use the durable head at the previous **applied primary receipt**. Raft
@@ -364,6 +378,22 @@ Cold owners, split and restore exclusion, leader churn, shutdown under
 contention and automatic progress without any queries require live
 qualification. The production decoder gate stays closed. The native
 decision path also needs replicated vote and resolution dispatch.
+
+### Routed row admission
+
+For an activated Raft group, preflight the resident owner and obtain its
+progress under the routed mutation admission. Verify the completed
+current-term barrier and the same local mount at append. The physical
+clock sample seeds the logical assignment. Apply advances the assignment
+past the durable prior row and close even if another row overtook the
+probe. The optional history timestamp remains a separate field.
+Scope the in-process permit to the exact stamped bytes and installed
+target. Never downgrade a failed stamped write to legacy encoding.
+
+Qualification still excludes identified return requests, transforms,
+predicates, policy-bound batches and transaction control commands. These
+require an authoritative ordered outcome before projecting effects.
+Keep activation disabled until those paths and topology handoff work.
 
 ### Internal range commands
 

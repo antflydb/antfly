@@ -7647,6 +7647,22 @@ pub const DataServer = struct {
         }
     }
 
+    const StatementWrite = struct {
+        before: antfly.raft.ReadSafetyBarrier.FrozenProof,
+        probe: @import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe,
+        digest: [32]u8,
+    };
+
+    fn prepareStatementWrite(self: *DataServer, alloc: std.mem.Allocator, group: u64, table: []const u8, fence: *const antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor) !StatementWrite {
+        const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
+        if (group != fence.route.group_id) return error.InvalidTimelineOwner;
+        const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+        const before = try captureFrozenReadProof(self, group);
+        const probe = try owner.probeResidentTimeline(group, table, desc, timeline.lineage) orelse return error.ReadUnavailable;
+        const target: @import("statement_entry.zig").Target = .{ .table = table, .fence = fence, .descriptor = desc.view() };
+        return .{ .before = before, .probe = probe, .digest = try target.admissionDigest(alloc) };
+    }
+
     fn tryCloseStatementRange(self: *DataServer, table: []const u8, group: u64, until: u64, deadline: u64) !void {
         const owner = self.kernel_owner_source orelse return;
         const before = try captureFrozenReadProof(self, group);
@@ -21746,6 +21762,19 @@ pub const DataServer = struct {
                 }
             }
 
+            // A routed, activated write never falls back to the legacy
+            // envelope if a mount, proof or ordinary write gate is missing.
+            const stamped: ?StatementWrite = preflight: {
+                if (!preflighted_local_leader) break :preflight null;
+                const fence = route.write_route_fence orelse break :preflight null;
+                if (fence.statement_timeline == null) break :preflight null;
+                if (!linked_storage or !@import("../common/data_raft_protocol.zig").statement_v1_ready)
+                    return error.UnsupportedRaftBatchProtocolVersion;
+                if (routed_write_admission == null or restore_owner_descriptor != null or route.initial_child_bootstrap != null)
+                    return error.InvalidTimelineOwner;
+                if (route.write_identity != null) return error.UnsupportedTimelineEffect;
+                break :preflight try self.prepareStatementWrite(alloc, group_id, table_name, &fence, storage_owner_descriptor orelse return error.StorageKernelOwnerUnavailable);
+            };
             var target_index: ?u64 = null;
             var leader_node_id: ?u64 = null;
             var local_node_id: u64 = 0;
@@ -21892,8 +21921,43 @@ pub const DataServer = struct {
                             if (restore_owner_descriptor) |*value| value.view() else storage_owner_descriptor.?.view()
                         else
                             null;
-                        const encoded = try encodeAdmittedTableBatch(alloc, table_name, proposal_req, active_protocol_version, proposal_time, descriptor);
-                        defer alloc.free(encoded);
+                        const encoded = if (stamped) |input| stamp: {
+                            const proof = try self.statementBarrierLocked(group_id, input.before);
+                            const apply = self.data_raft_apply orelse return error.NotLeader;
+                            if (apply.statement_permit != null or apply.statement_server != self or apply.kernel_owner_source != self.kernel_owner_source or
+                                status.conf_state.voters_outgoing.len != 0) return error.ReadUnavailable;
+                            const fence = route.write_route_fence.?;
+                            const timeline = fence.statement_timeline.?;
+                            const commands = @import("statement_entry.zig");
+                            const target: commands.Target = .{ .table = table_name, .fence = &fence, .descriptor = storage_owner_descriptor.?.view() };
+                            const bytes = try commands.proposeRows(alloc, target, input.before, input.probe, .{
+                                .group_id = group_id,
+                                .local_leader = true,
+                                .incarnation = proof.incarnation,
+                                .mount = proof.local_mount,
+                                .term = proof.term,
+                                .committed = status.hard.commit_index,
+                                .completed = proof.applied_index,
+                                .current_term_barrier = .{ .term = proof.term, .index = proof.applied_index },
+                                .activation = timeline,
+                                .maintenance_allowed = routed_write_admission != null,
+                                .outstanding_index = null,
+                            }, .{
+                                .lineage = timeline.lineage,
+                                .physical = proposal_time,
+                                .history_commit_ns = if (@import("history_clock_entry.zig").eligible(proposal_req)) std.math.cast(i64, proposal_time) orelse return error.InvalidBatchRequest else null,
+                            }, proposal_req);
+                            errdefer alloc.free(bytes);
+                            try ensureDataRaftBatchRouteActive(route);
+                            if (self.dataRaftMonotonicNs() >= deadline_ns) return error.DeadlineExceeded;
+                            apply.statement_permit = .{ .group = group_id, .completed = proof.applied_index, .bytes = bytes, .target = input.digest };
+                            break :stamp bytes;
+                        } else try encodeAdmittedTableBatch(alloc, table_name, proposal_req, active_protocol_version, proposal_time, descriptor);
+                        defer {
+                            if (stamped != null) self.data_raft_apply.?.statement_permit = null;
+                            alloc.free(encoded);
+                        }
+
                         const receipt = if (route.write_identity) |identity| identified: {
                             const requests = @import("../replication/request_identity.zig");
                             const wire = try requests.RaftRequest.encode(alloc, identity.id, requests.digest(identity.canonical), encoded);

@@ -3756,7 +3756,10 @@ pub const ProvisionedTableReadSource = struct {
         var projection_retries: u8 = 0;
         var busy_captures: usize = 0;
         var turn = CaptureQueue.Turn{ .table = table };
-        if (self.distributed_router == null and prepared.group_ids.len > 1) turn.queue = self.capture_queue;
+        // Only a legacy physical cut needs a table-wide quiescent gap.
+        // A timeline read pins and releases the range fences independently.
+        if (prepared.statement_timeline == null and self.distributed_router == null and prepared.group_ids.len > 1)
+            turn.queue = self.capture_queue;
         prepared.capture_turn = &turn;
         defer prepared.capture_turn = null;
         var queued_polls: usize = 0;
