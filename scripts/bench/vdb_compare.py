@@ -2124,6 +2124,30 @@ def scan_comparison(receipts, device):
     return {"diagnostic_only": True, "arms": reports, "common_slots": paired}
 
 
+def recovery_evidence(receipt):
+    mode = receipt.get("audit_mode", "sample")
+    data = receipt.get("recovery_audit")
+    if mode == "sample":
+        check(data is None, "unexpected recovery audit")
+        return None
+    check(
+        mode in ("documents", "vectors") and isinstance(data, dict),
+        "missing recovery audit",
+    )
+    count = receipt["rows"]
+    check(
+        data.get("documents") == count
+        and data.get("vectors") == (count if mode == "vectors" else 0)
+        and type(data.get("pages")) is int
+        and data["pages"] >= math.ceil(count / (128 if mode == "vectors" else 2048)) + 1
+        and isinstance(data.get("ids_sha256"), str)
+        and re.fullmatch("[a-f0-9]{64}", data["ids_sha256"])
+        and 0 < data.get("elapsed_s", 0) < math.inf,
+        "incomplete recovery audit",
+    )
+    return data
+
+
 def read(root, device):
     def load(name):
         return json.loads((root / name).read_text())
@@ -2209,6 +2233,7 @@ def read(root, device):
     metrics.update(validation_metrics(r, device, rows))
     if "restart_observations" in r:
         metrics["restart_observations"] = r["restart_observations"]
+    metrics["recovery_audit"] = recovery_evidence(r)
     metrics["replacement_warm"] = r.get("replacement_warm")
     metrics["reopened_warm"] = r.get("reopened_warm")
     if "query_ms" in r:
@@ -2498,7 +2523,18 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
     check(set(receipts) == set(arms), "unmatched comparison arms")
     base = receipts["shipping"][0]
     cap = verified_cap(base)
+    reference_audit = recovery_evidence(base)
     for receipt, _ in receipts.values():
+        check(
+            receipt.get("audit_mode", "sample") == base.get("audit_mode", "sample"),
+            "unmatched recovery audits",
+        )
+        audit = recovery_evidence(receipt)
+        if audit:
+            check(
+                audit["ids_sha256"] == reference_audit["ids_sha256"],
+                "different recovered ID sets",
+            )
         check(verified_cap(receipt) == cap, "unmatched read limits")
         check(
             receipt.get("async_witness", False) == base.get("async_witness", False),
@@ -3100,6 +3136,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
     if base.get("profile_scans"):
         matched["diagnostic_scan_profile"] = True
     matched["async_witness"] = base.get("async_witness", False)
+    matched["audit_mode"] = base.get("audit_mode", "sample")
     matched["read_cap"] = cap
     matched["resource_limits_verified"] = (
         cap is not None and MATCHED_LIMITS.keys() <= cap.keys()
@@ -3113,9 +3150,58 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
     return {"matched": matched, "arms": result}
 
 
+def paired_warm_p95(reference, candidate, repetitions):
+    """Resample 32 fixed query positions, keeping repeats and arms together."""
+    import numpy as np
+
+    waves = []
+    for wave in (reference, candidate):
+        raw = wave.get("ordered_ms")
+        check(
+            isinstance(raw, list)
+            and len(raw) == 32 * repetitions
+            and all(type(x) in (float, int) and math.isfinite(x) and x > 0 for x in raw)
+            and summary(raw) == wave["ms"],
+            "invalid paired warm samples",
+        )
+        waves.append(np.asarray(raw, dtype=np.float64).reshape(repetitions, 32).T)
+    values = np.stack(waves, axis=-1)
+    rank = math.ceil(32 * repetitions * 0.95) - 1
+    rng = np.random.default_rng(104729)
+    changes = np.empty(10000)
+    for pos in range(0, len(changes), 100):
+        draws = rng.integers(32, size=(100, 32))
+        batch = values[draws].reshape(100, 32 * repetitions, 2)
+        p95 = np.partition(batch, rank, axis=1)[:, rank, :]
+        changes[pos : pos + 100] = p95[:, 1] / p95[:, 0]
+    lo, hi = np.quantile(changes, [0.025, 0.975]).tolist()
+    return {
+        "queries": 32,
+        "repetitions": repetitions,
+        "ci95_pct": [(lo - 1) * 100, (hi - 1) * 100],
+        "decision": "regression"
+        if lo > 1.05
+        else "pass"
+        if hi < 1.05
+        else "inconclusive",
+    }
+
+
 def review(r, m, control):
     flags = []
     changes = {}
+
+    paired = {}
+
+    def track_warm(key, wave, ref, repetitions):
+        if "ordered_ms" not in wave and "ordered_ms" not in ref:
+            # Historical point estimates are review signals only.
+            track(key, wave["ms"]["p95"], ref["ms"]["p95"])
+            return
+        paired[key] = paired_warm_p95(ref, wave, repetitions)
+        changes[key] = 100 * (wave["ms"]["p95"] / ref["ms"]["p95"] - 1)
+        if paired[key]["decision"] == "regression":
+            flags.append(key)
 
     def track(key, x, y, throughput=False):
         check(
@@ -3141,7 +3227,7 @@ def review(r, m, control):
         warm = m["warm_after"][width]
         ref = control["warm_after"][width]
         track("warm_qps_" + width, warm["qps"], ref["qps"], True)
-        track("warm_p95_" + width, warm["ms"]["p95"], ref["ms"]["p95"])
+        track_warm("warm_p95_" + width, warm, ref, 8)
     for phase in ("replacement_warm", "reopened_warm"):
         observed = m.get(phase)
         baseline = control.get(phase)
@@ -3160,7 +3246,7 @@ def review(r, m, control):
                     flags.append(phase + "_unconsolidated")
                     break
             else:
-                track(phase + "_p95", observed["ms"]["p95"], baseline["ms"]["p95"])
+                track_warm(phase + "_p95", observed, baseline, 4)
                 if observed["ms"]["p95"] >= 50:
                     flags.append(phase + "_latency")
     for issue, failed in {
@@ -3215,7 +3301,12 @@ def review(r, m, control):
         for k in ("final_searchable", "final_text_applied")
     ):
         flags.append("missing_final_coverage")
-    return {"review": flags, "percent_vs_shipping": changes, "metrics": m}
+    return {
+        "review": flags,
+        "percent_vs_shipping": changes,
+        "paired_warm_p95": paired,
+        "metrics": m,
+    }
 
 
 if __name__ == "__main__":

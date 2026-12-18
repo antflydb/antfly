@@ -81,6 +81,7 @@ def key(receipt):
         "cap": cap,
         "async_witness": receipt.get("async_witness", False),
         "profile_scans": receipt.get("profile_scans", False),
+        **({"audit_mode": receipt["audit_mode"]} if "audit_mode" in receipt else {}),
     }
 
 
