@@ -19,7 +19,7 @@ const hbc = isolate.hbc;
 const now = isolate.platform_time.monotonicNs;
 const Index = hbc.HBCIndex;
 const dims = hbc.quick_dims;
-const prefix = 4096;
+const default_prefix = 4096;
 const k = 10;
 const queries = 8;
 const Order = [queries][k]u64;
@@ -232,7 +232,7 @@ fn settle(idx: *Index, through: usize) !void {
 }
 
 // Separate quality run. No latency samples from this path enter the timed series.
-fn lifecycle(idx: *Index, io: std.Io, items: []const hbc.BatchInsertItem, data: []const [dims]f32, alloc: std.mem.Allocator) !Orders {
+fn lifecycle(idx: *Index, prefix: usize, io: std.Io, items: []const hbc.BatchInsertItem, data: []const [dims]f32, alloc: std.mem.Allocator) !Orders {
     if (items.len < prefix + 256) return error.ShortSuffix;
     const mid = prefix + (items.len - prefix) / 256 * 128;
     var probe = PinnedProbe{ .snapshot = idx.captureQuerySnapshot() orelse return error.MissingSnapshot };
@@ -487,6 +487,12 @@ pub fn main(init: std.process.Init) !void {
     const mixed = std.mem.eql(u8, args[3], "mixed");
     const only_search = std.mem.eql(u8, args[3], "search");
     if (!mixed and !only_search and !std.mem.eql(u8, args[3], "ingest")) return error.InvalidMode;
+    const small_delta = std.c.getenv("ANTFLY_BENCH_HBC_SMALL_DELTA");
+    if (small_delta) |value| {
+        if (!std.mem.eql(u8, std.mem.span(value), "1") or suffix != 3072 or dims != 1536)
+            return error.InvalidSmallDelta;
+    }
+    const prefix: usize = if (small_delta != null) 25600 else default_prefix;
     const items = try alloc.alloc(hbc.BatchInsertItem, prefix + suffix);
     defer alloc.free(items);
     const file = std.c.getenv("ANTFLY_BENCH_HBC_F32");
@@ -524,7 +530,17 @@ pub fn main(init: std.process.Init) !void {
     if (mapped) try src.attach(try std.fmt.allocPrint(init.arena.allocator(), "{s}.vectors", .{path}), data);
     var resources = hbc.QuickResources.init(.{});
     defer resources.deinit(alloc);
-    const config = hbc.HBCConfig{ .dims = dims, .metric = .cosine, .leaf_size = 64, .branching_factor = 32, .quantization_bits = 4, .use_random_ortho_trans = true, .storage_backend = .lsm };
+    var config = hbc.HBCConfig{ .dims = dims, .metric = .cosine, .leaf_size = 64, .branching_factor = 32, .quantization_bits = 4, .use_random_ortho_trans = true, .storage_backend = .lsm };
+    if (small_delta != null) {
+        config.leaf_size = 168;
+        config.branching_factor = 168;
+        config.rerank_policy = .boundary;
+        config.search_width = 1008;
+        config.epsilon = 7;
+        std.debug.print("quick_tree prefix={} leaf={} branch={} rerank={s} width={} epsilon={d}\n", .{
+            prefix, config.leaf_size, config.branching_factor, @tagName(config.rerank_policy), config.search_width, config.epsilon,
+        });
+    }
     const times = try alloc.alloc(u64, 262144);
     defer alloc.free(times);
     const quality = if (std.c.getenv("ANTFLY_BENCH_HBC_LIFECYCLE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
@@ -536,6 +552,15 @@ pub fn main(init: std.process.Init) !void {
     else
         1;
     if (cycles == 0 or cycles > suffix / 128 or suffix % (128 * cycles) != 0) return error.InvalidCycles;
+    if (small_delta != null and cycles != 3) return error.InvalidSmallDelta;
+    const full_cycles = if (std.c.getenv("ANTFLY_BENCH_HBC_FULL_CYCLES")) |v| blk: {
+        if (small_delta == null or !mixed or
+            !(std.mem.eql(u8, std.mem.span(v), "0") or std.mem.eql(u8, std.mem.span(v), "1")))
+            return error.InvalidLayout;
+        const full = v[0] == '1';
+        std.debug.print("quick_layout full={}\n", .{full});
+        break :blk full;
+    } else false;
     if (cycles > 1 and only_search) return error.ExpectedCheckpointComparison;
     const cycle_rows = suffix / cycles;
     const normal_edges = resources.dense_scan_edges;
@@ -571,7 +596,7 @@ pub fn main(init: std.process.Init) !void {
                 while (offset < through) : (offset += 128)
                     try apply(&idx, items[offset..][0..128], offset + 128, null);
                 const fragmented = try collect(&idx, through);
-                try checkpoint(&idx, false, null, times);
+                try checkpoint(&idx, full_cycles, null, times);
                 const published = try collect(&idx, through);
                 if (!std.meta.eql(fragmented, published)) return error.ChangedOrder;
                 std.debug.print("quick_quality through={} ordered_hash={x}\n", .{ through, std.hash.Wyhash.hash(0, std.mem.asBytes(&published)) });
@@ -584,7 +609,7 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
         } else if (quality) {
-            settled = try lifecycle(&idx, init.io, items, data, alloc);
+            settled = try lifecycle(&idx, prefix, init.io, items, data, alloc);
         } else {
             var base = try ranking(&idx);
             try src.probe(&idx, base, "before");
@@ -648,6 +673,10 @@ pub fn main(init: std.process.Init) !void {
                 try steady(&idx, final, "fragmented", times[0..samples]);
                 if (track) meter.sample("fragmented");
                 try memory(init.io, "fragmented");
+                if (std.c.getenv("ANTFLY_BENCH_HBC_EVICT_BASES")) |raw| {
+                    if (!std.mem.eql(u8, std.mem.span(raw), "1") or !mapped) return error.InvalidEviction;
+                    try hbc.quickEvictCheckpoint(&idx, init.io, if (full_cycles) 1 else cycle + 1);
+                }
                 const consolidation = try src.sample();
                 const prior_loads = src.loads.load(.monotonic);
                 const begin = now();
@@ -657,9 +686,9 @@ pub fn main(init: std.process.Init) !void {
                     if (!std.mem.eql(u8, std.mem.span(raw), "1")) return error.InvalidWritePressure;
                     var lease = resources.beginForegroundWrite();
                     defer lease.release();
-                    try checkpoint(&idx, false, if (mixed) final else null, times);
+                    try checkpoint(&idx, full_cycles, if (mixed) final else null, times);
                 } else {
-                    try checkpoint(&idx, false, if (mixed) final else null, times);
+                    try checkpoint(&idx, full_cycles, if (mixed) final else null, times);
                 }
                 if (mapped) try src.report("checkpoint", consolidation, now() - begin, prior_loads, false);
                 try src.probe(&idx, final, "published");

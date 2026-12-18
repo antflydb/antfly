@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# One fresh container per trial. The two arms share a full checkpoint policy.
+# One fresh container per trial. All arms start from a full checkpoint.
 set -euo pipefail
 bin=${1:?expected absolute binary path}
 out=${2:?expected fresh directory}
@@ -23,12 +23,29 @@ id=${4:?expected major:minor}
 profile=${5:-screen}
 [[ -x "$bin" && "$bin" = /* && "$dev" = /dev/* && "$id" =~ ^[0-9]+:[0-9]+$ ]] || exit 2
 case "$profile" in
+  nodes|cold-nodes|small-delta-nodes|layouts|layouts-quality|layouts-window)
+    sample=${6:?expected absolute public 1536-dimensional sample path}
+    [[ "$sample" = /* && -f "$sample" ]] || exit 2
+    [[ $(wc -c < "$sample") -eq 177733632 ]] || exit 2
+    mode=mixed; samples=2048 ;;
   screen) pairs=4; mode=mixed; samples=2048 ;;
   repeat) pairs=20; mode=mixed; samples=2048 ;;
   *) exit 2 ;;
 esac
 mkdir "$out"
 shasum -a 256 "$bin" >"$out/binary.sha256"
+if [[ "$profile" == *nodes || "$profile" == layouts* ]]; then
+  shasum -a 256 "$sample" >"$out/sample.sha256"
+  if [[ "$profile" == layouts-quality ]]; then
+    printf '%s\n' delta full >"$out/order"
+  elif [[ "$profile" == layouts-window ]]; then
+    printf '%s\n' window window >"$out/order"
+  elif [[ "$profile" == layouts ]]; then
+    printf '%s\n' delta full full delta >"$out/order"
+  else
+    printf '%s\n' control budget cache cache budget control >"$out/order"
+  fi
+else
 python3 - "$pairs" <<'PY' >"$out/order"
 import random
 import sys
@@ -39,13 +56,46 @@ for first in starts:
     print(1 - first)
 PY
 test "$(grep -cx '[01]' "$out/order")" = "$((pairs * 2))"
+fi
 i=0
-for edge in $(cat "$out/order"); do
-  [[ "$edge" == 0 || "$edge" == 1 ]] || exit 2
+for arm in $(cat "$out/order"); do
+  edge=0; budget=0; cache=0
+  extra=()
+  if [[ "$profile" == *nodes || "$profile" == layouts* ]]; then
+    case "$arm" in
+      control|delta|full) ;;
+      window) [[ "$profile" == layouts-window ]] || exit 2 ;;
+      budget) budget=1 ;;
+      cache) cache=1 ;;
+      *) exit 2 ;;
+    esac
+    extra=(-v "$sample:/sample.f32:ro" -e ANTFLY_BENCH_HBC_F32=/sample.f32
+      -e ANTFLY_EXPERIMENT_NODE_PATCH_BUDGET="$budget" -e ANTFLY_EXPERIMENT_CACHE_WAL_NODES="$cache")
+    if [[ "$profile" == layouts-quality ]]; then
+      extra+=(-e ANTFLY_BENCH_HBC_LIFECYCLE=1)
+    elif [[ "$profile" != nodes ]]; then
+      extra+=(-e ANTFLY_BENCH_HBC_EVICT_BASES=1)
+    fi
+    if [[ "$arm" == window ]]; then
+      extra+=(-e ANTFLY_EXPERIMENT_PATCH_WINDOW=1 -e ANTFLY_EXPERIMENT_DELTA_PATCH_READS=1
+        -e ANTFLY_EXPERIMENT_GROUP_DELTA_READS=1)
+    fi
+    if [[ "$profile" == layouts* ]]; then
+      full=0
+      if [[ "$arm" == full ]]; then full=1; fi
+      extra+=(-e ANTFLY_BENCH_HBC_FULL_CYCLES="$full")
+    fi
+    if [[ "$profile" == small-delta-nodes || "$profile" == layouts* ]]; then
+      extra+=(-e ANTFLY_BENCH_HBC_SMALL_DELTA=1)
+    fi
+  else
+    [[ "$arm" == 0 || "$arm" == 1 ]] || exit 2
+    edge=$arm
+  fi
   i=$((i+1))
-  log="$out/$i-$edge.log"
+  log="$out/$i-$arm.log"
   docker run --rm --network none --cpus 4 --memory 8g --memory-swap 8g \
-    --device-read-iops "$dev:300" -v "$bin:/bench:ro" \
+    --device-read-iops "$dev:300" -v "$bin:/bench:ro" ${extra[@]+"${extra[@]}"} \
     -e ANTFLY_BENCH_DENSE_IO_DEVICE="$id" -e ANTFLY_EXPERIMENT_DELTA_SCAN_EDGES="$edge" \
     -e ANTFLY_BENCH_HBC_CYCLES=3 -e ANTFLY_EXPERIMENT_SCAN_EDGES=0 \
     -e ANTFLY_BENCH_WAVE_RSS=1 -e ANTFLY_BENCH_HBC_PROCESS_ALLOCATOR=1 \
@@ -57,16 +107,33 @@ for edge in $(cat "$out/order"); do
       echo quota="$quota" period="$period"
       echo memory_limit=$(cat memory.max)
       echo delta_policy=$ANTFLY_EXPERIMENT_DELTA_SCAN_EDGES
+      if test -n "${ANTFLY_BENCH_HBC_F32:-}"; then
+        echo node_budget=$ANTFLY_EXPERIMENT_NODE_PATCH_BUDGET node_cache=$ANTFLY_EXPERIMENT_CACHE_WAL_NODES
+      fi
       cd /tmp
-      /bench /tmp/index 24576 "$1" bypass mapped "$2"
+      inserts=24576
+      if test "${ANTFLY_BENCH_HBC_SMALL_DELTA:-}" = 1; then inserts=3072; fi
+      /bench /tmp/index "$inserts" "$1" bypass mapped "$2"
       cd /sys/fs/cgroup
       echo peak_bytes=$(cat memory.peak)
       cat memory.events
     ' bench "$mode" "$samples" >"$log" 2>&1 || { tail -16 "$log";exit 1; }
   grep -qx 'oom_kill 0' "$log"
-  test "$(grep -c '^quick_cycle end=' "$log")" = 3
+  if [[ "$profile" == layouts-quality ]]; then
+    test "$(grep -c '^quick_quality through=' "$log")" = 3
+    grep -q '^life_recall phase=reopened ' "$log"
+  else
+    test "$(grep -c '^quick_cycle end=' "$log")" = 3
+  fi
   shasum -a 256 -c "$out/binary.sha256" >/dev/null
-  echo "trial=$i retention=$edge"
-  grep -E 'quick_cycle end=|stage=checkpoint |quick_reopen' "$log"
+  if [[ "$profile" == *nodes || "$profile" == layouts* ]]; then
+    shasum -a 256 -c "$out/sample.sha256" >/dev/null
+  fi
+  echo "trial=$i arm=$arm"
+  grep -E 'quick_cycle end=|stage=checkpoint |quick_reopen|^quick_quality |^life_recall ' "$log"
 done
-(cd "$out" && shasum -a 256 *.log order binary.sha256 >SHA256SUMS)
+if [[ "$profile" == layouts-quality ]]; then
+  diff -u <(grep -E '^(quick_input|quick_quality|life_recall|life_query) ' "$out/1-delta.log") \
+          <(grep -E '^(quick_input|quick_quality|life_recall|life_query) ' "$out/2-full.log")
+fi
+(cd "$out" && shasum -a 256 *.log order *.sha256 >SHA256SUMS)

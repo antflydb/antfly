@@ -1,0 +1,244 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Compare matched 1536-dimensional HBC node policy screens."""
+
+import json
+import re
+import sys
+from pathlib import Path
+
+from summarize_hbc_cycles import one, parse, verified_reader
+
+ORDER = ["control", "budget", "cache", "cache", "budget", "control"]
+
+
+def node_trial(text, policy, cold, *, small_delta=False):
+    # Early standalone builds escaped the line ending on this marker.
+    text = re.sub(r"(quick_evicted segment=\d+ pages=\d+ bytes=\d+)\\n", r"\1\n", text)
+    full = policy == "full"
+    stamps, metrics = parse(text, 0, small_delta=small_delta, full=full)
+    lines = text.splitlines()
+    if policy in ("delta", "full", "window"):
+        one(lines, f"quick_layout full={str(full).lower()}")
+    elif any(line.startswith("quick_layout ") for line in lines):
+        raise ValueError("unexpected layout override")
+    one(
+        lines,
+        f"node_budget={int(policy == 'budget')} node_cache={int(policy == 'cache')}",
+    )
+    sample = one(
+        lines, r"quick_input rows=28672 dims=1536 queries=256 hash=([0-9a-f]+)"
+    )[1]
+    encode = quantized_saved = wal_bytes = 0
+    cycles = []
+    charged = hits = lookup = bases = saved = quantized = read_bytes = 0
+    calls = primed = grouped = 0
+    for i, section in enumerate(text.split("quick_cycle start=")[1:], 1):
+        end = (25600 + 1024 * i) if small_delta else (4096 + 8192 * i)
+        rows = section.splitlines()
+        evicted = [line for line in rows if line.startswith("quick_evicted ")]
+        if len(evicted) != (1 if full else i if cold else 0):
+            raise ValueError("unverified checkpoint residency")
+        for j, line in enumerate(evicted):
+            one([line], rf"quick_evicted segment={j} pages=[1-9]\d* bytes=[1-9]\d*")
+        io = one(
+            rows,
+            r"quick_io stage=checkpoint elapsed_ns=([1-9]\d*) .*read_bytes=(\d+) .*",
+        )
+        read_bytes += int(io[2])
+        publication = one(
+            rows,
+            rf"info: dense posting checkpoint published .*sequence={end} bytes=([1-9]\d*) .*wal_prefix_bytes=([1-9]\d*) .*",
+        )
+        cycles.append(
+            {
+                "through": end,
+                "checkpoint_ms": int(io[1]) / 1e6,
+                "checkpoint_read_bytes": int(io[2]),
+                "output_bytes": int(publication[1]),
+                "wal_bytes": int(publication[2]),
+                "output_per_wal_byte": int(publication[1]) / int(publication[2]),
+            }
+        )
+        if full:
+            published = one(
+                rows,
+                rf"info: dense posting checkpoint published .*sequence={end} .*kind=full "
+                r".*wal_prefix_bytes=([1-9]\d*) .*direct_node_bytes=0 .*",
+            )
+            wal_bytes += int(published[1])
+            continue
+        output = one(
+            rows,
+            rf"info: dense posting checkpoint published .*sequence={end} .*kind=delta "
+            r".*wal_prefix_bytes=(\d+) attempt=(\d+_\d+) .*direct_node_bytes=(\d+) .*",
+        )
+        if policy in ("delta", "window"):
+            counters = one(
+                [output[0]],
+                r".* window_calls=(\d+) .* delta_prime_calls=(\d+) .* delta_group_calls=(\d+)(?: .*)?",
+            )
+            wc, pc, gc = map(int, counters.groups())
+            if gc > pc or (i == 1 and pc):
+                raise ValueError("impossible patch read counters")
+            calls += wc
+            primed += pc
+            grouped += gc
+        wal, attempt, direct = output.groups()
+        if int(direct) > min(int(wal) // 16, 64 * 1024 * 1024):
+            raise ValueError("direct write budget exceeded")
+        charged += int(direct)
+        wal_bytes += int(wal)
+        costs = one(
+            rows,
+            rf"info: dense checkpoint patch costs sequence={end} .*node_lookup_ns=(\d+) "
+            r"quantized_lookup_ns=(\d+) encode_ns=(\d+) "
+            rf".*node_bases=(\d+) .*node_saved=(\d+) .*quantized_saved=(\d+) .*kind=delta attempt={attempt} node_hits=(\d+)",
+        )
+        ns, quant_ns, encode_ns, count, avoided, q_saved, cached = map(
+            int, costs.groups()
+        )
+        cycles[-1].update(
+            node_lookup_ms=ns / 1e6,
+            quantized_lookup_ms=quant_ns / 1e6,
+            quantized_saved=q_saved,
+            node_saved=avoided,
+        )
+        if cached > count:
+            raise ValueError("impossible cache hits")
+        encode += encode_ns
+        quantized_saved += q_saved
+        lookup += ns
+        quantized += quant_ns
+        hits += cached
+        bases += count
+        saved += avoided
+    if policy == "window" and not (calls and grouped):
+        raise ValueError("requested patch read path was inactive")
+    if policy == "delta" and (calls or primed):
+        raise ValueError("unexpected patch read optimization in control")
+    if bool(charged) != (policy == "budget"):
+        raise ValueError("unexpected direct node charge")
+    metrics.update(
+        policy=policy,
+        cycles=cycles,
+        output_per_wal_byte=metrics["output bytes"] / wal_bytes,
+        checkpoint_reads_per_insert=metrics["checkpoint reads"]
+        / (3072 if small_delta else 24576),
+        window_calls=calls,
+        delta_prime_calls=primed,
+        delta_group_calls=grouped,
+        node_hits=hits,
+        encode_ms=encode / 1e6,
+        quantized_saved=quantized_saved,
+        wal_bytes=wal_bytes,
+        node_bases=bases,
+        node_saved=saved,
+        node_lookup_ms=lookup / 1e6,
+        quantized_lookup_ms=quantized / 1e6,
+        checkpoint_read_bytes=read_bytes,
+        direct_bytes=charged,
+    )
+    return sample, stamps, metrics
+
+
+def screen(folder, cold, *, small_delta=False, layouts=False):
+    read = verified_reader(folder)
+    order = ["delta", "full", "full", "delta"] if layouts else ORDER
+    if read("order").split() != order:
+        raise ValueError("unexpected node trial order")
+    sample = read("sample.sha256").strip()
+    if not re.fullmatch(r"[0-9a-f]{64}  .+", sample):
+        raise ValueError("missing sample identity")
+    trials = [
+        node_trial(read(f"{i}-{arm}.log"), arm, cold, small_delta=small_delta)
+        for i, arm in enumerate(order, 1)
+    ]
+    if len({(h, tuple(ids)) for h, ids, _ in trials}) != 1:
+        raise ValueError("input or ordered results changed")
+    rows = [m for _, _, m in trials]
+    if layouts and any(
+        [c["wal_bytes"] for c in m["cycles"]]
+        != [c["wal_bytes"] for c in rows[0]["cycles"]]
+        for m in rows[1:]
+    ):
+        raise ValueError("different sealed WAL sizes")
+    if layouts and any(
+        len({m["output bytes"] for m in rows if m["policy"] == kind}) != 1
+        for kind in ("delta", "full")
+    ):
+        raise ValueError("inconsistent layout output")
+    if (
+        not layouts
+        and len({m["output bytes"] for m in rows if m["policy"] != "budget"}) != 1
+    ):
+        raise ValueError("node caching changed output size")
+    return {
+        "cold": cold,
+        "small_delta": small_delta,
+        "binary_sha256": read("binary.sha256")[:64],
+        "sample_sha256": sample[:64],
+        "ordered": trials[0][1],
+        "increased_cache_hits": None
+        if layouts
+        else min(rows[i]["node_hits"] for i in (2, 3))
+        > max(rows[i]["node_hits"] for i in (0, 5)),
+        "trials": rows,
+        "diagnostic_only": True,
+    }
+
+
+def compare_windows(folder, reference):
+    result = screen(reference, True, small_delta=True, layouts=True)
+    read = verified_reader(folder)
+    if read("order").split() != ["window", "window"]:
+        raise ValueError("expected two window runs")
+    for kind in ("binary", "sample"):
+        if read(kind + ".sha256")[:64] != result[kind + "_sha256"]:
+            raise ValueError("unmatched " + kind)
+    ref = verified_reader(reference)
+    source = one(ref("1-delta.log").splitlines(), r"quick_input .*")[0]
+    for i in (1, 2):
+        log = read(f"{i}-window.log")
+        if one(log.splitlines(), r"quick_input .*")[0] != source:
+            raise ValueError("changed input")
+        _, stamps, metrics = node_trial(log, "window", True, small_delta=True)
+        if (
+            stamps != result["ordered"]
+            or metrics["output bytes"] != result["trials"][0]["output bytes"]
+        ):
+            raise ValueError("patch batching changed results or output size")
+        result["trials"].append(metrics)
+    return result
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "layouts-window":
+        print(
+            json.dumps(compare_windows(Path(sys.argv[2]), Path(sys.argv[3])), indent=2)
+        )
+        sys.exit(0)
+    profiles = ("nodes", "cold-nodes", "small-delta-nodes", "layouts")
+    if len(sys.argv) != 3 or sys.argv[1] not in profiles:
+        sys.exit("usage: summarize_hbc_nodes.py " + "|".join(profiles) + " DIR")
+    profile = sys.argv[1]
+    result = screen(
+        Path(sys.argv[2]),
+        profile != "nodes",
+        small_delta=profile in ("small-delta-nodes", "layouts"),
+        layouts=profile == "layouts",
+    )
+    print(json.dumps(result, indent=2))
