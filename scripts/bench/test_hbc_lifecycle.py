@@ -20,6 +20,7 @@ from hbc_lifecycle import (
     check_lifecycle,
     check_orders,
     cold_chain,
+    compare_interruptions,
     compare_members,
     compare_node_budget,
     compare_replicas,
@@ -166,6 +167,25 @@ class Lifecycle(unittest.TestCase):
                 planned.replace("directory_calls=1", "directory_calls=0"),
                 planned=True,
             )
+        dropped = (
+            "checkpoint_suffix arm=full inserted=10\n"
+            + planned
+            + "\ncheckpoint_flatten_interrupt sequence=20 topology_interrupts=1 topology_resumed=0 scan_interrupts=1 scan_resumed=0"
+        )
+        resumed = (
+            dropped.replace("resumed=0", "resumed=1")
+            .replace("topology_calls=1", "topology_calls=2")
+            .replace("scan_plan_calls=1", "scan_plan_calls=2")
+        )
+        self.assertIn("resume", compare_interruptions(replay, dropped, resumed))
+        for bad in (
+            dropped,
+            resumed.replace("sequence=20", "sequence=19"),
+            resumed.replace("scan_resumed=1", "scan_resumed=2"),
+            resumed.replace("arm=full", "arm=other"),
+        ):
+            with self.assertRaises(ValueError):
+                compare_interruptions(replay, dropped, bad)
         control = suffix_costs(a, False)
         candidate = suffix_costs(b, True)
         self.assertEqual(control["identity"], candidate["identity"])

@@ -1391,6 +1391,26 @@ flag. Topology reads fell from 106 to 31, scan reads from 18 to 11 and
 directory reads from 19 to one. These measurements isolate a single
 cold full rewrite. They do not predict its duration during active serving.
 
+To test pressure interruptions on the same 3,968-row prefix, keep all
+three plans enabled. Run once with `ANTFLY_BENCH_FLATTEN_INTERRUPT=drop`
+and once with `resume`, then reverse the order. Each window interrupts
+after the first successful hint. The control discards the remaining
+hints. The treatment releases the planner lock, resumes on a later
+record and charges only unissued ranges against the remaining budget.
+Ranges are sorted by file offset, so each merged range tracks the last
+node ID that still needs it. Neither arm changes demand reads, checksum
+validation or WAL ordering.
+
+Use `python3 hbc_lifecycle.py replay.log --interrupted-suffix drop.log resume.log`.
+The comparator checks both plans against the same canonical full file
+and ordered results. It requires an interruption in both topology and
+scan construction and checks the number of resumed calls independently
+for each phase. On two local Linux runs at 300 read IOPS the dropped
+windows took 471–476 ms and 145 reads. Resuming 20 topology and 7 scan
+hints took 208–220 ms and 65 reads. All four read 2,252,800 bytes.
+This injects a short interruption. Persistent pressure can still
+prevent speculative reads for the remainder of a window.
+
 For a separate sustained run use `--policy flatten_stages` with all four
 arms listed above. The comparator requires actual topology, scan and
 directory hints in the same full publication. For deltas use

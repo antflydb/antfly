@@ -568,7 +568,41 @@ def compare_transition(control, candidate):
     }
 
 
-def compare_replicas(control, candidate, *, planned=False):
+def compare_interruptions(control, dropped, resumed):
+    """Same immutable chain and digest, differing only in pressure handling."""
+    results = {}
+    for name, text in (("drop", dropped), ("resume", resumed)):
+        pair = compare_replicas(control, text, planned=True, interrupted=True)
+        results["replay"] = pair["replay"]
+        trial = pair["planned"]
+        # The full reference arm may have its own interruptions.
+        parts = text.split("checkpoint_suffix arm=full ")
+        require(len(parts) == 2, "missing reference boundary")
+        records = checkpoint_records(parts[1])
+        (event,) = [r for k, r in records if k == "flatten_interrupt"]
+        (advice,) = [r for k, r in records if k == "flatten_advice"]
+        (flat,) = [r for k, r in records if k == "flatten"]
+        require(
+            event["sequence"] == trial["seal"]["through"],
+            "wrong interrupted generation",
+        )
+        for phase, total in (
+            ("topology", int(advice["topology_calls"])),
+            ("scan", int(flat["scan_plan_calls"])),
+        ):
+            count = int(event[phase + "_interrupts"])
+            recovered = int(event[phase + "_resumed"])
+            require(
+                count > 0
+                and 0 <= recovered <= total - count
+                and (recovered > 0) == (name == "resume"),
+                "invalid resumption evidence",
+            )
+        results[name] = dict(trial, interrupt=event)
+    return results
+
+
+def compare_replicas(control, candidate, *, planned=False, interrupted=False):
     """Diagnostic only. Require identical published bytes and ordered hits."""
     from hbc_flatten import phase_costs
 
@@ -577,6 +611,11 @@ def compare_replicas(control, candidate, *, planned=False):
     for mode, text in (("replay", control), (treatment, candidate)):
         run = suffix_costs(text, False, replica=mode == "replica")
         records = checkpoint_records(text)
+        require(
+            any(k == "flatten_interrupt" for k, _ in records)
+            == (mode == "planned" and interrupted),
+            "unexpected planner interruption",
+        )
         (seal,) = [r for k, r in records if k == "flatten_hash"]
         (flat,) = [r for k, r in records if k == "flatten"]
         cold = [r for k, r in records if k == "cold"][-1]
@@ -2361,7 +2400,29 @@ if __name__ == "__main__":
         metavar="CANDIDATE",
         help="Compare staged read plans with canonical replay and hash the final files",
     )
+    parser.add_argument(
+        "--interrupted-suffix",
+        type=Path,
+        nargs=2,
+        metavar=("DROP", "RESUME"),
+        help="Verify interrupted full rewrites against replay",
+    )
     args = parser.parse_args()
+    if args.interrupted_suffix:
+        if any(
+            v for k, v in vars(args).items() if k not in ("log", "interrupted_suffix")
+        ):
+            parser.error("interruption diagnostics require three standalone logs")
+        print(
+            json.dumps(
+                compare_interruptions(
+                    args.log.read_text(),
+                    *(p.read_text() for p in args.interrupted_suffix),
+                ),
+                indent=2,
+            )
+        )
+        raise SystemExit(0)
     if args.replica_suffix or args.planned_suffix:
         option = "replica_suffix" if args.replica_suffix else "planned_suffix"
         if any(v for k, v in vars(args).items() if k not in ("log", option)):
