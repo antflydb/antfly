@@ -106,6 +106,11 @@ class TestCycles(unittest.TestCase):
         self.assertEqual(wal_trial(planned, "planned")[1]["hints"], 4)
         split = wal_trial(planned.replace(hint, hint + "\n" + hint), "planned")[1]
         self.assertEqual((split["hints"], split["waves"]), (8, 2))
+        with self.assertRaisesRegex(ValueError, "multiple recovery waves"):
+            wal_trial(planned, "short")
+        self.assertEqual(
+            wal_trial(planned.replace(hint, hint + "\n" + hint), "short")[1]["waves"], 2
+        )
         with self.assertRaisesRegex(ValueError, "unexpected recovery plan"):
             wal_trial(planned, "control")
         for before, after in (
@@ -234,6 +239,92 @@ class TestCycles(unittest.TestCase):
                 "window",
                 True,
             )
+
+    def test_publication_io_requires_both_successor_waves(self):
+        from summarize_hbc_nodes import publication_io
+
+        text = receipt()
+        with self.assertRaises(ValueError):
+            publication_io(text)
+        stage = "quick_io stage=published_first elapsed_ns=1000000 loads=2 reads=3 read_bytes=12288 writes=0 written_bytes=0"
+        text = text.replace(
+            "quick_io stage=checkpoint",
+            stage
+            + "\n"
+            + stage.replace("first", "repeat")
+            + "\nquick_io stage=checkpoint",
+        )
+        self.assertEqual(
+            publication_io(text), {"reads": 24, "bytes": 98304, "stage_ms": 3006.0}
+        )
+        with self.assertRaises(ValueError):
+            publication_io(text.replace("published_repeat", "published_first", 1))
+
+    def test_sampled_checkpoint_refill_matches_control_receipts(self):
+        from summarize_hbc_nodes import compare_sampling
+
+        control = (
+            self.pinned_receipt(self.small_receipt(self.window_receipt()))
+            .replace("window_calls=1", "window_calls=0")
+            .replace("delta_prime_calls=2", "delta_prime_calls=0")
+            .replace("delta_group_calls=1", "delta_group_calls=0")
+        )
+        for stage in ("published_first", "published_repeat"):
+            control = control.replace(
+                "quick_io stage=checkpoint",
+                f"quick_io stage={stage} elapsed_ns=1 loads=2 reads=0 read_bytes=0 writes=0 written_bytes=0\nquick_io stage=checkpoint",
+            )
+        planned = control
+        for end in (26624, 27648, 28672):
+            trigger = f"info: dense checkpoint patch costs sequence={end}"
+            planned = planned.replace(
+                trigger,
+                f"info: dense_checkpoint_page_plan sequence={end} calls=1 hint_bytes=8192\n"
+                + trigger,
+            )
+        combo = "sample_residency=1\nrefill_evicted=1\n" + planned
+        with tempfile.TemporaryDirectory() as tmp:
+
+            def write(name, order, binary="a", sample="b", coupled=combo):
+                root = Path(tmp) / name
+                root.mkdir(exist_ok=True)
+                files = {
+                    "binary.sha256": binary * 64 + "  bin",
+                    "sample.sha256": sample * 64 + "  input",
+                    "order": order,
+                }
+                for i, arm in enumerate(order.split(), 1):
+                    files[f"{i}-{arm}.log"] = {
+                        "delta": control,
+                        "prefetch": planned,
+                        "coupled": coupled,
+                    }[arm]
+                for k, v in files.items():
+                    (root / k).write_text(v)
+                (root / "SHA256SUMS").write_text(
+                    "".join(
+                        f"{hashlib.sha256(v.encode()).hexdigest()}  {k}\n"
+                        for k, v in files.items()
+                    )
+                )
+                return root
+
+            prior = write("plan", "delta prefetch prefetch delta")
+
+            def verify(**kw):
+                return compare_sampling(
+                    prior, prefetch=True, coupled=write("new", "coupled coupled", **kw)
+                )
+
+            self.assertEqual(len(verify()["trials"]), 6)
+            for kw in (
+                {"binary": "c"},
+                {"sample": "c"},
+                {"coupled": planned},
+                {"coupled": combo.replace("bytes=2000 kind=", "bytes=2100 kind=", 1)},
+            ):
+                with self.assertRaises(ValueError):
+                    verify(**kw)
 
     def test_checkpoint_plans_require_bounded_activity_per_cycle(self):
         from summarize_hbc_nodes import node_trial

@@ -5280,3 +5280,80 @@ to 2.21–2.24 s. Ingestion including checkpoints rose from 36.6–37.2 to
 210–225 rows/s. The simultaneous closed-loop reader completed fewer
 queries during shorter checkpoint phases. This experiment cannot
 establish sustained server throughput or the warm latency gate.
+
+### Separating publication and reader completion
+
+Use the verified `layouts-plan` folder as the reference. The follow-up
+runs only the combined arm twice. This adds
+`ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=1` and
+`ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY=1` to checkpoint planning.
+
+```bash
+bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/combined" \
+  /dev/vda 254:0 layouts-plan-refill "$out/hot16.f32"
+python3 -B scripts/bench/summarize_hbc_nodes.py layouts-plan-refill \
+  "$out/local-plan" "$out/combined" --localized
+```
+
+For the broad case use the original sample and its matching plan folder
+and omit `--localized`. The comparator verifies binary and sample identity,
+ordered results, WAL boundaries and output sizes. The `publication_io`
+object sums device reads, bytes and instrumented durations for the
+checkpoint with a pinned reader and the first and repeated search waves
+on the successor. It excludes insertion, CPU-only loops between samples
+and process restart. The checkpoint duration includes the old reader
+finishing after publication. Report installation and drain separately.
+
+On Linux arm64 at `e594078cc2`, each cell below spans two runs on the
+same 300-IOPS device. Combined trials followed both reference trials.
+
+| Input | Policy | Stage sum (s) | Device reads | MB read |
+|---|---|---:|---:|---:|
+| Broad | Control | 77.70–78.01 | 23,318–23,326 | 176.83–176.86 |
+| Broad | Planner | 8.70–8.80 | 2,623–2,636 | 176.86–176.91 |
+| Broad | Planner and sampled refill | 8.86–9.15 | 2,582–2,599 | 176.84–176.90 |
+| Localized | Control | 32.37–32.56 | 9,746–9,779 | 100.11–100.25 |
+| Localized | Planner | 27.99–28.00 | 8,407–8,411 | 101.63 |
+| Localized | Planner and sampled refill | 7.98–8.16 | 2,411–2,466 | 100.23–100.47 |
+
+On localized input the planner installed three successors in a combined
+2.77 s, then the fixture spent 21.39 s draining readers. Sampled refill
+reduced drain time to 4.40–4.88 s. Checkpoint-stage reads alone grew
+from 37.24 MB to 86.72–86.95 MB because the first successor search
+needed fewer bytes. Refilling helped the localized case most. Broad
+runs took slightly longer than planning alone. These runs predate the
+extension of refill to mapped delta directories. Neither policy is a
+shipping default.
+
+### Stressing WAL replay boundaries
+
+Run the `layouts-wal-short` profile with the same commands as
+`layouts-wal-plan`. It compares the normal planner to a shortened
+256-record limit compiled into the fixture only. The comparator requires
+one wave in both references and multiple waves in each stress run.
+The transaction log, checkpoint segments, byte limits, verification
+and resulting ordered IDs must match.
+
+On the broad input at `7416b4d4e5`, forcing 22 waves took 2.16–2.22 s
+and 652 reads versus 0.31–0.42 s and 82 reads for one wave. Each read
+33,673,216 bytes in total and recovered the same top ten for 256
+queries. Small waves reduce grouping opportunities. Keep the normal
+65,536-record ceiling with earlier stops at the byte and range budgets.
+This stresses the owner handoff independently of large-log capacity.
+
+### Keeping delta scan metadata within budget
+
+Compare `shipping`, `delta_scan_edges` and `delta_reserved` using
+`--policy delta_reserved`. The last arm reserves scan directory edges
+only during delta output. The 32 MiB limit is unchanged. Require a larger
+share for directories, faster preparation per directory, fewer device
+reads and matching ordered results. A positive total hint count can
+hide zero directory coverage. The comparator flags this with
+`no_directory_edges_retained` in the unreserved arm.
+
+On the retained 1M snapshot the first two delta checkpoints of the
+`e60fc83a19` delta-only run each spent 33,554,432 bytes on earlier
+records and zero on scan directories. In the second checkpoint, opening
+8,506 latest directory rows took 242.93 s of 265.06 s of reader setup.
+The counter measures exclusion from cache discard. Actual residency
+and the benefit of reservation still require a device comparison.

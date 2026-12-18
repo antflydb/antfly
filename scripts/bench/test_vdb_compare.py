@@ -829,18 +829,40 @@ class CompareTests(unittest.TestCase):
                 "shipping": trials["shipping"],
                 "delta_scan_edges": fixture("delta_scan_edges"),
             }
-            isolated["delta_scan_edges"][1].update(trials["scan_edges"][1])
+            from copy import deepcopy
+
+            isolated["delta_scan_edges"][1].update(deepcopy(trials["scan_edges"][1]))
 
             def delta_review():
                 return compare(isolated, policy="delta_scan_edges")["arms"][
                     "delta_scan_edges"
                 ]["review"]
 
-            self.assertEqual([], delta_review())
+            self.assertIn("no_directory_edges_retained", delta_review())
+            self.assertEqual(
+                arm_args("delta_reserved"),
+                arm_args("delta_scan_edges")
+                + ["-e", "ANTFLY_EXPERIMENT_RESERVE_SCAN_EDGES=1"],
+            )
+            trials["delta_reserved"] = fixture("delta_reserved")
+            trial("delta_reserved", 8192, 9000, 2, 4096)
+
+            def reserved_delta():
+                return compare(
+                    {**isolated, "delta_reserved": trials["delta_reserved"]},
+                    policy="delta_reserved",
+                )["arms"]["delta_reserved"]
+
+            self.assertEqual([0, 0.5], reserved_delta()["scan_edge_share"])
+            self.assertEqual([], reserved_delta()["review"])
             work = isolated["delta_scan_edges"][1]["checkpoint_work"]["work"]
+            work["published.delta.scan_edge_bytes"]["total"] = 4096
+            self.assertEqual([], delta_review())
+            self.assertIn("no_scan_edge_priority_gain", reserved_delta()["review"])
             work["published.full.edge_hint_bytes"] = {"total": 4096}
             self.assertIn("retention_outside_delta", delta_review())
             del work["published.full.edge_hint_bytes"]
+            del trials["delta_reserved"]
             trials["reserve_scan_edges"] = fixture("reserve_scan_edges")
 
             def reserved():

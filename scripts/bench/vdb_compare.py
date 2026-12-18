@@ -2198,6 +2198,7 @@ def grouped_reads(work):
 
 POLICY_PARENT = {
     "reserve_scan_edges": "scan_edges",
+    "delta_reserved": "delta_scan_edges",
     "row_reserved": "row_lifecycle",
     "row_paired": "row_reserved",
     "delta_patch_reads": "patch_window",
@@ -2289,7 +2290,7 @@ def review_scan_edges(arm, parent, receipts, report):
         if arm != "metadata_pages":
             if hinted:
                 report["review"].append("unexpected_read_advice")
-            if arm == "delta_scan_edges" and any(
+            if arm in ("delta_scan_edges", "delta_reserved") and any(
                 stats.get("work", {})
                 .get(f"published.{kind}.edge_hint_bytes", {})
                 .get("total", 0)
@@ -2306,6 +2307,19 @@ def review_scan_edges(arm, parent, receipts, report):
             ):
                 break
             hinted = edges["total"]
+            if arm == "delta_scan_edges" and trial is m:
+                selected = stats.get("work", {}).get(
+                    "published.delta.scan_edge_bytes", {}
+                )
+                if (
+                    selected.get("samples") != edges["samples"]
+                    or not 0 <= selected["total"] <= hinted
+                ):
+                    report["review"].append("missing_scan_edge_counts")
+                elif hinted:
+                    report["scan_edge_share"] = [selected["total"] / hinted]
+                    if selected["total"] == 0:
+                        report["review"].append("no_directory_edges_retained")
             if parent:
                 selected = stats.get("work", {}).get(
                     "published.delta.scan_edge_bytes", {}
@@ -2356,7 +2370,7 @@ def review_scan_edges(arm, parent, receipts, report):
                 "_ranking_proof"
             ) != r.get("_ranking_proof"):
                 report["review"].append("missing_or_different_parent_order")
-            if arm == "reserve_scan_edges":
+            if arm in ("reserve_scan_edges", "delta_reserved"):
                 for key in ("guest_reads_per_row", "reads_per_row_through_validation"):
                     if not 0 < m.get(key, 0) < control.get(key, 0):
                         report["review"].append("no_saving_" + key + "_vs_shipping")
@@ -2871,6 +2885,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 "scan_edges",
                 "reserve_scan_edges",
                 "delta_scan_edges",
+                "delta_reserved",
             ):
                 triggered = review_scan_edges(arm, parent, receipts, report)
             elif arm == "delta_write_slice":
