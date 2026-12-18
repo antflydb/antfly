@@ -88,7 +88,7 @@ func TestPublishedProjection(t *testing.T) {
 	h := platformFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/query") {
 			var q map[string]any
-			if json.NewDecoder(r.Body).Decode(&q) != nil || q["limit"] != float64(20) || q["offset"] != float64(20) {
+			if json.NewDecoder(r.Body).Decode(&q) != nil || q["limit"] != float64(21) || q["offset"] != float64(20) {
 				t.Error(q)
 			}
 			fmt.Fprint(w, `{"errors":[],"responses":[{"status":200,"hits":{"hits":[{"_id":"doc","_source":{"title":"paper","original_url":"private","metadata":{"source_locator":"private"}},"hierarchy":{"matches":[{"_source":{"text":"passage"},"hierarchy":{"ancestors":{"unit":{"artifact_name":"document_units_v1","provenance":{"page_number":1,"secret":"private"}}}}}]}}]}}]}`)
@@ -247,11 +247,19 @@ func TestWebAssets(t *testing.T) {
 	}
 	for _, path := range []string{"/", "/explorer.js"} {
 		w := callSurface(h, "GET", path, "")
-		for _, private := range []string{"X-Grepstein-Reviewer", "/api/reviews", "/api/operations", "Reviewer token", "Graph evidence</option>"} {
+		for _, private := range []string{"X-Grepstein-Reviewer", "/api/reviews", "/api/operations", "Reviewer token", "Graph evidence</option>", "Extracted relationships"} {
 			if strings.Contains(w.Body.String(), private) {
 				t.Fatal(path, private)
 			}
 		}
+	}
+	if icon := callSurface(h, "GET", "/favicon.svg", ""); icon.Code != 200 || icon.Header().Get("Content-Type") != "image/svg+xml" || !strings.HasPrefix(icon.Body.String(), "<svg") {
+		t.Fatal(icon.Code, icon.Header())
+	}
+	// The public page builds on exact fragments of the explorer markup.
+	if page := callSurface(h, "GET", "/", "").Body.String(); !strings.Contains(page, `</div>
+  <footer><a href="https://platform.grepstein.io/docs">Developer API</a>`) || strings.Count(page, "<script") != 1 {
+		t.Fatal(page)
 	}
 }
 
@@ -334,7 +342,7 @@ func TestProjectionGuards(t *testing.T) {
 	if w := callSurface(h, "GET", "/v1/tables/pdf/indexes/"+corpusUnitsIndex, ""); !strings.Contains(w.Body.String(), "9007199254740993") {
 		t.Fatal(w.Body.String())
 	}
-	out, err := publicHits([]byte(`{"hits":[{"_id":"doc","_source":{"title":{"private":"x"},"metadata":{"page_start":["private"]}}}]}`), 1)
+	out, _, err := publicHits([]byte(`{"hits":[{"_id":"doc","_source":{"title":{"private":"x"},"metadata":{"page_start":["private"]}}}]}`), 1)
 	if err != nil || strings.Contains(string(out), "private") {
 		t.Fatal(err, string(out))
 	}
@@ -420,6 +428,147 @@ func TestNativeMemberProjection(t *testing.T) {
 		w := callSurface(h, "POST", "/v1/tables/pdf/query", body)
 		if w.Code != code {
 			t.Fatal(code, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestSearchLookahead(t *testing.T) {
+	for _, tc := range []struct {
+		page, count int
+		more        bool
+	}{{1, 0, false}, {1, 20, false}, {1, 21, true}, {50, 21, false}} {
+		h := platformFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			var q struct{ Limit, Offset int }
+			if json.NewDecoder(r.Body).Decode(&q) != nil || q.Limit != 21 || q.Offset != (tc.page-1)*20 {
+				t.Error(q)
+			}
+			hits := make([]map[string]string, tc.count)
+			for i := range hits {
+				hits[i] = map[string]string{"_id": fmt.Sprint(q.Offset + i)}
+			}
+			json.NewEncoder(w).Encode(map[string]any{"hits": map[string]any{"hits": hits}})
+		})
+		w := callSurface(h, "GET", fmt.Sprintf("/v1/search?q=ledger&page=%d", tc.page), "")
+		var body struct {
+			More      *bool `json:"has_more"`
+			Responses []struct {
+				Hits struct{ Hits []json.RawMessage }
+			}
+		}
+		if json.Unmarshal(w.Body.Bytes(), &body) != nil || body.More == nil || *body.More != tc.more || len(body.Responses) != 1 || len(body.Responses[0].Hits.Hits) != min(20, tc.count) {
+			t.Fatalf("%+v: %s", tc, w.Body.String())
+		}
+	}
+}
+
+func TestAdminExplorerMarkup(t *testing.T) {
+	req := httptest.NewRequest("GET", "/", nil)
+	w := httptest.NewRecorder()
+	serveAdminPage(w, req.WithContext(context.WithValue(req.Context(), iapIdentity{}, "reviewer@antfly.io")))
+	page := w.Body.String()
+	for _, fragment := range []string{"PRIVATE · reviewer@antfly.io", `id="operations"`, `id="viewer"`, `src="/admin.js"`, `src="/explorer.js"`} {
+		if strings.Count(page, fragment) != 1 {
+			t.Errorf("missing or duplicate %q", fragment)
+		}
+	}
+}
+
+func TestAnyPublicCollectionCanContinue(t *testing.T) {
+	t.Setenv("ANTFLY_API_KEY", "read-only-fixture")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var q struct{ Limit, Offset int }
+		if json.NewDecoder(r.Body).Decode(&q) != nil || q.Limit != 11 || q.Offset != 10 {
+			t.Error(q)
+		}
+		hits := []map[string]string{}
+		if strings.Contains(r.URL.Path, "audio_table") {
+			for i := range q.Limit {
+				hits = append(hits, map[string]string{"_id": fmt.Sprintf("audio:%d", q.Offset+i)})
+			}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"hits": map[string]any{"hits": hits}})
+	}))
+	defer upstream.Close()
+	h := explorerCollectionsHandler(collectionFixture(t, upstream.URL), upstream.Client(), "", nil)
+	req := httptest.NewRequest("GET", "/api/search?q=ledger", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req.WithContext(context.WithValue(req.Context(), publicPage{}, 1)))
+	body := w.Body.String()
+	if w.Code != 200 || !strings.Contains(body, `"has_more":true`) || !strings.Contains(body, "audio:19") || strings.Contains(body, "audio:20") {
+		t.Fatal(w.Code, body)
+	}
+}
+
+func TestCompareRetainedManifestAndFailedPublication(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && strings.Contains(r.URL.Path, "/artifacts/document_units_") {
+			if r.Header.Get("Authorization") != "Bearer restricted" {
+				t.Error("manifest missing operator context")
+			}
+			fmt.Fprint(w, `{"merge_status":"converged","source_url":"source","generation":3,"unit_count":1}`)
+			return
+		}
+		if r.Method != "POST" || r.URL.Path != "/tables/docs/query" || r.Header.Get("Authorization") == "Bearer restricted" {
+			t.Error("unexpected operator request")
+		}
+		b, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(b), "match_all") {
+			fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"doc:1"},{"_id":"doc:2"}]}}]}`)
+			return
+		}
+		if strings.Contains(string(b), "document_units_v1") && strings.Contains(string(b), "doc:1") {
+			w.WriteHeader(409)
+			fmt.Fprint(w, `{"code":"document_artifact_publication_failed"}`)
+			return
+		}
+		servePDFUnits(w, "source", []int{1})
+	}))
+	defer srv.Close()
+	o := adminOps{client: srv.Client(), collection: explorerCollection{tableURL: srv.URL + "/tables/docs"}, operator: "restricted"}
+	result, err := o.execute(t.Context(), operation{Action: "compare", ID: "doc:1"}, false)
+	b, _ := json.Marshal(result)
+	if err != nil || !strings.Contains(string(b), `"publication":"failed"`) || !strings.Contains(string(b), `"publication":"readable"`) {
+		t.Fatal(err, string(b))
+	}
+	p, _ := selectPipeline("v1")
+	result, err = o.discover(t.Context(), p, "")
+	b, _ = json.Marshal(result)
+	if err != nil || !strings.Contains(string(b), `"publication_failed":1`) || !strings.Contains(string(b), "doc:2") {
+		t.Fatal(err, string(b))
+	}
+}
+
+func TestDiscoveryMarksTruncatedInventoryAndRejectsPartialResponses(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(b), "match_all") {
+				fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"doc:1"}]}}]}`)
+				return
+			}
+			if partial {
+				fmt.Fprint(w, `{"responses":[{"status":200,"errors":["partial"],"hits":{"hits":[]}}]}`)
+				return
+			}
+			pages := make([]int, 101)
+			for i := range pages {
+				pages[i] = i + 1
+			}
+			servePDFUnits(w, "source", pages)
+		}))
+		o := adminOps{client: srv.Client(), collection: explorerCollection{tableURL: srv.URL}}
+		p, _ := selectPipeline("v1")
+		result, err := o.discover(t.Context(), p, "")
+		srv.Close()
+		if partial {
+			if err == nil {
+				t.Fatal("accepted partial response")
+			}
+			continue
+		}
+		b, _ := json.Marshal(result)
+		if err != nil || !strings.Contains(string(b), `"partial_inventory":1`) || !strings.Contains(string(b), `"unknown":100`) {
+			t.Fatal(err, string(b))
 		}
 	}
 }

@@ -55,6 +55,8 @@ func qualificationConcurrencyFixture(t *testing.T, count int, document func(http
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case strings.HasSuffix(r.URL.Path, "/query"):
+			servePDFUnits(w, source, []int{1})
 		case strings.Contains(r.URL.Path, "/indexes/"):
 			fmt.Fprint(w, `{"status":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}},"shard_status":{"one":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}}}}`)
 		case strings.Contains(r.URL.Path, "/artifacts/"):

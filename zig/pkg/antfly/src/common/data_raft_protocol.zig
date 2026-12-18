@@ -95,7 +95,10 @@ pub const statement_v1_ready = (@import("builtin").is_test and @hasDecl(@import(
     (@hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0);
 pub const advertised_statement_v1: u16 = if (statement_v1_ready) statement_v1_profile else 0;
 
-pub const batch_protocol_version: u16 = batch_split_destination_protocol_version;
+/// Every replica must decode recovery-bearing document units before
+/// installing the corresponding ordered catalog.
+pub const batch_ocr_recovery_protocol_version: u16 = 83;
+pub const batch_protocol_version: u16 = batch_ocr_recovery_protocol_version;
 pub const maximum_decodable_batch_protocol_version: u16 = batch_protocol_version;
 pub const batch_split_origin_enrollment_protocol_version: u16 = 54;
 pub const batch_split_history_seed_protocol_version: u16 = 53;

@@ -115,6 +115,12 @@ func validAdminAction(r *http.Request) bool {
 	return r.URL.Path == "/api/reviews" && action == "review" || r.URL.Path == "/api/operations" && action == "operate"
 }
 
+func serveAdminPage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'self'; base-uri 'none'")
+	fmt.Fprint(w, strings.Replace(strings.Replace(explorerHTML, `<h1><a href="/">grepstein</a></h1>`, `<small>PRIVATE · `+html.EscapeString(iapActor(r.Context()))+`</small><h1>grepstein operations</h1><section id="operations"></section><h2>Find a document</h2>`, 1), "</html>", `<script src="/admin.js"></script></html>`, 1))
+}
+
 func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Handler) (http.Handler, error) {
 	seen := map[string]bool{}
 	for _, name := range []string{"ANTFLY_API_KEY", "GREPSTEIN_REVIEW_API_KEY", "GREPSTEIN_OPERATOR_KEY", "GREPSTEIN_CLOUD_TOKEN"} {
@@ -154,11 +160,7 @@ func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Hand
 		ops.run = run
 	}
 	m := http.NewServeMux()
-	m.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'self'; base-uri 'none'")
-		fmt.Fprint(w, strings.Replace(strings.Replace(explorerHTML, "<h1>Grepstein</h1>", `<small>PRIVATE · `+html.EscapeString(iapActor(r.Context()))+`</small><h1>Grepstein operations</h1><section id="operations"></section><h2>Find a document</h2>`, 1), "</html>", `<script src="/admin.js"></script></html>`, 1))
-	})
+	m.HandleFunc("GET /{$}", serveAdminPage)
 	m.HandleFunc("GET /explorer.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")
 		fmt.Fprint(w, "globalThis.grepsteinAdmin=true;\n", explorerJS, "\n", reviewJS)
@@ -276,7 +278,13 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 			}
 			out := map[string]any{}
 			for _, name := range []string{"v1", "v2"} {
-				raw, e := get("/documents/" + url.PathEscape(cmd.ID) + "/artifacts/document_units_" + name + "?detail=raw")
+				units := "document_units_" + name
+				endpoint := c.tableURL + "/documents/" + url.PathEscape(cmd.ID) + "/artifacts/" + units + "?detail=raw"
+				manifestCtx := ctx
+				if o.operator != "" {
+					manifestCtx = context.WithValue(ctx, reviewCredential{}, o.operator)
+				}
+				raw, e := corpusRequestWithContext(manifestCtx, o.client, "GET", endpoint, nil)
 				var manifest map[string]json.RawMessage
 				if e != nil || json.Unmarshal(raw, &manifest) != nil {
 					out[name] = "unavailable"
@@ -292,6 +300,28 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 					}
 				}
 				view := map[string]json.RawMessage{}
+				// Keep comparisons bounded. A converged manifest can describe
+				// a retained generation whose children are no longer readable.
+				state := "unverified"
+				type publication struct {
+					Source     string `json:"source_url"`
+					Generation uint64
+					Units      int `json:"unit_count"`
+				}
+				var initial publication
+				if json.Unmarshal(raw, &initial) == nil && initial.Generation > 0 && initial.Source != "" && initial.Units > 0 && initial.Units <= 100 {
+					_, probeErr := qualifyProducerUnits(ctx, o.client, c.tableURL, cmd.ID, initial.Source, initial.Units, corpusProfile{Evidence: pdfPageEvidence}, units)
+					if errors.Is(probeErr, errPublicationFailed) {
+						state = "failed"
+					} else if probeErr == nil {
+						latest, err := corpusRequestWithContext(manifestCtx, o.client, "GET", endpoint, nil)
+						var after publication
+						if err == nil && json.Unmarshal(latest, &after) == nil && after == initial {
+							state = "readable"
+						}
+					}
+				}
+				view["publication"], _ = json.Marshal(state)
 				for _, key := range []string{"generation", "quality_counts", "merge_status", "unit_count", "ocr_failed_page_numbers", "ocr_attempted_count", "ocr_failed_count", "last_error_code", "reprocess", "incomplete_unit_count"} {
 					if v, ok := manifest[key]; ok {
 						view[key] = v
@@ -548,6 +578,7 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 			Errors    json.RawMessage
 			Responses []struct {
 				Status int
+				Errors json.RawMessage
 				Error  json.RawMessage
 				Hits   struct{ Hits []map[string]any }
 			}
@@ -555,7 +586,7 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 		if e != nil {
 			return nil, e
 		}
-		if json.Unmarshal(raw, &batch) != nil || hasQueryErrors(batch.Errors) || len(batch.Responses) != 1 || batch.Responses[0].Status != 200 || hasQueryErrors(batch.Responses[0].Error) || batch.Responses[0].Hits.Hits == nil {
+		if json.Unmarshal(raw, &batch) != nil || hasQueryErrors(batch.Errors) || len(batch.Responses) != 1 || batch.Responses[0].Status != 200 || hasQueryErrors(batch.Responses[0].Errors) || hasQueryErrors(batch.Responses[0].Error) || batch.Responses[0].Hits.Hits == nil {
 			return nil, errors.New("incomplete inventory")
 		}
 		return batch.Responses[0].Hits.Hits, nil
@@ -579,9 +610,19 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 		cursor = id
 		src := object(doc["_source"])
 		first, _ := object(src["metadata"])["page_start"].(float64)
-		units, e := query(map[string]any{"hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": p.units, "parent": map[string]string{"level": "source", "id": id}}}, "fields": []string{"provenance.page_number", "provenance.quality", "provenance.extraction_warning"}, "order_by": []any{map[string]string{"field": "_hierarchy.position"}}, "limit": 100})
+		units, e := query(map[string]any{"hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": p.units, "parent": map[string]string{"level": "source", "id": id}}}, "fields": []string{"provenance.page_number", "provenance.quality", "provenance.extraction_warning", "provenance.reader_model", "provenance.ocr_recovery"}, "order_by": []any{map[string]string{"field": "_hierarchy.position"}}, "limit": 101})
+		if publicationFailed(e) {
+			counts["publication_failed"]++
+			items = append(items, map[string]any{"id": id, "status": "publication_failed"})
+			continue
+		}
 		if e != nil {
 			return nil, e
+		}
+		if len(units) > 100 {
+			counts["partial_inventory"]++
+			items = append(items, map[string]any{"id": id, "status": "partial_inventory"})
+			units = units[:100]
 		}
 		if len(units) == 0 {
 			counts["missing"]++
@@ -602,7 +643,7 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 			if page < 1 {
 				continue
 			}
-			items = append(items, map[string]any{"id": id, "page": int(page) + max(0, int(first)-1), "version": src["version"], "status": state, "reasons": quality["reasons"], "warning": prov["extraction_warning"]})
+			items = append(items, map[string]any{"id": id, "page": int(page) + max(0, int(first)-1), "version": src["version"], "status": state, "reasons": quality["reasons"], "warning": prov["extraction_warning"], "reader_model": prov["reader_model"], "recovery": prov["ocr_recovery"]})
 		}
 	}
 	if len(docs) < 4 {

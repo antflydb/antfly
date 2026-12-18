@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 
 	"golang.org/x/sync/errgroup"
@@ -158,6 +159,9 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 				http.Error(w, "Unknown collection", 400)
 				return
 			}
+			page, public := r.Context().Value(publicPage{}).(int)
+			pageSize := 20 / len(selected)
+			more := make([]bool, len(selected))
 			payloads := make([]map[string]any, len(selected))
 			for i, c := range selected {
 				payloads[i], err = c.query(q, mode)
@@ -165,13 +169,15 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 					http.Error(w, err.Error(), 400)
 					return
 				}
-				if page, ok := r.Context().Value(publicPage{}).(int); ok {
-					payloads[i]["offset"] = page * (20 / len(selected))
+				if public {
+					// Probe one extra grouped source per collection without
+					// changing the offset stride or exposing the probe.
+					payloads[i]["limit"] = pageSize + 1
+					payloads[i]["offset"] = page * pageSize
 					payloads[i]["fields"] = []string{"title", "version", "metadata.page_start", "metadata.page_end", "metadata.original_pages"}
 					payloads[i]["timeout_ms"] = 15000
-				}
-				if payloads[i]["limit"].(int) > 20/len(selected) {
-					payloads[i]["limit"] = 20 / len(selected)
+				} else if payloads[i]["limit"].(int) > pageSize {
+					payloads[i]["limit"] = pageSize
 				}
 			}
 			// Rankings remain independent; total source results are bounded to twenty.
@@ -215,14 +221,15 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 						if _, ok := g["hits"]; !ok {
 							return fmt.Errorf("missing query hits")
 						}
-						if _, public := r.Context().Value(publicPage{}).(int); public {
+						if public {
 							if len(groups) != 1 || g["status"] != nil && string(g["status"]) != "200" || hasQueryErrors(g["errors"]) {
 								return fmt.Errorf("incomplete public response")
 							}
-							clean, err := publicHits(g["hits"], payloads[i]["limit"].(int))
+							clean, hasMore, err := publicHits(g["hits"], pageSize)
 							if err != nil {
 								return err
 							}
+							more[i] = hasMore
 							clear(g)
 							g["hits"] = clean
 						}
@@ -242,7 +249,11 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 				groups = append(groups, result...)
 			}
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{"responses": groups})
+			response := map[string]any{"responses": groups}
+			if public {
+				response["has_more"] = page+1 < maxPublicPages && slices.Contains(more, true)
+			}
+			json.NewEncoder(w).Encode(response)
 			return
 		}
 		if r.URL.Path == "/api/page-regions" || r.URL.Path == "/pdf" || r.URL.Path == "/original" || r.URL.Path == "/api/status" || r.URL.Path == "/api/reviews" {
