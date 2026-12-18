@@ -43,7 +43,7 @@ def phase_costs(text, cold):
 
 def refault_proof(text, cold, flat, evicted, phase="scan"):
     markers = re.findall(
-        r"^checkpoint_(?:scan|centroid)_refault .*", text, re.MULTILINE
+        r"^checkpoint_(?:scan|centroid|topology)_refault .*", text, re.MULTILINE
     )
     pages = sum(
         int(v)
@@ -85,7 +85,7 @@ def centroid_costs(record, cold, enabled):
     return data
 
 
-def read_run(path, *, evicted=None, centroid_plan=None):
+def read_run(path, *, evicted=None, centroid_plan=None, topology_inputs=None):
     text = path.read_text()
 
     def one(tag):
@@ -156,7 +156,16 @@ def read_run(path, *, evicted=None, centroid_plan=None):
     proof = (fixture, order, final["recall_hits"], flat["wal"], flat["written"])
     if evicted is not None:
         phase = "scan" if centroid_plan is None else "centroid"
+        if topology_inputs is not None:
+            phase = "topology"
         proof += (refault_proof(text, cold, flat, evicted, phase),)
+    if topology_inputs is not None or "checkpoint_topology_inputs " in text:
+        record = one("checkpoint_topology_inputs")
+        require(int(record["through"]) == cold["through"])
+        require(int(record["enabled"]) == int(bool(topology_inputs)))
+        ranges = int(record["ranges"])
+        require(ranges >= 0 and (topology_inputs or not ranges))
+        cold["borrowed_ranges"] = ranges
     if centroid_plan is not None:
         cold["centroid"] = centroid_costs(
             one("checkpoint_centroid"), cold, centroid_plan
@@ -179,11 +188,12 @@ def summarize(folder):
         if (folder / "profile").exists()
         else None
     )
-    if profile not in (None, "stages", "refault", "centroids"):
+    if profile not in (None, "stages", "refault", "centroids", "topology"):
         raise ValueError("unknown rewrite profile")
     stages = profile is not None
     centroids = profile == "centroids"
-    refault = centroids or profile == "refault"
+    topology = profile == "topology"
+    refault = topology or centroids or profile == "refault"
     arms = (
         ("retained", "retainedinputs", "evicted", "evictedinputs")
         if refault
@@ -197,6 +207,7 @@ def summarize(folder):
                 path,
                 evicted=arm.startswith("evicted") if refault else None,
                 centroid_plan=arm.endswith("inputs") if centroids else None,
+                topology_inputs=arm.endswith("inputs") if topology else None,
             )
             if reference is None:
                 reference = proof
@@ -225,6 +236,8 @@ def summarize(folder):
                     raise ValueError(f"{path}: unexpected {metric}")
                 if expected and not m[metric]:
                     missing.append(path.name + ":" + metric)
+            if topology and arm.endswith("inputs") and not m["borrowed_ranges"]:
+                missing.append(path.name + ":borrowed_ranges")
             if centroids and arm.endswith("inputs"):
                 if not m["centroid"]["ranges"]:
                     missing.append(path.name + ":centroid_ranges")
@@ -244,16 +257,21 @@ def summarize(folder):
                 < min(x["wall_ns"] for x in controls),
             }
 
+            phase = "topology" if topology else "scans"
+
             def phase_reads(x):
                 return (
-                    x["centroid"]["reads"]
-                    if centroids
-                    else x["phases"]["scans"]["reads"]
+                    x["centroid"]["reads"] if centroids else x["phases"][phase]["reads"]
                 )
 
-            screens[base]["centroid_reads" if centroids else "scan_reads"] = max(
-                map(phase_reads, tests)
-            ) < min(map(phase_reads, controls))
+            metric = (
+                "centroid_reads"
+                if centroids
+                else ("topology_reads" if topology else "scan_reads")
+            )
+            screens[base][metric] = max(map(phase_reads, tests)) < min(
+                map(phase_reads, controls)
+            )
     for arm in () if refault else arms[1:]:
         controls = trials["shipping"] + ([] if arm == "defer" else trials["defer"])
         if arm == "combined":

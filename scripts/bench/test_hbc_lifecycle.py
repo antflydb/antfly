@@ -307,6 +307,72 @@ class Lifecycle(unittest.TestCase):
             with self.assertRaises(ValueError):
                 suffix_costs(invalid, True)
 
+    def test_topology_screen_requires_exposure_and_equivalent_rewrites(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from hbc_flatten import summarize as screen
+
+        def receipt(evict, planned):
+            lines = [
+                "/fixture: OK",
+                "253:16 riops=300 wiops=max",
+                "checkpoint_fixture rows=4096",
+                "checkpoint_order queries=8 boundaries=5 sha256=" + "aa" * 32,
+                "checkpoint_flatten_hash through=4096 bytes=128 sha256=" + "bb" * 32,
+                "checkpoint_suffix arm=delta inserted=256 recall_hits=780 recall_total=800",
+                "checkpoint_flatten through=4096 build_ns=10 publish_ns=2 node_reuse_hits=0 node_reuse_peak_bytes=0 deferred_patches=1 wal=16 written=128 window_calls=0 window_entries=0 window_bytes=0 scan_plan_calls=1 scan_plan_bytes=8192",
+                "checkpoint_flatten_advice through=4096 topology_calls=1 topology_bytes=8192 directory_calls=1 directory_bytes=8192",
+                f"checkpoint_topology_inputs through=4096 enabled={planned} ranges={planned * 3}",
+                f"checkpoint_cold through=4096 reads={6 - planned} read_bytes=40960 writes=5 write_bytes=20480 wall_ns=12",
+                "1 passed; 0 skipped; 0 failed; 0 leaked.",
+            ]
+            for i in range(4):
+                lines.append(
+                    f"checkpoint_evicted through=4096 pages=1 bytes=4096 segment={i}"
+                )
+            if evict:
+                lines.append("checkpoint_topology_refault through=4096 pages=4")
+            for phase in (
+                "overlay",
+                "topology",
+                "scans",
+                "directory",
+                "seal_readers_publish",
+            ):
+                reads = 2 - planned if phase == "topology" else 1
+                lines.append(
+                    f"checkpoint_flatten_phase through=4096 phase={phase} reads={reads} read_bytes=8192 writes=1 write_bytes=4096"
+                )
+            return "\n".join(lines) + "\n"
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "binary.sha256").write_text("ab" * 32)
+            (root / "profile").write_text("topology")
+            for n in (1, 2):
+                for arm in ("evicted", "retained"):
+                    for planned in (0, 1):
+                        name = arm + ("inputs" if planned else "")
+                        (root / f"{n}-{name}.log").write_text(
+                            receipt(arm == "evicted", planned)
+                        )
+            result = screen(root)
+            self.assertEqual(result["inactive"], [])
+            self.assertTrue(result["beats_controls"]["evicted"]["topology_reads"])
+            self.assertFalse(result["beats_controls"]["retained"]["wall_ns"])
+            path = root / "2-evictedinputs.log"
+            original = path.read_text()
+            path.write_text(original.replace("ranges=3", "ranges=0"))
+            self.assertIn(path.name + ":borrowed_ranges", screen(root)["inactive"])
+            for bad in (
+                original.replace("bb" * 32, "cc" * 32),
+                original.replace("enabled=1", "enabled=0"),
+                original.replace("topology_refault", "scan_refault"),
+            ):
+                path.write_text(bad)
+                with self.assertRaises(ValueError):
+                    screen(root)
+
     def test_refault_proof_requires_all_pages_and_output_digest(self):
         from hbc_flatten import refault_proof
 
@@ -330,6 +396,19 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaises(ValueError):
             proof(text + marker + digest, False)
 
+        topology = marker.replace("scan", "topology")
+        self.assertEqual(
+            proof(text + digest, False),
+            refault_proof(
+                text + topology + digest,
+                {"through": 42},
+                {"written": 128},
+                True,
+                "topology",
+            ),
+        )
+        with self.assertRaises(ValueError):
+            proof(text + topology + marker + digest)
         centroid = marker.replace("scan", "centroid")
         self.assertEqual(
             proof(text + digest, False),

@@ -6952,6 +6952,7 @@ const FlattenPagePlan = struct {
     // Non-null selects the scan pass. The root has no scan entry.
     scan_root: ?u64 = null,
     centroids_only: bool = false,
+    topology_inputs: bool = false,
     scan_inputs: bool = false,
     input_ranges: usize = 0,
     plan: PostingPagePlan,
@@ -7025,13 +7026,26 @@ const FlattenPagePlan = struct {
                 try self.plan.dependency(root, id, .base);
             } else if (latest.get(key)) |value| {
                 if (value == null) continue;
+                if (self.topology_inputs) {
+                    try self.scanInput(root, latest, patches, id, .base);
+                    self.input_ranges += self.plan.ranges.items.len - before;
+                }
             } else if (try root.segments[0].latestPayloadExtent(id, .base)) |v| {
                 try self.plan.add(root, 0, v.offset, v.len);
             } else {
                 continue;
             }
             for ([_]PostingPagePlan.Kind{ .node_range, .posting_state }) |kind| {
-                if (latest.contains(experimentalPostingValueKey(id, kind))) continue;
+                // Winners borrowed from a delta survive overlay discovery as
+                // slices, even after discardDeltaPayloadResidency drops pages.
+                if (latest.contains(experimentalPostingValueKey(id, kind))) {
+                    if (self.topology_inputs) {
+                        const start = self.plan.ranges.items.len;
+                        try self.scanInput(root, latest, patches, id, kind);
+                        self.input_ranges += self.plan.ranges.items.len - start;
+                    }
+                    continue;
+                }
                 if (try root.segments[0].latestPayloadExtent(id, experimentalPostingSegmentKind(kind).?)) |v|
                     try self.plan.add(root, 0, v.offset, v.len);
             }
@@ -15416,6 +15430,11 @@ pub const HBCIndex = struct {
         };
         defer nodes.release(alloc);
         var pages: FlattenPagePlan = .{ .plan = .{ .worker_alloc = alloc } };
+        if (builtin.is_test and builtin.os.tag == .linux) {
+            pages.topology_inputs = platform.env.getenvBool("ANTFLY_BENCH_TOPOLOGY_INPUTS");
+            if (platform.env.getenvBool("ANTFLY_BENCH_REFAULT_TOPOLOGY"))
+                try evictFlattenInputs(alloc, root, posting_store, covered_source_sequence, "topology");
+        }
         defer pages.plan.ranges.deinit(alloc);
         const plan_topology = builtin.os.tag == .linux and root.retained_segments.len == root.segments.len and
             @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_PAGE_PLAN");
@@ -15497,6 +15516,8 @@ pub const HBCIndex = struct {
         }
         base_reclaimer.reclaimObserved();
 
+        if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN") and root.retained_segments.len == 4)
+            std.debug.print("checkpoint_topology_inputs through={} enabled={} ranges={}\n", .{ covered_source_sequence, @intFromBool(pages.topology_inputs), pages.input_ranges });
         if (builtin.is_test and builtin.os.tag == .linux and platform.env.getenvBool("ANTFLY_BENCH_REFAULT_CENTROIDS"))
             try evictFlattenInputs(alloc, root, posting_store, covered_source_sequence, "centroid");
         const sample_centroids = builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN") and root.retained_segments.len == 4;
@@ -34368,6 +34389,46 @@ test "checkpoint patch window centroid plan follows the winning node without cod
     try std.testing.expectEqual(0, plan.plan.ranges.items.len);
     try latest.put(alloc, key, "resident");
     try plan.collect(state, &latest, &.empty, 1, 2, &progress);
+    try std.testing.expectEqual(0, plan.plan.ranges.items.len);
+}
+
+test "checkpoint patch window topology includes borrowed winners but skips shadowed and resident values" {
+    const alloc = std.testing.allocator;
+    const base = try buildTestExperimentalPostingSegment(alloc, 7, .base, 1, "old");
+    defer alloc.free(base);
+    const delta = try buildTestExperimentalPostingSegment(alloc, 7, .base, 2, "new");
+    defer alloc.free(delta);
+    const bounds = try buildTestExperimentalPostingSegment(alloc, 7, .node_range, 3, "bounds");
+    defer alloc.free(bounds);
+    const state = try createTestExperimentalPostingReadState(alloc, &.{ base, delta, bounds });
+    defer {
+        state.deinit();
+        alloc.destroy(state);
+    }
+    var plan = FlattenPagePlan{ .plan = .{ .worker_alloc = alloc } };
+    defer plan.plan.ranges.deinit(alloc);
+    var latest = ExperimentalPostingLatestValues.empty;
+    defer latest.deinit(alloc);
+    const key = experimentalPostingValueKey(7, .base);
+    try latest.put(alloc, key, (try state.segments[1].getValue(7, .base)).?);
+    try latest.put(alloc, experimentalPostingValueKey(7, .node_range), (try state.segments[2].getValue(7, .node_range)).?);
+    var scan: PostingCheckpointScan = .{};
+    try plan.collect(state, &latest, &.empty, 6, 7, &scan);
+    try std.testing.expectEqual(0, plan.plan.ranges.items.len);
+    plan.topology_inputs = true;
+    try plan.collect(state, &latest, &.empty, 6, 7, &scan);
+    try std.testing.expectEqual(2, plan.input_ranges);
+    try std.testing.expectEqual(2, plan.plan.ranges.items.len);
+    for (plan.plan.ranges.items, 1..) |span, segment| {
+        try std.testing.expectEqual(segment, span.segment);
+        try std.testing.expectEqual(1, span.needed);
+    }
+    try latest.put(alloc, key, "live");
+    try plan.collect(state, &latest, &.empty, 7, 7, &scan);
+    try std.testing.expectEqual(1, plan.plan.ranges.items.len);
+    try std.testing.expectEqual(2, plan.plan.ranges.items[0].segment);
+    try latest.put(alloc, key, null);
+    try plan.collect(state, &latest, &.empty, 7, 7, &scan);
     try std.testing.expectEqual(0, plan.plan.ranges.items.len);
 }
 
