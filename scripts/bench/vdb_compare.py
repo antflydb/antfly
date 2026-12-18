@@ -2778,6 +2778,44 @@ def saturated_slots(
     return result
 
 
+def witness_windows(records):
+    """Use whole asynchronous witness windows, including lexical and status calls."""
+    windows = []
+    prior = 0.0
+    for rec in records:
+        if not (rec.get("witness_scheduled") or "witness_s" in rec):
+            continue
+        if "witness_s" not in rec:
+            return None
+        prior = witness_end(rec, prior)
+        windows.append((rec["witness_s"]["vector_probe"][0], prior))
+    return windows
+
+
+def write_exposure(intervals, windows):
+    """Classify entire write durations. This is overlap, not causal attribution."""
+    if windows is None:
+        return {"unavailable": "unjoined asynchronous witness"}
+    buckets = {"during_witness": [], "outside_witness": []}
+    pos = 0
+    for begin, end in intervals:
+        while pos < len(windows) and windows[pos][1] <= begin:
+            pos += 1
+        inside = pos < len(windows) and windows[pos][0] < end and begin < end
+        buckets["during_witness" if inside else "outside_witness"].append(
+            (end - begin) * 1000
+        )
+    return {
+        name: {
+            "batches": len(times),
+            "request_ms": summary(times),
+            "at_least_500ms": sum(t >= 500 for t in times),
+            "slow_request_s": math.fsum(t for t in times if t >= 500) / 1000,
+        }
+        for name, times in buckets.items()
+    }
+
+
 def worker_windows(
     root, device, samples, *, terminal=None, write_intervals=None, ingestion_s=None
 ):
@@ -3033,14 +3071,17 @@ def worker_windows(
         return "transition", first, last
 
     if write_intervals is not None:
+        windows = witness_windows(records)
         batches = {state: [] for state in durations}
         for begin, end in write_intervals:
             state, _, _ = classify(begin, end)
-            batches[state].append((end - begin) * 1000)
-        for state, times in batches.items():
+            batches[state].append((begin, end))
+        for state, intervals in batches.items():
+            times = [(end - begin) * 1000 for begin, end in intervals]
             if times or state in groups:
                 group(state)["write_interval"] = {
                     "acknowledged_batches": len(times),
+                    "async_exposure": write_exposure(intervals, windows),
                     "request_ms": summary(times),
                 }
 

@@ -1247,6 +1247,32 @@ class CompareTests(unittest.TestCase):
             ):
                 checkpoint_work(path)
 
+    def test_write_exposure_includes_lexical_verification_and_missing_observations(
+        self,
+    ):
+        from vdb_compare import witness_windows, write_exposure
+
+        record = {
+            "witness_scheduled": True,
+            "probe": {"rank": 1},
+            "witness_s": {
+                "vector_probe": [1, 2],
+                "text_probe": [2, 3],
+                "verify": [3, 4],
+            },
+            "observation_s": {"system": [0, 1]},
+        }
+        windows = witness_windows([record])
+        report = write_exposure([(0, 1), (2, 2.5), (3.25, 3.5), (4, 5)], windows)
+        self.assertEqual(report["during_witness"]["batches"], 2)
+        self.assertEqual(report["during_witness"]["slow_request_s"], 0.5)
+        self.assertEqual(report["outside_witness"]["batches"], 2)
+        self.assertEqual(report["outside_witness"]["slow_request_s"], 2)
+        del record["witness_s"]
+        self.assertIn(
+            "unavailable", write_exposure([(0, 1)], witness_windows([record]))
+        )
+
     def test_probe_intersections_count_acknowledgements_and_split_intervals(self):
         from vdb_compare import probe_write_overlap
 
@@ -4419,6 +4445,12 @@ class CompareTests(unittest.TestCase):
                 )
             self.assertEqual(
                 result["building"]["write_interval"]["request_ms"]["max"], 1250
+            )
+            self.assertEqual(
+                result["building"]["write_interval"]["async_exposure"][
+                    "outside_witness"
+                ]["slow_request_s"],
+                1.25,
             )
             bounds = worker_windows(root, "x", samples, ingestion_s=3.05)
             self.assertEqual(bounds["saturation"]["ingest_guest_ns"], [100, 120])
