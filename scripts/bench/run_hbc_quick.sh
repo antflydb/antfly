@@ -65,6 +65,23 @@ p=Path("pkg/antfly/build/benches.zig")
 s=p.read_text()
 assert s.count("tools/bench_hbc_publication.zig")==1
 p.write_text(s.replace("tools/bench_hbc_publication.zig","tools/bench_hbc_quick.zig"))
+# Exercise the native writer's existing test budget in this disposable
+# archive only. No production executable accepts this override.
+io=Path("pkg/antfly-embedded/src/storage/lsm_backend/storage_io.zig")
+adapter=io.parent.parent/"hbc_adapter.zig"
+if io.exists() and "pub fn capEdgeBudgetForTest" in io.read_text():
+    guard='if (!builtin.is_test) @compileError("test-only edge pressure");'
+    source=io.read_text()
+    assert source.count(guard)==1
+    io.write_text(source.replace(guard, ""))
+    marker="var writer = StreamingPostingWriter.init(build_alloc, staged_writer.output(), self.resource_manager);"
+    source=adapter.read_text()
+    assert source.count(marker)==1
+    adapter.write_text(source.replace(marker, marker + """
+        if (self.kind == .delta and std.c.getenv("ANTFLY_BENCH_HBC_SCALED_EDGES") != null) {
+            writer.sink.capEdgeBudgetForTest(1024 * 1024);
+            std.debug.print("quick_edge_limit bytes=1048576\\n", .{});
+        }"""))
 PY
 echo "pub const quick_dims = $dims;" >>pkg/antfly-embedded/src/storage/hbc_adapter.zig
 cat >>pkg/antfly-embedded/src/storage/hbc_adapter.zig <<'ZIG'

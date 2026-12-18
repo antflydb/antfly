@@ -751,7 +751,7 @@ pub fn main(init: std.process.Init) !void {
             }
         }
     }
-    const restart_sample = if (recovery) try src.sample() else null;
+    const restart_sample = if (recovery or (mapped and !quality)) try src.sample() else null;
     const restart_loads = src.loads.load(.monotonic);
     const restart = now();
     var idx = try Index.open(alloc, path, config);
@@ -777,9 +777,15 @@ pub fn main(init: std.process.Init) !void {
         if (!std.meta.eql(reopened, settled)) return error.ChangedOrder;
         return;
     }
+    const open_ns = now() - restart;
     try steady(&idx, final, "reopened", times[0..64]);
     try memory(init.io, "reopened");
-    std.debug.print("quick_reopen_and_search_us={} ordered_hash={x}\n", .{ (now() - restart) / 1000, std.hash.Wyhash.hash(0, std.mem.asBytes(&final)) });
+    const reopen_ns = now() - restart;
+    std.debug.print("quick_reopen_and_search_us={} ordered_hash={x}\n", .{ reopen_ns / 1000, std.hash.Wyhash.hash(0, std.mem.asBytes(&final)) });
+    if (restart_sample != null) {
+        try src.report("reopen_and_search", restart_sample, reopen_ns, restart_loads, false);
+        std.debug.print("quick_reopen open_ns={} probes_ns={}\n", .{ open_ns, reopen_ns - open_ns });
+    }
     if (std.c.getenv("ANTFLY_BENCH_HBC_RECALL")) |v| {
         if (std.mem.eql(u8, std.mem.span(v), "1")) {
             var ids: Orders = undefined;

@@ -5671,3 +5671,56 @@ before allocation overhead. The benchmark forces eviction and measures
 only cost lookup. It leaves the initial validation and subsequent
 scoring reads intact. The forced eviction also affects reopen timings,
 which should be excluded from restart comparisons.
+
+### Competing for directory retention during checkpoint output
+
+The 1M trial at `e60fc83a19` spent 256.9 seconds preparing scan blocks
+during checkpoint 9248. All 32 MiB of the writer's retention budget
+went to earlier records. Directory retention was zero. The delta wrote
+1,138,279,832 bytes for 175,963,095 WAL bytes. The next checkpoint used a
+full rewrite because earlier scans became obsolete.
+
+Use the Linux quick fixture, a 1,536-dimensional sample, and a 3,072-row
+suffix. Run with the same device and cgroup limits as the interruption
+experiment.
+
+```sh
+bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/reserve" /dev/vda 254:0 layouts-reserve "$out/sample.f32"
+python3 -B scripts/bench/summarize_hbc_nodes.py layouts-reserve "$out/reserve"
+```
+
+Only the disposable benchmark archive applies the test budget. One MiB
+for about 250 directories approximates the 32 MiB available for about
+8,000 directories. All four runs use checkpoint page planning and delta
+edge retention. The two middle runs reserve pages for scan directories.
+The outer two spend the same allowance in write order. The comparison
+requires identical scan populations, WAL boundaries, segment lengths,
+ordered probes and reopen results, plus greater directory coverage in
+both reserved runs. Change in coverage alone cannot qualify the policy.
+
+On Linux at `6aa5bd1bb3` the first series gave the following ranges.
+The device was capped at 300 read IOPS with 4 vCPUs and 8 GiB RAM.
+Each trial covers three checkpoints. The publication measurement includes
+the first two search waves after each checkpoint.
+
+| Measurement | Write order | Reserved |
+|---|---:|---:|
+| Scan block setup | 2.395–2.460 s | 4.07–6.82 ms |
+| Publication reads | 2,617–2,623 | 1,898–1,904 |
+| Capture plus publication reads | 4,107–4,131 | 3,656–3,667 |
+| Reopen and 64 probes | 2.509–2.582 s | 3.056–3.058 s |
+| Logical delta bytes | 104,320,649 | 104,320,649 |
+
+The first series lacks reopen device counters. Keep its elapsed time
+separate. New runs record `reopen reads`, `reopen open ms` and
+`reopen probes ms`. Probe time includes reporting the memory sample.
+The sum `capture_publication_reopen_reads` excludes seed construction,
+standalone warm timing loops, shutdown and forced eviction.
+
+For a future sustained comparison use `--policy planned_reserved`
+with `shipping`, `checkpoint_plan` and `planned_reserved` from the same
+binary and driver. The candidate combines the checkpoint planner with
+delta-only retention and reservation. It retains the production 32 MiB
+budget. Verify the plan actually ran in both planner arms and check
+directory setup, guest reads and write amplification against the controls.
+Compare restart timing separately. Keep the experiment opt-in.
