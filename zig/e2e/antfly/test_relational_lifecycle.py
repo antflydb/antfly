@@ -344,3 +344,118 @@ def _assert_check_repair(api, prefix="/tables", *, cluster=None):
     assert invalid.status_code in (400, 409), invalid.text
     read_committed_document(api, f"{prefix}/checks/documents/bad", 404)
     assert read_committed_document(api, f"{prefix}/checks/documents/old") == {"id": 1}
+
+
+@both_replication_backends
+def test_distributed_index_repair_proof_survives_restart(
+    three_by_three_backup_cluster, replicated_api
+):
+    cluster = three_by_three_backup_cluster
+    api = replicated_api
+    schema = _schema()
+    schema.pop("unique_constraints")
+    schema["relational_indexes"] = [{"name": "by_id", "keys": [{"column": "id"}]}]
+    table = "/tables/repair_rows"
+    path = table + "/indexes/by_id"
+    scoped = "/databases/default/namespaces/public" + path
+    api.post(table, {"num_shards": 1, "schema": schema})
+    read_committed_document(api, table + "/documents/doc", 404)
+    api.post(table + "/batch", {"inserts": {"doc": {"id": 1}}})
+    assert read_committed_document(api, table + "/documents/doc") == {"id": 1}
+
+    def ready(client, address):
+        def poll():
+            response = client._request("GET", address)
+            if response.status_code in (404, 409, 503):
+                return None
+            response.raise_for_status()
+            status = response.json()["status"]["relational_index"]
+            assert status["state"] != "failed", status
+            return status if status["state"] == "ready" else None
+
+        result = wait_until(poll, timeout_s=45)
+        assert result is not None, cluster.debug_logs()
+        assert len(result["ranges"]) == 1, result
+        return result
+
+    initial = ready(api, path)
+    owner = initial["ranges"][0]
+    proof = _index_proof(initial)
+    # Only a failed owner may be retried. Repair may rebuild a healthy owner.
+    assert api._request("POST", path + "/retry", proof).status_code == 409
+    accepted = api.post(path + "/repair", proof)
+    assert accepted["acknowledged_groups"] == [owner["group_id"]]
+    rebuilt = ready(api, scoped)["ranges"][0]
+    assert int(rebuilt["maintenance_epoch"]) == int(owner["maintenance_epoch"]) + 1
+    assert rebuilt["last_maintenance_request"]
+
+    cluster.restart_cold_majority(metadata=True)
+    cluster.restart_cold_majority(metadata=False)
+    recovered = type(api)(api.s, cluster.data_api_urls[1], None)
+    assert read_committed_document(recovered, table + "/documents/doc") == {"id": 1}
+    assert recovered.post(scoped + "/repair", proof) == accepted
+    assert recovered._request("POST", scoped + "/retry", proof).status_code == 409
+    current = ready(recovered, path)["ranges"][0]
+    assert current["maintenance_epoch"] == rebuilt["maintenance_epoch"]
+    assert current["last_maintenance_request"] == rebuilt["last_maintenance_request"]
+
+
+def _index_proof(initial):
+    owner = initial["ranges"][0]
+    fields = (
+        "group_id",
+        "generation",
+        "slot",
+        "owner",
+        "comparison",
+        "progress_digest",
+        "maintenance_epoch",
+    )
+    return {
+        "table_id": initial["table_id"],
+        "schema_version": initial["schema_version"],
+        "owners": [{key: owner[key] for key in fields}],
+    }
+
+
+@both_replication_backends
+def test_distributed_failed_index_retry(three_by_three_backup_cluster, replicated_api):
+    api = replicated_api
+    cluster = three_by_three_backup_cluster
+    schema = _schema()
+    schema.pop("unique_constraints")
+    schema["document_schemas"]["row"]["schema"]["properties"]["s"] = {"type": "string"}
+    table = "/tables/retry_rows"
+    api.post(table, {"num_shards": 1, "schema": schema})
+    read_committed_document(api, table + "/documents/doc", 404)
+    # Backfill adds framing to the 1 MiB column, exceeding the stored key limit.
+    row = {"id": 1, "s": "x" * (1024 * 1024)}
+    api.post(table + "/batch", {"inserts": {"doc": row}})
+    assert read_committed_document(api, table + "/documents/doc") == row
+    schema["relational_indexes"] = [{"name": "by_s", "keys": [{"column": "s"}]}]
+    api.put(table + "/schema", schema)
+    path = table + "/indexes/by_s"
+    scoped = "/databases/default/namespaces/public" + path
+
+    def failed():
+        response = api._request("GET", path)
+        if response.status_code in (404, 409, 503):
+            return None
+        response.raise_for_status()
+        status = response.json()["status"]["relational_index"]
+        return status if status["state"] == "failed" else None
+
+    status = wait_until(failed, timeout_s=45)
+    assert status, (api.get(path), cluster.debug_logs())
+    owner = status["ranges"][0]
+    assert owner["failure"] == "key_too_large"
+    proof = _index_proof(status)
+    accepted = api.post(path + "/retry", proof)
+    assert accepted["acknowledged_groups"] == [owner["group_id"]]
+    assert api.post(scoped + "/retry", proof) == accepted
+    again = wait_until(failed, timeout_s=45)
+    assert again is not None, cluster.debug_logs()
+    observed = again["ranges"][0]
+    assert observed["failure"] == "key_too_large"
+    assert int(observed["maintenance_epoch"]) == int(owner["maintenance_epoch"]) + 1
+    assert observed["last_maintenance_request"]
