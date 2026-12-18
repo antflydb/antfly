@@ -6545,18 +6545,22 @@ pub const DB = struct {
         self.embedding_activity.clear(self.alloc);
     }
 
-    fn traceClose(comptime phase: []const u8) void {
-        if (builtin.is_test and types.write_stall_trace.enabled())
-            std.log.info("antfly_close phase={s} at_ns={d}", .{ phase, monotonicTimeNs() });
+    fn traceClose(id: u64, comptime phase: []const u8) void {
+        if (id != 0) std.log.info("antfly_close phase={s} at_ns={d} close_id={d}", .{ phase, monotonicTimeNs(), id });
     }
 
     fn deinitWrapperState(self: *DB, executor_ready: bool) void {
-        traceClose("begin");
+        // IDs belong to individual attempts. A failed fallible close may
+        // be retried on the same DB, and other owners can drain in parallel.
+        const close_id = if (openProfileEnabled() or (builtin.is_test and types.write_stall_trace.enabled())) types.write_stall_trace.nextId() else 0;
+        traceClose(close_id, "begin");
+        defer traceClose(close_id, "end");
         if (self.last_run_until_idle_no_progress) |*diagnostic| diagnostic.deinit(self.alloc);
         self.last_run_until_idle_no_progress = null;
         // Stop background workers before tearing down stores, runtimes, and
         // index state they may inspect.
         self.async_context.background_closing.store(true, .release);
+        traceClose(close_id, "query_stop");
         self.native_query_warming.stop(self.backend_runtime);
         self.native_query_cleanup.stop(self.backend_runtime);
         if (comptime builtin.os.tag != .freestanding) {
@@ -6566,16 +6570,18 @@ pub const DB = struct {
                 self.native_query_collector = null;
             }
         }
+        traceClose(close_id, "schema_stop");
         self.local_execution.schema_reconcile.stop();
-        traceClose("repair_stop");
+        traceClose(close_id, "repair_stop");
         self.stopArtifactRepairMetadataWorker();
-        traceClose("repair_stopped");
+        traceClose(close_id, "repair_stopped");
         self.clearGraphReplacementManager();
         self.artifact_producer_scheduler.deinit(self.alloc);
         self.stopPortableActivationRetryWorker();
         self.stopQuarantineRetryWorker();
         self.group_source_owner.stop(self.backend_runtime.io());
         self.stopGraphEndpointCleanupWorker();
+        traceClose(close_id, "transaction_stop");
         self.transaction_owner.deinitRuntime(self.runtime_alloc);
         self.transaction_runtime = null;
         self.local_execution.source_publication.stop(self.backend_runtime.io() orelse std.Options.debug_io);
@@ -6589,9 +6595,9 @@ pub const DB = struct {
         // optional runtimes or index state have started tearing down.
         self.setQueryVisibilityHook(null);
         self.async_context.background_closing.store(true, .release);
-        traceClose("projection_stop");
+        traceClose(close_id, "projection_stop");
         stopNativeProjectionMaintenance(self.async_context);
-        traceClose("projection_stopped");
+        traceClose(close_id, "projection_stopped");
         self.document_authority_repairs.deinit(self.alloc);
         self.async_context.enrichment_desired_running.store(false, .release);
         if (self.algebraic_hll_owner_id != 0) {
@@ -6599,11 +6605,12 @@ pub const DB = struct {
             self.algebraic_hll_owner_id = 0;
         }
         self.publication_recovery.deinit();
+        traceClose(close_id, "repair_cleanup_drain");
         self.backend_runtime.durable_jobs.closeOwner(self.repair_cleanup_owner_id);
-        traceClose("primary_drain");
+        traceClose(close_id, "primary_drain");
         if (self.core.primary_store_owner.lsmBackend()) |primary| primary.stopOptionalMerges();
         self.backend_runtime.durable_jobs.closeOwner(self.backend_owner_id);
-        traceClose("primary_drained");
+        traceClose(close_id, "primary_drained");
         self.clearLiveDocSetCache();
         self.clearNonVisibleDocSetCache();
         self.clearEmbeddingActivityCache();
@@ -6620,6 +6627,7 @@ pub const DB = struct {
         if (self.async_context.query_recovery_factory) |factory| factory.release(factory.ptr);
         self.async_context.query_recovery_factory = null;
         self.async_context.query_recovery_runtime = null;
+        traceClose(close_id, "recovery_stop");
         self.query_recovery_owner.deinit(self.runtime_alloc);
         self.enrichment_owner.deinit(self.runtime_alloc);
         publishEnrichmentOwner(self);
@@ -6642,11 +6650,13 @@ pub const DB = struct {
         // publishers first can otherwise strand shutdown behind a predicate
         // that is not closed until later in this function. Drain the merge
         // worker too because its tasks borrow inline index generations.
+        traceClose(close_id, "executor_signal");
         if (executor_ready) self.executor.beginShutdown();
+        traceClose(close_id, "text_merge_stop");
         if (self.text_merge_runtime) |runtime| _ = runtime.stop();
-        traceClose("executor_deinit");
+        traceClose(close_id, "executor_deinit");
         if (executor_ready) self.executor.deinit(self.runtime_alloc);
-        traceClose("executor_stopped");
+        traceClose(close_id, "executor_stopped");
         self.runtime_alloc.destroy(self.executor);
         self.async_context.text_merge_runtime = null;
         self.text_merge_owner.deinit(self.runtime_alloc);
@@ -6662,15 +6672,15 @@ pub const DB = struct {
             // human-facing lifecycle/status view once at graceful shutdown;
             // a failure cannot invalidate the authoritative posting WAL and
             // will be repaired from it on the next open.
-            traceClose("status_save");
+            traceClose(close_id, "status_save");
             self.saveAllLiveIndexStatusSnapshots(self.alloc) catch |err| {
                 std.log.warn("index status snapshot persistence deferred during close err={s}", .{@errorName(err)});
             };
-            traceClose("status_sync");
+            traceClose(close_id, "status_sync");
             self.core.syncStore(true) catch |err| {
                 std.log.warn("index status snapshot sync deferred during close err={s}", .{@errorName(err)});
             };
-            traceClose("status_synced");
+            traceClose(close_id, "status_synced");
         }
         // Async capture leases are capabilities owned by the live index
         // manager. The executor is stopped above, so no worker can install a
@@ -6683,10 +6693,11 @@ pub const DB = struct {
         // Workers are stopped; release it before core destroys that backend.
         if (self.local_execution.source_vectors.load(.acquire)) |source| source.cancelMarking();
         const core = self.core;
-        traceClose("core_deinit");
+        traceClose(close_id, "core_deinit");
         core.deinit();
-        traceClose("core_stopped");
+        traceClose(close_id, "core_stopped");
         self.alloc.destroy(core);
+        traceClose(close_id, "source_close");
         if (self.local_execution.source_vectors.load(.acquire)) |source| {
             source.deinit();
             self.alloc.destroy(source);
@@ -6708,6 +6719,7 @@ pub const DB = struct {
         self.retained_remote_query_lease = null;
         if (self.local_execution.native_query_reuse) |*hint| hint.deinit();
         self.local_execution.native_query_reuse = null;
+        traceClose(close_id, "backend_close");
         if (self.owned_backend_runtime) |*runtime| runtime.deinit();
         if (self.owned_resource_manager) |manager| {
             manager.deinit(self.alloc);

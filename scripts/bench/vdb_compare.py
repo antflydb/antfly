@@ -826,6 +826,11 @@ def checkpoint_work(path):
     }
     attempts = {}
     shutdown_timeouts = []
+    # Distinct storage owners can be draining concurrently. Pair close
+    # markers only within one attempt, and discard open spans at a watchdog.
+    closing = {}
+    close_durations = {}
+    invalid_closes = 0
     counts = {}
     stages = {}
     work = {}
@@ -898,6 +903,29 @@ def checkpoint_work(path):
                 or "dense posting wide maintenance resumed " in line
             ):
                 counts["wide_resumed"] = counts.get("wide_resumed", 0) + 1
+            if "antfly_close phase=" in line and "close_id=" in line:
+                event = re.search(
+                    r"antfly_close phase=([a-z_]+) at_ns=(\d+) close_id=([1-9]\d*)\s*$",
+                    line,
+                )
+                if not event:
+                    invalid_closes += 1
+                    continue
+                phase, at, attempt = event.groups()
+                now = int(at)
+                previous = closing.pop(attempt, None)
+                if phase == "begin":
+                    invalid_closes += int(previous is not None)
+                elif previous is None or now < previous[1]:
+                    invalid_closes += 1
+                    continue
+                else:
+                    close_durations.setdefault(previous[0], []).append(
+                        (now - previous[1]) / 1e6
+                    )
+                if phase != "end":
+                    closing[attempt] = (phase, now)
+                continue
             if "graceful shutdown watchdog forcing exit" in line:
                 fields = dict(re.findall(r"\b(\w+)=(\w+)", line))
                 shutdown_timeouts.append(
@@ -910,6 +938,18 @@ def checkpoint_work(path):
                         },
                     }
                 )
+                if closing:
+                    at = fields.get("at_ns", "")
+                    shutdown_timeouts[-1]["open_close_phases"] = [
+                        {
+                            "phase": phase,
+                            "observed_ms": (int(at) - begin) / 1e6
+                            if at.isdecimal() and int(at) >= begin
+                            else None,
+                        }
+                        for phase, begin in sorted(closing.values())
+                    ]
+                    closing.clear()
             if (
                 "dense posting WAL publication failed before applied watermark" in line
                 and "err=PostingWalTooLarge" in line
@@ -1102,6 +1142,12 @@ def checkpoint_work(path):
     return {
         "events": counts,
         "watchdog_exits": shutdown_timeouts,
+        "close_phases_ms": {
+            phase: {"count": len(values), "max": max(values), "total": sum(values)}
+            for phase, values in close_durations.items()
+        },
+        "invalid_close_events": invalid_closes,
+        "unfinished_close_attempts": len(closing),
         "successful_workers_without_handoff": sum(
             1
             for key, events in attempts.items()

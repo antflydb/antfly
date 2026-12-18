@@ -6216,3 +6216,35 @@ delta-only retention and reservation. It retains the production 32 MiB
 budget. Verify the plan actually ran in both planner arms and check
 directory setup, guest reads and write amplification against the controls.
 Compare restart timing separately. Keep the experiment opt-in.
+
+### Distinguishing a shutdown stall from checkpoint time
+
+On profiled servers the existing `ANTFLY_DB_OPEN_PROFILE=1` setting also
+emits `antfly_close` markers. Use `vdb_compare.py` with the retained server
+log. In `checkpoint_work`, `close_phases_ms` records completed intervals
+by starting phase. Each close attempt has its own ID, including retries.
+Overlapping attempts can make the sum larger than wall time.
+
+A watchdog exit reports the supervisor stage, including point opens,
+apply joins, registry admission, owner close and outstanding owner waits.
+For each interrupted close, `watchdog_exits[].open_close_phases` gives
+the last phase and the interval observed up to the watchdog on the server
+monotonic clock. Older watchdog records may lack a timestamp. Check
+`invalid_close_events` and `unfinished_close_attempts` before interpreting
+the timings. Overlap alone cannot identify a blocker. A watchdog exit
+always disqualifies a trial, even if all writes were acknowledged.
+
+### Verifying a reusable seed
+
+Before publishing a new seed manifest, the Linux helper hashes the
+stopped source twice. On the first pass it flushes each file and asks
+the guest kernel to discard its clean pages. This hint cannot force
+physical reads through host caches. The manifest requires identical
+path, size and content fingerprints on both passes.
+
+Each restored copy must independently match the sealed fingerprint.
+If it fails, compare the original source with the manifest before
+retrying. Preserve the original hash and failed receipt. A changed
+source invalidates reuse. Never update the manifest to accept drift.
+A failure before the read cap was established is a setup failure and
+cannot contribute throughput, latency or a matched control.

@@ -9929,7 +9929,7 @@ pub const DataServer = struct {
         self.provisioned_storage.detachWriteSourceRuntimeHooks();
         if (comptime linked_storage) {
             if (self.kernel_owner_source) |owner_source|
-                try owner_source.quiesce(self.dataRaftIo() orelse std.Io.Threaded.global_single_threaded.io());
+                try owner_source.quiesceTracked(self.dataRaftIo() orelse std.Io.Threaded.global_single_threaded.io(), supervisor);
         }
         // Native owner close joins transaction-recovery callbacks. They may
         // still need the Raft listener and progress driver to finish a local

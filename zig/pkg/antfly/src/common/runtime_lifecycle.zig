@@ -69,6 +69,13 @@ pub const ShutdownStage = enum(u8) {
     provider_relations,
     provider_writers,
     provider_kernel,
+    provider_point_opens,
+    provider_apply_join,
+    provider_owner_registry,
+    provider_owner_close,
+    provider_owner_wait,
+    provider_owner_abandon,
+    provider_relation_finish,
     provider_raft,
     provider_stores,
     inference,
@@ -122,7 +129,7 @@ const ShutdownWatchdog = struct {
         }
 
         fn reportExpiration(_: ?*anyopaque, timeout_ms: u64, progress: ShutdownProgress.Sample) void {
-            std.log.err("graceful shutdown watchdog forcing exit timeout_ms={d} stage={s} stage_ms={d}", .{ timeout_ms, @tagName(progress.stage), progress.elapsed_ms });
+            std.log.err("graceful shutdown watchdog forcing exit timeout_ms={d} stage={s} stage_ms={d} at_ns={d}", .{ timeout_ms, @tagName(progress.stage), progress.elapsed_ms, platform_time.monotonicNs() });
         }
     };
 
@@ -386,6 +393,10 @@ pub const RuntimeSupervisor = struct {
     pub fn shouldStop(self: *RuntimeSupervisor, process_signal_requested_now: bool) bool {
         if (process_signal_requested_now) self.requestShutdown();
         return self.token().isCancelled();
+    }
+
+    pub fn currentShutdownStage(self: *const RuntimeSupervisor) ShutdownStage {
+        return self.shutdown_watchdog.progress.sample(0).stage;
     }
 
     pub fn enterShutdownStage(self: *RuntimeSupervisor, stage: ShutdownStage) void {

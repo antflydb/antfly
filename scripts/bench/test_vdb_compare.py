@@ -573,6 +573,45 @@ class CompareTests(unittest.TestCase):
                 self.assertEqual(checkpoint_work(path)["matched_layouts"], {})
                 self.assertEqual(checkpoint_summary(path)["wal_comparison"]["pairs"], 0)
 
+    def test_shutdown_phase_attribution_keeps_concurrent_owners_separate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+
+            def phase(owner, stage, ms):
+                return f"info: antfly_close phase={stage} at_ns={ms * 1000000} close_id={owner}"
+
+            path.write_text(
+                "\n".join(
+                    [
+                        phase(1, "begin", 1),
+                        phase(2, "begin", 2),
+                        phase(2, "core_deinit", 3),
+                        phase(1, "executor_deinit", 4),
+                        phase(2, "end", 5),
+                        "error: graceful shutdown watchdog forcing exit timeout_ms=30000 stage=provider_owner_close stage_ms=20000 at_ns=30004000000",
+                        phase(1, "begin", 31000),
+                        phase(1, "end", 31002),
+                    ]
+                )
+            )
+            report = checkpoint_work(path)
+            self.assertEqual(
+                report["watchdog_exits"][0]["open_close_phases"],
+                [{"phase": "executor_deinit", "observed_ms": 30000}],
+            )
+            self.assertEqual(report["close_phases_ms"]["core_deinit"]["max"], 2)
+            self.assertEqual(report["close_phases_ms"]["begin"]["total"], 6)
+            self.assertEqual(report["invalid_close_events"], 0)
+            self.assertEqual(report["unfinished_close_attempts"], 0)
+            path.write_text(
+                "\n".join(
+                    [phase(1, "begin", 3), phase(1, "end", 2), phase(2, "begin", 5)]
+                )
+            )
+            report = checkpoint_work(path)
+            self.assertEqual(report["invalid_close_events"], 1)
+            self.assertEqual(report["unfinished_close_attempts"], 1)
+
     def test_worker_without_handoff_and_provider_timeout(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "log"

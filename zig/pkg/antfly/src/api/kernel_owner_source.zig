@@ -63,6 +63,37 @@ fn platformDeadlineContext(context: request_operation.RequestContext) !request_o
     return context.platformDeadline();
 }
 
+test "owner shutdown reports owner destruction separately from lease drain" {
+    const Source = ProvisionedKernelOwnerSource;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    var source = Source.init(a, path, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    const Probe = struct {
+        supervisor: Source.ShutdownSupervisor = .init(30000),
+        observed: bool = false,
+        fn beforeClose(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.observed = self.supervisor.currentShutdownStage() == .provider_owner_close;
+        }
+    };
+    var probe = Probe{};
+    source.test_apply_control_hooks = .{ .ptr = &probe, .before_close = Probe.beforeClose };
+    var lease = try source.acquireDescriptor(1, "docs", path, .{
+        .lsm_root_generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+        .schema_json = "{\"version\":0}",
+    });
+    lease.deinit();
+    try source.quiesceTracked(std.testing.io, &probe.supervisor);
+    try std.testing.expect(probe.observed);
+    try std.testing.expect(probe.supervisor.currentShutdownStage() == .provider_owner_close);
+    try std.testing.expectEqual(0, source.entries.items.len);
+}
+
 test "cold serving document lookups join recovery without enlisting maintenance" {
     const Controls = ProvisionedKernelOwnerSource.ReadControls;
     const foreground = Controls.forLookup(.{ .fields = &.{"title"}, .execution_deadline_ns = 123 });
@@ -1985,10 +2016,14 @@ pub const ProvisionedKernelOwnerSource = struct {
         self.mutex.unlock();
     }
 
-    fn stopApplyControl(self: *ProvisionedKernelOwnerSource) void {
+    const ShutdownSupervisor = @import("../common/runtime_lifecycle.zig").RuntimeSupervisor;
+
+    fn stopApplyControl(self: *ProvisionedKernelOwnerSource, supervisor: ?*ShutdownSupervisor) void {
         self.beginApplyControlShutdown();
         const io = self.apply_control_io;
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_point_opens);
         if (self.standalone_point_io orelse io) |executor| for (&self.point_opens) |*task| task.join(executor);
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_apply_join);
         if (self.apply_control_future) |*future| future.await(io.?);
         self.apply_control_future = null;
         // Keep the borrowed Io value stable until source destruction: an
@@ -2234,7 +2269,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     /// closure is deliberately centralized here so one live DB serves both
     /// operation families for its full group lifecycle.
     pub fn deinit(self: *ProvisionedKernelOwnerSource) void {
-        self.stopApplyControl();
+        self.stopApplyControl(null);
         lock(&self.mutex);
         self.reconcileApplyReleasesLocked();
         for (self.entries.items) |entry| {
@@ -2258,7 +2293,12 @@ pub const ProvisionedKernelOwnerSource = struct {
     /// Attached request/apply sources must already be stopped. Keep the
     /// registry and context valid until their ordinary final deinit.
     pub fn quiesce(self: *ProvisionedKernelOwnerSource, io: std.Io) !void {
-        self.stopApplyControl();
+        return self.quiesceTracked(io, null);
+    }
+
+    pub fn quiesceTracked(self: *ProvisionedKernelOwnerSource, io: std.Io, supervisor: ?*ShutdownSupervisor) !void {
+        self.stopApplyControl(supervisor);
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_owner_registry);
         while (true) {
             const drained = blk: {
                 lock(&self.mutex);
@@ -2266,8 +2306,14 @@ pub const ProvisionedKernelOwnerSource = struct {
                 self.reconcileApplyReleasesLocked();
                 self.quiescing = true;
                 for (self.entries.items) |entry| entry.retired = true;
-                self.drainRetiredLocked(null, null);
-                break :blk self.entries.items.len == 0;
+                self.drainRetiredWithLock(null, null, .lifecycle, supervisor);
+                if (self.entries.items.len == 0) break :blk true;
+                // Keep the first wait timestamp across one-millisecond retries.
+                if (supervisor) |owner| {
+                    if (owner.currentShutdownStage() != .provider_owner_wait)
+                        owner.enterShutdownStage(.provider_owner_wait);
+                }
+                break :blk false;
             };
             if (drained) return;
             try io.sleep(.fromMilliseconds(1), .awake);
@@ -2833,7 +2879,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer self.mutex.unlock();
         // The gate excludes new admissions for this root. Reacquire only
         // registry state after physical close, so unrelated opens can proceed.
-        self.drainRetiredWithLock(publication.group_id, publication.table_name, .state);
+        self.drainRetiredWithLock(publication.group_id, publication.table_name, .state, null);
         for (self.entries.items) |entry| {
             // Closing entries remain registered while owner workers drain.
             if (entry.group_id == publication.group_id and std.mem.eql(u8, entry.table_name, publication.table_name)) return false;
@@ -2886,10 +2932,10 @@ pub const ProvisionedKernelOwnerSource = struct {
     const ResumeLock = enum { lifecycle, state };
 
     fn drainRetiredLocked(self: *ProvisionedKernelOwnerSource, group_id: ?u64, table_name: ?[]const u8) void {
-        self.drainRetiredWithLock(group_id, table_name, .lifecycle);
+        self.drainRetiredWithLock(group_id, table_name, .lifecycle, null);
     }
 
-    fn drainRetiredWithLock(self: *ProvisionedKernelOwnerSource, group_id: ?u64, table_name: ?[]const u8, resume_lock: ResumeLock) void {
+    fn drainRetiredWithLock(self: *ProvisionedKernelOwnerSource, group_id: ?u64, table_name: ?[]const u8, resume_lock: ResumeLock, supervisor: ?*ShutdownSupervisor) void {
         self.reconcileApplyReleasesLocked();
         while (true) {
             const index = for (self.entries.items, 0..) |entry, i| {
@@ -2898,6 +2944,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 if (table_name) |name| if (!std.mem.eql(u8, entry.table_name, name)) continue;
                 break i;
             } else return;
+            if (supervisor) |owner| owner.enterShutdownStage(.provider_owner_close);
             self.closeEntryAtIndexLocked(index, resume_lock);
         }
     }
