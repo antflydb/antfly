@@ -728,6 +728,47 @@ all 16 receipts and counters and verified that all 16 deleted documents
 remained absent. The first new catalog commit after the crash took 65 ms
 on QuePaxa and 5,383 ms on Raft in this pair.
 
+#### December 18 metadata crash rerun
+
+Two pairs repeated the default full-text workload above on one macOS arm64
+host. Both roles used the same stripped Debug `antfly` executable, launched
+with the `metadata` and `data` subcommands. The second pair reversed the run
+order. Each trial recovered 16 counters on two cold data voters and verified
+17 catalog receipts on both surviving endpoints, including the warmup receipt.
+
+| Pair | Stack | Data ops/s | Update p99 (ms) | Strong read p99 (ms) | First new update ack (ms) | First new catalog commit (ms) | First cold strong read (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Raft | 154.31 | 3221 | 3128 | 3200 | 3146 | 355 |
+| 1 | QuePaxa | 460.86 | 95 | 59 | 72 | 99 | 1777 |
+| 2 | QuePaxa | 439.29 | 111 | 61 | 103 | 65 | 1756 |
+| 2 | Raft | 103.40 | 2584 | 2061 | 4560 | 4529 | 5166 |
+
+The throughput window includes the metadata outage. Its duration has a large
+effect on a run of only 400 update/read pairs. The faster stack for the
+first cold read changed between trials. A steady-state comparison requires a
+separate run without the crash.
+[Per-trial timings and digests](results/hosted-stack-metadata-crash-2026-12-18-macos-arm64.jsonl)
+
+#### December 18 steady-state comparison
+
+Two more pairs omitted `--mixed-metadata-crash` and kept the same executable,
+admission limits, client counts and indexing. All 16 timed catalog changes
+committed during the data workload in each trial. Both cold majorities
+verified every counter and receipt after each run.
+
+| Pair | Stack | Data ops/s | Update p99 (ms) | Strong read p99 (ms) | Catalog create p99 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Raft | 396.04 | 112.5 | 71.6 | 43.1 |
+| 1 | QuePaxa | 487.95 | 86.3 | 48.8 | 70.3 |
+| 2 | QuePaxa | 420.44 | 110.4 | 63.5 | 54.5 |
+| 2 | Raft | 393.48 | 130.2 | 69.9 | 35.9 |
+
+QuePaxa handled 23% and 7% more data operations per second. Raft had lower
+catalog latency at p99 in both pairs. With only 16 catalog samples per trial,
+that percentile is the slowest create. These short single-host runs leave
+sustained throughput and resource use on separate machines open.
+[Steady-state results and digests](results/hosted-stack-indexed-steady-2026-12-18-macos-arm64.jsonl)
+
 #### Public register history across a consensus partition
 
 Use stripped server binaries and set `engine` to `raft` or `quepaxa`.
@@ -794,6 +835,14 @@ recovered the committed batch's marker and register value. In a repeat
 QuePaxa run, the cold majority also recovered the value sent during
 the partition. The committed batch's separate marker survived.
 [Lost-reply histories and executable digests](results/hosted-public-register-lost-replies-2026-12-15-macos-arm64.jsonl)
+
+The December 18 rerun used the same combined server binary as the
+metadata crash trials. Both 90-operation histories passed. Each voter
+rejected the partitioned strong read. Both cold majorities recovered
+marker 26. Raft recovered register value 26 and QuePaxa recovered value
+27 from the second pending write. Each outcome satisfied the observed
+read and write ordering.
+[December 18 histories](results/hosted-public-register-lost-replies-2026-12-18-macos-arm64.jsonl)
 
 #### Indexed inserts during a data writer crash
 
