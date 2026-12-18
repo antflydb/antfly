@@ -50,23 +50,29 @@ def volume_skip_reason():
     return "mounting disposable LUKS2 volumes requires CAP_SYS_ADMIN"
 
 
-def encrypted_disk(name):
+def encrypted_disk(name, *, size_gib=4):
+    if type(size_gib) is not int or size_gib < 1:
+        raise ValueError("expected a positive volume size in GiB")
     if not name or name in (".", "..") or Path(name).name != name:
         raise ValueError("expected a volume name")
     reason = volume_skip_reason()
     if reason:
         pytest.skip(reason)
-    return _apfs_disk(name) if sys.platform == "darwin" else _luks_disk(name)
+    return (
+        _apfs_disk(name, size_gib)
+        if sys.platform == "darwin"
+        else _luks_disk(name, size_gib)
+    )
 
 
 @contextmanager
-def encrypted_image(name):
-    with encrypted_disk(name) as (mount, _):
+def encrypted_image(name, *, size_gib=4):
+    with encrypted_disk(name, size_gib=size_gib) as (mount, _):
         yield mount
 
 
 @contextmanager
-def _apfs_disk(name):
+def _apfs_disk(name, size_gib=4):
     # Keep mountpoints out of pytest's recursive tmp_path cleanup. A failed
     # detach leaves the image and mount available for operator inspection.
     root = Path(tempfile.mkdtemp(prefix="antfly-af-", dir="/private/tmp"))
@@ -91,7 +97,7 @@ def _apfs_disk(name):
             "-type",
             "SPARSE",
             "-size",
-            "4g",
+            f"{size_gib}g",
             "-fs",
             "APFS",
             "-encryption",
@@ -183,7 +189,7 @@ def _volume_command(*args, key=None, check=True):
 
 
 @contextmanager
-def _luks_disk(name):
+def _luks_disk(name, size_gib=4):
     # Keep images outside pytest cleanup and the caller's redirected TMPDIR.
     root = Path(tempfile.mkdtemp(prefix="antfly-luks-", dir="/tmp"))
     image = root / "disk.luks"
@@ -248,7 +254,7 @@ def _luks_disk(name):
     try:
         mount.mkdir(mode=0o700)
         with image.open("xb") as out:
-            out.truncate(4 * 1024**3)
+            out.truncate(size_gib * 1024**3)
         # Only this freshly created regular file may be passed to luksFormat.
         # The disposable key has 256 bits of entropy. Fix work per volume so a
         # six-volume drill does not calibrate or compete for a large Argon2 heap.

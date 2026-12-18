@@ -27,6 +27,7 @@ import pytest
 
 class SimulatedDisk:
     def __init__(self, tmp_path, monkeypatch):
+        self.size_gib = 4
         self.root = tmp_path / "private"
         self.root.mkdir()
         self.image = self.root / "disk.luks"
@@ -55,7 +56,7 @@ class SimulatedDisk:
             action = args[0]
             if action == "luksFormat":
                 assert args[-1] == self.image and self.image.is_file()
-                assert self.image.stat().st_size == 4 * 1024**3
+                assert self.image.stat().st_size == self.size_gib * 1024**3
                 self.key = key
             elif action == "open" and "--test-passphrase" in args:
                 assert args[-1] == self.image and key != self.key and not check
@@ -110,6 +111,20 @@ def test_volume_command_reports_stderr_without_disclosing_stdin_key():
     assert result.value.stdout == b"[redacted]"
     assert result.value.stderr == b"setup failed: [redacted]"
     assert result.value.__notes__ == ["setup failed: [redacted]"]
+
+
+@pytest.mark.parametrize("size", [0, -1, True, 1.5])
+def test_invalid_image_size(size):
+    with pytest.raises(ValueError, match="volume size"):
+        volumes.encrypted_disk("data", size_gib=size)
+
+
+def test_large_sparse_image(disk, monkeypatch):
+    monkeypatch.setattr(volumes, "volume_skip_reason", lambda: None)
+    monkeypatch.setattr(volumes.sys, "platform", "linux")
+    disk.size_gib = 16
+    with volumes.encrypted_image("data", size_gib=disk.size_gib) as mount:
+        assert mount.is_mount()
 
 
 def test_loopback_detach_and_reopen(disk):

@@ -120,3 +120,106 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
     assert result["median"]["baseline"]["peak_rss_bytes"] == 2.5
     with pytest.raises(ValueError, match="fixture changed"):
         compare(tmp_path, baseline, candidate, 1)
+
+
+@pytest.mark.parametrize(
+    "size,indexed,count",
+    [
+        (2048, True, 64),
+        (2048, False, 32),
+        (1 << 20, True, 2),
+        (1 << 20, False, 2),
+        (8 << 20, True, 1),
+    ],
+)
+def test_seed_batches_bound_encoded_payload(size, indexed, count):
+    from embedded_archive_restore import seed_table
+
+    batches = []
+
+    class Table:
+        def batch_json(self, body):
+            batches.append(list(body["inserts"]))
+
+    entries = [(str(i), {}) for i in range(count + 1)]
+    seed_table(Table(), entries, size, indexed=indexed)
+    assert batches == [[str(i) for i in range(count)], [str(count)]]
+
+
+def test_distinct_searches_replay_without_materializing_all_probes():
+    from itertools import islice
+    from lite_backup_encryption import SearchProbes
+
+    probes = SearchProbes(100000, 90000)
+    assert len(set(probes)) == len(probes) == 90000
+    assert all(0 <= i < 100000 for i in probes)
+    assert all(a == b for a, b in zip(probes, probes, strict=True))
+    huge = SearchProbes(10**10, 10**10)
+    assert len(set(islice(huge, 512))) == 512
+    with pytest.raises(ValueError):
+        SearchProbes(4, 5)
+
+
+@pytest.mark.parametrize("mode", ["restore", "profile", "compare"])
+def test_cli_peak_limit_gates_each_candidate_and_preserves_json(
+    mode, monkeypatch, capsys
+):
+    import sys
+    import json
+    import embedded_archive_restore as bench
+
+    def run(*args):
+        row = {
+            "peak_through_import_bytes": 8,
+            "peak_rss_bytes": 10,
+            "peak_through_verification_bytes": 30,
+        }
+        if mode != "compare":
+            return row
+        return {
+            "trials": {
+                "baseline": [{"peak_rss_bytes": 100}],
+                "candidate": [{"peak_rss_bytes": 8}, row, {"peak_rss_bytes": 8}],
+            }
+        }
+
+    argv = ["bench", "restore", "fixture"]
+    if mode == "compare":
+        argv = [
+            "bench",
+            "compare",
+            "fixture",
+            "--baseline",
+            "old",
+            "--candidate",
+            "new",
+        ]
+        monkeypatch.setattr(bench, "compare", run)
+    elif mode == "profile":
+        argv.append("--profile")
+        monkeypatch.setattr(bench, "profiled_restore", run)
+    else:
+        monkeypatch.setattr(bench, "restore", run)
+    monkeypatch.setattr(sys, "argv", argv + ["--max-peak-rss-bytes", "10"])
+    bench.main()
+    assert json.loads(capsys.readouterr().out)["memory_check"]["passed"] is True
+    sys.argv[-1] = "9"
+    with pytest.raises(SystemExit, match="exceeded"):
+        bench.main()
+    assert json.loads(capsys.readouterr().out)["memory_check"] == {
+        "limit_bytes": 9,
+        "max_peak_rss_bytes": 10,
+        "passed": False,
+    }
+    sys.argv[-1] = "0"
+    with pytest.raises(SystemExit) as error:
+        bench.main()
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize("peak", [0, None, False, "1024"])
+def test_missing_measurement_never_passes_limit(peak):
+    from embedded_archive_restore import emit_report
+
+    with pytest.raises(ValueError, match="RSS measurement"):
+        emit_report({"peak_rss_bytes": peak}, 1024)

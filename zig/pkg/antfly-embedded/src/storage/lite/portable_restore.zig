@@ -232,6 +232,10 @@ pub fn importStagedIntoLiteDb(
         defer if (protection) |*key| key.deinit(allocator);
         break :staged try @import("backend.zig").Handle.createWithOptions(allocator, tmp_path, .{
             .exclusive = true,
+            // The private generation overlaps the live owner through adoption.
+            // Charge its primary, namespace indexes and compactions to the
+            // same limits. The live owner outlives this borrowed handle.
+            .resource_manager = db.core.index_manager.resource_manager orelse lite_backend.native_docstore.?.resource_manager,
             .generation_key = if (protection) |*key| key else null,
             .page_size = lite_backend.native_docstore.?.file.header.page_size,
             .reclamation = workspace.options,

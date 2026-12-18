@@ -20,6 +20,7 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import os
 import random
 import secrets
@@ -139,10 +140,37 @@ def measure_search_pass(db, probes):
     }
 
 
+class SearchProbes:
+    """Replay distinct row IDs without materializing a large sample."""
+
+    def __init__(self, rows, searches):
+        if not 0 < searches <= rows:
+            raise ValueError("invalid index search count")
+        self.rows = rows
+        self.searches = searches
+
+    def __len__(self):
+        return self.searches
+
+    def __iter__(self):
+        rng = random.Random(2008)
+        start = rng.randrange(self.rows)
+        step = rng.randrange(1, self.rows) if self.rows > 1 else 1
+        while math.gcd(step, self.rows) != 1:
+            step += 1
+        for i in range(self.searches):
+            yield (start + i * step) % self.rows
+
+
 def measure_index_reads(database, rows, searches, keyring=None):
     import antfly_embedded as af
 
-    probes = random.Random(2008).sample(range(rows), searches)
+    # Preserve the exact probe order and setup timing for smaller runs.
+    probes = (
+        random.Random(2008).sample(range(rows), searches)
+        if searches <= 65536
+        else SearchProbes(rows, searches)
+    )
 
     started = time.monotonic()
     with af.open(

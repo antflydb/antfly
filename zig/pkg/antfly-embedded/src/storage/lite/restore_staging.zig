@@ -1982,6 +1982,54 @@ test "lite portable generation scavenging reaps stale data and lease-only crashe
     try std.Io.Dir.cwd().access(io, active_resize, .{});
 }
 
+test "lite portable restore shares destination budgets across rejection and retry" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(std.testing.io, &buf);
+    const destination = try std.fs.path.join(a, &.{ buf[0..n], "budget.aflite" });
+    defer a.free(destination);
+    var target = try LiteDb.create(a, destination, true);
+    defer target.close();
+
+    const Probe = struct {
+        manager: *@import("../resource_manager.zig").ResourceManager,
+
+        fn stage(self: @This(), _: Allocator, backend: *@import("backend.zig").Handle, _: []const u8, opts: db_mod.OpenOptions) !void {
+            try std.testing.expect(backend.owned_resource_manager == null);
+            try std.testing.expect(backend.native_docstore.?.resource_manager == self.manager);
+            try std.testing.expect(opts.resource_manager == self.manager);
+            var child: db_mod.OpenOptions = .{};
+            try backend.configureDbOpenOptionsForNamespace(&child, "child");
+            try std.testing.expect(child.resource_manager == self.manager);
+        }
+
+        fn populate(self: @This(), _: Allocator, prepared: *LiteDb) !void {
+            const manager = prepared.db.core.index_manager.resource_manager.?;
+            try std.testing.expect(self.manager == manager);
+            const limit = manager.sliceStats(.text_merge_buffers).hard_limit_bytes;
+            try std.testing.expect(limit > 0);
+            var merge = try manager.reserveImmediate(.text_merge_buffers, limit);
+            defer merge.release();
+        }
+
+        fn restore(self: @This(), db: *LiteDb) !void {
+            try @import("portable_restore.zig").importStagedIntoLiteDb(std.testing.allocator, &db.db, &db.backend, connection.embeddedRootIdentity(), self, stage, populate);
+        }
+    };
+    const probe = Probe{ .manager = target.backend.native_docstore.?.resource_manager.? };
+    {
+        var live = try probe.manager.reserveImmediate(.text_merge_buffers, 1);
+        defer live.release();
+        try std.testing.expectError(error.ResourceBudgetExceeded, probe.restore(&target));
+        try std.testing.expect(try target.db.isPortableImportTargetEmpty(a));
+        try std.testing.expectEqual(@as(u64, 1), probe.manager.sliceStats(.text_merge_buffers).used_bytes);
+    }
+    try probe.restore(&target);
+    try std.testing.expectEqual(@as(u64, 0), probe.manager.sliceStats(.text_merge_buffers).used_bytes);
+}
+
 test "lite portable restore stages and publishes beside a symlink target" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;

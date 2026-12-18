@@ -76,6 +76,17 @@ def indexed_rows(rows, size):
         )
 
 
+def seed_table(table, entries, size, *, indexed):
+    # Cap the encoded payload of a write before the SDK creates JSON and
+    # native copies. One larger document still has to fit by itself.
+    encoded_size = 4 * ((size + 2) // 3) if indexed else size * 2
+    count = min(64 if indexed else 32, max(1, (4 << 20) // encoded_size))
+    entries = iter(entries)
+    while batch := dict(islice(entries, count)):
+        table.batch_json({"inserts": batch})
+        del batch
+
+
 def prepare(
     root, rows, size, *, encrypted_source=False, without_text=False, index_searches=0
 ):
@@ -96,9 +107,7 @@ def prepare(
         )
         with af.create(source, file_keyring=source_key) as db:
             if index_searches:
-                entries = indexed_rows(rows, size)
-                for start in range(0, rows, 64):
-                    db.batch_json({"inserts": dict(islice(entries, 64))})
+                seed_table(db, indexed_rows(rows, size), size, indexed=True)
             else:
                 db.create_table("named", {})
                 with db.open_table("named") as named:
@@ -109,15 +118,10 @@ def prepare(
                             raise ValueError(
                                 "expected the default text index on both tables"
                             )
-                        for start in range(parity, rows, 64):
-                            table.batch_json(
-                                {
-                                    "inserts": {
-                                        str(i): document(i, size)
-                                        for i in range(start, min(rows, start + 64), 2)
-                                    }
-                                }
-                            )
+                        entries = (
+                            (str(i), document(i, size)) for i in range(parity, rows, 2)
+                        )
+                        seed_table(table, entries, size, indexed=False)
             if not encrypted_source:
                 db.backup_to_file(root / "backup.afe", keyring=archive_key)
         if encrypted_source:
@@ -183,6 +187,7 @@ def verify_restored(path, recovery, info):
                     table = named if i % 2 else db
                     if table.lookup(str(i)) != document(i, info["value_bytes"]):
                         raise ValueError(f"restore mismatch at row {i}")
+    verification["peak_through_verification_bytes"] = peak_rss_bytes()
     return verification
 
 
@@ -219,25 +224,21 @@ def restore(root, destination=None, file_keyring=None):
         cpu_seconds = time.process_time() - cpu_start
         peak = peak_rss_bytes()
         verification = verify_restored(path, recovery, info)
-        print(
-            json.dumps(
-                {
-                    **info,
-                    **verification,
-                    "archive_bytes": archive.stat().st_size,
-                    "restore_seconds": closed - start,
-                    "restore_cpu_seconds": cpu_seconds,
-                    "archive_restore_bytes_per_second": archive.stat().st_size
-                    / (closed - start),
-                    "create_seconds": ready - start,
-                    "import_seconds": imported - ready,
-                    "close_seconds": closed - imported,
-                    "peak_through_import_bytes": import_peak,
-                    "restored_file_bytes": path.stat().st_size,
-                    "peak_rss_bytes": peak,
-                }
-            )
-        )
+        return {
+            **info,
+            **verification,
+            "archive_bytes": archive.stat().st_size,
+            "restore_seconds": closed - start,
+            "restore_cpu_seconds": cpu_seconds,
+            "archive_restore_bytes_per_second": archive.stat().st_size
+            / (closed - start),
+            "create_seconds": ready - start,
+            "import_seconds": imported - ready,
+            "close_seconds": closed - imported,
+            "peak_through_import_bytes": import_peak,
+            "restored_file_bytes": path.stat().st_size,
+            "peak_rss_bytes": peak,
+        }
 
 
 def parse_profile(stderr):
@@ -361,6 +362,23 @@ def compare(root, baseline, candidate, trials):
     }
 
 
+def emit_report(report, limit, *, paired=False):
+    """Gate every candidate process on measured peak through close."""
+    if limit is not None:
+        trials = report["trials"]["candidate"] if paired else [report]
+        peaks = [trial["peak_rss_bytes"] for trial in trials]
+        if not peaks or any(type(v) is not int or v <= 0 for v in peaks):
+            raise ValueError("missing or invalid restore RSS measurement")
+        report["memory_check"] = {
+            "limit_bytes": limit,
+            "max_peak_rss_bytes": max(peaks),
+            "passed": max(peaks) <= limit,
+        }
+    print(json.dumps(report))
+    if limit is not None and not report["memory_check"]["passed"]:
+        raise SystemExit("restore exceeded --max-peak-rss-bytes")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -410,6 +428,12 @@ def main():
         action="store_true",
         help="include native phase times, process memory and staged file sizes",
     )
+    for command in (read, paired):
+        command.add_argument(
+            "--max-peak-rss-bytes",
+            type=int,
+            help="fail after reporting if any candidate process exceeds this RSS through close, excluding verification",
+        )
     reopen = commands.add_parser(
         "reopen",
         help="verify a restored database in a fresh process without the archive",
@@ -437,26 +461,20 @@ def main():
             without_text=args.without_text,
             index_searches=args.index_searches,
         )
-    elif args.command == "compare":
-        print(
-            json.dumps(
-                compare(args.directory, args.baseline, args.candidate, args.trials)
-            )
-        )
     elif args.command == "reopen":
         info = json.loads(args.fixture.read_text())
         result = verify_restored(args.database, args.file_keyring, info)
         print(json.dumps({**result, "peak_rss_bytes": peak_rss_bytes()}))
-    elif args.profile:
-        print(
-            json.dumps(
-                profiled_restore(
-                    args.directory, args.destination_dir, args.file_keyring
-                )
-            )
-        )
     else:
-        restore(args.directory, args.destination_dir, args.file_keyring)
+        if args.max_peak_rss_bytes is not None and args.max_peak_rss_bytes <= 0:
+            parser.error("--max-peak-rss-bytes must be positive")
+        paired = args.command == "compare"
+        if paired:
+            report = compare(args.directory, args.baseline, args.candidate, args.trials)
+        else:
+            run = profiled_restore if args.profile else restore
+            report = run(args.directory, args.destination_dir, args.file_keyring)
+        emit_report(report, args.max_peak_rss_bytes, paired=paired)
 
 
 if __name__ == "__main__":
