@@ -22669,7 +22669,7 @@ pub const RaftApplyStore = struct {
         var prior = try system_catalog_storage.loadPolicyPublication(a, &txn, group, before.table_id);
         defer if (prior) |*value| value.deinit();
         if (prior == null or (prior.?.value.phase == .disabled and !system_catalog_storage.policyPublicationNeedsWork(prior.?.value))) return null;
-        if (before.sql_persistence != null) return error.RowPolicyUnsupported;
+        if (!pairPersistencePreserved(before, after.*)) return error.RowPolicyUnsupported;
         if (prior.?.value.phase != .active or before.read_schema_json.len != 0 or before.storage_migration != null) return error.RowPolicyCatalogChanged;
         _ = try self.standbyRelationActivationTxn(&txn, group, topology_protocol.coupled_schema_policy_version);
         if (!try self.relationalTopologyStoresAtLeastTxn(&txn, group, metadata_table_manager.coupled_schema_policy_protocol_version)) return error.RelationalTopologyProtocolUpgradeRequired;
@@ -22680,6 +22680,15 @@ pub const RaftApplyStore = struct {
         return proposed.?.schema_pair;
     }
 
+    /// A coupled schema/policy pair keeps the table's storage: Raft-backed
+    /// or the same unlogged native relation. Temporary relations stay out;
+    /// their maintenance leases bind the exact schema the pair replaces.
+    fn pairPersistencePreserved(before: metadata.TableRecord, after: metadata.TableRecord) bool {
+        if (!std.meta.eql(before.sql_persistence, after.sql_persistence)) return false;
+        const descriptor = before.sql_persistence orelse return true;
+        return descriptor.kind != .temporary;
+    }
+
     fn triggerPolicyPublicationTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, before: metadata.TableRecord, after: metadata.TableRecord, expected_pair: ?sql_policies.SchemaPair) !?sql_policies.Publication {
         var prior = try system_catalog_storage.loadPolicyPublication(a, txn, group, before.table_id);
         defer if (prior) |*value| value.deinit();
@@ -22687,7 +22696,7 @@ pub const RaftApplyStore = struct {
             if (expected_pair != null) return error.RowPolicyCatalogChanged;
             return null;
         }
-        if (before.sql_persistence != null or after.sql_persistence != null) return error.RowPolicyUnsupported;
+        if (!pairPersistencePreserved(before, after)) return error.RowPolicyUnsupported;
         const old = prior.?.value;
         if (old.phase != .active or before.read_schema_json.len != 0 or before.storage_migration != null or
             !std.mem.eql(u8, after.read_schema_json, before.schema_json) or !std.mem.eql(u8, before.indexes_json, after.indexes_json)) return error.RowPolicyCatalogChanged;
@@ -22779,7 +22788,7 @@ pub const RaftApplyStore = struct {
         const current = publication orelse return proposed == null;
         if (proposed) |candidate| {
             const pair = candidate.schema_pair orelse return false;
-            if (candidate.table_id != previous.table_id or previous.table_id != next.table_id or previous.sql_persistence != null or next.sql_persistence != null) return false;
+            if (candidate.table_id != previous.table_id or previous.table_id != next.table_id or !pairPersistencePreserved(previous, next)) return false;
             const before_digest = policyTableSchemaRecordDigest(previous);
             const after_digest = policyTableSchemaRecordDigest(next);
             if (candidate.phase == .pending_install) {
@@ -86438,6 +86447,23 @@ test "SQL relation lifetime native restore authority reads bind exact hidden pla
     try std.testing.expect(!try store.restoreStagingAuthorityAllowed(no_alloc.allocator(), group, plan.id, 7, 271));
     try std.testing.expect(!try store.restoreStagingAuthorityAllowed(no_alloc.allocator(), group, @splat(7), 7, 701));
     try std.testing.expectError(error.SyntaxError, store.restoreStagingAuthorityAllowed(a, group, plan.id, 7, 701));
+}
+
+test "row-policy coupled schema pairs keep Raft or the same unlogged native persistence" {
+    const Persistence = @import("antfly_local_sources").common_topology_records.RelationPersistence;
+    const native: Persistence.Descriptor = .{ .kind = .unlogged, .owner_node_id = 1, .owner_store_id = 2, .generation_instance = @splat(3), .data_generation = 4 };
+    const raft: metadata.TableRecord = .{ .table_id = 7, .name = "t", .schema_json = "" };
+    var unlogged = raft;
+    unlogged.sql_persistence = native;
+    try std.testing.expect(RaftApplyStore.pairPersistencePreserved(raft, raft));
+    try std.testing.expect(RaftApplyStore.pairPersistencePreserved(unlogged, unlogged));
+    try std.testing.expect(!RaftApplyStore.pairPersistencePreserved(raft, unlogged));
+    var moved = unlogged;
+    moved.sql_persistence.?.data_generation += 1;
+    try std.testing.expect(!RaftApplyStore.pairPersistencePreserved(unlogged, moved));
+    var temporary = unlogged;
+    temporary.sql_persistence.?.kind = .temporary;
+    try std.testing.expect(!RaftApplyStore.pairPersistencePreserved(temporary, temporary));
 }
 
 test "row-policy coupled schema metadata preserves predecessor through exact owner publication and cold completion" {

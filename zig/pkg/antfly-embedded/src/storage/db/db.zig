@@ -10206,7 +10206,10 @@ pub const DB = struct {
         const header = try std.json.parseFromSliceLeaky(@import("../../system_catalog/policies.zig").InstallSnapshot, pair_alloc, bundle_bytes, .{ .ignore_unknown_fields = false });
         const schema_pair = header.schema_pair;
         const pair_schemas = if (schema_pair) |pair| try pair.materialize(pair_alloc) else null;
-        if (schema_pair != null and self.sql_persistence != null) return error.RowPolicyUnsupported;
+        // Native owners publish the pair through the same schema metadata
+        // commit as Raft owners; only the receipt key differs. Temporary
+        // relations bind their exact schema into maintenance leases.
+        if (schema_pair != null) if (self.sql_persistence) |descriptor| if (descriptor.kind == .temporary) return error.RowPolicyUnsupported;
         const schema = if (pair_schemas) |pair| pair.after else current_schema;
         if (schema_pair) |pair| {
             const encoded_current = try schema_mod.serializeSchema(pair_alloc, current_schema);

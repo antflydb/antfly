@@ -98,7 +98,8 @@ pub const Prepared = struct {
                 }
                 if (value.table.table_id != value.guard.owner.table_id or std.mem.allEqual(u8, &value.expected, 0)) return error.InvalidCatalogMutation;
                 if (value.policy_pair) |pair| {
-                    if (value.table.sql_persistence != null or !std.mem.eql(u8, value.table.schema_json, pair.after_schema_json) or
+                    const temporary = if (value.table.sql_persistence) |descriptor| descriptor.kind == .temporary else false;
+                    if (temporary or !std.mem.eql(u8, value.table.schema_json, pair.after_schema_json) or
                         !std.mem.eql(u8, value.table.read_schema_json, pair.before_schema_json) or pair.before_policy_generation == 0 or pair.before_catalog_epoch == 0)
                         return error.InvalidCatalogMutation;
                 }
