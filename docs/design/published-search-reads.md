@@ -36,6 +36,26 @@ results apply only to the tested revision. **Activation is disabled.**
 
 ## Release evidence and remaining cases
 
+- Starting at main `0eada8d679` and v0.3.x `2451924531`, routed row
+  admission passed the preflight and contention filters below (four
+  main and three v0.3.x executions). Independent range capture passed
+  `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1` on both
+  branches (47 executions each). No skips or reported leaks. Each
+  acquisition begins with zero fences held. Losing the second owner
+  releases both readers. Legacy owners retain their overlap checks.
+  The runtime tests compile the write path with activation disabled.
+  They cannot qualify activated writes or cold-owner recovery.
+
+- The four-case hourly rerun with the same command below passed on
+  main `0eada8d679`. All 395 concurrent reads succeeded (5.40/s, read
+  p99 4371 ms, batch p99 520 ms). One stale-index scan took 11344 ms.
+  v0.3.x `2451924531` passed the three smaller cases. One of 466
+  requests in the 120k case timed out after 254 busy captures, with 253
+  fence conflicts, one pin conflict and zero writer offers (8.22/s,
+  read p99 3789 ms, batch p99 393 ms). The one-retry handoff cannot
+  help a ticket that never receives an offer. Do not mark this qualified
+  on a subsequent clean sample alone. Neither run activated timelines.
+
 - On top of main `3df2670e5f` and v0.3.x `4b2b0f6808`,
   `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1` passed
   47 executions per branch with no reported leaks. The deterministic
