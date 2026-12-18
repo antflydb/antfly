@@ -304,6 +304,32 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
             expected={"first": ["doc:first"], "delete": ["doc:deleted"]},
         )
 
+        # Prepared resources belong to a specific API node. Restart that
+        # owner, then execute the old binding against the recovered rows.
+        owner = survivors[0]
+        prepared_url = cluster.data_api_urls[owner] + "/sql/prepared"
+        prepare = session.post(
+            prepared_url,
+            json={"statement": f'SELECT "title" FROM "{table}" WHERE _id = $1'},
+            timeout=10,
+        )
+        assert prepare.status_code == 200, prepare.text
+        resource = prepare.json()
+        assert int(resource["owner_node_id"]) == cluster.data_node_ids[owner], resource
+        prepared_url += "/" + resource["prepared_id"]
+
+        def execute(key):
+            return session.post(
+                prepared_url + "/execute", json={"parameters": [key]}, timeout=10
+            )
+
+        initial = execute("doc:first")
+        assert initial.status_code == 200, initial.text
+        before = (
+            INITIAL_ROWS if identified_reply is None else identified_reply[1]["inserts"]
+        )
+        assert initial.json()["rows"] == [[before["doc:first"]["title"]]], initial.text
+
         response = withhold_recovery_batch_reply(
             session, cluster.data_api_urls[0], table
         )
@@ -341,6 +367,21 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
             assert_recovery_sql_rows(
                 session, cluster.data_api_urls[voter], table, UPDATED_ROWS
             )
+
+        for key, rows in (
+            ("doc:first", [["first updated"]]),
+            ("doc:second", [["second"]]),
+            ("doc:deleted", []),
+        ):
+            current = execute(key)
+            assert current.status_code == 200, current.text
+            assert current.json()["rows"] == rows, current.text
+        closed = session.delete(prepared_url, timeout=10)
+        assert closed.status_code == 200, closed.text
+        expired = execute("doc:first")
+        assert expired.status_code == 400 and expired.json()["code"] == "26000", (
+            expired.text
+        )
 
 
 @backups._replication_backends(enroll_store_roots=True)
@@ -505,3 +546,64 @@ def test_rolling_restarts_preserve_live_writes_and_catalog_receipts(
                 table,
                 expected={"checkpoint": list(rows), "delete": []},
             )
+
+
+@backups._replication_backends(auth_enabled=True)
+def test_sql_notification_cursor_survives_cold_quorums(three_by_three_backup_cluster):
+    """A lost page reply must survive owner restart without resubmitting SQL."""
+    cluster = three_by_three_backup_cluster
+    listener, sender = cluster.data_api_urls[1:]
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+
+        def connect(url):
+            response = session.post(url + "/sql/connections", json={}, timeout=10)
+            assert response.status_code == 200, response.text
+            return response.json()["connection_id"]
+
+        def execute(url, connection, statement):
+            response = session.post(
+                url + "/sql",
+                json={"connection_id": connection, "statement": statement},
+                timeout=20,
+            )
+            assert response.status_code == 200, (statement, response.text)
+
+        reader = connect(listener)
+        writer = connect(sender)
+        url = f"{listener}/sql/connections/{reader}/notifications"
+
+        def page(**args):
+            response = session.post(url, json={"limit": 1, **args}, timeout=10)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        execute(listener, reader, "LISTEN usage_events")
+        for statement in (
+            "BEGIN",
+            "NOTIFY usage_events, 'first'",
+            "SAVEPOINT child",
+            "NOTIFY usage_events, 'removed'",
+            "ROLLBACK TO child",
+            "NOTIFY usage_events, 'first'",
+            "NOTIFY usage_events, 'second'",
+            "RELEASE child",
+            "COMMIT",
+        ):
+            execute(sender, writer, statement)
+        first = page()
+        (event,) = first["notifications"]
+        assert event["channel"] == "usage_events" and event["payload"] == "first"
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        assert page() == first
+        second = page(acknowledge=first["cursor"])
+        (event,) = second["notifications"]
+        assert event["channel"] == "usage_events" and event["payload"] == "second"
+        assert second["cursor"] != first["cursor"]
+        assert page(acknowledge=second["cursor"])["notifications"] == []
+        for origin, connection in ((listener, reader), (sender, writer)):
+            closed = session.delete(
+                f"{origin}/sql/connections/{connection}", timeout=10
+            )
+            assert closed.status_code == 200, closed.text
