@@ -25,6 +25,78 @@ const antfly = struct {
 };
 const migration = antfly.vector_migration;
 
+const lsm = @import("antfly_local_sources").storage_lsm_backend_mod;
+
+const doctor_usage =
+    \\Usage: antfly doctor --data-dir <offline-directory>
+    \\  Read-only validation of local LSM manifests, checkpoints and journals.
+    \\  Use a stopped server's directory or a consistent offline copy.
+    \\  Does not check WAL, table contents, or the completeness of a backup.
+    \\
+;
+
+pub fn runDoctor(init: std.process.Init, args: *std.process.Args.Iterator) !void {
+    const option = args.next() orelse "";
+    if (std.mem.eql(u8, option, "--help") or std.mem.eql(u8, option, "-h")) {
+        std.debug.print("{s}", .{doctor_usage});
+        return;
+    }
+    const root = args.next() orelse "";
+    if (!std.mem.eql(u8, option, "--data-dir") or root.len == 0 or args.next() != null) {
+        std.debug.print("{s}", .{doctor_usage});
+        return error.CliDiagnosticReported;
+    }
+    inspectDirectory(init.gpa, init.io, root) catch |err| {
+        if (err != error.CliDiagnosticReported)
+            std.debug.print("antfly doctor: incomplete scan root={s} err={s}\n", .{ root, @errorName(err) });
+        return error.CliDiagnosticReported;
+    };
+}
+
+fn inspectDirectory(alloc: std.mem.Allocator, io: std.Io, root: []const u8) !void {
+    const directory = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true, .follow_symlinks = false });
+    defer directory.close(io);
+    var walker = try directory.walk(alloc);
+    defer walker.deinit();
+    var native = try lsm.NativeStorage.init(alloc, .threaded);
+    defer native.deinit();
+    var checked: usize = 0;
+    var failures: usize = 0;
+    while (try walker.next(io)) |entry| {
+        if (!std.mem.eql(u8, entry.basename, "manifest.bin")) {
+            // A lost descriptor would otherwise make an entire store invisible
+            // to a scan, even when sibling generations are still present.
+            if (lsm.repository.manifest_set.identify(entry.basename) != null) {
+                entry.dir.access(io, "manifest.bin", .{}) catch |err| {
+                    std.debug.print("FAIL {s} cannot locate sibling manifest.bin err={s}\n", .{ entry.path, @errorName(err) });
+                    failures += 1;
+                };
+            }
+            continue;
+        }
+        if (entry.kind != .file) {
+            std.debug.print("FAIL {s} expected regular file\n", .{entry.path});
+            failures += 1;
+            continue;
+        }
+        const parent = std.fs.path.dirname(entry.path) orelse ".";
+        const store = try std.fs.path.join(alloc, &.{ root, parent });
+        defer alloc.free(store);
+        checked += 1;
+        var diagnostic: lsm.repository.manifest_set.Diagnostic = .{};
+        const tail = lsm.repository.inspectManifest(native.storage(), alloc, store, &diagnostic) catch |err| {
+            std.debug.print("FAIL {s} {f} err={s}\n", .{ parent, diagnostic, @errorName(err) });
+            failures += 1;
+            continue;
+        };
+        if (tail != 0) {
+            std.debug.print("WARN {s} incomplete active journal tail bytes={d}, ignored during replay\n", .{ parent, tail });
+        } else std.debug.print("PASS {s}\n", .{parent});
+    }
+    std.debug.print("Checked {d} local manifests, {d} failures. WAL and table contents were not checked.\n", .{ checked, failures });
+    if (checked == 0 or failures != 0) return error.CliDiagnosticReported;
+}
+
 pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Iterator) !void {
     const kind = iterator.next() orelse {
         printUsage();

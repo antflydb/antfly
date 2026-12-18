@@ -465,7 +465,10 @@ pub fn loadManifestWithRecoveryState(
     };
     var raw_manifest_owned = true;
     errdefer if (raw_manifest_owned) allocator.free(raw_manifest);
-    var decoded = try lsm_manifest.decodeBorrowedOwnedAlloc(allocator, raw_manifest);
+    var decoded = lsm_manifest.decodeBorrowedOwnedAlloc(allocator, raw_manifest) catch |err| {
+        std.log.warn("lsm manifest open failed root={s} file=manifest.bin check=legacy_format_or_checksum err={s}", .{ root_dir, @errorName(err) });
+        return err;
+    };
     raw_manifest_owned = false;
     defer decoded.deinit(allocator);
 
@@ -515,6 +518,29 @@ pub fn readManifestAllocWithStorage(storage: storage_io.Storage, allocator: Allo
     return readManifestWithHighWater(storage, allocator, root_dir, &high_water);
 }
 
+const replay = @import("manifest_replay.zig");
+
+/// Read only the committed descriptor and its dependencies. Unlike Backend.open
+/// this never creates a directory, acquires a writer lease, or trims a torn tail.
+/// The caller supplies an offline snapshot, so no generation retry is needed.
+pub fn inspectManifest(storage: storage_io.Storage, allocator: Allocator, root: []const u8, diagnostic: *manifest_set.Diagnostic) !u64 {
+    diagnostic.* = .{};
+    const path = try manifestPath(allocator, root);
+    defer allocator.free(path);
+    const raw = try storage.readFileAlloc(allocator, path, max_manifest_read_bytes);
+    defer allocator.free(raw);
+    if (!std.mem.startsWith(u8, raw, manifest_set.magic)) {
+        diagnostic.check = "legacy_format_or_checksum";
+        var decoded = try lsm_manifest.decodeAlloc(allocator, raw);
+        defer decoded.deinit(allocator);
+        return 0;
+    }
+    const descriptor = try manifest_set.Descriptor.decodeWithDiagnostic(raw, diagnostic);
+    var catalog = try replay.loadWithDiagnostic(allocator, storage, root, descriptor, max_manifest_read_bytes, diagnostic);
+    defer catalog.deinit(allocator);
+    return catalog.recovery.?.torn_tail_bytes;
+}
+
 fn readStreamingManifestIfPresent(storage: storage_io.Storage, allocator: Allocator, root: []const u8, path: []const u8) !?@import("manifest_replay.zig").Catalog {
     for (0..8) |_| {
         const raw = storage.readFileAlloc(allocator, path, max_manifest_read_bytes) catch |err| switch (err) {
@@ -523,17 +549,28 @@ fn readStreamingManifestIfPresent(storage: storage_io.Storage, allocator: Alloca
         };
         defer allocator.free(raw);
         if (!std.mem.startsWith(u8, raw, manifest_set.magic)) return null;
-        const descriptor = try manifest_set.Descriptor.decode(raw);
-        var result = @import("manifest_replay.zig").load(allocator, storage, root, descriptor, max_manifest_read_bytes);
+        var diagnostic: manifest_set.Diagnostic = .{};
+        const descriptor = manifest_set.Descriptor.decodeWithDiagnostic(raw, &diagnostic) catch |err| {
+            std.log.warn("lsm manifest open failed root={s} {f} err={s}", .{ root, diagnostic, @errorName(err) });
+            return err;
+        };
+        var result = replay.loadWithDiagnostic(allocator, storage, root, descriptor, max_manifest_read_bytes, &diagnostic);
         var transferred = false;
         defer if (!transferred) {
             if (result) |*catalog| catalog.deinit(allocator) else |_| {}
         };
-        const latest = storage.readFileAlloc(allocator, path, max_manifest_read_bytes) catch |err|
+        const latest = storage.readFileAlloc(allocator, path, max_manifest_read_bytes) catch |err| {
+            std.log.warn("lsm manifest open failed root={s} file=manifest.bin check=recheck_descriptor checkpoint={d} err={s}", .{ root, descriptor.checkpoint, @errorName(err) });
             return if (err == error.FileNotFound or err == error.NotDir) error.InvalidManifest else err;
+        };
         defer allocator.free(latest);
         if (!std.mem.eql(u8, raw, latest)) continue;
-        const catalog = if (result) |*catalog| catalog else |err| return if (err == error.FileNotFound or err == error.NotDir) error.InvalidManifest else err;
+        // A concurrent rollover can retire files while we read. Only diagnose
+        // a missing dependency after checking the descriptor is still current.
+        const catalog = if (result) |*catalog| catalog else |err| {
+            std.log.warn("lsm manifest open failed root={s} {f} err={s}", .{ root, diagnostic, @errorName(err) });
+            return if (err == error.FileNotFound or err == error.NotDir) error.InvalidManifest else err;
+        };
         const high_water = std.math.add(u64, @max(descriptor.checkpoint, catalog.active_segment), 1) catch return error.InvalidManifest;
         catalog.next_run_id = @max(catalog.next_run_id, high_water);
         transferred = true;
@@ -2485,4 +2522,33 @@ test "repository table builder peak stays below whole-run logical payload" {
     try std.testing.expect(builder_stats.peak_bytes >= table_write_buffer_size);
     try std.testing.expect(builder_stats.peak_bytes < logical_payload_bytes / 2);
     try std.testing.expect(run.size_bytes > logical_payload_bytes);
+}
+
+test "manifest inspection identifies dependencies and leaves recoverable tails intact" {
+    const a = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(a);
+    defer memory.deinit();
+    const storage = memory.storage();
+    const root = "/offline";
+    try storage.createDirPath(root);
+    try manifest_set.publish(a, storage, root, .{ .checkpoint = 7, .first_segment = 9, .sequence = 3 });
+    var diagnostic: manifest_set.Diagnostic = .{};
+    try std.testing.expectError(error.FileNotFound, inspectManifest(storage, a, root, &diagnostic));
+    try std.testing.expectEqual(manifest_set.Kind.checkpoint, diagnostic.file.?);
+    try std.testing.expectEqual(@as(u64, 7), diagnostic.id);
+    const base = try lsm_manifest.encodeJournalFrameAlloc(a, 3, true, &.{}, &.{}, .{ .next_run_id = 10, .runs = &.{} });
+    defer a.free(base);
+    try storage.writeFileAbsolute(root ++ "/manifest-7.checkpoint", base);
+    try std.testing.expectError(error.FileNotFound, inspectManifest(storage, a, root, &diagnostic));
+    try std.testing.expectEqual(manifest_set.Kind.journal, diagnostic.file.?);
+    try std.testing.expectEqual(@as(u64, 9), diagnostic.id);
+    try manifest_set.createSegment(a, storage, root, 9, 4);
+    const segment = root ++ "/manifest-9.journal";
+    try storage.appendFileAbsolute(a, segment, "tail", true);
+    try std.testing.expectEqual(@as(u64, 4), try inspectManifest(storage, a, root, &diagnostic));
+    try std.testing.expectEqual(manifest_set.header_len + 4, try storage.fileSize(segment));
+    try manifest_set.rotate(a, storage, root, 9, 10, 4);
+    try std.testing.expectError(error.InvalidManifest, inspectManifest(storage, a, root, &diagnostic));
+    try std.testing.expectEqualStrings("frame_length", diagnostic.check);
+    try std.testing.expectEqual(manifest_set.header_len, diagnostic.offset);
 }

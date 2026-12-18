@@ -3216,6 +3216,7 @@ pub const HealthSource = struct {
     fn checkReady(ptr: *anyopaque) bool {
         const self: *HealthSource = @ptrCast(@alignCast(ptr));
         return (self.supervisor == null or self.supervisor.?.currentState() == .ready) and
+            !self.data_server.hasInvalidManifest() and
             self.data_server.http_server != null and
             self.data_server.listener != null and
             self.data_server.publicListenerHealthy() and
@@ -6501,6 +6502,9 @@ pub const DataServer = struct {
     provisioned_startup_catch_up_started: std.atomic.Value(u64) = .init(0),
     provisioned_startup_catch_up_completed: std.atomic.Value(u64) = .init(0),
     provisioned_startup_catch_up_failed: std.atomic.Value(u64) = .init(0),
+    // A successful lookup of some other shard cannot clear a failed open.
+    // Capture the generation before scanning to fence concurrent warmups.
+    invalid_manifest_generation: std.atomic.Value(u64) = .init(0),
     provisioned_startup_catch_up_last_group_count: std.atomic.Value(u64) = .init(0),
     provisioned_startup_catch_up_last_groups_with_debt: std.atomic.Value(u64) = .init(0),
     provisioned_startup_catch_up_last_groups_cleared: std.atomic.Value(u64) = .init(0),
@@ -32098,8 +32102,16 @@ pub const DataServer = struct {
         return true;
     }
 
+    pub fn hasInvalidManifest(self: *const DataServer) bool {
+        return self.invalid_manifest_generation.load(.acquire) != 0;
+    }
+
     fn warmProvisionedGroup(self: *DataServer, group_id: u64, table_name: []const u8) bool {
         self.warmExistingProvisionedGroup(group_id, table_name) catch |err| {
+            if (err == error.InvalidManifest) {
+                _ = self.invalid_manifest_generation.fetchAdd(1, .release);
+                self.markProvisionedStartupCatchUpFullScanDirty();
+            }
             if (err != error.FileNotFound)
                 std.log.warn("provisioned cache warmup failed table={s} group={d} err={}", .{ table_name, group_id, err });
             return false;
@@ -32168,6 +32180,7 @@ pub const DataServer = struct {
 
     fn runProvisionedStartupCatchUp(self: *DataServer) ProvisionedStartupCatchUpStats {
         const started_epoch = self.provisioned_startup_catch_up_epoch.load(.acquire);
+        const manifest_generation = self.invalid_manifest_generation.load(.acquire);
         const requested_full_scan_epoch = self.provisioned_startup_catch_up_full_scan_epoch.load(.acquire);
         const full_scan = requested_full_scan_epoch !=
             self.provisioned_startup_catch_up_completed_full_scan_epoch.load(.acquire);
@@ -32412,6 +32425,7 @@ pub const DataServer = struct {
                     },
                 }) catch |err| {
                     _ = self.provisioned_startup_catch_up_failed.fetchAdd(1, .monotonic);
+                    if (err == error.InvalidManifest) _ = self.invalid_manifest_generation.fetchAdd(1, .release);
                     std.log.warn("provisioned startup catch-up failed group={} table={s} err={}", .{ group_id, table.name, err });
                     stats.debt_remaining = true;
                     stats.unparked_debt_remaining = true;
@@ -32525,6 +32539,9 @@ pub const DataServer = struct {
                 self.liveRuntimeWriteSource().clearDeferredStartupCatchUpGroupIfUnchanged(deferred);
             }
         }
+        // A busy group was never inspected. Keep broad discovery armed until
+        // every local group can be checked or the failed group has been dropped.
+        if (manifest_generation != 0 and stats.busy_groups != 0) stats.full_scan_retry_required = true;
         if (stats.full_scan_retry_required and !full_scan) {
             // An exact retry can graduate into replay/restore/quarantine debt
             // after it acquires the shard. Re-arm broad discovery because the
@@ -32537,6 +32554,7 @@ pub const DataServer = struct {
             requested_full_scan_epoch,
             self.provisioned_startup_catch_up_full_scan_epoch.load(.acquire),
         )) {
+            if (manifest_generation != 0) _ = self.invalid_manifest_generation.cmpxchgStrong(manifest_generation, 0, .acq_rel, .acquire);
             self.provisioned_startup_catch_up_completed_full_scan_epoch.store(requested_full_scan_epoch, .release);
         }
         if (stats.groups_cleared > 0) {
