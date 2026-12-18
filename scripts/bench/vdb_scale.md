@@ -4822,3 +4822,25 @@ publication boundaries. Publication, settlement and restart each gave
 preservation of rankings under a storage change. Assess absolute recall
 on real embeddings. The results support an exploratory 1M + 250K run
 with a matched shipping control. The default stays disabled.
+
+### Isolating foreground write pacing
+
+Compare `--arm delta_write_slice` with `--arm shipping` on the same
+instrumented binary and seed. Use `vdb_compare.py --require-matched
+--device 253:16 --policy delta_write_slice shipping delta_write_slice`
+on the matched VM. Leave scan retention off in both arms.
+
+An ordinary delta worker can yield for 50 ms before a 4 ms work slice.
+The experimental arm reduces that pause budget to 4 ms while only writes
+or their quiet interval are observed. A waiting read takes priority over a
+query, and either takes priority over a write. The worker samples pressure
+again after each sleep. Overdue and forced workers keep their own rules.
+
+The worker attributes actual sleep intervals to the pressure immediately
+before sleeping. These counters include admission and reader preparation.
+They overlap existing stage measurements. Do not add them to build time
+or interpret residual wall time as disk wait. Check that both trials had
+write pressure and successful delta workers actually took shorter pauses
+only in the experimental arm. Compare throughput through catch-up,
+ordered results, skipped arrivals, read and write tails and restart.
+A reduction in intentional sleep alone does not justify a default change.

@@ -558,6 +558,9 @@ def checkpoint_work(path):
             "build_wall",
             "build_thread_cpu",
             "build_pause",
+            "write_pause",
+            "query_pause",
+            "read_queue_pause",
             "delta_open",
             "delta_append",
             "delta_finish",
@@ -588,6 +591,7 @@ def checkpoint_work(path):
     work = {}
     counted = {
         "worker": (
+            "short_write_slices",
             "reader_captured_costs",
             "reader_resolved_costs",
             "reader_inherited_scans",
@@ -2835,6 +2839,30 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 "delta_scan_edges",
             ):
                 triggered = review_scan_edges(arm, parent, receipts, report)
+            elif arm == "delta_write_slice":
+                prefix = "worker.delta.true."
+                work = counters.get("work", {})
+                triggered = work.get(prefix + "short_write_slices", {}).get("total", 0)
+                if any(
+                    key.endswith(".short_write_slices")
+                    and not key.startswith("worker.delta.")
+                    and value["total"]
+                    for key, value in work.items()
+                ):
+                    report["review"].append("write_slice_outside_delta")
+                ref_work = control.get("checkpoint_work", {}).get("work", {})
+                if any(
+                    key.endswith(".short_write_slices") and value["total"]
+                    for key, value in ref_work.items()
+                ):
+                    report["review"].append("write_slice_in_control")
+                for metrics in (m, control):
+                    stage = metrics.get("checkpoint_work", {}).get("stages_ms", {})
+                    if not stage.get(prefix + "write_pause", {}).get("total"):
+                        report["review"].append("missing_delta_write_pressure")
+                        break
+                if "_ranking_proof" not in base or "_ranking_proof" not in r:
+                    report["review"].append("missing_ordered_comparison")
             elif arm == "replay_handoff":
                 # Count only published builds. The completion worker can
                 # legitimately win installation after replay prepared the tail.

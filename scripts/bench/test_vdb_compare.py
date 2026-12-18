@@ -855,6 +855,40 @@ class CompareTests(unittest.TestCase):
             trial("reserve_scan_edges", 8192, 9000, 2, 4096)
             self.assertEqual([], reserved())
 
+    def test_delta_write_slice_requires_measured_shortening(self):
+        arm = "delta_write_slice"
+        self.assertEqual(arm_args(arm), ["-e", "ANTFLY_EXPERIMENT_DELTA_WRITE_SLICE=1"])
+        trials = {name: fixture(name) for name in ("shipping", arm)}
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+
+            def trial(name, shortened, extra=""):
+                log.write_text(
+                    "dense checkpoint worker kind=delta success=true write_pause_ns=4000000 "
+                    f"query_pause_ns=1000000 read_queue_pause_ns=2000000 short_write_slices={shortened}\n"
+                    + extra
+                )
+                trials[name][1]["checkpoint_work"] = checkpoint_work(log)
+
+            def flags():
+                return compare(trials, policy=arm)["arms"][arm]["review"]
+
+            trial(arm, 0)
+            self.assertIn("missing_delta_write_pressure", flags())
+            trial("shipping", 0)
+            self.assertIn("checkpoint_policy_not_exercised", flags())
+            trial(arm, 1)
+            self.assertEqual([], flags())
+            trial("shipping", 1)
+            self.assertIn("write_slice_in_control", flags())
+            trial("shipping", 0)
+            trial(
+                arm,
+                1,
+                "dense checkpoint worker kind=full success=true short_write_slices=1\n",
+            )
+            self.assertIn("write_slice_outside_delta", flags())
+
     def test_apply_budget_needs_a_measured_yield(self):
         self.assertEqual(
             arm_args("apply"), ["-e", "ANTFLY_EXPERIMENT_DENSE_APPLY_BUDGET=1"]

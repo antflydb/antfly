@@ -651,7 +651,16 @@ pub fn main(init: std.process.Init) !void {
                 const consolidation = try src.sample();
                 const prior_loads = src.loads.load(.monotonic);
                 const begin = now();
-                try checkpoint(&idx, false, if (mixed) final else null, times);
+                if (std.c.getenv("ANTFLY_BENCH_HBC_WRITE_PRESSURE")) |raw| {
+                    // Exercise pacing without changing the checkpoint input or
+                    // admitting another mutation into the measured generation.
+                    if (!std.mem.eql(u8, std.mem.span(raw), "1")) return error.InvalidWritePressure;
+                    var lease = resources.beginForegroundWrite();
+                    defer lease.release();
+                    try checkpoint(&idx, false, if (mixed) final else null, times);
+                } else {
+                    try checkpoint(&idx, false, if (mixed) final else null, times);
+                }
                 if (mapped) try src.report("checkpoint", consolidation, now() - begin, prior_loads, false);
                 try src.probe(&idx, final, "published");
                 try steady(&idx, final, "published", times[0..samples]);

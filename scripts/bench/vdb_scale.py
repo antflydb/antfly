@@ -711,6 +711,7 @@ POLICY_FLAGS = {
     "metadata_pages": ("DELTA_METADATA_PAGES",),
     "scan_edges": ("SCAN_EDGES",),
     "delta_scan_edges": ("DELTA_SCAN_EDGES",),
+    "delta_write_slice": ("DELTA_WRITE_SLICE",),
     "reserve_scan_edges": ("SCAN_EDGES", "RESERVE_SCAN_EDGES"),
     "capture": ("CHECKPOINT_DURING_CAPTURE",),
     "replay_handoff": ("CHECKPOINT_DURING_CAPTURE", "DENSE_CHECKPOINT_YIELD"),

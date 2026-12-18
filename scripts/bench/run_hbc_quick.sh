@@ -82,6 +82,10 @@ pub fn quickWait(idx: *HBCIndex) !struct { queued_ns: u64, completed_ns: u64 } {
     job.awaitCompletion();
     if (job.build_error) |err| return err;
     const result = job.result orelse return error.NoOutput;
+    if (@hasField(@TypeOf(job.pacing), "pause") and std.c.getenv("ANTFLY_BENCH_HBC_WRITE_PRESSURE") != null) {
+        const pause = job.pacing.pause;
+        std.debug.print("quick_pressure kind={s} write_ns={} query_ns={} read_queue_ns={} short_slices={}\n", .{ @tagName(job.kind), pause.write_ns, pause.query_ns, pause.read_queue_ns, pause.short_write_slices });
+    }
     std.debug.print("quick_build wal={} bytes={} readers_ns={} append_ns={}\n", .{ job.flattened_wal_bytes, result.segment_len, job.readers_stage_ns, job.delta_append_ns });
     return .{ .queued_ns = job.queued_ns, .completed_ns = job.completed_ns };
 }
