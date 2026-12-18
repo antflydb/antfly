@@ -473,27 +473,47 @@ pub const ServingProbe = struct {
     cursor: usize = 0,
     last_p95_ns: ?u64 = null,
 
-    const Work = struct {
+    // Linux charges file I/O to the submitting thread, in 512-byte
+    // units. These counters include read-ahead, exclude helper threads
+    // and do not count physical requests. Keep device samples separate.
+    pub const Work = struct {
         cpu_ns: u64,
         major: usize,
+        read_bytes: u64,
+        write_bytes: u64,
         voluntary: usize,
         involuntary: usize,
 
-        fn capture() ?@This() {
+        pub fn capture() ?@This() {
             if (comptime @import("builtin").os.tag != .linux) return null;
             const usage = std.posix.getrusage(std.os.linux.rusage.THREAD);
             return .{
                 .cpu_ns = platform.time.threadCpuNs() orelse return null,
                 .major = @intCast(usage.majflt),
+                .read_bytes = @as(u64, @intCast(usage.inblock)) * 512,
+                .write_bytes = @as(u64, @intCast(usage.oublock)) * 512,
                 .voluntary = @intCast(usage.nvcsw),
                 .involuntary = @intCast(usage.nivcsw),
             };
         }
 
+        pub fn report(before: ?@This(), after: ?@This(), arm: []const u8, through: u64, phase: []const u8) void {
+            const w = delta(before, after) orelse return;
+            std.debug.print("checkpoint_thread arm={s} through={} phase={s} read_bytes={} write_bytes={} major={} cpu_ns={}\n", .{ arm, through, phase, w.read_bytes, w.write_bytes, w.major, w.cpu_ns });
+        }
+
         fn delta(before: ?@This(), after: ?@This()) ?@This() {
             const a = before orelse return null;
             const b = after orelse return null;
-            return .{ .cpu_ns = b.cpu_ns -| a.cpu_ns, .major = b.major -| a.major, .voluntary = b.voluntary -| a.voluntary, .involuntary = b.involuntary -| a.involuntary };
+            if (b.read_bytes < a.read_bytes or b.write_bytes < a.write_bytes or b.major < a.major or b.cpu_ns < a.cpu_ns) return null;
+            return .{
+                .read_bytes = b.read_bytes - a.read_bytes,
+                .write_bytes = b.write_bytes - a.write_bytes,
+                .cpu_ns = b.cpu_ns - a.cpu_ns,
+                .major = b.major - a.major,
+                .voluntary = b.voluntary -| a.voluntary,
+                .involuntary = b.involuntary -| a.involuntary,
+            };
         }
     };
 
@@ -565,6 +585,10 @@ pub const ServingProbe = struct {
         scans: u64 = 0,
         overlap_ns: u64 = 0,
         slowest: ?Sample = null,
+        accounted: usize = 0,
+        read_bytes: u64 = 0,
+        write_bytes: u64 = 0,
+        major: u64 = 0,
 
         fn storage(self: *@This()) []u64 {
             return self.extended orelse &self.times;
@@ -592,6 +616,12 @@ pub const ServingProbe = struct {
             self.metadata += sample.metadata;
             self.vector_load += sample.vector_load;
             self.scans += sample.scans;
+            if (sample.work) |w| {
+                self.accounted += 1;
+                self.read_bytes += w.read_bytes;
+                self.write_bytes += w.write_bytes;
+                self.major += w.major;
+            }
         }
 
         pub fn intersect(self: *@This(), sample: Sample, start: u64, end: u64) void {
@@ -606,6 +636,10 @@ pub const ServingProbe = struct {
             std.mem.sort(u64, values, {}, std.sort.asc(u64));
             const p95 = if (self.n >= 20) values[(values.len * 95 - 1) / 100] else null;
             const max = if (self.n > 0) values[values.len - 1] else null;
+            // Count complete probes intersecting the phase. Overlapping
+            // phase summaries are deliberately not additive.
+            if (self.n > 0 and self.accounted == self.n)
+                std.debug.print("checkpoint_probe_io arm={s} phase={s} probes={} read_bytes={} write_bytes={} major={}\n", .{ arm, phase, self.n, self.read_bytes, self.write_bytes, self.major });
             if (self.slowest) |s| {
                 if (s.work) |work| std.debug.print("checkpoint_slowest arm={s} phase={s} ns={} cpu_ns={} major={} voluntary={} involuntary={} lookup_ns={} score_ns={} vector_load_ns={}\n", .{ arm, phase, s.end - s.start, work.cpu_ns, work.major, work.voluntary, work.involuntary, s.lookup, s.score, s.vector_load });
             }
@@ -1275,6 +1309,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
             const idx = if (pass == 0) try slot.open(alloc, config, runtime.io(), batch) else &slot.index;
             if (pass == 0) {
                 idx.manual_checkpoint_test = true;
+                if (lifecycle) idx.bench_arm = label;
                 idx.setExperimentalPostingAuthorityTransitionPermitted(true);
                 try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
             }
@@ -1331,10 +1366,13 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                     };
                     const prior = offset;
                     const through = base + round * step;
+                    const Work = ServingProbe.Work;
+                    const capture_start = Work.capture();
                     const local_before = Source.local_fetches;
                     const start = now();
                     try idx.beginExperimentalPostingMutationCapture();
                     const captured = now();
+                    const mutation_start = Work.capture();
                     while (offset < through) {
                         const end = @min(through, offset + 768);
                         source.visible.store(end, .release);
@@ -1342,8 +1380,10 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                         offset = end;
                     }
                     const applied = now();
+                    const persist_start = Work.capture();
                     try idx.persistExperimentalPostingSidecarAtAppliedSequence(through, .{});
                     const end_apply = now();
+                    const persist_end = Work.capture();
                     const caller_fetches = Source.local_fetches -% local_before;
                     const elapsed = end_apply - start;
                     if (task) |*pending| {
@@ -1357,6 +1397,9 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                         if (ingest.n == previous) return error.NoIngestionOverlap;
                     }
                     const lookups = source.lookups.load(.monotonic) - before;
+                    Work.report(capture_start, mutation_start, label, through, "capture");
+                    Work.report(mutation_start, persist_start, label, through, "mutation");
+                    Work.report(persist_start, persist_end, label, through, "persist");
                     const reader_fetches = if (concurrent) reader.fetches else 0;
                     if (caller_fetches + reader_fetches > lookups) return error.InconsistentSourceAccounting;
                     std.debug.print("checkpoint_apply_stage arm={s} through={} capture_ns={} mutate_ns={} persist_ns={} caller_fetches={} reader_fetches={} other_fetches={} reader_queries={}\n", .{

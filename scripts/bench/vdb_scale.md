@@ -343,6 +343,24 @@ run. Three of four runs failed this additional check. Keep the setting
 experimental. These small burst results do not establish a gain on
 large replacement indexes.
 
+### Identify which thread incurred storage traffic
+
+On Linux, `hbc_lifecycle.py` reports `thread_charges` under each arm.
+Use `apply` to separate mutation capture, updates and persistence at
+each replay boundary. The first sample includes the seed. Each entry in
+`observed_workers` covers a checkpoint worker after admission. Multiple
+workers can cover the same sequence. A null list means no observations.
+The `search` entries count whole queries touching each phase, including
+ones that crossed a phase boundary. Do not add overlapping phases.
+
+These are Linux thread resource counters. The benchmark converts block
+units to bytes and reports major faults separately. The kernel can
+charge read-ahead to the requesting thread and charge parallel work to
+a helper. Use cgroup device counters for physical requests. A zero
+thread read count alone cannot establish cache residency or rule out a
+wait for another thread's read. Older receipts without these counters
+report null.
+
 ### Check sensitivity to the idle polling interval
 
 The fixture rechecks eligibility after each declined request. A 500 ms
@@ -5582,7 +5600,11 @@ python vdb_revisions.py capture "$pr_run" "$pr_archive" "$pr_sha" "$pr_binary" "
 python vdb_revisions.py compare "$base_archive" "$base_sha" "$pr_archive" "$pr_sha"
 ```
 
-For release qualification, collect the candidate with `--recovery-audit vectors` and compare against both archived shipping branches.
+For release qualification, use `--recovery-audit vectors` for both shipping
+branches and the candidate. Check each archive's `audit_mode` before reuse.
+The audit runs before the second shutdown, so this comparison requires
+matching modes. Reuse document-only archives for development comparisons
+with the same mode.
 
 ```sh
 python vdb_revisions.py compare-bases --require-vector-audit "$main_archive" "$main_sha" "$release_archive" "$release_sha" "$pr_archive" "$pr_sha"
