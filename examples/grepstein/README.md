@@ -1514,3 +1514,11 @@ grid checks. Sample prior successes alongside failures. Block expansion on
 any lost text, identifier mismatch, missing redaction, grid regression,
 unexpected read on a blank control or budget overrun. Record model calls,
 peak memory and latency against the serving generation before promotion.
+
+### Rolling out OCR recovery diagnostics
+
+Upgrade all replicas before relying on per-page recovery diagnostics. Ordered
+publication gates the new unit fingerprint (duf11) on catalog protocol 23.
+During a rolling upgrade the existing transcript and warnings remain available.
+Older pages retain their recorded diagnostics and retry counts. Reprocessing
+creates fresh diagnostics. No corpus rewrite is required for the upgrade.

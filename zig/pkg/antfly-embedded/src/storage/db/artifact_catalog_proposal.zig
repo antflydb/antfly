@@ -59,6 +59,7 @@ test "producer catalog proposal validates every supported witness floor without 
     const catalogs: inventory.Catalogs = .{};
     var command: inventory.Command = .{ .namespace = @splat(1), .catalogs = catalogs, .binding = .{ .epoch = 1, .digest = catalogs.digest(), .semantic_digest = try catalogs.semanticDigest(a), .effect_protocol = 15 } };
     for (15..inventory.max_effect_protocol + 1) |floor| {
+        if (floor > inventory.scalar_window_retirement_protocol and floor < inventory.ocr_recovery_protocol) continue;
         command.binding.effect_protocol = @intCast(floor);
         const encoded = try encode(a, command);
         defer a.free(encoded);
@@ -66,7 +67,7 @@ test "producer catalog proposal validates every supported witness floor without 
         defer decoded.deinit();
         try std.testing.expectEqual(command.binding.effect_protocol, decoded.value.binding.effect_protocol);
     }
-    for ([_]u16{ 14, inventory.max_effect_protocol + 1 }) |unsupported| {
+    for ([_]u16{ 14, 21, 22, inventory.max_effect_protocol + 1 }) |unsupported| {
         command.binding.effect_protocol = unsupported;
         try std.testing.expectError(error.InvalidArtifactCatalogCommand, encode(a, command));
     }

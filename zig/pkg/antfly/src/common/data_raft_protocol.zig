@@ -42,7 +42,10 @@ pub const batch_acknowledge_many_protocol_version: u16 = 13;
 /// predicates. Activate once per membership, before admitting these payloads.
 /// An all-member barrier for revision-bound scalar and window retirement.
 pub const batch_scalar_window_retirement_protocol_version: u16 = 31;
-pub const batch_protocol_version: u16 = batch_scalar_window_retirement_protocol_version;
+/// Every replica must decode recovery-bearing document units before
+/// installing the corresponding ordered catalog.
+pub const batch_ocr_recovery_protocol_version: u16 = 32;
+pub const batch_protocol_version: u16 = batch_ocr_recovery_protocol_version;
 /// Version 30 applies immutable direct producer effects atomically with their
 /// source. Older members must reject the envelope before admitting the source.
 pub const batch_prepared_enrichments_protocol_version: u16 = 30;
