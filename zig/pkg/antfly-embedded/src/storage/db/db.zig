@@ -53464,7 +53464,7 @@ pub const DB = struct {
         };
 
         var state = CountState{ .doc_count = &doc_count };
-        try self.core.store.scanWithContext(lower, if (upper) |buf| buf else "", .{}, &state, CountState.scanEntry);
+        try self.core.store.scanWithContext(lower, if (upper) |buf| buf else "", .{ .keys_only = true }, &state, CountState.scanEntry);
         return doc_count;
     }
 
@@ -53628,7 +53628,7 @@ pub const DB = struct {
             .doc_ids = &doc_ids,
             .coverage = &coverage,
         };
-        try self.core.store.scanWithContext(lower, if (upper) |buf| buf else "", .{}, &scan_state, ScanState.scanEntry);
+        try self.core.store.scanWithContext(lower, if (upper) |buf| buf else "", .{ .keys_only = true }, &scan_state, ScanState.scanEntry);
 
         var txn = try self.core.store.beginProbeTxn();
         defer txn.abort();
@@ -54886,7 +54886,10 @@ pub const DB = struct {
             &read_txn,
             resume_lower orelse lower,
             if (upper) |buf| buf else "",
-            .{},
+            // The visitor consumes only primary rows. Leave interleaved
+            // external artifacts as references. Explicit embedding projections
+            // resolve the document's own prefix through the same read txn.
+            .{ .physical_payloads = true },
             &state,
             ScanState.scanEntry,
         );
@@ -78324,7 +78327,7 @@ fn countDirectFieldVectorsAtCut(ctx: *AsyncContext, entry: *const index_manager_
     const lower = try documentRangeLowerAlloc(ctx.alloc, "");
     defer ctx.alloc.free(lower);
     var count = Count{ .ctx = ctx, .entry = entry, .source_read = source_read };
-    try ctx.store.scanReadTxnWithContext(source_read, lower, "", .{}, &count, Count.scanEntry);
+    try ctx.store.scanReadTxnWithContext(source_read, lower, "", .{ .physical_payloads = true }, &count, Count.scanEntry);
     return count.rows;
 }
 
@@ -151045,6 +151048,64 @@ test "db search includes embedding artifacts on hydrated hits when _embeddings i
     const vector = parsed.value.object.get("_embeddings").?.object.get("body_dense_v1").?.array.items;
     try std.testing.expectEqual(@as(usize, 2), vector.len);
     try expectJsonNumber(vector[0], 1);
+}
+
+test "primary scan skips external vectors unless explicitly projected" {
+    const artifact_payload = @import("../artifact_payload.zig");
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var db = try DB.open(alloc, std.mem.span(path), .{ .start_optional_runtimes = false });
+    defer db.close();
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value = "{\"title\":\"alpha\"}" },
+        .{ .key = "z", .value = "{\"title\":\"omega\"}" },
+    } });
+    const Payload = struct {
+        data: []const u8,
+        resolves: usize = 0,
+        fn retain(_: *anyopaque) void {}
+        fn release(_: *anyopaque) void {}
+        fn prepare(_: *anyopaque, _: []const artifact_payload.Prepared) !void {}
+        fn resolve(raw: *anyopaque, a: Allocator, _: []const u8, _: artifact_payload.Reference) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.resolves += 1;
+            return a.dupe(u8, self.data);
+        }
+    };
+    const artifact = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, 99, &.{ 1, 0 });
+    defer alloc.free(artifact);
+    var payload = Payload{ .data = artifact };
+    const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "a", "dense");
+    defer alloc.free(key);
+    const reference = try artifact_payload.Reference.forArtifact(key, artifact);
+    const store = db.core.store;
+    try store.put(key, &reference.encode());
+    store.configurePayloadPolicy(.{ .ptr = &payload, .vtable = &.{ .retain = Payload.retain, .release = Payload.release, .prepare = Payload.prepare, .resolve = Payload.resolve } }, false, null);
+    defer store.configurePayloadPolicy(null, false, null);
+
+    var docs = try db.scan(alloc, "", "", .{ .include_documents = true, .include_all_fields = false, .fields = &.{"title"} });
+    defer docs.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), docs.documents.len);
+    try std.testing.expectEqualStrings("{\"title\":\"alpha\"}", docs.documents[0].json);
+    try std.testing.expectEqualStrings("{\"title\":\"omega\"}", docs.documents[1].json);
+    try std.testing.expectEqual(@as(usize, 0), payload.resolves);
+
+    try std.testing.expectEqual(@as(u64, 2), try db.scanPrimaryDocCount(db.core.byteRange()));
+    const coverage = try db.scanPrimaryDocIdentityCoverage(db.core.byteRange());
+    try std.testing.expectEqual(@as(u64, 2), coverage.scanned_primary_docs);
+    try std.testing.expectEqual(@as(usize, 0), payload.resolves);
+
+    var projected = try db.scan(alloc, "a", "b", .{ .inclusive_from = true, .include_documents = true, .include_all_fields = false, .fields = &.{"_embeddings"} });
+    defer projected.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), projected.documents.len);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, projected.documents[0].json, .{});
+    defer parsed.deinit();
+    const vector = parsed.value.object.get("_embeddings").?.object.get("dense").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), vector.len);
+    try std.testing.expectEqual(@as(usize, 1), payload.resolves);
 }
 
 test "db scan includes embedding artifacts when _embeddings is requested" {
