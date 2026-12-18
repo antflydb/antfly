@@ -296,7 +296,12 @@ func TestSelectiveRetryScope(t *testing.T) {
 	}))
 	defer srv.Close()
 	o := adminOps{collection: explorerCollection{Table: "docs", tableURL: srv.URL + "/tables/docs"}, operator: "restricted", client: srv.Client()}
-	if _, err := o.execute(t.Context(), operation{Action: "retry", Pipeline: "v2", ID: "doc:b", Selection: "needs_review"}, true); err != nil {
+	retry := operation{Action: "retry", Pipeline: "v2", ID: "doc:b", Selection: "needs_review"}
+	if _, err := o.execute(t.Context(), retry, true); err != errOperation {
+		t.Fatalf("retry without server support: %v", err)
+	}
+	o.exactKey = true
+	if _, err := o.execute(t.Context(), retry, true); err != nil {
 		t.Fatal(err)
 	}
 	for _, cmd := range []operation{{Action: "advance", Job: "2", Pipeline: "v2"}, {Action: "start", Pipeline: "v2", Selection: "needs_review", To: "z"}} {
