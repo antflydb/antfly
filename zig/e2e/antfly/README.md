@@ -274,6 +274,15 @@ during test execution and excludes setup, teardown, CLI, pgwire, direct
 internal requests and clients outside the fixture. Additional data frontends
 started by the fixture count toward their cluster’s observations.
 
+Eight public operations have explicit negative checks in the distributed
+fixture. The [named inference scenario](test_shared_inference_credentials.py)
+disables personal ChatGPT connections and checks all five routes for HTTP 403
+and `ChatGPTDisabled`. The [vector storage scenario](test_vector_migration.py)
+checks that starting, observing and advancing a local storage migration on a
+replicated table return HTTP 400 and `VectorStoreRequiresLocalSingleShardTable`.
+Quorum reads verify writes on both sides of the rejected commands. The
+coverage report excludes these responses from its successful route count.
+
 ## Objectstore Integration
 
 `test_backup_restore.py` includes real remote-backend coverage behind the

@@ -25,8 +25,12 @@ import time
 import pytest
 import requests
 from conftest import ready_index_status
-from helpers import wait_until
+from helpers import read_committed_document, wait_until
+from test_backup_restore import both_replication_backends
+from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
 from test_vector_store import hit_ids
+
+three_by_three_backup_cluster = _cluster_fixture
 
 
 def command(api, table, job, action="start"):
@@ -47,6 +51,29 @@ def command(api, table, job, action="start"):
     if action == "status":
         return api.get(f"{path}/{job}")
     return api.post(f"{path}/{job}", {"action": action})
+
+
+@both_replication_backends
+def test_distributed_vector_migration_requires_local_owner(
+    three_by_three_backup_cluster, replicated_api
+):
+    # Even a single shard has several physical owners in a replicated deployment.
+    api = replicated_api
+    table = f"distributed_vector_{time.time_ns()}"
+    api.create_table(table, num_shards=1)
+    read_committed_document(api, f"/tables/{table}/documents/before", 404)
+    api.batch_write(table, inserts={"before": {"text": "one"}})
+    for action in ("start", "status", "publish", "cancel"):
+        with pytest.raises(requests.HTTPError) as rejected:
+            command(api, table, "local-only", action)
+        assert rejected.value.response.status_code == 400
+        assert (
+            rejected.value.response.text == "VectorStoreRequiresLocalSingleShardTable"
+        )
+    api.batch_write(table, inserts={"after": {"text": "two"}})
+    for key, value in (("before", "one"), ("after", "two")):
+        row = read_committed_document(api, f"/tables/{table}/documents/{key}")
+        assert row["text"] == value
 
 
 def seed(api, table):
