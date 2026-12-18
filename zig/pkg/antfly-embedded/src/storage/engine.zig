@@ -397,6 +397,7 @@ pub const VTable = struct {
     captureRankedReadAtFence: *const fn (*DB, std.mem.Allocator, session_contract.Handle, @import("statement_read_fence.zig").RankedInput) Outcome(@import("statement_read_fence.zig").RankedRead),
 
     tryStatementReadFence: *const fn (self: *DB) Outcome(?@import("read_session_contract.zig").Handle),
+    tryRankedStatementReadFence: *const fn (self: *DB) Outcome(?@import("read_session_contract.zig").Handle),
     tryEmbeddedBackupReadFence: *const fn (self: *DB) Outcome(?@import("read_session_contract.zig").Handle),
     catchUpPendingDerivedReplay: *const fn (self: *DB) Outcome(void),
     derivedAsyncAppendDerivedBatchRecord: *const fn (self: *DB, derived_batch: @import("db/derived/derived_types.zig").DerivedBatch) Outcome(u64),

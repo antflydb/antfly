@@ -79,7 +79,7 @@ pub const Request = struct {
         try writer.endObject();
     }
 
-    operation: enum { admit, capture, validate, snapshot, open, open_snapshot, next, normalize, range_proofs, close, cancel, graph_snapshot, graph_invoke, admit_graph, graph_open, ranked_prepare, ranked_pin, ranked_stats, ranked_search, ranked_temporal, ranked_validate, ranked_align, ranked_placement, ranked_background },
+    operation: enum { admit, capture, validate, snapshot, open, open_snapshot, next, normalize, range_proofs, close, cancel, graph_snapshot, graph_invoke, admit_graph, graph_open, ranked_prepare, ranked_pin, ranked_stats, ranked_search, ranked_temporal, ranked_validate, ranked_align, ranked_placement, ranked_background, ranked_fence },
     ranked_body: ?[]const u8 = null,
     ranked_capture: ?registry.Token = null,
     ranked_component: ?usize = null,
@@ -224,12 +224,12 @@ pub fn executeWithCodec(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope:
             }
             return encode(alloc, .{});
         },
-        .capture => {
+        .capture, .ranked_fence => {
             if (!owner.source.remote_statement_fences_safe) return error.SqlStatementSnapshotRequired;
             // Mutation freeze has a shorter safety ceiling than read snapshots.
             if (input.lease_ms > 5000) return error.InvalidRetainedReadLease;
             const route = owner.source.route_fence orelse return error.CatalogRouteFenceRequired;
-            const token = try owner.capture(scope, input.connection, route, table, deadline);
+            const token = try owner.captureFor(scope, input.connection, route, table, deadline, input.operation == .ranked_fence);
             errdefer if (token) |value| owner.registry.close(value, scope) catch {};
             return encode(alloc, .{ .token = token, .busy = token == null });
         },

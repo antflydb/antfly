@@ -36,10 +36,15 @@ results apply only to the tested revision. **Activation is disabled.**
 
 ## Release evidence and remaining cases
 
+- Ranked fences and durable roster ordinals. From `zig/`, run
+  `zig build antfly-api-retained-snapshot-test opaque-read-session-abi-integration-test -Dstrip=true -j1`.
+  Main passed 41 retained and 7 compiled cases. v0.3.x passed 44 and 7.
+  No cases skipped or leaked. The protocol remains disabled.
+
 - Metadata queue retirement e6c8defcbf / 7f09c76d7d passed all 49 checks
   per branch including legacy replay, an unchanged table predecessor
   and the disabled protocol across ordinary metadata rounds.
-- Two embedded owners at independent Raft positions use the native
+- At 2f371d7f19 / 42e4443a7b two embedded owners at independent Raft positions use the native
   replicated intent pipeline. Before the fence change, v0.3.x returned
   Backpressured for a stamped reservation without evaluating its interval.
   With the change, the ranked cohort suite on both branches checks the

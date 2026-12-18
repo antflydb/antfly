@@ -275,6 +275,10 @@ pub const Client = struct {
     }
 
     pub fn capture(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64) !?reads.StatementReadFence {
+        return captureFor(alloc, executor, base_uri, table, route, schema_version, deadline_ns, false);
+    }
+
+    pub fn captureFor(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64, ranked_only: bool) !?reads.StatementReadFence {
         const self = try create(alloc, executor, base_uri, table, route, schema_version, deadline_ns);
         errdefer self.destroy();
         errdefer self.cancelUnknown();
@@ -284,7 +288,7 @@ pub const Client = struct {
         const remaining = self.deadline_ns -| time.monotonicNs();
         if (remaining == 0) return error.DeadlineExceeded;
         const lease_ms = @min(5000, @max(1, remaining / std.time.ns_per_ms));
-        var response = try self.callAllocWithCancellation(self.alloc, .{ .operation = .capture, .schema_version = schema_version, .lease_ms = @intCast(lease_ms), .connection = self.connection }, self.fence_cancellation);
+        var response = try self.callAllocWithCancellation(self.alloc, .{ .operation = if (ranked_only and route.statement_timeline != null) .ranked_fence else .capture, .schema_version = schema_version, .lease_ms = @intCast(lease_ms), .connection = self.connection }, self.fence_cancellation);
         defer response.deinit(alloc);
         var parsed = try std.json.parseFromSlice(rpc.Response, alloc, response.body, .{});
         defer parsed.deinit();

@@ -1564,6 +1564,8 @@ pub const RelationalRowQuery = struct {
 };
 
 pub const ScanOptions = struct {
+    /// Internal acquisition hint. This fence cannot open scans or snapshots.
+    ranked_fence_only: bool = false,
     /// Private compiler-certified nullness projection; authorization uses original rows.
     cypher_presence_fields: []const []const u8 = &.{},
     cypher_projection_json: []const u8 = "",

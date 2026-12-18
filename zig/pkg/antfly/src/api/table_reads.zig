@@ -3477,10 +3477,10 @@ pub const ProvisionedTableReadSource = struct {
         fn capture(raw: *anyopaque, a: std.mem.Allocator) !?sc.Fence {
             const self = get(raw);
             const req = self.request.*;
-            const opts = db_mod.types.ScanOptions{ .execution_deadline_ns = self.admission_deadline_ns, .cancellation = req.cancellation };
+            const opts = db_mod.types.ScanOptions{ .ranked_fence_only = self.catalog_fence.statement_timeline != null, .execution_deadline_ns = self.admission_deadline_ns, .cancellation = req.cancellation };
             self.held = (try switch (self.route) {
                 .local => self.source.groupLocalSourceWithFence(self.catalog_fence).tryStatementReadFenceGroupLocal(a, self.catalog_fence.route.group_id, self.table, opts, .stale),
-                .remote => |remote| Client.capture(a, self.source.distributedInternalExecutor(), remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns),
+                .remote => |remote| Client.captureFor(a, self.source.distributedInternalExecutor(), remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns, true),
             }) orelse return null;
             return .{ .ptr = raw, .remote = self.route == .remote, .cleanup_timeout_ms = if (self.route == .remote) Client.fenceCleanupTimeout(self.held.?) else null, .validate_fn = validate, .release_fn = release };
         }

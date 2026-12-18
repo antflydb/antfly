@@ -431,6 +431,15 @@ const TimelineEffect = struct {
         const roster_key = makeSidecarKey(participants_prefix, id);
         for (writes) |pair| if (std.mem.eql(u8, pair.key, &roster_key)) return error.InvalidTimelineRecord;
         for (deletes) |key| if (std.mem.eql(u8, key, &roster_key)) return error.InvalidTimelineRecord;
+        if (self.command == .prepare) {
+            if (self.command.prepare.ordinal) |index| {
+                const record = try decodeRecord(try batch.get(&makeRecordKey(id)));
+                const roster = try decodeParticipantList(alloc, try batch.get(&roster_key));
+                defer freeParticipantList(alloc, roster);
+                if (index >= roster.len or roster[index].len == 0 or !record.coordinator_known or
+                    record.coordinator != (index == 0)) return error.InvalidTimelineVote;
+            }
+        }
         if (self.command == .resolve and self.command.resolve.commit != null) {
             const record = try decodeRecord(try batch.get(&makeRecordKey(id)));
             if (!record.coordinator_known) return error.InvalidTimelineRecord;
@@ -509,6 +518,7 @@ pub const ResolutionExtraBatch = struct {
 const prepared_enrichments_prefix = "\x00\x00__txn_prepared_enrichments__:";
 
 pub const TimelinePrepare = struct {
+    ordinal: ?u32 = null,
     entry: range_visibility.Entry,
     assignment: range_visibility.Assignment,
 };
@@ -893,7 +903,7 @@ pub const TxnManager = struct {
             if (resolved.len != 0) return error.InvalidTimelineVote;
         }
         const timeline_effect: ?TimelineEffect = if (extra_batch.timeline_vote) |vote|
-            .{ .entry = vote.entry, .command = .{ .prepare = .{ .id = txn_id, .vote = vote.assignment } } }
+            .{ .entry = vote.entry, .command = .{ .prepare = .{ .id = txn_id, .vote = vote.assignment, .ordinal = vote.ordinal } } }
         else
             null;
         if (!first_prepare and extra_batch.prepared_enrichments_json == null) {
@@ -1807,32 +1817,20 @@ pub const TxnManager = struct {
     /// this result. A prepared participant may otherwise resolve immediately
     /// after the check, yielding different sides of one distributed commit.
     pub fn hasReadDebtForFence(self: *TxnManager, ranked: bool) !bool {
-        if (!ranked) return self.hasUnresolvedWriteIntents();
         var read = try self.store.beginRead();
         defer read.abort();
-        var cursor = try read.openCursor();
-        defer cursor.close();
-        var entry = try cursor.seekAtOrAfter(intents_prefix);
-        var cohorts: usize = 0;
-        while (entry) |item| {
-            if (!std.mem.startsWith(u8, item.key, intents_prefix)) break;
-            if (cohorts == 65536 or try range_visibility.recoveryOwner(&read) == null) return true;
-            if (item.key.len < intents_prefix.len + 17 or item.key[intents_prefix.len + 16] != ':') return error.InvalidTxnRecord;
-            const id: TxnId = item.key[intents_prefix.len..][0..16].*;
-            const record = try decodeRecord(try read.get(&makeRecordKey(id)));
-            if (record.status != .pending or !record.prepared) return error.InvalidTxnRecord;
-            _ = range_visibility.reservation(&read, id) catch |err| switch (err) {
-                error.MissingTimelineVote => return true,
-                else => return err,
-            };
-            var next: [intents_prefix.len + 17]u8 = undefined;
-            @memcpy(next[0..intents_prefix.len], intents_prefix);
-            @memcpy(next[intents_prefix.len..][0..16], &id);
-            next[intents_prefix.len + 16] = ':' + 1;
-            cohorts += 1;
-            entry = try cursor.seekAtOrAfter(&next);
+        // Installation drains all legacy intents. After installation,
+        // requireUnreserved rejects every unstamped prepare in the same
+        // atomic batch. Validate the ordered debt head once regardless
+        // of how many participants are awaiting phase two.
+        if (ranked) {
+            if (try range_visibility.recoveryOwner(&read)) |owner| {
+                var span: [1]@import("statement_timeline.zig").Interval = undefined;
+                _ = try range_visibility.primary(&read, owner, &span);
+                return false;
+            }
         }
-        return false;
+        return readHasPrefix(&read, intents_prefix);
     }
 
     pub fn hasUnresolvedWriteIntents(self: *TxnManager) !bool {
@@ -1864,7 +1862,10 @@ pub const TxnManager = struct {
             found = true;
         }
         if (!found) return error.InvalidTimelineVote;
-        return .{ .id = id, .participant = participant, .at = try range_visibility.reservation(&read, id) };
+        const vote = try range_visibility.readReservation(&read, id);
+        const index = vote.ordinal orelse return error.InvalidTimelineVote;
+        if (index >= members.len or !std.mem.eql(u8, members[index], participant)) return error.InvalidTimelineVote;
+        return .{ .id = id, .participant = participant, .at = vote.at };
     }
 
     /// Rehydrate the roster one coordinator at a time. All authority must

@@ -799,12 +799,16 @@ fn openRelationalReadSessionAtSnapshot(self: *DB, alloc: std.mem.Allocator, from
 }
 
 fn captureRankedReadAtFence(self: *DB, alloc: std.mem.Allocator, handle: session_contract.Handle, input: @import("statement_read_fence.zig").RankedInput) engine.Outcome(@import("statement_read_fence.zig").RankedRead) {
-    const fence = @import("read_session_provider.zig").resolveFence(handle, self) catch |err| return .{ .failure = .init(@errorName(err)) };
+    const fence = @import("read_session_provider.zig").resolveRankedFence(handle, self) catch |err| return .{ .failure = .init(@errorName(err)) };
     return .{ .value = self.captureRankedReadAtFence(alloc, fence, input) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn statementFenceSequence(self: *DB, fence: session_contract.Handle) engine.Outcome(u64) {
     return .{ .value = read_sessions.fenceSequence(self, fence) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
+fn tryRankedStatementReadFence(self: *DB) engine.Outcome(?session_contract.Handle) {
+    return .{ .value = read_sessions.tryRankedFence(self) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn tryStatementReadFence(self: *DB) engine.Outcome(?session_contract.Handle) {

@@ -64,6 +64,7 @@ pub const Owner = struct {
         alloc: std.mem.Allocator,
         cancelled: std.atomic.Value(bool) = .init(false),
         fence: reads.StatementReadFence,
+        ranked_only: bool,
 
         fn close(ptr: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -329,11 +330,16 @@ pub const Owner = struct {
     /// capturing any owner. This operation intentionally requests .stale only
     /// to avoid running another barrier while earlier captures freeze apply.
     pub fn capture(self: Owner, scope: registry_mod.Scope, connection: u128, route: metadata.CatalogRouteFence, table: []const u8, deadline_ns: u64) !?registry_mod.Token {
+        return self.captureFor(scope, connection, route, table, deadline_ns, false);
+    }
+
+    pub fn captureFor(self: Owner, scope: registry_mod.Scope, connection: u128, route: metadata.CatalogRouteFence, table: []const u8, deadline_ns: u64, ranked_only: bool) !?registry_mod.Token {
         if (scope.table_id != route.table_id or scope.group_id != route.route.group_id or scope.topology_revision != route.topology_epoch) return error.RetainedReadScopeChanged;
         const alloc = self.registry.alloc;
         const owned = try alloc.create(Capture);
         errdefer alloc.destroy(owned);
-        owned.* = .{ .alloc = alloc, .fence = undefined };
+        if (ranked_only and route.statement_timeline == null) return error.CatalogGenerationChanged;
+        owned.* = .{ .alloc = alloc, .fence = undefined, .ranked_only = ranked_only };
         var source = self.source;
         source.route_fence = route;
         // No request-stack callback or borrowed request Io survives this call.
@@ -341,6 +347,7 @@ pub const Owner = struct {
         source.route_fence.?.admission_deadline_ns = deadline_ns;
         source.route_fence.?.admission_deadline_io = null;
         const opts = types.ScanOptions{
+            .ranked_fence_only = ranked_only,
             .execution_deadline_ns = deadline_ns,
             .cancellation = CancellationToken.fromAtomic(&owned.cancelled),
         };
@@ -367,6 +374,7 @@ pub const Owner = struct {
         var borrow = try self.registry.borrow(capture_token, scope, .capture, time.monotonicNs());
         defer borrow.deinit();
         const capture_value: *Capture = @ptrCast(@alignCast(borrow.resource.ptr));
+        if (capture_value.ranked_only) return error.InvalidRetainedReadQuery;
         const alloc = self.registry.alloc;
         const owned = try alloc.create(Snapshot);
         errdefer alloc.destroy(owned);
@@ -382,6 +390,7 @@ pub const Owner = struct {
         var borrow = try self.registry.borrow(capture_token, scope, .capture, time.monotonicNs());
         defer borrow.deinit();
         const captured: *Capture = @ptrCast(@alignCast(borrow.resource.ptr));
+        if (captured.ranked_only) return error.InvalidRetainedReadQuery;
         if (!captured.fence.graph_finalizes_validation) try captured.fence.validate();
         const graph = try self.registry.alloc.create(GraphSnapshot);
         errdefer self.registry.alloc.destroy(graph);
@@ -408,6 +417,7 @@ pub const Owner = struct {
         var borrow = try self.registry.borrow(capture_token, scope, .capture, time.monotonicNs());
         defer borrow.deinit();
         const capture_value: *Capture = @ptrCast(@alignCast(borrow.resource.ptr));
+        if (capture_value.ranked_only) return error.InvalidRetainedReadQuery;
         const alloc = self.registry.alloc;
         const owned = try alloc.create(Cursor);
         errdefer alloc.destroy(owned);
@@ -787,6 +797,22 @@ fn consumerTests() type {
                 peer.bound.authorization_revision += 1;
                 try std.testing.expectError(error.RetainedReadScopeChanged, remote.validateCurrent());
                 peer.bound.authorization_revision -= 1;
+            }
+            // Restrict the token even when the backing provider also
+            // implements scans, snapshots and graph traversal.
+            {
+                var active_route = route;
+                const realm: [32]u8 = @splat('a');
+                active_route.metadata_incarnation = realm;
+                active_route.statement_timeline = try @import("antfly_local_sources").common_topology_records.TableRecord.StatementTimeline.derive(realm, 2, 1);
+                peer.local.source.route_fence = active_route;
+                const restricted = (try owner.captureFor(scope, 8, active_route, "rows", deadline, true)).?;
+                defer registry.close(restricted, scope) catch unreachable;
+                const remote_fence = (try Client.captureFor(a, transport, "http://peer", "rows", active_route, 5, null, true)).?;
+                defer remote_fence.deinit();
+                try remote_fence.validate();
+                try std.testing.expectError(error.InvalidRetainedReadQuery, owner.captureSnapshot(scope, restricted, 8, deadline));
+                try std.testing.expectError(error.InvalidRetainedReadQuery, owner.open(scope, restricted, 8, "", "", .{}, deadline));
             }
             try std.testing.expectEqual(2, fixture.ranked_closed);
         }

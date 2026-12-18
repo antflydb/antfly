@@ -445,11 +445,14 @@ test "retained read client search cohort intersects native primary pins after co
     var decisions: [2]tx.TimelineDecision = undefined;
     for ([_]*db_mod.DB{ &left, &right }, 0..) |database, i| {
         const owner = receipts.visibility.Owner{ .lineage = timeline.lineage, .incarnation = domains[i] };
-        const index: u64 = if (i == 0) 11 else 110;
+        const index: u64 = if (i == 0) 12 else 111;
         var manager = try tx.TxnManager.init(a, database.core.store);
         defer manager.deinit();
-        try manager.initTransactionWithParticipantsCreatedAtAndRole(id, 100, 100, &roster, i == 0);
+        for (0..2) |_| {
+            _ = try database.beginReplicatedTransactionAtOrderedReceipt(id, 100, 100, &roster, i == 0, false, .{ .term = 5, .index = index - 1 });
+        }
         try database.prepareTimelineVote(id, &.{.{ .key = if (i == 0) "a" else "z", .value = "{\"n\":13}" }}, &.{}, .{
+            .ordinal = @intCast(i),
             .entry = .{ .owner = owner, .term = 5, .index = index, .predecessor = index - 1 },
             .assignment = .{ .physical = 25, .dependency = T.tick(23), .proposed = T.tick(if (i == 0) 27 else 31) },
         });
@@ -504,6 +507,25 @@ test "retained read client search cohort intersects native primary pins after co
     try std.testing.expectEqual(2, reduced.total_hits);
     try std.testing.expectEqual(1, meta.aggregation_results.len);
     try std.testing.expectEqualStrings("26", meta.aggregation_results[0].value_json.?);
+
+    // A second follower shares the same role, never the first one's vote.
+    const three = [_][]const u8{ "left", "right", "third" };
+    const next_id: tx.TxnId = @splat(57);
+    var follower = try tx.TxnManager.init(a, right.core.store);
+    defer follower.deinit();
+    _ = try right.beginReplicatedTransactionAtOrderedReceipt(next_id, 201, 201, &three, false, false, .{ .term = 6, .index = 114 });
+    const right_owner = decisions[1].entry.owner;
+    try right.prepareTimelineVote(next_id, &.{}, &.{"z"}, .{
+        .ordinal = 1,
+        .entry = .{ .owner = right_owner, .term = 6, .index = 115, .predecessor = 114 },
+        .assignment = .{ .physical = 42, .dependency = T.tick(41), .proposed = T.tick(43) },
+    });
+    try std.testing.expectError(error.InvalidTimelineVote, follower.readTimelineVote(next_id, right_owner, &three, "third"));
+    try std.testing.expectEqual(T.tick(43), (try follower.readTimelineVote(next_id, right_owner, &three, "right")).at);
+    try right.resolveTimelineDecision(next_id, 202, .{
+        .entry = .{ .owner = right_owner, .term = 6, .index = 116, .predecessor = 115 },
+        .commit = null,
+    });
 }
 
 pub fn rankedAggregation(comptime Owner: type) !void {
