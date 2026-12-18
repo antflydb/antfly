@@ -600,6 +600,40 @@ test "QuePaxa HTTP catalog fences SQL notification reclamation after an owner ha
     }
 }
 
+test "QuePaxa HTTP fences privacy publication when ownership returns to the original worker" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    const group = 41;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, @splat('7'));
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const first_path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/privacy-first", .{cluster.dir.sub_path});
+    const second_path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/privacy-second", .{cluster.dir.sub_path});
+    var first_store = try MetadataStore.init(a, .{ .root_dir = first_path });
+    defer first_store.deinit();
+    var second_store = try MetadataStore.init(a, .{ .root_dir = second_path });
+    defer second_store.deinit();
+    var first = try Catalog.open(&cluster.peers[0], &first_store, .enroll);
+    var second = try Catalog.open(&cluster.peers[1], &second_store, .enroll);
+    try first.activate();
+    const owner = try first.claimWork(0);
+    const source = antfly.metadata.quepaxa_catalog_http.restoreStatusSource(&first);
+    const paused = (try source.privacyAuthorityTerm()).?;
+    try std.testing.expectEqual(owner.generation, paused);
+    const successor = try second.claimWork(paused);
+    try std.testing.expectEqual(null, try source.privacyAuthorityTerm());
+    const resumed = try first.claimWork(successor.generation);
+    try std.testing.expectEqual(resumed.generation, (try source.privacyAuthorityTerm()).?);
+    const cut = try first.readWorkCut(resumed);
+    const table: antfly.metadata.TableRecord = .{ .table_id = 7, .name = "docs" };
+    try std.testing.expectError(error.NotLeader, source.replacePrivacyDefinition(paused, table, table));
+    try std.testing.expectEqualDeep(cut, try first.readWorkCut(resumed));
+}
+
 test "QuePaxa HTTP fences agent job publication after a catalog owner handoff" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;

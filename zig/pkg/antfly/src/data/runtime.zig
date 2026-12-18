@@ -43576,7 +43576,7 @@ const RemoteMetadataSource = struct {
                 defer result.deinit(client.alloc);
                 return result.cloneMutation(ctx.a);
             }
-        }.call, .{ .a = a, .table = table, .body = body, .if_match = if_match, .scan = scan, .request = request }, request, .forwardable);
+        }.call, .{ .a = a, .table = table, .body = body, .if_match = if_match, .scan = scan, .request = request }, request, .direct);
     }
 
     fn remoteReplaceTableDefinition(ptr: *anyopaque, expected: antfly.metadata.TableRecord, replacement: antfly.metadata.TableRecord) !void {

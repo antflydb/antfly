@@ -2388,6 +2388,7 @@ pub const StatusSource = struct {
 
         privacy_mutation: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, ?[]const u8, bool, api_operation.RequestContext) anyerror!@import("privacy.zig").Response = null,
         privacy_authority_term: ?*const fn (*anyopaque) anyerror!?u64 = null,
+        replace_privacy_definition: ?*const fn (*anyopaque, u64, metadata_table_manager.TableRecord, metadata_table_manager.TableRecord) anyerror!void = null,
         privacy_work: ?*const fn (*anyopaque, std.mem.Allocator, i64) anyerror!?metadata_table_manager.PrivacyWork = null,
         table_record: ?*const fn (*anyopaque, std.mem.Allocator, []const u8) anyerror!?metadata_table_manager.TableRecord = null,
         acknowledge_catalog_replay: ?*const fn (*anyopaque, api_operation.RequestContext) anyerror!void = null,
@@ -2473,6 +2474,10 @@ pub const StatusSource = struct {
         return try BoundaryAbi.call("privacy_mutation", self.boundary_dispatch, call, .{ self.ptr, a, table, body, if_match, scan, request });
     }
 
+    pub fn replacePrivacyDefinition(self: StatusSource, generation: u64, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !void {
+        const call = self.vtable.replace_privacy_definition orelse return self.replaceTableDefinition(expected, replacement);
+        return BoundaryAbi.call("replace_privacy_definition", self.boundary_dispatch, call, .{ self.ptr, generation, expected, replacement });
+    }
     pub fn privacyAuthorityTerm(self: StatusSource) !?u64 {
         const call = self.vtable.privacy_authority_term orelse return null;
         return BoundaryAbi.call("privacy_authority_term", self.boundary_dispatch, call, .{self.ptr});

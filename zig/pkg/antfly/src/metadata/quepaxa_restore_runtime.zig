@@ -70,7 +70,7 @@ pub fn Runtime(comptime Group: type) type {
             errdefer self.executor.deinit();
 
             const runtime = self.backend_runtime.runtime;
-            const router = self.router.router();
+            const router = self.router.routerWithProjectionWork(projectionWorkRoute);
             const executor = self.executor.executor();
             self.reads = ReadSource.init(root, catalog, @import("../raft/read_gate.zig").alreadyReadSafeBarrier(), router, executor);
             self.writes = WriteSource.init(root, catalog, router, executor);
@@ -86,6 +86,7 @@ pub fn Runtime(comptime Group: type) type {
 
             var cfg = base;
             cfg.deployment_mode = .distributed;
+            cfg.privacy_scan_coordinator = true;
             cfg.session_maintenance_local_only = true;
             cfg.prepared_transaction_group_id = group.peer.log.config.group;
             cfg.session_store_path_only = true;
@@ -117,6 +118,29 @@ pub fn Runtime(comptime Group: type) type {
             self.executor.deinit();
             self.backend_runtime.deinit();
             self.alloc.destroy(self);
+        }
+
+        // A catalog voter has no local shard mount. Resolve the committed
+        // projection worker just as a gateway outside the shard roster does.
+        fn projectionWorkRoute(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, budget: router_mod.RouteBudget) !?router_mod.GroupRoute {
+            const router: *router_mod.CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
+            const self: *Self = @alignCast(@fieldParentPtr("router", router));
+            try budget.check();
+            var clock = budget.clock;
+            if (budget.cancellation) |token| clock.cancellation = token;
+            var snapshot = try router.catalog.adminSnapshotWithBudget(clock);
+            defer router.catalog.freeAdminSnapshot(&snapshot);
+            const table_id = for (snapshot.ranges) |range| {
+                if (range.group_id == group_id) break range.table_id;
+            } else return null;
+            var client = @import("../api/http_client.zig").ApiHttpClient.init(alloc, self.executor.executor());
+            _ = client.withInternalServiceAuth(self.writes.internal_service_secret, self.writes.internal_service_issuer);
+            const owner = (try @import("quepaxa_shard_work.zig").resolvePublicOwner(alloc, &snapshot, table_id, group_id, &client, .{
+                .deadline_ns = clock.deadline_ns,
+                .deadline_io = clock.io,
+                .cancellation = clock.cancellation,
+            })) orelse return null;
+            return .{ .remote = .{ .node_id = owner.work.placement.node, .base_uri = @constCast(owner.uri) } };
         }
 
         pub fn lakeResolver(self: *Self) @import("quepaxa_replication_source_worker.zig").LakeResolver {

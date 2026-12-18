@@ -602,6 +602,20 @@ The research-job integration exercises admission, discovery of queued work, recl
 
 The bounded owner model checks authorization between a worker's observation and the chosen slot. It assumes single-slot agreement and a durable log. With two workers and five slots TLC checked 3,669 distinct states. Allowing a delayed publication to move to another slot yields a counterexample in which the same node publishes under a superseded generation. [Job ownership model](../../specs/tla/QuePaxaJobOwner.tla).
 
+### Privacy scan ownership
+
+A public gateway forwards policy changes and scan requests to the catalog
+worker over authenticated internal routes. A voter can explicitly refuse
+before dispatch. The gateway may then try another voter. A lost response
+after dispatch leaves the submission outcome unknown.
+
+The catalog worker resolves the shard’s assigned projection worker for
+artifact replay. The data destination checks its own assignment. The catalog
+worker saves scan progress under the generation it captured before the page
+started, including when it retries a conditional update after an unrelated
+catalog change. If ownership moves away and back, the old page cannot
+publish. Large cursor values use the replicated job store.
+
 ### Document extraction replay
 
 Hosted replay records the target generation, receipt, and producer work in one
@@ -1106,6 +1120,7 @@ scenario establishes the behavior described in that row.
 | SQL roles and grants | Both backends granted table access through a SQL role to an authenticated user. A cold metadata majority retained the grants and the original receipts. Revoking membership denied the same query before and after a second cold restart. The reader could not retrieve the administrator's receipt. [Distributed catalog tests](../../e2e/antfly/test_system_catalog.py) |
 | SQL extension packages | Both backends loaded configured packages and applied the on-disk default promotion through metadata. The installed version stayed pinned until SQL updated it. Two cold metadata restarts recovered the original create and update receipts and replayed the promotion. Dropping and reinstalling the extension used the promoted version and produced a fresh identity. [Distributed catalog tests](../../e2e/antfly/test_system_catalog.py) |
 | SQL table schema and comments | The shared catalog journal handles nullable column addition and drop, and table and column comments. The QuePaxa metadata worker retires the old read layout after every host acknowledges the target version at one catalog revision. The process test runs with matched backends and with QuePaxa metadata over Raft data. It checks committed receipts, stable identities for retained columns, and rows written on either side of the schema change. It restarts cold metadata and data majorities and clears the column comment while preserving the schema version. [Distributed catalog tests](../../e2e/antfly/test_system_catalog.py) |
+| Privacy scans | Both three-voter backends install a policy on an empty table, process a null source, and recover policy, coverage and findings after cold metadata and data majorities. A new scan stages an 8 KiB range boundary and completes in monitor and redaction modes. The original policy ETag still works and stale replacements fail. [Privacy recovery tests](../../e2e/antfly/test_distributed_privacy.py) |
 | SQL schema validation | With the data voters’ signing roots enrolled, both backends reject a new NOT NULL constraint on a populated column containing NULL. After repair, a different gateway observes the completed validation. Cold majorities recover its receipt and enforce the constraint. [Schema validation tests](../../e2e/antfly/test_sql_schema_validation.py) |
 | Foreign keys and generated identities | Both engines create a referencing table directly and by copying a definition. The direct case recovers a unique index publication token through the default route after observing it through a qualified route. Cold majorities preserve the original rows and assign a new identity with the correct parent key. [Relational recovery tests](../../e2e/antfly/test_relational_integrity_recovery.py) |
 | Changefeed worker handoff | The shared scenario acknowledges a delivered row, then suspends the metadata expiry worker. While the replacement owns maintenance, one feed renews and a second feed expires. The former worker resumes and observes both decisions. A cold majority that includes it retains the exact advanced cursor and renewed lease. Resuming at that cursor delivers only the row written after recovery. [Distributed changefeed tests](../../e2e/antfly/test_changefeed_cluster.py) |

@@ -19,14 +19,13 @@ from __future__ import annotations
 
 import json
 import time
-from threading import Event
-
-import pytest
-from urllib.parse import quote
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Event
+from urllib.parse import quote
 from uuid import uuid4
 
-from helpers import start_http_server, wait_until
+import pytest
+from helpers import read_committed_document, start_http_server, wait_until
 
 
 @pytest.mark.parametrize("mode", ["monitor", "redact_for_search_and_ai"])
@@ -853,10 +852,22 @@ def test_privacy_default_native_long_document(stateful_api):
 
 @pytest.mark.parametrize("mode", ["monitor", "redact_for_search_and_ai"])
 def test_privacy_empty_table_and_null_source(stateful_api, mode):
+    _assert_empty_privacy_and_null_source(stateful_api, mode)
+
+
+def _assert_empty_privacy_and_null_source(stateful_api, mode, *, hosted=False):
     table = f"privacy_empty_{uuid4().hex[:8]}"
-    stateful_api.create_table(table)
+    if hosted:
+        stateful_api.create_table(table, num_shards=1)
+        read_committed_document(stateful_api, f"/tables/{table}/documents/null", 404)
+    else:
+        stateful_api.create_table(table)
     path = f"/tables/{table}/privacy"
-    saved = stateful_api.put(path, {"mode": mode, "fields": ["body"]})
+    policy = {"mode": mode, "fields": ["body"]}
+    preview = _empty_preview_when_owner_ready(stateful_api, path, policy)
+    assert preview["sampled"] == 0 and preview["documents"] == []
+    assert stateful_api.get(path)["configured"] is False
+    saved = stateful_api.put(path, policy)
 
     def completed():
         scan = stateful_api.get(f"{path}/scans/{saved['scan_id']}")
@@ -865,7 +876,13 @@ def test_privacy_empty_table_and_null_source(stateful_api, mode):
         )
         return scan if scan["phase"] == "succeeded" else None
 
-    assert wait_until(completed, timeout_s=30, interval_s=0.2), stateful_api.get(path)
+    assert wait_until(completed, timeout_s=30, interval_s=0.2), json.dumps(
+        {
+            "scan": stateful_api.get(f"{path}/scans/{saved['scan_id']}"),
+            "status": stateful_api.get(path),
+            "logs": stateful_api.debug_logs(),
+        }
+    )
     coverage = wait_until(
         lambda: (
             value
@@ -907,6 +924,7 @@ def test_privacy_empty_table_and_null_source(stateful_api, mode):
     assert wait_until(current, timeout_s=30, interval_s=0.2), stateful_api.get(path)
     assert stateful_api.get(f"{path}/findings")["findings"] == []
     assert stateful_api.get(f"/tables/{table}/documents/null")["body"] is None
+    return table, saved
 
 
 def test_privacy_resolved_category_limit_matches_preview_and_installation(stateful_api):
@@ -1114,8 +1132,9 @@ def test_privacy_rejects_relational_storage_before_mutation(stateful_api, mode):
 @pytest.mark.parametrize("key_bytes", [100, 1_100_000, 5_000_000])
 def test_privacy_large_id_coverage_and_internal_reads(stateful_api, key_bytes):
     import base64
-    from conftest import internal_service_headers
     from urllib.parse import quote
+
+    from conftest import internal_service_headers
 
     table = f"privacy_large_id_{uuid4().hex[:8]}"
     key = "x" * key_bytes
@@ -1286,6 +1305,7 @@ def test_privacy_large_scan_boundary_is_private_durable_and_keeps_policy_mutable
 
 def test_internal_read_admits_legal_large_key(stateful_api):
     import base64
+
     from conftest import internal_service_headers
 
     table = "privacy_large_read_" + uuid4().hex[:8]

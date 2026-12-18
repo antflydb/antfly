@@ -83,13 +83,18 @@ pub const ServiceAuth = struct {
             const schema_rewrite = (ctx.request.method == .PUT or ctx.request.method == .PATCH) and
                 public_routes.isPublicTableSchemaPath(path) and
                 std.mem.eql(u8, ctx.request.uri.query orelse "", "rewrite=true");
-            if (schema_rewrite or public_routes.isRestoreWorkerPath(path) or public_routes.isAgentCatalogPath(path)) {
+            if (public_routes.isPrivacyControlPath(path) or schema_rewrite or public_routes.isRestoreWorkerPath(path) or public_routes.isAgentCatalogPath(path)) {
                 if (!restore.available(restore.ptr)) {
-                    try ctx.setHeader("Retry-After", "1");
-                    try ctx.setHeader("X-Antfly-Metadata-Not-Leader", "true");
+                    const common = @import("../raft/transport/http_common.zig");
+                    if (public_routes.isPrivacyControlPath(path)) {
+                        // No handler ran. The gateway can safely try another
+                        // voter even for a non-idempotent scan submission.
+                        try ctx.setHeader(common.metadata_mutation_not_admitted_header, common.metadata_mutation_not_admitted_value);
+                    } else try ctx.setHeader("Retry-After", "1");
+                    try ctx.setHeader(common.metadata_not_leader_header, common.metadata_not_leader_value);
                     return ctx.status(503).json(.{ .@"error" = "metadata worker unavailable" });
                 }
-                // The mounted generated route enforces normal public API authorization.
+                // The mounted handler checks service auth for privacy and user auth for public routes.
                 return next.call(ctx);
             }
         }

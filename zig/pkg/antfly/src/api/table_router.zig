@@ -57,6 +57,9 @@ pub const HostedGroupRouter = struct {
         quorum_voter_endpoint: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, budget: RouteBudget) anyerror!?[]u8 = null,
         /// Prefer the assigned worker for operations that wait for a shard's
         /// derived projections. The destination still validates the request.
+        /// A catalog worker without a local replica may use the projection
+        /// owner as its preferred endpoint when the group has no leader.
+        prefer_projection_worker: bool = false,
         projection_work_route: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, budget: RouteBudget) anyerror!?GroupRoute = null,
         observe_read_endpoint_failure: ?*const fn (ptr: *anyopaque, uri: []const u8) void = null,
     };
@@ -154,6 +157,10 @@ pub const CatalogBackedGroupRouter = struct {
     }
 
     pub fn router(self: *CatalogBackedGroupRouter) HostedGroupRouter {
+        return self.routerWithProjectionWork(null);
+    }
+
+    pub fn routerWithProjectionWork(self: *CatalogBackedGroupRouter, comptime resolve: @FieldType(HostedGroupRouter.VTable, "projection_work_route")) HostedGroupRouter {
         return .{
             .ptr = self,
             .vtable = &.{
@@ -165,6 +172,8 @@ pub const CatalogBackedGroupRouter = struct {
                 .node_base_uri = catalogBackedRouterNodeBaseUri,
                 .node_base_uri_for_group = catalogBackedRouterNodeBaseUriForGroup,
                 .quorum_voter_endpoint = catalogBackedQuorumVoterEndpoint,
+                .prefer_projection_worker = resolve != null,
+                .projection_work_route = resolve,
             },
         };
     }
@@ -260,6 +269,11 @@ pub fn resolveGroupRoute(
         }
     }
     if (policy == .prefer_leader) {
+        // A successful lookup only selects an endpoint. Reads still take
+        // their requested barrier and writes still check authority there.
+        if (router.vtable.prefer_projection_worker) {
+            if (try router.projectionWorkRoute(alloc, group_id)) |worker| return worker;
+        }
         if (router.groupLeaderNodeId(group_id)) |leader_node_id| {
             if (leader_node_id == local_node_id and local_status == .active) return .local;
             if (leader_node_id != local_node_id) {

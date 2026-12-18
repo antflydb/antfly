@@ -41,7 +41,8 @@ const Server = struct {
         pub fn privacyAuthorityTerm(_: *@This()) !?u64 {
             return 1;
         }
-        pub fn replaceTableDefinition(self: *@This(), _: metadata.TableRecord, replacement: metadata.TableRecord) !void {
+        pub fn replacePrivacyDefinition(self: *@This(), generation: u64, _: metadata.TableRecord, replacement: metadata.TableRecord) !void {
+            try std.testing.expectEqual(1, generation);
             if (self.rejection) |err| return err;
             self.installed = try metadata.cloneTable(self.a, replacement);
             self.committed = true;
