@@ -3382,6 +3382,26 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 break :blk transactions_mod.ResolutionOutcome{ .applied = true, .replay_sequence = sequence };
             };
             types.write_stall_trace.phase(stall_batch, "primary_submitted");
+            const snapshot_manager = S.ownerField(self, "core").*.index_manager;
+            if (snapshot_manager.resource_manager) |resources| if (resources.dense_append_snapshot) {
+                // Check the exact identity transition under ordered apply, not
+                // the request verb. An upsert can replace a previous vector.
+                const n = effective_req.writes.len;
+                const inserts = transaction_applied.applied and append_derived_replay and
+                    opts.transaction_resolution == null and opts.group_source_command == null and
+                    req.merge_checkpoint == null and req.merge_page == null and effective_req.merge_artifacts.len == 0 and
+                    effective_req.graph_writes.len == 0 and effective_req.graph_deletes.len == 0 and
+                    effective_req.deletes.len == 0 and effective_req.transforms.len == 0 and
+                    deleted_artifact_keys.len == 0 and precomputed_generated.artifact_writes.len == 0 and
+                    precomputed_generated.artifact_delete_keys.len == 0 and
+                    n != 0 and n == write_buffers.identity_upsert_keys.items.len and
+                    n == write_buffers.explicit_embedding_artifact_writes.items.len and
+                    identityUpsertStoreWritesAreNew(write_buffers.identity_upsert_write_indexes.items, overwritten_flags) and
+                    pending_identity_visibility_summary != null and
+                    pending_identity_visibility_summary.?.tombstone_ordinals == 0 and
+                    pending_identity_visibility_summary.?.live_ordinals -| identity_live_before == n;
+                snapshot_manager.dense_append_window.record(sequence, snapshot_manager.writePlanGeneration(), inserts);
+            };
             if (profile) |active_profile| {
                 active_profile.store_prepare_ns += primary_submit_started_ns -| store_write_start_ns;
                 recordProfileNs(profile, &active_profile.primary_submit_ns, primary_submit_started_ns);

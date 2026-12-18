@@ -2167,6 +2167,38 @@ class CompareTests(unittest.TestCase):
                 compare(trials, policy="row_paired")["arms"]["row_paired"]["review"],
             )
 
+    def test_append_snapshot_requires_observed_lag_and_concurrent_writes(self):
+        arms = comparison_arms(False, "append_snapshot")
+        self.assertEqual(arms, ("shipping", "append_snapshot"))
+        trials = {a: fixture(a) for a in arms}
+        for receipt, stats in trials.values():
+            receipt["async_witness"] = True
+            stats["source_progress"]["driver_timing"] = {
+                "vector_probe_writes": {"writes_overlapping": 2}
+            }
+
+        def issues():
+            return compare(trials, policy="append_snapshot")["arms"]["append_snapshot"][
+                "review"
+            ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            path.write_text(
+                "dense append snapshot lag=0 at_ns=300\ndense append snapshot lag=5 at_ns=600\n"
+            )
+            _, m = trials["append_snapshot"]
+            m["checkpoint_work"] = checkpoint_work(path)
+            m["worker_windows"] = {"saturation": {"ingest_guest_ns": [200, 400]}}
+            self.assertIn("checkpoint_policy_not_exercised", issues())
+            path.write_text("dense append snapshot lag=5 at_ns=300\n")
+            m["checkpoint_work"] = checkpoint_work(path)
+            self.assertEqual([], issues())
+            trials["shipping"][1]["checkpoint_work"] = m["checkpoint_work"]
+            self.assertIn("contaminated_append_snapshot_control", issues())
+            trials["shipping"][1]["source_progress"]["driver_timing"] = {}
+            self.assertIn("missing_probe_overlap_shipping", issues())
+
     def test_query_scope_requires_suppressed_helpers_inside_ingestion(self):
         arms = comparison_arms(False, "query_scope")
         self.assertEqual(arms, ("shipping", "storage_io", "query_scope"))

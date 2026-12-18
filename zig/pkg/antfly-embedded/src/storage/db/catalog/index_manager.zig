@@ -1589,6 +1589,9 @@ pub const IndexManager = struct {
     /// Prepared batches compare this scalar instead of rereading and hashing
     /// the serialized catalog under the DB apply lock.
     write_plan_generation: @import("antfly_platform").atomic.Value(u64) = .init(1),
+    // Volatile evidence, serialized by apply. Never infer an append window
+    // from live counts at open, after restore, or across a sequence gap.
+    dense_append_window: DenseAppendWindow = .{},
     write_plan_cache_mutex: std.Io.Mutex = .init,
     /// Non-zero while one request is constructing the immutable plan for a
     /// cold generation. Publication is rare; acquisitions remain lock-free
@@ -2373,6 +2376,28 @@ pub const IndexManager = struct {
         bytes: u64 = 0,
     };
 
+    pub const DenseAppendWindow = struct {
+        floor: u64 = 0,
+        through: u64 = 0,
+        catalog: u64 = 0,
+
+        pub fn record(window: *@This(), sequence: u64, catalog: u64, inserts: bool) void {
+            if (!inserts or sequence == 0) {
+                window.* = .{};
+                return;
+            }
+            if (window.through != sequence - 1 or window.catalog != catalog)
+                window.floor = sequence - 1;
+            window.through = sequence;
+            window.catalog = catalog;
+        }
+
+        pub fn covers(window: @This(), ann: u64, primary: u64, catalog: u64) bool {
+            return ann != 0 and ann < primary and window.through == primary and
+                window.catalog == catalog and window.floor <= ann;
+        }
+    };
+
     // A source/posting pair may be shared by any number of concurrent queries.
     // Two slots allow a checkpoint to publish while a cold reader is paused.
     // Newer cuts use synchronized search when old readers exhaust the budget.
@@ -2430,6 +2455,7 @@ pub const IndexManager = struct {
 
     pub const DenseIndex = struct {
         snapshot_pins: DenseSnapshotPins = .{},
+        append_snapshot_reported: std.atomic.Value(bool) = .init(false),
         apply_mutex: *std.atomic.Mutex,
         capture_incarnation: u64 = 0,
         /// A certificate is checked against the resident HBC generation once.
@@ -19978,6 +20004,7 @@ pub const IndexManager = struct {
     pub const DenseReadSnapshot = struct {
         entry: *DenseIndex,
         pin_slot: usize,
+        append_lag: u64,
         ann: hbc_mod.HBCIndex.QuerySnapshot,
         source: DenseVectorLoadSession,
         previous: ?*DenseVectorLoadSession = null,
@@ -20058,20 +20085,33 @@ pub const IndexManager = struct {
     /// Candidate authority requires the committed primary snapshot as part of
     /// the generation bundle even when native vector reads need no primary IO.
     pub fn captureDenseReadSnapshotWithPrimary(self: *IndexManager, entry: *DenseIndex, sequence: u64, require_primary: bool) !?DenseReadSnapshot {
+        return self.captureDenseReadSnapshotForSearch(entry, sequence, require_primary, .exact);
+    }
+
+    pub fn captureDenseReadSnapshotForSearch(self: *IndexManager, entry: *DenseIndex, sequence: u64, require_primary: bool, mode: enum { exact, append_only, either }) !?DenseReadSnapshot {
         if (active_dense_vector_load_session != null) return declineSnapshotCapture("nested_session", sequence);
         const store = self.primary_store orelse return declineSnapshotCapture("no_primary", sequence);
         const context = entry.vector_loader_context orelse return declineSnapshotCapture("no_loader", sequence);
         var ann = entry.index.captureQuerySnapshot() orelse return declineSnapshotCapture("no_posting_generation", sequence);
         var ann_owned = true;
         defer if (ann_owned) ann.deinit();
-        if (ann.sourceSequence() != sequence) {
+        if (mode == .append_only and ann.sourceSequence() == sequence) return null;
+        const append = mode != .exact and !require_primary and
+            self.dense_append_window.covers(ann.sourceSequence(), sequence, self.writePlanGeneration());
+        if (ann.sourceSequence() != sequence and !append) {
             if (benchMetricsEnabled()) std.log.info("antfly_bench_snapshot_cut reason=ann target={d} actual={d}", .{ sequence, ann.sourceSequence() });
             return null;
         }
         const generation = self.acquireVectorBlockGeneration() orelse return declineSnapshotCapture("no_vector_generation", sequence);
         var generation_owned = true;
         defer if (generation_owned) generation.release();
-        if (!vectorBlockGenerationExactAtSequence(generation, sequence) or
+        // No existing member changed between the ANN cut and the primary
+        // snapshot. Still require an authoritative exact vector cut within
+        // that same interval. Never borrow a future or older generation.
+        const vector_cut = generation.opened.store.covered_source_sequence;
+        const compatible = append and vector_cut >= ann.sourceSequence() and vector_cut <= sequence;
+        if (append and self.vector_block_projection_dirty.load(.acquire)) return declineSnapshotCapture("dirty_append_source", sequence);
+        if (!vectorBlockGenerationExactAtSequence(generation, if (compatible) vector_cut else sequence) or
             generation.opened.scorePrecision() != .authoritative_float32)
         {
             if (benchMetricsEnabled()) std.log.info("antfly_bench_snapshot_cut reason=vector target={d} actual={d} precision={s}", .{ sequence, generation.opened.store.covered_source_sequence, @tagName(generation.opened.scorePrecision()) });
@@ -20099,6 +20139,7 @@ pub const IndexManager = struct {
         return .{
             .entry = entry,
             .pin_slot = pin_slot,
+            .append_lag = sequence - ann.sourceSequence(),
             .ann = ann,
             .source = .{
                 .context = context,

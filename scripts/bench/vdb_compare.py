@@ -1397,6 +1397,7 @@ def checkpoint_work(path, *, cuts=None):
     """Summarize worker attempts independently of published byte totals."""
     replay_pressure = []
     query_gap = []
+    append_snapshot = []
     replay_paced = []
     worker_failures = Counter()
     direct_outputs = []
@@ -1626,6 +1627,12 @@ def checkpoint_work(path, *, cuts=None):
                     counts["wal_folded_runs"] = counts.get("wal_folded_runs", 0) + int(
                         folded[1]
                     )
+            if "dense append snapshot " in line:
+                event = re.search(
+                    r"dense append snapshot lag=[1-9]\d* at_ns=([1-9]\d*)(?=\s|$)", line
+                )
+                if event:
+                    append_snapshot.append(int(event[1]))
             if "dense replay paced " in line:
                 pace = re.search(
                     r"dense replay paced delay_ms=8 at_ns=([1-9]\d*)(?=\s|$)", line
@@ -2064,6 +2071,7 @@ def checkpoint_work(path, *, cuts=None):
         "installed_worker_windows": installed_worker_windows(attempts, observed, cuts),
         "replay_pressure_ns": replay_pressure,
         "query_gap_ns": query_gap,
+        "append_snapshot_ns": append_snapshot,
         "replay_paced_ns": replay_paced,
         "derived_worker_failures": dict(worker_failures),
         "watchdog_exits": shutdown_timeouts,
@@ -6133,6 +6141,20 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         report["review"].append("no_saving_" + field)
                 if "_ranking_proof" not in base or "_ranking_proof" not in r:
                     report["review"].append("missing_ordered_comparison")
+            elif arm == "append_snapshot":
+                triggered = replay_effect(m, arm)
+                if control.get("checkpoint_work", {}).get("append_snapshot_ns"):
+                    report["review"].append("contaminated_append_snapshot_control")
+                if not r.get("_ranking_proof") or not base.get("_ranking_proof"):
+                    report["review"].append("missing_ordered_comparison")
+                for name, trial, stats in (("shipping", base, control), (arm, r, m)):
+                    overlap = (
+                        stats.get("source_progress", {}).get("driver_timing") or {}
+                    ).get("vector_probe_writes", {})
+                    if not trial.get("async_witness") or not overlap.get(
+                        "writes_overlapping"
+                    ):
+                        report["review"].append("missing_probe_overlap_" + name)
             elif arm in ("query_scope", "paced_replay"):
                 effect = "replay_paced" if arm == "paced_replay" else "query_gap"
                 triggered = replay_effect(m, effect)

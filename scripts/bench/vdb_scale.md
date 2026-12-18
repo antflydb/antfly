@@ -4391,6 +4391,48 @@ reader operations and last-reader activities correlated by lock and
 server time with the batch's apply wait. They may describe the same
 reader. The counts establish overlap, not exclusive responsibility.
 
+### Serving a supplied-vector prefix during append-only replay
+
+Compare `shipping` with `append_snapshot` using the same server,
+`--async-witness`, the 1M seed and 250K additional documents. Use
+`vdb_compare.py --policy append_snapshot --require-matched` with the
+shipping and experimental directories in that order. This arm sets
+`ANTFLY_EXPERIMENT_APPEND_SNAPSHOT=1`. It leaves the ordinary equal-cut
+policy unchanged. The option is off by default.
+
+A plain IDs-only dense read can retain a searchable ANN prefix while
+new supplied-vector documents await replay. The write path records a
+contiguous sequence window under apply admission. It checks the new
+identity count, overwrite flags and artifact counts. Updates, deletes,
+artifact-only batches, sequence gaps and catalog changes break continuity.
+Reopen starts without proof. Capture requires a matching current primary
+cut, all-visible identities and an authoritative float32 generation at
+or between the ANN and primary cuts. Existing catalog and generation pins
+remain held. Requests with filters, stored fields, TTL or authority
+requirements cannot use the relaxed cut. This gives no additional
+read-your-writes guarantee for pending vectors.
+
+The first completed lagging snapshot per index emits the lag and a
+monotonic completion timestamp. Require a positive lag inside the measured
+ingestion window, no such event in shipping and actual probe/write overlap
+in both runs. Compare writes completing inside probes, request p95/p99,
+skipped arrivals, time through searchable catch-up, ordered results and
+recovery. Overlap alone does not prove a wait. Use the separate trace
+prefix to locate the wait when needed.
+
+From `zig/` run the focused regression with
+
+```sh
+zig build install-checkpoint-layout-bench
+zig-out/bin/checkpoint-layout-bench --suite-filter 'append snapshot'
+```
+
+The test holds dense replay behind primary, pauses a pinned reader before
+scoring, acknowledges another insert, and checks the new primary row and a
+second search before releasing the first reader. The pending vector must
+stay out of both rankings. The test also checks fallback on an update,
+a later append behind the update, deletion and a vector-only mutation.
+
 ### Driver delays and sampled progress
 
 Use `--async-witness` on **every** arm of a sustained ingestion comparison.
