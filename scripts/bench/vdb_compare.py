@@ -131,7 +131,43 @@ def witness_end(rec, prior):
     return prior
 
 
-def driver_timing(records, ingestion_s, writes, arrivals=None):
+def probe_write_overlap(probes, intervals):
+    """Intersect two ordered, nonoverlapping timelines on the driver clock.
+
+    Only include acknowledged writes. A request can straddle several probes
+    and one probe can span many writes. Never subtract these seconds from
+    the throughput denominator or attribute a whole slow call to a probe.
+    """
+    i = 0
+    seconds = 0.0
+    intersecting = completed = contained = 0
+    for begin, end in intervals:
+        while i < len(probes) and probes[i][1] <= begin:
+            i += 1
+        overlap = False
+        while i < len(probes) and probes[i][0] < end:
+            left, right = probes[i]
+            duration = min(end, right) - max(begin, left)
+            if duration > 0:
+                seconds += duration
+                overlap = True
+                if end <= right:
+                    completed += 1
+                    contained += int(begin >= left)
+            if right >= end:
+                break
+            i += 1
+        intersecting += int(overlap)
+    return {
+        "write_overlap_s": seconds,
+        "writes_overlapping": intersecting,
+        "writes_completed_by_probe_end": completed,
+        "writes_fully_inside": contained,
+        "acknowledged_writes": len(intervals),
+    }
+
+
+def driver_timing(records, ingestion_s, writes, arrivals=None, write_intervals=None):
     """Partition elapsed ingestion time without changing the throughput denominator."""
     check(math.isfinite(ingestion_s) and ingestion_s > 0, "invalid ingestion time")
     check(all(math.isfinite(w) and w >= 0 for w in writes), "invalid write duration")
@@ -181,6 +217,15 @@ def driver_timing(records, ingestion_s, writes, arrivals=None):
                 totals[name] = totals.get(name, 0.0) + end - begin
                 if name == "vector_probe":
                     probes.append((begin, end))
+    if write_intervals is not None:
+        # _schedule verifies every interval against its acknowledged duration.
+        check(len(write_intervals) == len(writes), "missing acknowledged intervals")
+        result["vector_probe_writes"] = probe_write_overlap(probes, write_intervals)
+        check(
+            not result["vector_probe_writes"]["writes_overlapping"]
+            or "vector_probe" in async_totals,
+            "synchronous vector probe overlaps write",
+        )
     if arrivals is not None:
         # Membership uses the scheduled arrival, including skipped slots.
         # A slow request can straddle a boundary. This describes exposure,
@@ -301,7 +346,14 @@ def indexing_intervals(records, kind):
 
 
 def source_progress(
-    path, preload, expected_rows=None, *, ingestion_s=None, writes=None, arrivals=None
+    path,
+    preload,
+    expected_rows=None,
+    *,
+    ingestion_s=None,
+    writes=None,
+    arrivals=None,
+    write_intervals=None,
 ):
     """The primary replay target can lead even a fully synced posting WAL."""
     out = {
@@ -393,7 +445,9 @@ def source_progress(
                     previous[name] = value
     check(last is not None and last.get("phase") == "drain", "missing drain sample")
     if ingestion_s is not None:
-        out["driver_timing"] = driver_timing(loading, ingestion_s, writes, arrivals)
+        out["driver_timing"] = driver_timing(
+            loading, ingestion_s, writes, arrivals, write_intervals
+        )
     # Include the final acknowledgement as the baseline for drain.
     phases = {"ingestion": loading, "drain": loading[-1:] + draining}
     if expected_rows is not None and expected_rows > 250_000:
@@ -424,7 +478,13 @@ def source_progress(
 
 
 def checkpoint_layouts(
-    attempts, *, broad_only=False, by_trigger=False, rows_only=False, resumed_only=False
+    attempts,
+    *,
+    broad_only=False,
+    by_trigger=False,
+    rows_only=False,
+    resumed_only=False,
+    obsolete_only=False,
 ):
     """Account only for unambiguous, successful positive-prefix publications."""
     totals = {}
@@ -455,6 +515,10 @@ def checkpoint_layouts(
         prefix, build, wait, written = map(int, values)
         if not prefix:
             continue
+        if obsolete_only:
+            debt = start.get("obsolete_scan_bytes", "")
+            if kind != "full" or not debt.isdecimal() or int(debt) < 64 * 2**20:
+                continue
         if resumed_only:
             resumes = events.get("resumed", ())
             publications = events.get("published", ())
@@ -1051,6 +1115,9 @@ def checkpoint_work(path):
         "delta_threshold_coverage": delta_threshold_coverage(attempts),
         "matched_layouts": checkpoint_layouts(attempts),
         "resumed_layouts": checkpoint_layouts(attempts, resumed_only=True),
+        "resumed_obsolete_layouts": checkpoint_layouts(
+            attempts, resumed_only=True, obsolete_only=True
+        ),
         "matched_row_layouts": checkpoint_layouts(
             attempts, by_trigger=True, rows_only=True
         ),
@@ -1929,7 +1996,9 @@ def partial_ingestion(root, device):
         "io_last_sample_to_failure_observation": failure_io,
         "serving": serving_phases(samples, end)["ingestion"],
         "timing_through_cutoff_s": cutoff,
-        "driver_timing": driver_timing(records, cutoff, writes, samples),
+        "driver_timing": driver_timing(
+            records, cutoff, writes, samples, write_intervals
+        ),
         "last_sample_s": last["elapsed"],
         "last_sample_rows": last["rows"],
         "last_sample_backlog": backlog(last),
@@ -1962,6 +2031,7 @@ def diagnose(root, device):
         ingestion_s=r["ingestion_s"],
         writes=writes,
         arrivals=samples,
+        write_intervals=write_intervals,
     )
     last = None
     with path.open() as stream:
@@ -2396,6 +2466,7 @@ def read(root, device):
             ingestion_s=r["ingestion_s"],
             writes=writes,
             arrivals=samples,
+            write_intervals=write_intervals,
         ),
         "rows_per_s": rows / r["ingestion_s"],
         "tail_rows_per_s": r.get("tail_rows_per_s"),
@@ -2473,6 +2544,18 @@ def read(root, device):
     return r, metrics
 
 
+def review_refill_bytes(m, reference, findings):
+    for metric in (
+        "guest_read_bytes_per_row",
+        "read_bytes_per_row_through_validation",
+    ):
+        baseline = reference.get(metric, 0)
+        if not baseline or not m.get(metric, 0):
+            findings.append("missing_refill_" + metric)
+        elif m[metric] > baseline:
+            findings.append("higher_refill_" + metric)
+
+
 def grouped_reads(work):
     calls, entries, size = (
         work.get("published.delta.window_" + field, {}).get("total", 0)
@@ -2488,6 +2571,7 @@ POLICY_PARENT = {
     "reserve_scan_edges": "scan_edges",
     "delta_reserved": "delta_scan_edges",
     "planned_reserved": "checkpoint_plan",
+    "planned_refill": "checkpoint_plan",
     "row_reserved": "row_lifecycle",
     "row_paired": "row_reserved",
     "delta_patch_reads": "patch_window",
@@ -2946,15 +3030,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         .get("planned_directory")
                     ):
                         report["review"].append("missing_directory_plan_control")
-                    for metric in (
-                        "guest_read_bytes_per_row",
-                        "read_bytes_per_row_through_validation",
-                    ):
-                        baseline = reference.get(metric, 0)
-                        if not baseline or not m.get(metric, 0):
-                            report["review"].append("missing_refill_" + metric)
-                        elif m[metric] > baseline:
-                            report["review"].append("higher_refill_" + metric)
+                    review_refill_bytes(m, reference, report["review"])
                 if (
                     not reference.get("checkpoint_work", {})
                     .get("broad_eligible_layouts", {})
@@ -2975,6 +3051,35 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                             )
                             + metric
                         )
+            elif arm == "planned_refill":
+                reference = receipts["checkpoint_plan"][1]
+
+                def advice(stats):
+                    return (
+                        stats.get("checkpoint_work", {})
+                        .get("work", {})
+                        .get("published.delta.page_plan_calls", {})
+                        .get("total", 0)
+                    )
+
+                triggered = advice(m)
+                if not advice(reference):
+                    report["review"].append("missing_checkpoint_plan_control")
+                if counters.get("events", {}).get("invalid_page_plan"):
+                    report["review"].append("invalid_page_plan")
+                for label in ("shipping", "checkpoint_plan"):
+                    proof = receipts[label][0].get("_ranking_proof")
+                    if not proof or proof != r.get("_ranking_proof"):
+                        report["review"].append(
+                            "missing_or_different_order_vs_" + label
+                        )
+                review_refill_bytes(m, reference, report["review"])
+                for field in (
+                    "guest_reads_per_row",
+                    "reads_per_row_through_validation",
+                ):
+                    if not 0 < m.get(field, 0) < reference.get(field, 0):
+                        report["review"].append("no_refill_saving_" + field)
             elif arm in ("row_lifecycle", "row_reserved", "row_paired"):
                 evidence = lifecycle_publications(counters)
                 report["lifecycle_publications"] = evidence
@@ -3380,8 +3485,13 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                                 report["review"].append(
                                     f"write_amplification_{field}_vs_{baseline}"
                                 )
-            elif arm == "defer_wide":
-                resumed = counters.get("resumed_layouts", {})
+            elif arm in ("defer_wide", "defer_obsolete"):
+                resumed = counters.get(
+                    "resumed_obsolete_layouts"
+                    if arm == "defer_obsolete"
+                    else "resumed_layouts",
+                    {},
+                )
                 report["resumed_layouts"] = resumed
                 triggered = resumed.get("advanced", {}).get("count", 0)
                 if sum(row["count"] for row in resumed.values()) != counters.get(

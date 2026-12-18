@@ -507,6 +507,7 @@ def screen(
         raise ValueError("node caching changed output size")
     return {
         "cold": cold,
+        "input_hash": trials[0][0],
         "refill": None if directory_plan else refill,
         "localized": localized if layouts and not cut else None,
         "small_delta": small_delta,
@@ -520,6 +521,85 @@ def screen(
         "trials": rows,
         "diagnostic_only": True,
     }
+
+
+def compare_cut_pairs(full, delta):
+    """Pair separately sealed layouts without assuming interleaved timing."""
+    for field in ("sample_sha256", "binary_sha256", "input_hash", "ordered"):
+        if not full.get(field) or full[field] != delta.get(field):
+            raise ValueError("unmatched layout " + field)
+    base = [
+        m
+        for m in full["trials"]
+        if m.get("sampled_refill")
+        and m.get("directory_plan")
+        and m.get("checkpoint_reader") == "active"
+    ]
+    other = delta["trials"]
+    for pair in (base, other):
+        if len(pair) != 2 or cycle_signature(
+            pair[0], include_output=True
+        ) != cycle_signature(pair[1], include_output=True):
+            raise ValueError("unstable layout pair")
+    reference = base[0]
+    for trial in [*base, *other]:
+        if not trial.get("lifecycle reads") or "reader drain ms" not in trial:
+            raise ValueError("missing lifecycle or reader")
+        if cycle_signature(trial) != cycle_signature(reference) or [
+            c["writer_work"] for c in trial["cycles"]
+        ] != [c["writer_work"] for c in reference["cycles"]]:
+            raise ValueError("different checkpoint workload")
+    return {
+        **delta,
+        "full_reference": base,
+        "diagnostic_only": True,
+        "interleaved": False,
+    }
+
+
+def compare_cut_refill(folder, reference):
+    full = screen(
+        reference,
+        True,
+        small_delta=True,
+        layouts=True,
+        cut=True,
+        flatten=True,
+        worker=True,
+        directory_plan=True,
+    )
+    read = verified_reader(folder)
+    sample = read("sample.sha256").strip()
+    if not re.fullmatch(r"[0-9a-f]{64}  .+", sample) or read("order").split() != [
+        "coupled",
+        "coupled",
+    ]:
+        raise ValueError("invalid planned delta pair")
+    trials = [
+        node_trial(
+            read(f"{i}-coupled.log"),
+            "delta",
+            True,
+            small_delta=True,
+            refill=True,
+            sampled=True,
+            prefetch=True,
+            cut=True,
+        )
+        for i in (1, 2)
+    ]
+    if trials[0][:2] != trials[1][:2]:
+        raise ValueError("delta input or ordered results changed")
+    return compare_cut_pairs(
+        full,
+        {
+            "sample_sha256": sample[:64],
+            "binary_sha256": read("binary.sha256")[:64],
+            "input_hash": trials[0][0],
+            "ordered": trials[0][1],
+            "trials": [m for _, _, m in trials],
+        },
+    )
 
 
 def append_windows(result, folder, reference, *, comparison_build=False):
@@ -1057,6 +1137,13 @@ def compare_wal(folder, planned, *, short=False):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "layouts-cut-refill":
+        print(
+            json.dumps(
+                compare_cut_refill(Path(sys.argv[2]), Path(sys.argv[3])), indent=2
+            )
+        )
+        sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] in (
         "layouts-cut",
         "layouts-flatten",
