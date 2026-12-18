@@ -1314,3 +1314,101 @@ test "DB index request races VOPR exact replays delete materialize and capture h
     for (TextAdmissionScenario.mode_ids) |mode_id| try runAdmissionMode(allocator, mode_id);
     for (ManagedReadinessScenario.mode_ids) |mode_id| try runManagedReadinessMode(allocator, mode_id);
 }
+
+// Interleave two domains sharing an entity name across a lost promotion
+// acknowledgement. A copied resolution must never reach the entity sink.
+const DomainPromotion = struct {
+    pub const name: []const u8 = "db-index-domain-promotion";
+    pub const version: u32 = 1;
+    const safe = vopr.id.stable("property", name ++ ".isolated");
+    const recovered = vopr.id.stable("property", name ++ ".recovered");
+    pub const properties = &[_]vopr.property.Declaration{
+        .{ .id = safe, .name = name ++ ".isolated", .kind = .always },
+        .{ .id = recovered, .name = name ++ ".recovered", .kind = .reachable },
+    };
+    const lost = vopr.id.stable("transition", name ++ ".lost");
+    const other = vopr.id.stable("transition", name ++ ".other");
+    const retry = vopr.id.stable("transition", name ++ ".retry");
+    const crossed = vopr.id.stable("transition", name ++ ".crossed");
+    const red = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const blue = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const base = "source://job/01234567-89ab-cdef-0123-456789abcdef/records/k1/";
+    const first = base ++ red ++ "/" ++ "1111111111111111111111111111111111111111111111111111111111111111";
+    const second = base ++ blue ++ "/" ++ "2222222222222222222222222222222222222222222222222222222222222222";
+    pub const World = struct {
+        fixture: @import("antfly_local_sources").storage_db_promotion_runtime.DomainReplayFixture,
+        dropped: bool = false,
+        published: bool = false,
+        retried: bool = false,
+        rejected: bool = false,
+        isolated: bool = true,
+        steps: u8 = 0,
+    };
+    pub fn init(a: std.mem.Allocator) !World {
+        return .{ .fixture = .init(a) };
+    }
+    pub fn deinit(w: *World, _: std.mem.Allocator) void {
+        w.fixture.deinit();
+    }
+    pub fn enumerate(w: *World, list: *vopr.transition.List, a: std.mem.Allocator) !void {
+        if (!w.dropped) try list.append(a, .{ .id = lost, .name = name ++ ".lost", .kind = .workload });
+        if (!w.published) try list.append(a, .{ .id = other, .name = name ++ ".other", .kind = .workload });
+        if (w.dropped and !w.retried) try list.append(a, .{ .id = retry, .name = name ++ ".retry", .kind = .maintenance });
+        if (w.retried and w.published and !w.rejected) try list.append(a, .{ .id = crossed, .name = name ++ ".crossed", .kind = .maintenance });
+    }
+    pub fn execute(w: *World, t: vopr.transition.Transition, events: *vopr.event.Sink, a: std.mem.Allocator) !vopr.outcome.TransitionOutcome {
+        const before = w.fixture.calls();
+        if (t.id == crossed) {
+            w.fixture.step(first, false, second) catch |err| {
+                if (err != error.InvalidResolverConfig) return err;
+                w.rejected = true;
+            };
+            w.isolated = w.isolated and w.rejected and w.fixture.calls() == before;
+        } else {
+            const is_blue = t.id == other;
+            w.fixture.step(if (is_blue) second else first, t.id == lost, null) catch |err| {
+                if (err != error.HttpConnectionClosing or t.id != lost) return err;
+                w.dropped = true;
+            };
+            if (is_blue) w.published = true;
+            if (t.id == retry) w.retried = true;
+            const expected = if (is_blue) "knowledge/v1/facts/" ++ blue ++ "/alice" else "knowledge/v1/facts/" ++ red ++ "/alice";
+            w.isolated = w.isolated and w.fixture.calls() == before + 1 and std.mem.eql(u8, w.fixture.lastKey(), expected);
+        }
+        w.steps += 1;
+        try events.emitNamed(a, .state_change, t.name, w.steps);
+        return .applied();
+    }
+    pub fn evaluate(w: *World, sink: *vopr.property.Sink, a: std.mem.Allocator) !void {
+        try sink.check(a, safe, w.isolated);
+        try sink.check(a, recovered, done(w));
+    }
+    pub fn observe(w: *World, builder: *vopr.observation.Builder, a: std.mem.Allocator) !void {
+        try builder.addNamed(a, name ++ ".calls", @intCast(w.fixture.calls()));
+        try builder.addNamed(a, name ++ ".rejected", @intFromBool(w.rejected));
+        try builder.addNamed(a, name ++ ".isolated", @intFromBool(w.isolated));
+    }
+    pub fn healthSnapshot(w: *World) vopr.health.Snapshot {
+        return .{ .progress_expected = true, .progress_units = w.steps, .consistency_valid = w.isolated, .cleanup_complete = done(w) };
+    }
+    pub fn done(w: *World) bool {
+        return w.rejected and w.fixture.calls() == 3;
+    }
+};
+
+test "DB index request races VOPR exact replays shared resolver promotion after lost acknowledgement" {
+    const S = DomainPromotion;
+    const a = std.testing.allocator;
+    for ([_][4]u64{
+        .{ S.lost, S.other, S.retry, S.crossed },
+        .{ S.other, S.lost, S.retry, S.crossed },
+        .{ S.lost, S.retry, S.other, S.crossed },
+    }) |order| {
+        var script = vopr.choice.Scripted{ .selections = &order };
+        var artifact = try vopr.runner.run(S, a, script.source(), .{ .system = "antfly", .transition_budget = 4, .source_revision = "knowledge-domain-v1", .target = "native", .optimize = @tagName(builtin.mode) });
+        defer artifact.deinit();
+        try std.testing.expectEqual(@as(u64, 0), artifact.summary.?.property_failures);
+        var replay = try vopr.replay.exact(S, a, &artifact);
+        replay.deinit();
+    }
+}

@@ -18,6 +18,8 @@ package sources
 import (
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestPrivateKnowledgeDomains(t *testing.T) {
@@ -149,5 +151,105 @@ func TestPrivateKnowledgeDomains(t *testing.T) {
 		if err := bad.validate(); err == nil {
 			t.Fatal("accepted invalid deployment")
 		}
+	}
+}
+
+func sharedKnowledgeFixture(t *testing.T, endpoint string) (Profile, KnowledgeDomains) {
+	t.Helper()
+	domains := KnowledgeDomains{
+		{SharedGroup: "contacts", TenantID: "one", AudienceID: "red", SourceID: testSourceID},
+		{SharedGroup: "contacts", TenantID: "one", AudienceID: "blue", SourceID: "22222222-2222-4222-8222-222222222222"},
+		{SharedGroup: "contacts", TenantID: "two", AudienceID: "red", SourceID: "33333333-3333-4333-8333-333333333333"},
+		{SharedGroup: "contacts", TenantID: "one", AudienceID: "red", SourceID: "44444444-4444-4444-8444-444444444444"},
+	}
+	profile := Profile{Version: 1, Endpoint: endpoint, Connections: map[string]Connection{"local": {Provider: ProviderLocal}}}
+	for _, d := range domains {
+		input, _, err := d.Tables()
+		require.NoError(t, err)
+		ns, err := d.RecordNamespace()
+		require.NoError(t, err)
+		plan, k, artifact, err := d.BuildKnowledgeProcessing(KnowledgePreset{Name: "facts", Field: "facts", Resolver: map[string]any{"promote": true}})
+		require.NoError(t, err)
+		profile.Sources = append(profile.Sources, Source{ID: d.SourceID, Identity: Identity{Namespace: ns}, Table: input, Connection: "local", Permissions: &Permissions{Readers: []string{d.TenantID + "-" + d.AudienceID}}, SearchVersion: 2, Artifacts: []ArtifactBinding{artifact}, Knowledge: &k, Processing: &plan})
+	}
+	for i, d := range domains {
+		var err error
+		domains[i], err = d.Pin(profile)
+		require.NoError(t, err)
+	}
+	return profile, domains
+}
+
+func TestSharedKnowledgeDomains(t *testing.T) {
+	profile, domains := sharedKnowledgeFixture(t, "http://127.0.0.1:8080")
+	r := Runner{Profile: cloneProfile(profile), KnowledgeDomains: domains, StateDir: "state", CatalogPath: "catalog"}
+	require.NoError(t, r.validate())
+	ns := func(i int) string { return profile.Sources[i].Knowledge.Entities[0].Namespace }
+	for i, s := range profile.Sources {
+		require.Equal(t, profile.Sources[0].Table, s.Table)
+		require.Equal(t, profile.Sources[0].Processing, s.Processing)
+		require.Equal(t, profile.Sources[0].Knowledge.Entities[0].Table, s.Knowledge.Entities[0].Table)
+		key, err := IdentityKey(s.ID, s.Identity.Namespace, "report", "doc")
+		require.NoError(t, err)
+		require.True(t, strings.HasPrefix(key, RecordPrefix(s.ID)+"k1/"+strings.TrimPrefix(s.Identity.Namespace, "knowledge/v1/")+"/"))
+		b := Binding{Table: s.Table, ID: s.ID, Knowledge: s.Knowledge, AcquisitionID: domains[i].AcquisitionID}
+		approved, err := domains.CatalogAudience(profile, profile.Endpoint, b)
+		require.NoError(t, err)
+		require.Equal(t, s.Knowledge.Audience, approved)
+		resources, err := EntityResources(b, "facts")
+		require.NoError(t, err)
+		require.NotContains(t, resources, "render")
+		require.NotContains(t, resources, "resolve")
+		_, err = EntityCurationResources(b, "facts", ns((i+1)%3)+"person/alice")
+		require.Error(t, err)
+		other := b
+		other.Knowledge = profile.Sources[(i+1)%3].Knowledge
+		_, err = domains.CatalogAudience(profile, profile.Endpoint, other)
+		require.Error(t, err)
+		req := KnowledgeRequest{Graph: "facts", Entity: "facts", Start: []string{ns(i) + "person/alice"}}
+		wire, err := BuildKnowledgeQuery(b, req, s.Knowledge.Audience)
+		require.NoError(t, err)
+		require.Contains(t, string(wire), "/metadata/security_domain")
+		req.Start = []string{ns((i+1)%3) + "person/alice"}
+		_, err = BuildKnowledgeQuery(b, req, s.Knowledge.Audience)
+		require.Error(t, err)
+		req.Entity = ""
+		_, err = BuildKnowledgeQuery(b, req, s.Knowledge.Audience)
+		require.Error(t, err)
+	}
+	require.Equal(t, ns(0), ns(3))
+	require.NotEqual(t, ns(0), ns(1))
+	require.NotEqual(t, ns(0), ns(2))
+	r.Profile.Sources[0].Identity.Namespace = r.Profile.Sources[1].Identity.Namespace
+	require.Error(t, r.validate())
+	r.Profile = cloneProfile(profile)
+	r.Profile.Sources[0].Knowledge.Entities[0].Namespace = ns(1)
+	require.Error(t, r.validate())
+	r.Profile = cloneProfile(profile)
+	r.KnowledgeDomains = nil
+	r.KnowledgeAudience = profile.Sources[0].Knowledge.Audience
+	require.Error(t, r.validate())
+}
+
+func TestSharedKnowledgeRejectsIncompatiblePins(t *testing.T) {
+	for _, change := range []string{"permissions", "expiry", "recipe"} {
+		t.Run(change, func(t *testing.T) {
+			profile, domains := sharedKnowledgeFixture(t, "http://127.0.0.1:8080")
+			source := &profile.Sources[3]
+			switch change {
+			case "permissions":
+				source.Permissions.Readers = []string{"other"}
+			case "expiry":
+				source.PermissionTTLSeconds = 300
+			case "recipe":
+				plan, k, artifact, err := domains[3].BuildKnowledgeProcessing(KnowledgePreset{Name: "people", Field: "facts"})
+				require.NoError(t, err)
+				source.Processing, source.Knowledge, source.Artifacts = &plan, &k, []ArtifactBinding{artifact}
+			}
+			var err error
+			domains[3], err = domains[3].Pin(profile)
+			require.NoError(t, err)
+			require.Error(t, domains.validate(profile, ""))
+		})
 	}
 }

@@ -221,7 +221,7 @@ class ProcessingJobRequest(TypedDict):
 
 class KnowledgeDeclaration(TypedDict):
     version: Literal[1]
-    mode: Literal["instance_one_audience", "private_source_tables"]
+    mode: Literal["instance_one_audience", "private_source_tables", "shared_domain_tables"]
     audience: str
     entities: NotRequired[list[EntityBinding]]
     graphs: NotRequired[list[GraphBinding]]

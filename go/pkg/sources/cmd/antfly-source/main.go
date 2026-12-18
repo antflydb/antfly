@@ -72,7 +72,7 @@ func run() error {
 		return migrateLocal(os.Args[2:])
 	}
 	flags := flag.NewFlagSet("antfly-source sync", flag.ContinueOnError)
-	knowledgeDomains := flags.String("knowledge-domains", "", "operator-controlled private source domain bindings JSON")
+	knowledgeDomains := flags.String("knowledge-domains", "", "operator-controlled domain bindings JSON for private or shared knowledge tables")
 	knowledgeAudience := flags.String("knowledge-audience", "", "operator assertion of one native instance audience")
 	profile := flags.String("config", "", "source profile JSON")
 	state := flags.String("state-dir", "", "private durable state directory")

@@ -34,8 +34,8 @@ func knowledgeCommand(args []string) error {
 	entity := flags.String("entity", "", "entity binding for namespaced canonical start keys")
 	graph := flags.String("graph", "", "graph binding")
 	start := flags.String("start", "", "exact native node key")
-	private := flags.String("knowledge-domains", "", "operator-controlled private source domain bindings JSON")
-	profilePath := flags.String("config", "", "approved source profile for private domains")
+	private := flags.String("knowledge-domains", "", "operator-controlled domain bindings JSON for private or shared knowledge tables")
+	profilePath := flags.String("config", "", "approved source profile for pinned domains")
 	audience := flags.String("knowledge-audience", "", "operator assertion of one native instance audience")
 	valid := flags.String("valid-at", "", "relationship valid instant (RFC3339)")
 	known := flags.String("known-at", "", "knowledge instant (RFC3339; current retained metadata only)")
@@ -73,9 +73,9 @@ func knowledgeCommand(args []string) error {
 	for _, binding := range catalog.Sources {
 		if binding.ID == *source {
 			approved := *audience
-			if *private != "" || binding.Knowledge != nil && binding.Knowledge.Mode == "private_source_tables" {
+			if *private != "" || binding.Knowledge != nil && (binding.Knowledge.Mode == "private_source_tables" || binding.Knowledge.Mode == "shared_domain_tables") {
 				if approved != "" || *profilePath == "" || *private == "" {
-					return fmt.Errorf("private domains require --config and --knowledge-domains")
+					return fmt.Errorf("pinned domains require --config and --knowledge-domains")
 				}
 				domains, err := loadKnowledgeDomains(*private)
 				if err != nil {

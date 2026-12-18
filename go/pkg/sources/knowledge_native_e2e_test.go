@@ -412,3 +412,137 @@ func TestNativeSourceKnowledgePrivateDomains(t *testing.T) {
 	check(0, false)
 	check(1, true)
 }
+
+func TestNativeSourceKnowledgeSharedDomains(t *testing.T) {
+	testSharedKnowledgeOwner(t, false)
+}
+
+func TestNativeSourceKnowledgeSharedAfterRestart(t *testing.T) {
+	if os.Getenv("ANTFLY_SOURCES_KNOWLEDGE_RESTART_STATE") == "" {
+		t.Skip("requires disposable owner restart")
+	}
+	testSharedKnowledgeOwner(t, true)
+}
+
+func testSharedKnowledgeOwner(t *testing.T, restarted bool) {
+	endpoint := os.Getenv("ANTFLY_SOURCES_E2E_URL")
+	if endpoint == "" {
+		t.Skip("requires disposable native owner")
+	}
+	u, err := url.Parse(endpoint)
+	require.NoError(t, err)
+	require.True(t, u.Scheme == "http" && net.ParseIP(u.Hostname()).IsLoopback())
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	p := &Publisher{Endpoint: endpoint}
+	profile, domains := sharedKnowledgeFixture(t, endpoint)
+	require.NoError(t, domains.validate(profile, ""))
+	s := profile.Sources[0]
+	entityTable := s.Knowledge.Entities[0].Table
+	key := func(i int) string {
+		source := profile.Sources[i]
+		id, err := IdentityKey(source.ID, source.Identity.Namespace, "report", "doc")
+		require.NoError(t, err)
+		return id
+	}
+	if !restarted {
+		require.NoError(t, p.EnsureProfileTable(ctx, s.Table, profile.Sources))
+		require.NoError(t, p.EnsureTable(ctx, entityTable))
+		rows := map[string]any{}
+		for i, src := range profile.Sources {
+			require.NoError(t, ReconcileSourceSearch(ctx, p, src, src.Knowledge.Audience))
+			// The same names and local IDs occur in every domain. An external
+			// string in the second relationship must never become an endpoint.
+			// Forge source.id on one input to verify that edge ownership comes
+			// from the record key, even when the graph template reads this field.
+			claimed := src.ID
+			if i == 0 {
+				claimed = profile.Sources[3].ID
+			}
+			rows[key(i)] = map[string]any{
+				"source_id": src.ID, "doc_type": "source_item", "source": map[string]any{"id": claimed, "revision": "r1", "uri": "local:///report"}, "permissions": map[string]any{"public": false},
+				"facts": map[string]any{"entities": []any{
+					map[string]any{"id": "a", "text": "Alice", "label": "person"},
+					map[string]any{"id": "b", "text": "Acme", "label": "org"}},
+					"relations": []any{
+						map[string]any{"id": fmt.Sprintf("proof-%d", i), "source": "a", "target": "b", "type": "WORKS_FOR"},
+						map[string]any{"id": "same-member", "source": "a", "target": "b", "type": "WORKS_FOR"},
+						map[string]any{"id": "external-claim", "source": "a", "target": profile.Sources[(i+1)%3].Knowledge.Entities[0].Namespace + "org/acme", "type": "WORKS_FOR"},
+					}},
+			}
+		}
+		_, err = p.call(ctx, "POST", tablePath(s.Table)+"/batch", map[string]any{"inserts": rows, "sync_level": "write"})
+		require.NoError(t, err)
+	}
+	until := time.Now().Add(3 * time.Minute).Unix()
+	alice := make([]string, len(profile.Sources))
+	for i := range alice {
+		alice[i] = "person/alice"
+	}
+	check := func(i int, present bool) {
+		src := profile.Sources[i]
+		b := Binding{ID: src.ID, Table: s.Table, Knowledge: src.Knowledge, Status: "searchable", ValidUntil: &until}
+		ns := src.Knowledge.Entities[0].Namespace
+		q := KnowledgeRequest{Graph: "facts", Entity: "facts", Start: []string{ns + alice[i]}, Depth: 2, Limit: 10}
+		var raw []byte
+		var last error
+		if !assert.Eventually(t, func() bool {
+			raw, last = p.QueryKnowledge(ctx, b, q, src.Knowledge.Audience)
+			return last == nil && strings.Contains(string(raw), fmt.Sprintf("proof-%d", i)) == present &&
+				strings.Contains(string(raw), "same-member") == present
+		}, 30*time.Second, 200*time.Millisecond) {
+			t.Fatalf("shared graph %d present=%v error=%v result=%.1300s status=%+v", i, present, last, raw, ObserveKnowledge(ctx, p, b, src.Knowledge.Audience))
+		}
+		require.NotContains(t, string(raw), "external-claim")
+		for j := range profile.Sources {
+			if i != j {
+				require.NotContains(t, string(raw), fmt.Sprintf("proof-%d", j))
+			}
+		}
+		if present {
+			require.Contains(t, string(raw), ns+"org/acme")
+			require.EventuallyWithT(t, func(attempt *assert.CollectT) {
+				doc, err := p.call(ctx, "GET", tablePath(entityTable)+"/documents/"+url.PathEscape(ns+alice[i]), nil)
+				require.NoError(attempt, err)
+				require.Contains(attempt, string(doc), "Alice")
+			}, 20*time.Second, 200*time.Millisecond)
+		}
+	}
+	for i := range profile.Sources {
+		check(i, true)
+	}
+	if restarted {
+		_, err = p.call(ctx, "POST", tablePath(s.Table)+"/batch", map[string]any{"deletes": []string{key(0)}, "sync_level": "full_index"})
+		require.NoError(t, err)
+		for i := range profile.Sources {
+			check(i, i != 0)
+		}
+		// Exercise the entity authority itself, bypassing the Go query builder.
+		// Include a same-domain control so a missing route cannot pass this test.
+		blue := profile.Sources[1].Knowledge.Entities[0].Namespace
+		red := s.Knowledge.Entities[0].Namespace
+		entity := tablePath(entityTable) + "/entities/" + url.PathEscape(blue+"person/alice")
+		proposals := tablePath(entityTable) + "/curation/proposals"
+		_, err = p.call(ctx, "POST", proposals, map[string]any{"action": "merge", "key": blue + "person/alice", "into": red + "person/alice"})
+		var denial *PublishHTTPError
+		require.ErrorAs(t, err, &denial)
+		require.Equal(t, 400, denial.Status)
+		// A proposal can create the authority before the first namespace
+		// header. The first valid merge must still install that header.
+		_, err = p.call(ctx, "POST", proposals, map[string]any{"action": "suppress", "key": blue + "person/unused"})
+		require.NoError(t, err)
+		_, err = p.call(ctx, "POST", entity+":merge", map[string]any{"into": red + "person/alice"})
+		require.ErrorAs(t, err, &denial)
+		require.Equal(t, 400, denial.Status)
+		_, err = p.call(ctx, "POST", entity+":merge", map[string]any{"into": blue + "person/curated", "wait": map[string]any{"timeout_ms": 5000}})
+		require.NoError(t, err)
+		redirect, err := p.call(ctx, "GET", entity+"/redirects", nil)
+		require.NoError(t, err)
+		require.Contains(t, string(redirect), blue+"person/curated")
+		require.NotContains(t, string(redirect), red)
+		alice[1] = "person/curated"
+		check(1, true)
+		check(2, true)
+		check(3, true)
+	}
+}

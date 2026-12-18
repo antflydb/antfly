@@ -45319,7 +45319,7 @@ pub const RaftApplyStore = struct {
                         table.restore_backup_id = "";
                         table.restore_location = "";
                         var table_key_buf: [256]u8 = undefined;
-                        var prepared = (try self.prepareTableRecordWithNativePublicationTxnMode(txn, group_id, try tableKeyForGroup(&table_key_buf, group_id, table.table_id), table, false, publication_sequences, &.{}, if (table.sql_persistence != null) .{ .plan_id = job.value.plan.id, .plan_digest = job.value.plan_digest } else null, null)) orelse {
+                        var prepared = (try self.prepareTableRecordWithNativePublicationTxnMode(txn, group_id, try tableKeyForGroup(&table_key_buf, group_id, table.table_id), table, false, publication_sequences, &.{}, if (table.sql_persistence != null) .{ .plan_id = job.value.plan.id, .plan_digest = job.value.plan_digest } else null, null, .catalog)) orelse {
                             return;
                         };
                         errdefer prepared.deinit(self.alloc);
@@ -46827,7 +46827,7 @@ pub const RaftApplyStore = struct {
         if (!try self.relationalDefinitionsRetainedForMutationTxn(txn, group_id, current, replacement)) return false;
         if ((try self.loadTableTransitionFenceTxn(txn, group_id, current.table_id)).active()) return false;
         if (metadata_table_manager.tableDefinitionsEqual(current, replacement)) return true;
-        var prepared = (try self.prepareTableRecordWithNativePublicationTxnMode(txn, group_id, key, replacement, false, .{}, renames, null, publication)) orelse return false;
+        var prepared = (try self.prepareTableRecordWithNativePublicationTxnMode(txn, group_id, key, replacement, false, .{}, renames, null, publication, .catalog)) orelse return false;
         defer prepared.deinit(self.alloc);
         // No candidate or policy effect is staged before every existing
         // table writer precondition has produced its exact prepared record.
@@ -47234,6 +47234,10 @@ pub const RaftApplyStore = struct {
                 if (@import("../resolver_authority.zig").isNative(old) and !try resolverNamespaceAdoptionAllowedTxn(txn, group_id, a, previous, record)) return null;
             }
         }
+        return self.validateResolverProjectionTxn(a, txn, group_id, record);
+    }
+
+    fn validateResolverProjectionTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_id: u64, record: metadata.TableRecord) !?metadata.TableRecord {
         if (record.indexes_json.len == 0) return record;
         const root = try std.json.parseFromSliceLeaky(std.json.Value, a, record.indexes_json, .{});
         if (!try self.resolverSourceCurationAllowedTxn(a, txn, group_id, record, root)) return null;
@@ -47563,9 +47567,13 @@ pub const RaftApplyStore = struct {
                 var replacement = current;
                 replacement.indexes_json = try std.json.Stringify.valueAlloc(a, root, .{});
                 try bridge.flush(a);
-                // Only private resolver discovery references changed. Schema,
-                // physical identity and all other metadata match the live proof.
-                try self.putTableRecordTxnModeRaw(txn, group, table_key, replacement, true);
+                // Only this fenced authority transaction may add discovery
+                // headers to an existing native store (e.g. the first merge
+                // after a proposal). Ordinary DDL must preserve the headers.
+                // Recheck source policy, projections and table admission.
+                var prepared = (try self.prepareTableRecordWithNativePublicationTxnMode(txn, group, table_key, replacement, true, .{}, &.{}, null, null, .resolver_authority)) orelse return error.GenerationPublicationChanged;
+                defer prepared.deinit(self.alloc);
+                try self.writePreparedTableRecordTxn(txn, group, table_key, prepared);
                 definition_changed = true;
             }
         }
@@ -48200,7 +48208,7 @@ pub const RaftApplyStore = struct {
         var active: ?[]const u8 = if (continuation) |value| value.namespace_template else null;
         var after: ?[]const u8 = if (continuation) |value| value.after else null;
         if (active) |template| {
-            const static_prefix = template[0 .. std.mem.indexOf(u8, template, "{{") orelse template.len];
+            const static_prefix = resolver_curation.routePrefix(template);
             if (position.length != static_prefix.len or !resolver_curation.keyInNamespace(template, input.key)) return error.InvalidResolverCurationRequest;
             const expected_route = try std.fmt.allocPrint(a, "{s}route/{s}/{s}", .{ route_root, try NamespaceRoutes.digest(a, static_prefix), try NamespaceRoutes.digest(a, template) });
             if (position.after == null or !std.mem.eql(u8, position.after.?, expected_route)) return error.InvalidResolverCurationRequest;
@@ -48338,8 +48346,9 @@ pub const RaftApplyStore = struct {
     }
 
     fn resolverNamespaceAdoptionAllowedTxn(txn: *docstore.DocStore.Txn, group_id: u64, a: std.mem.Allocator, previous: metadata.TableRecord, next: metadata.TableRecord) !bool {
-        if (next.indexes_json.len == 0 or std.mem.eql(u8, previous.indexes_json, next.indexes_json)) return true;
-        const root = try std.json.parseFromSliceLeaky(std.json.Value, a, next.indexes_json, .{});
+        if (std.mem.eql(u8, previous.indexes_json, next.indexes_json)) return true;
+        // Empty metadata is also a request to remove any existing headers.
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, a, if (next.indexes_json.len == 0) "{}" else next.indexes_json, .{});
         const prior_root = try std.json.parseFromSliceLeaky(std.json.Value, a, if (previous.indexes_json.len == 0) "{}" else previous.indexes_json, .{});
         if (@import("../resolver_authority.zig").isNative(prior_root)) {
             inline for (.{ "_resolver_record_store", "_resolver_record_owners", "_resolver_namespaces", "_curation_proposals" }) |key| {
@@ -49402,7 +49411,7 @@ pub const RaftApplyStore = struct {
         sequence_overlay: sql_sequence_bindings.Overlay,
         explicit_renames: []const object_annotations.Rename,
     ) !?PreparedTableRecordWrite {
-        return self.prepareTableRecordWithNativePublicationTxnMode(txn, group_id, key, input_record, published_fk_generation, sequence_overlay, explicit_renames, null, null);
+        return self.prepareTableRecordWithNativePublicationTxnMode(txn, group_id, key, input_record, published_fk_generation, sequence_overlay, explicit_renames, null, null, .catalog);
     }
 
     fn prepareTableRecordWithNativePublicationTxnMode(
@@ -49416,11 +49425,15 @@ pub const RaftApplyStore = struct {
         explicit_renames: []const object_annotations.Rename,
         native_publication: ?@import("../sql/relation_lifecycle/attestation.zig").CreationScope,
         policy_publication: ?sql_policies.Publication,
+        origin: enum { catalog, resolver_authority },
     ) !?PreparedTableRecordWrite {
         if (try scope_retirement.member(txn, group_id, .table, input_record.table_id) != null) return error.TableTransitionActive;
         var resolver_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer resolver_arena.deinit();
-        const record = (try self.admittedResolverProjectionTxn(resolver_arena.allocator(), txn, group_id, input_record)) orelse return null;
+        const record = (switch (origin) {
+            .catalog => try self.admittedResolverProjectionTxn(resolver_arena.allocator(), txn, group_id, input_record),
+            .resolver_authority => try self.validateResolverProjectionTxn(resolver_arena.allocator(), txn, group_id, input_record),
+        }) orelse return null;
         sql_native_indexes.validateStoredGinBindings(resolver_arena.allocator(), record.schema_json, record.indexes_json, record.sql_native_indexes_json) catch |err| switch (err) {
             error.InvalidSchemaUpdateRequest => return null,
             else => return err,
@@ -77410,10 +77423,12 @@ test "resolver curation namespace propagation native authority commits deltas an
     try std.testing.expectEqual(@as(u64, 1), view.namespaces[0].head.revision);
     try std.testing.expectEqualStrings("concept/b", view.namespaces[0].namespace.merges[0].target);
     // Ordinary DDL cannot remove or replace native authority references.
-    var bypass = table;
-    bypass.indexes_json = "{}";
-    try store.applyStandaloneCommand(group, .{ .compare_and_replace_table = .{ .expected = table, .replacement = bypass } });
-    try std.testing.expectEqualStrings(table.indexes_json, (try store.getTable(scratch, group, 1)).?.indexes_json);
+    for ([_][]const u8{ "{}", "" }) |empty| {
+        var bypass = table;
+        bypass.indexes_json = empty;
+        try store.applyStandaloneCommand(group, .{ .compare_and_replace_table = .{ .expected = table, .replacement = bypass } });
+        try std.testing.expectEqualStrings(table.indexes_json, (try store.getTable(scratch, group, 1)).?.indexes_json);
+    }
     var next = namespace;
     next.revision = 2;
     next.merges = &.{};
@@ -87244,7 +87259,7 @@ test "SQL native image publication captures recovering hidden proof before creat
             var key: [320]u8 = undefined;
             const table_key = try tableKeyForGroup(&key, group, table.table_id);
             try std.testing.expect((try sql_relation_lifetimes.read(a, &txn, group, table.table_id)) == null);
-            var prepared = (try store.prepareTableRecordWithNativePublicationTxnMode(&txn, group, table_key, table, false, .{}, &.{}, scope, null)) orelse return error.TestUnexpectedResult;
+            var prepared = (try store.prepareTableRecordWithNativePublicationTxnMode(&txn, group, table_key, table, false, .{}, &.{}, scope, null, .catalog)) orelse return error.TestUnexpectedResult;
             defer prepared.deinit(backing);
             try std.testing.expectEqualSlices(u8, &try proof.digest(), &try prepared.native_initialized.?.digest());
             var missing_capture = prepared;
@@ -87502,7 +87517,7 @@ test "SQL native image published restore proof binds full current metadata acros
             // No physical install/activation ACK is fabricated or asserted.
             var table_buffer: [320]u8 = undefined;
             const table_key = try tableKeyForGroup(&table_buffer, group, table.table_id);
-            var prepared = (try store.prepareTableRecordWithNativePublicationTxnMode(&txn, group, table_key, table, false, .{}, &.{}, scope, null)) orelse return error.TestUnexpectedResult;
+            var prepared = (try store.prepareTableRecordWithNativePublicationTxnMode(&txn, group, table_key, table, false, .{}, &.{}, scope, null, .catalog)) orelse return error.TestUnexpectedResult;
             defer prepared.deinit(backing);
             try store.writePreparedTableRecordTxn(&txn, group, table_key, prepared);
             try txn.put(try rangeKeyForGroup(&key, group, range.group_id), try encodeRangeRecord(a, range));

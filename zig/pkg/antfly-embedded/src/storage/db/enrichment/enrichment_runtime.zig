@@ -34463,7 +34463,7 @@ fn runtimeGraphEndpointResolutionsAlloc(runtime: anytype, doc_key: []const u8, a
         else
             try storeGetOptionalAllocWithRetry(runtime, key);
         defer if (raw) |bytes| runtime.alloc.free(bytes);
-        try @import("../graph_endpoint_resolutions.zig").append(a, &map, raw orelse continue);
+        try @import("../graph_endpoint_resolutions.zig").appendForDocument(a, &map, raw orelse continue, cfg, doc_key);
     }
     if (!targeted) return null;
     return try std.json.Stringify.valueAlloc(runtime.alloc, std.json.Value{ .object = map }, .{});

@@ -32,7 +32,7 @@ import (
 
 func serve(args []string) error {
 	flags := flag.NewFlagSet("antfly-source serve", flag.ContinueOnError)
-	knowledgeDomains := flags.String("knowledge-domains", "", "operator-controlled private source domain bindings JSON")
+	knowledgeDomains := flags.String("knowledge-domains", "", "operator-controlled domain bindings JSON for private or shared knowledge tables")
 	knowledgeAudience := flags.String("knowledge-audience", "", "operator assertion: native instance and every input/output/API share this single audience; empty disables knowledge")
 	profile := flags.String("config", "", "initial source profile JSON (persisted runtime changes take precedence)")
 	state := flags.String("state-dir", "", "private durable state directory")

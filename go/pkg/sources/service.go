@@ -72,7 +72,7 @@ type ServiceOptions struct {
 	HybridView HybridView
 	// LiveTargets supplies authorized request-bound providers for this single-admin runtime.
 	LiveTargets func(context.Context) ([]SearchTarget, error)
-	// KnowledgeDomains selects a pinned private table pair for each source.
+	// KnowledgeDomains pins each source to private tables or a shared domain.
 	KnowledgeDomains KnowledgeDomains
 	// KnowledgeAudience requires one isolated instance audience.
 	KnowledgeAudience string

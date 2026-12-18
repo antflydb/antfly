@@ -91,7 +91,7 @@ func nativeGraphResolvers(g GraphBinding, idx nativeSearchIndex) []nativeKnowled
 	return values
 }
 func nativeEntityMatches(e EntityBinding, r nativeKnowledgeResolver) bool {
-	return r.Name == e.Resolver && r.Table == e.Table && r.SourceArtifact == e.SourceArtifact && r.ResolutionArtifact == e.ResolutionArtifact && r.CandidateKeyPrefix == e.Namespace
+	return r.Name == e.Resolver && r.Table == e.Table && r.SourceArtifact == e.SourceArtifact && r.ResolutionArtifact == e.ResolutionArtifact && r.CandidateKeyPrefix == declarations.RecipePrefix(e)
 }
 
 // Entity-only discovery has no graph-query admission step to perform this
@@ -318,6 +318,9 @@ func BuildKnowledgeQuery(b Binding, request KnowledgeRequest, audience string) (
 	if !canonicalID(b.ID) {
 		return nil, fmt.Errorf("knowledge traversal requires a source identity")
 	}
+	if b.Knowledge.Mode == management.SharedDomainTables && request.Entity == "" {
+		return nil, fmt.Errorf("shared graph requires domain-qualified entity starts")
+	}
 	start := map[string]any{"keys": request.Start}
 	if request.Entity != "" {
 		if !containsString(graph.Entities, request.Entity) {
@@ -337,6 +340,9 @@ func BuildKnowledgeQuery(b Binding, request KnowledgeRequest, audience string) (
 		}
 	}
 	filter := map[string]any{"properties": []any{map[string]any{"field": "/metadata/source_id", "op": "eq", "value": b.ID}}}
+	if b.Knowledge.Mode == management.SharedDomainTables {
+		filter["properties"] = append(filter["properties"].([]any), map[string]any{"field": "/metadata/security_domain", "op": "eq", "value": declarations.SharedDigest(audience)})
+	}
 	if b.Knowledge.Mode == management.PrivateSourceTables {
 		filter["properties"] = append(filter["properties"].([]any), map[string]any{"field": "/metadata/security_domain", "op": "eq", "value": declarations.AudiencePrefix(audience)})
 	}
@@ -495,6 +501,9 @@ func EntityResources(b Binding, name string) (map[string]string, error) {
 	for _, e := range b.Knowledge.Entities {
 		if e.Name == name {
 			base := tablePath(b.Table) + "/resolvers/" + url.PathEscape(e.Resolver)
+			if b.Knowledge.Mode == management.SharedDomainTables {
+				return map[string]string{"resolver": base, "entity_table": tablePath(e.Table)}, nil
+			}
 			return map[string]string{"resolver": base, "render": base + ":render", "resolve": base + ":resolve", "redirects": base + "/redirects", "suppressions": base + "/suppressions", "reviews": base + "/reviews", "entity_table": tablePath(e.Table)}, nil
 		}
 	}
@@ -506,6 +515,9 @@ func EntityResources(b Binding, name string) (map[string]string, error) {
 // the namespace, including coexisting recipe generations. Native authorization
 // and revision-fenced mutation semantics remain authoritative.
 func EntityCurationResources(b Binding, name, key string) (map[string]string, error) {
+	if err := checkPrivateOwner(b); err != nil {
+		return nil, err
+	}
 	if b.Knowledge == nil {
 		return nil, fmt.Errorf("unknown entity binding")
 	}

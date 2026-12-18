@@ -203,6 +203,7 @@ const ProfileValidation = struct {
             for (namespace.merges) |merge| {
                 try domains.require(prefix, merge.key);
                 try domains.require(prefix, merge.target);
+                if (domains.isShared(prefix)) try domains.requireRedirect(merge.key, merge.target);
             }
         }
         var result: ProfileValidation = .{
@@ -238,7 +239,9 @@ const ProfileValidation = struct {
             for (static) |alias| {
                 try domains.require(prefix, alias.key);
                 try domains.require(prefix, alias.target);
+                if (domains.isShared(prefix)) try domains.requireRedirect(alias.key, alias.target);
             }
+            if (domains.isShared(prefix) and (local_negative.texts.count() != 0 or local_negative.min_text_chars != 0)) return error.InvalidResolverConfig;
             var negative_keys = local_negative.keys.keyIterator();
             while (negative_keys.next()) |key| try domains.require(prefix, key.*);
         }
@@ -337,7 +340,7 @@ pub const Store = struct {
         return if (try self.backend.get(self.backend.ptr, self.a, try self.headPath(template))) |raw| try parse(Head, self.a, raw) else null;
     }
     fn headRoutePrefix(template: []const u8) []const u8 {
-        return template[0 .. std.mem.indexOf(u8, template, "{{") orelse template.len];
+        return policy.routePrefix(template);
     }
     fn indexHead(self: Store, h: Head) !void {
         const prefix = headRoutePrefix(h.key_template);
@@ -3303,7 +3306,7 @@ pub const Store = struct {
         if (try self.ownershipIndexed()) {
             const last = std.mem.lastIndexOf(u8, template, "}}") orelse return false;
             const forward = try self.ownershipIndex("forward");
-            const prefix_cut = (try forward.prefix(try Ownership.encodedKey(self.a, template[0..first], false))) orelse return false;
+            const prefix_cut = (try forward.prefix(try Ownership.encodedKey(self.a, policy.routePrefix(template), false))) orelse return false;
             const suffix = try Ownership.encodedKey(self.a, template[last + 2 ..], true);
             const reverse = try self.ownershipIndex("reverse");
             const tail = (try reverse.prefix(suffix)) orelse return false;
@@ -3408,17 +3411,22 @@ pub const Store = struct {
         try self.backend.put(self.backend.ptr, self.a, try self.headPath(h.key_template), try encode(self.a, h));
     }
     fn validateRecord(self: Store, template: []const u8, kind: Kind, raw: []const u8) !void {
+        const domains = @import("resolver_domain.zig");
+        const shared = domains.isShared(template);
+        if (shared and (kind == .text or kind == .text_origin)) return error.InvalidResolverCurationRequest;
         switch (kind) {
             .redirect => {
                 const item = try parse(resolver.KeyAlias, self.a, raw);
                 try c.validKey(item.key);
                 try c.validKey(item.target);
+                if (shared) domains.requireRedirect(item.key, item.target) catch return error.InvalidResolverCurationRequest;
                 if (!policy.keyInNamespace(template, item.key) or !policy.keyInNamespace(template, item.target) or std.mem.eql(u8, item.key, item.target)) return error.InvalidResolverCurationRequest;
             },
             .distinct => {
                 const item = try parse(c.Pair, self.a, raw);
                 try c.validKey(item.from);
                 try c.validKey(item.to);
+                if (shared) domains.requireRedirect(item.from, item.to) catch return error.InvalidResolverCurationRequest;
                 if (item.origin) |origin| try origin.validate();
                 if (!policy.keyInNamespace(template, item.from) or !policy.keyInNamespace(template, item.to) or std.mem.eql(u8, item.from, item.to)) return error.InvalidResolverCurationRequest;
             },
@@ -3427,12 +3435,16 @@ pub const Store = struct {
                 try c.validKey(item.key);
                 try item.origin.validate();
                 if (kind == .suppression and !policy.keyInNamespace(template, item.key)) return error.InvalidResolverCurationRequest;
-                if (item.origin.cascade_from) |key| if (!policy.keyInNamespace(template, key)) return error.InvalidResolverCurationRequest;
+                if (item.origin.cascade_from) |key| {
+                    if (!policy.keyInNamespace(template, key)) return error.InvalidResolverCurationRequest;
+                    if (shared) domains.requireRedirect(item.key, key) catch return error.InvalidResolverCurationRequest;
+                }
             },
             .redirect_origin => {
                 const item = try parse(c.RedirectOrigin, self.a, raw);
                 try c.validKey(item.key);
                 try c.validKey(item.target);
+                if (shared) domains.requireRedirect(item.key, item.target) catch return error.InvalidResolverCurationRequest;
                 try item.origin.validate();
                 if (!policy.keyInNamespace(template, item.key) or !policy.keyInNamespace(template, item.target)) return error.InvalidResolverCurationRequest;
             },
@@ -3445,6 +3457,7 @@ pub const Store = struct {
         }
     }
     pub fn preflight(self: Store, patch: Patch) !void {
+        if (@import("resolver_domain.zig").isShared(patch.next.key_template) and patch.next.min_text_chars != 0) return error.InvalidResolverCurationRequest;
         const previous = try self.head(patch.next.key_template);
         if (patch.next.version != 1 or (if (previous) |h| h.revision else 0) != patch.expected_revision or patch.next.revision <= patch.expected_revision) return error.ResolverCurationConflict;
         var bytes: u64 = if (previous) |h| h.bytes else 0;

@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/antflydb/antfly/go/pkg/sources/management"
@@ -36,12 +37,38 @@ func AudiencePrefix(audience string) string {
 	return fmt.Sprintf("audience/v1/%x/", sha256.Sum256([]byte(audience)))
 }
 
+var sharedAudience = regexp.MustCompile("^shared-[0-9a-f]{32}-[0-9a-f]{64}$")
+var sharedRecipe = regexp.MustCompile("^[a-zA-Z0-9_-]{1,128}$")
+
+// The table group selects the physical pair. The final digest identifies
+// the tenant and audience within that pair.
+func SharedDigest(audience string) string {
+	if !sharedAudience.MatchString(audience) {
+		return ""
+	}
+	return audience[len(audience)-64:]
+}
+
+func tableOwner(domain string) string {
+	if SharedDigest(domain) != "" {
+		return domain[:len(domain)-65]
+	}
+	return domain
+}
+
+func RecipePrefix(e EntityBinding) string {
+	if strings.HasPrefix(e.Namespace, "knowledge/v1/") {
+		return "knowledge/v1/" + e.Name + "/{domain}/"
+	}
+	return e.Namespace
+}
+
 func InputTable(domain string) string {
-	digest := sha256.Sum256([]byte(domain))
+	digest := sha256.Sum256([]byte(tableOwner(domain)))
 	return fmt.Sprintf("knowledge_src_%x", digest[:16])
 }
 func EntityTable(domain string) string {
-	digest := sha256.Sum256([]byte(domain))
+	digest := sha256.Sum256([]byte(tableOwner(domain)))
 	return fmt.Sprintf("knowledge_ent_%x", digest[:16])
 }
 
@@ -51,8 +78,18 @@ func ValidateKnowledge(k *KnowledgeDeclaration, audience string) error {
 	if k == nil {
 		return nil
 	}
-	if k.Version != 1 || (k.Mode != management.InstanceOneAudience && k.Mode != management.PrivateSourceTables) || !ValidBindingName(k.Audience) {
+	if k.Version != 1 || (k.Mode != management.InstanceOneAudience && k.Mode != management.PrivateSourceTables && k.Mode != management.SharedDomainTables) || !ValidBindingName(k.Audience) {
 		return fmt.Errorf("invalid knowledge contract")
+	}
+	if k.Mode == management.SharedDomainTables {
+		digest := SharedDigest(k.Audience)
+		if digest == "" || len(k.Entities) != 1 || len(k.Graphs) != 1 || len(k.Graphs[0].Entities) != 1 || len(k.Graphs[0].Artifacts) != 1 {
+			return fmt.Errorf("invalid shared knowledge domain")
+		}
+		e := k.Entities[0]
+		if !sharedRecipe.MatchString(e.Name) || e.Table != EntityTable(k.Audience) || e.Namespace != "knowledge/v1/"+e.Name+"/"+digest+"/" {
+			return fmt.Errorf("invalid shared knowledge namespace")
+		}
 	}
 	if k.Mode == management.PrivateSourceTables {
 		if !strings.HasPrefix(k.Audience, "private-") || len(k.Audience) != 72 || len(k.Entities) != 1 || len(k.Graphs) != 1 || len(k.Graphs[0].Entities) != 1 || k.Entities[0].Table != EntityTable(k.Audience) || !strings.HasPrefix(k.Entities[0].Namespace, AudiencePrefix(k.Audience)+"source/") {
@@ -81,6 +118,9 @@ func ValidateKnowledge(k *KnowledgeDeclaration, audience string) error {
 		}
 		if entities[e.Name] || namespaces[e.Table+"\x00"+e.Namespace] || !strings.HasSuffix(e.Namespace, "/") || strings.ContainsAny(e.Namespace, "{}") {
 			return fmt.Errorf("entity names and namespaces must be distinct stable prefixes")
+		}
+		if strings.HasPrefix(e.Namespace, "knowledge/v1/") != (k.Mode == management.SharedDomainTables) {
+			return fmt.Errorf("shared namespace requires domain ownership")
 		}
 		if strings.HasPrefix(e.Namespace, "audience/") && !strings.HasPrefix(e.Namespace, AudiencePrefix(audience)+"source/") {
 			return fmt.Errorf("entity namespace belongs to a different deployment audience")
@@ -142,8 +182,9 @@ func CheckEntityBinding(e EntityBinding, cfg map[string]any) error {
 			continue
 		}
 		key, _ := r["key_template"].(string)
-		stable := key == e.Namespace+"{{ slug _entity.text }}" || key == e.Namespace+"{{ slug _entity.label }}/{{ slug _entity.text }}"
-		if !stable || r["candidate_key_prefix"] != e.Namespace || r["table"] != e.Table || r["source_artifact"] != e.SourceArtifact || r["resolution_artifact"] != e.ResolutionArtifact {
+		prefix := RecipePrefix(e)
+		stable := key == prefix+"{{ slug _entity.text }}" || key == prefix+"{{ slug _entity.label }}/{{ slug _entity.text }}"
+		if !stable || r["candidate_key_prefix"] != prefix || r["table"] != e.Table || r["source_artifact"] != e.SourceArtifact || r["resolution_artifact"] != e.ResolutionArtifact {
 			return fmt.Errorf("resolver identity mismatch or unstable key template")
 		}
 		// Native scoring breaks equal-score ties by durable table/key identity.
@@ -233,6 +274,16 @@ func CheckGraphBinding(g GraphBinding, cfg map[string]any) error {
 func CheckKnowledgeGraph(k *KnowledgeDeclaration, g GraphBinding, cfg map[string]any) error {
 	if err := CheckGraphBinding(g, cfg); err != nil {
 		return err
+	}
+	if k.Mode == management.SharedDomainTables {
+		sources, _ := cfg["sources"].([]any)
+		if len(sources) != 1 {
+			return fmt.Errorf("shared resolver requires one source artifact")
+		}
+		s, _ := sources[0].(map[string]any)
+		if s["nodes"] != nil || s["format"] != "extraction_relation" {
+			return fmt.Errorf("shared graph endpoints must come from resolved local mentions")
+		}
 	}
 	declared := map[string]EntityBinding{}
 	for _, e := range k.Entities {

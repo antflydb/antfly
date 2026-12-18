@@ -40,6 +40,10 @@ type KnowledgePreset struct {
 }
 
 func BuildKnowledgeProcessing(p KnowledgePreset) (ProcessingDeclaration, KnowledgeDeclaration, ArtifactBinding, error) {
+	return buildKnowledgeProcessing(p, false)
+}
+
+func buildKnowledgeProcessing(p KnowledgePreset, shared bool) (ProcessingDeclaration, KnowledgeDeclaration, ArtifactBinding, error) {
 	var plan ProcessingDeclaration
 	var k KnowledgeDeclaration
 	var artifact ArtifactBinding
@@ -60,7 +64,9 @@ func BuildKnowledgeProcessing(p KnowledgePreset) (ProcessingDeclaration, Knowled
 	p = owned
 	namespace := "source/" + p.SourceID + "/" + p.Name + "/"
 	domain := ""
-	if p.ScopeByAudience {
+	if shared {
+		namespace = "knowledge/v1/" + p.Name + "/{domain}/"
+	} else if p.ScopeByAudience {
 		domain = declarations.AudiencePrefix(p.Audience)
 		namespace = domain + namespace
 	}
@@ -164,6 +170,10 @@ func BuildKnowledgeProcessing(p KnowledgePreset) (ProcessingDeclaration, Knowled
 	index := NativeIndexName(p.Name+"_graph", config)
 	plan.Indexes = []management.NativeIndexDeclaration{{Name: index, Config: config}}
 	k = KnowledgeDeclaration{Version: 1, Mode: "instance_one_audience", Audience: p.Audience, Entities: []EntityBinding{{Name: p.Name, Index: index, Resolver: execution, Table: p.EntityTable, Namespace: namespace, SourceArtifact: inputName, ResolutionArtifact: resolution, LocationField: p.LocationField, SchemaUri: p.SchemaURI}}, Graphs: []GraphBinding{{Name: p.Name, Index: index, Artifacts: []string{inputName}, Entities: []string{p.Name}, Temporal: management.GraphTemporalBinding{Mapping: "native_intervals_v1", History: "current_state"}, LocationField: p.LocationField, SchemaUri: p.SchemaURI}}}
+	if shared {
+		k.Mode = management.SharedDomainTables
+		k.Entities[0].Namespace = "knowledge/v1/" + p.Name + "/" + declarations.SharedDigest(p.Audience) + "/"
+	}
 	artifact = ArtifactBinding{Name: p.Name, Artifact: artifactName, ContentType: "application/json", Purpose: "structured_extraction", Generated: len(p.Producer) > 0, LocationField: p.LocationField, SchemaUri: p.SchemaURI}
 	if err = ValidateProcessing(&plan); err == nil {
 		err = ValidateKnowledgeProcessing(&k, &plan, p.Audience)

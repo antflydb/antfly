@@ -113,7 +113,7 @@ func searchCommand(args []string) error {
 }
 func processingCommand(args []string) error {
 	flags := flag.NewFlagSet("antfly-source processing", flag.ContinueOnError)
-	private := flags.String("knowledge-domains", "", "operator-controlled private source domain bindings JSON")
+	private := flags.String("knowledge-domains", "", "operator-controlled domain bindings JSON for private or shared knowledge tables")
 	audience := flags.String("knowledge-audience", "", "operator assertion of one native instance audience")
 	path := flags.String("config", "", "source profile JSON")
 	state := flags.String("state", "", "optional existing runner state directory for discovery publication")

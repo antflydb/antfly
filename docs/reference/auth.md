@@ -678,14 +678,17 @@ recorded keys. This preference gives no guarantee of a dedicated node or
 balanced storage. On relational tables, consider a composite primary key
 starting with `tenant_id`.
 
-For source extraction and entity resolution, see the
-[private source tables deployment](../design/source-knowledge.md#private-source-tables).
-One native instance can host several isolated sources using a dedicated
-input table and entity table for each source, tenant and audience. Keep
-both tables private to the operator. Expose approved evidence through
-the tenant search paths. The original `instance_one_audience` mode still
-requires a separate audience boundary. Quarantine mixed evidence and
-rebuild derived data before switching discovery.
+Standalone source extraction and entity resolution support
+[private tables per source](../design/source-knowledge.md#private-source-tables)
+and [shared domain tables](../design/source-knowledge.md#shared-domain-tables).
+For shared tables the operator pins each source to one tenant and audience.
+The writer encodes that domain in each record key. Resolution, graph edges,
+promotion and curation use the same domain. Sources that share canonical
+entities must have equivalent permissions across their complete inputs.
+Keep raw tables and native APIs private to the operator. Expose approved
+evidence through tenant search. Rebuild affected projections before changing
+ownership or audience. The original `instance_one_audience` mode still
+requires a separate audience boundary.
 
 ### Validating and rekeying a document export
 

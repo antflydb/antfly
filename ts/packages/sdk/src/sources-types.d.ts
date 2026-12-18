@@ -217,7 +217,7 @@ export interface ProcessingJobRequest {
 
 export interface KnowledgeDeclaration {
   version: 1;
-  mode: "instance_one_audience" | "private_source_tables";
+  mode: "instance_one_audience" | "private_source_tables" | "shared_domain_tables";
   audience: string;
   entities?: Array<EntityBinding>;
   graphs?: Array<GraphBinding>;

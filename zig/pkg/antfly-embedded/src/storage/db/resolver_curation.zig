@@ -956,6 +956,10 @@ fn reviewOriginalKey(db: anytype, a: std.mem.Allocator, cfg: catalog.ResolverCon
     return error.ResolverCurationConflict;
 }
 
+pub const routePrefix = @import("resolver_namespace.zig").routePrefix;
+pub const templatePrefix = @import("resolver_domain.zig").templatePrefix;
+pub const requireSameDomain = @import("resolver_domain.zig").requireRedirect;
+pub const usesSharedDomain = @import("resolver_domain.zig").isShared;
 pub const keyInNamespace = @import("resolver_namespace.zig").keyInNamespace;
 
 pub const drop_marker_prefix = catalog.drop_marker_prefix;
