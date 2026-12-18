@@ -6497,6 +6497,40 @@ const PostingPagePlan = struct {
         }
     }
 
+    // At source commit the encoder compares new values to their last
+    // published versions. Only the first write through an immutable key
+    // needs a disk base. Overlay updates and tombstones shadow the chain.
+    fn collectCapture(plan: *@This(), root: *ExperimentalPostingReadState, generation: *ExperimentalPostingReadGeneration, keys: []const u128, captured: *const ExperimentalPostingCapturedValues) !void {
+        next: for (keys[0..@min(keys.len, 1024)]) |key| {
+            if (plan.charge >= capture_budget) break;
+            const kind = try experimentalPostingValueKeyKind(key);
+            if (experimentalPostingSegmentPatchKind(kind) == null) continue;
+            const blob = (captured.get(key) orelse continue) orelse continue;
+            if (posting_rows.isManifest(blob.bytes())) continue;
+            var cursor: ?*ExperimentalPostingReadGeneration = generation;
+            while (cursor) |current| : (cursor = current.parent) {
+                if (current.values.contains(key)) continue :next;
+                if (current.root != null) break;
+            }
+            if (root.materialized.contains(key)) continue;
+            if (root.patch_cache_manager) |manager| if (manager.storage_io.readPressure()) break;
+            try plan.dependency(root, experimentalPostingValueKeyId(key), kind);
+        }
+    }
+
+    const capture_budget = 8 * 1024 * 1024;
+
+    fn primeCapture(alloc: Allocator, generation: *ExperimentalPostingReadGeneration, keys: []const u128, captured: *const ExperimentalPostingCapturedValues) Stats {
+        if (comptime builtin.os.tag != .linux) return .{};
+        const root = experimentalPostingRootState(generation) orelse return .{};
+        if (root.retained_segments.len != root.segments.len or !tryBegin(root)) return .{};
+        defer active.unlock();
+        var plan: PostingPagePlan = .{ .worker_alloc = alloc };
+        defer plan.ranges.deinit(alloc);
+        plan.collectCapture(root, generation, keys, captured) catch return .{};
+        return issue(root, plan.coalesce(), capture_budget, null, 0, false);
+    }
+
     fn collect(plan: *@This(), root: *ExperimentalPostingReadState, records: []const vectorindex_posting_wal.Record) !usize {
         var seen: std.AutoHashMapUnmanaged(u128, void) = .empty;
         defer seen.deinit(root.alloc);
@@ -14185,6 +14219,12 @@ pub const HBCIndex = struct {
         else
             null;
         defer if (private_refs) |*plan| plan.bits.deinit(self.alloc);
+        if (source_commit and delta_base_generation != null and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_CAPTURE_PAGE_PLAN"))
+        {
+            const hints = PostingPagePlan.primeCapture(self.alloc, delta_base_generation.?, touched_keys, &self.experimental_posting_captured_values);
+            if (trace_capture) std.log.info("dense capture plan sequence={} hints={} hint_bytes={}", .{ covered_source_sequence, hints.calls, hints.bytes });
+        }
         var changed_count: usize = 0;
         for (touched_keys) |key| {
             const posting_id = experimentalPostingValueKeyId(key);
@@ -30512,6 +30552,40 @@ test "checkpoint patch window retains only unissued hints on read pressure" {
     try std.testing.expectEqual(1, pages.resumed_calls);
     try std.testing.expectEqual(2, pages.calls);
     try std.testing.expectEqual(CheckpointPagePlan.budget - 4 * page, pages.remaining);
+}
+
+test "checkpoint patch window capture only hints unshadowed immutable values" {
+    const alloc = std.testing.allocator;
+    const base = try buildTestExperimentalPostingSegment(alloc, 1, .base, 1, &.{1});
+    defer alloc.free(base);
+    const state = try createTestExperimentalPostingReadState(alloc, &.{base});
+    const root = try ExperimentalPostingReadGeneration.createRoot(alloc, state);
+    defer root.release();
+    const overlay = try ExperimentalPostingReadGeneration.createOverlay(alloc, root, state.covered_source_sequence, 1, 0);
+    defer overlay.release();
+    const keys = [_]u128{experimentalPostingValueKey(1, .base)};
+    var captured: ExperimentalPostingCapturedValues = .empty;
+    defer captured.deinit(alloc);
+    var plan: PostingPagePlan = .{};
+    defer plan.ranges.deinit(alloc);
+    try captured.put(alloc, keys[0], null);
+    try plan.collectCapture(state, overlay, &keys, &captured);
+    try std.testing.expectEqual(0, plan.ranges.items.len);
+    const blob = try ExperimentalPostingValueBlob.createCopy(alloc, &.{2});
+    defer blob.release();
+    try captured.put(alloc, keys[0], blob);
+    try plan.collectCapture(state, overlay, &keys, &captured);
+    try std.testing.expectEqual(1, plan.ranges.items.len);
+    plan.ranges.clearRetainingCapacity();
+    try overlay.values.put(alloc, keys[0], null);
+    try plan.collectCapture(state, overlay, &keys, &captured);
+    try std.testing.expectEqual(0, plan.ranges.items.len);
+    const next = try ExperimentalPostingReadGeneration.createOverlay(alloc, overlay, state.covered_source_sequence, 1, 0);
+    defer next.release();
+    blob.retain();
+    overlay.values.getPtr(keys[0]).?.* = blob;
+    try plan.collectCapture(state, next, &keys, &captured);
+    try std.testing.expectEqual(0, plan.ranges.items.len);
 }
 
 test "checkpoint patch window planner ignores deletes and repacked rows and yields on contention" {
