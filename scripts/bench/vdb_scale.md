@@ -7025,6 +7025,13 @@ Asynchronous probes can skip a dispatch when busy. They also share the
 device with writes. Subtracting synchronous probe duration cannot predict
 the speedup. A faster writer may simply move time into the final drain.
 
+Use `--report-drift` to retain the timings if replacement rankings differ.
+Exit 3 with `ranking_match=false` means the ranking check failed. The report
+separates queries that changed across restart from queries stable on both
+restarts but different between schedules. These timings cannot establish an
+isolated probe speedup. A serving mismatch, a missing proof or invalid input
+still stops comparison without a report.
+
 This comparison is diagnostic only. Keep the witness schedule fixed for
 all checkpoint comparisons and both branch baselines. If a historical
 control uses another binary or driver, report its timing separately.

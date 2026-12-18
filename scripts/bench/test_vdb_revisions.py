@@ -77,7 +77,7 @@ class Revisions(unittest.TestCase):
             skips=0,
             errors=0,
             arrivals=300,
-            _ranking_proof=["same"],
+            _ranking_proof={"before": ["same"], "after": ["same"]},
         )
         async_run = dict(base, async_witness=True, ingestion_s=50, catchup_s=100)
 
@@ -126,6 +126,29 @@ class Revisions(unittest.TestCase):
             ] = 0
             read.side_effect = [sync, independent]
             self.assertFalse(compare()["observed_write_overlap"])
+            self.assertTrue(report["ranking_match"])
+            for before, after, reason in (
+                ("other", "other", "stable_in_both_but_different"),
+                ("same", "other", "changed_on_either_restart"),
+                ("other", "same", "changed_on_either_restart"),
+            ):
+                async_run["_ranking_proof"] = {"before": [before], "after": [after]}
+                read.side_effect = [sync, independent]
+                with self.assertRaisesRegex(ValueError, "changed replacement"):
+                    compare()
+                read.side_effect = [sync, independent]
+                diagnostic = rev.compare_probes(
+                    "sync", "async", "a" * 40, report_drift=True
+                )
+                self.assertFalse(diagnostic["ranking_match"])
+                self.assertEqual(diagnostic["replacement_drift"][reason], 1)
+                self.assertEqual(diagnostic["seconds_saved"], report["seconds_saved"])
+                self.assertNotIn("other", str(diagnostic))
+            async_run["_ranking_proof"] = {}
+            read.side_effect = [sync, independent]
+            with self.assertRaisesRegex(ValueError, "missing ranking"):
+                rev.compare_probes("sync", "async", "a" * 40, report_drift=True)
+            async_run["_ranking_proof"] = base["_ranking_proof"]
             async_run["acknowledged"] -= 1
             with self.assertRaisesRegex(ValueError, "partial probe"):
                 compare()
