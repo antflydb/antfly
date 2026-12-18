@@ -43,6 +43,15 @@ var explorerJS string
 //go:embed review.js
 var reviewJS string
 
+//go:embed favicon.svg
+var faviconSVG string
+
+func serveFavicon(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "image/svg+xml")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	fmt.Fprint(w, faviconSVG)
+}
+
 func exploreCmd(args []string) error {
 	f := flag.NewFlagSet("explore", flag.ContinueOnError)
 	endpoint := f.String("url", DefaultAntflyURL, "Antfly API")
@@ -131,6 +140,7 @@ func (c explorerCollection) handler(client *http.Client, bucket string, storageC
 		mux.HandleFunc("GET /api/reviews", handler)
 		mux.HandleFunc("POST /api/reviews", handler)
 	}
+	mux.HandleFunc("GET /favicon.svg", serveFavicon)
 	mux.HandleFunc("GET /explorer.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")

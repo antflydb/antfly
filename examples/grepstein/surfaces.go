@@ -50,6 +50,7 @@ func webHandler() http.Handler {
 		html = strings.Replace(html, `<span id="graph-note"> Extracted relationships are model outputs, not verified claims.</span>`, "", 1)
 		fmt.Fprint(w, strings.Replace(html, "<script", `<footer><a href="https://platform.grepstein.io/docs">Developer API</a> · <a href="https://platform.grepstein.io/v1/grep.json">GrepAF configuration</a></footer><script`, 1))
 	})
+	m.HandleFunc("GET /favicon.svg", serveFavicon)
 	m.HandleFunc("GET /explorer.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")
 		fmt.Fprintf(w, "globalThis.grepsteinPlatform=%q;\n%s", platformURL, explorerJS)

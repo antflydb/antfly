@@ -253,6 +253,9 @@ func TestWebAssets(t *testing.T) {
 			}
 		}
 	}
+	if icon := callSurface(h, "GET", "/favicon.svg", ""); icon.Code != 200 || icon.Header().Get("Content-Type") != "image/svg+xml" || !strings.HasPrefix(icon.Body.String(), "<svg") {
+		t.Fatal(icon.Code, icon.Header())
+	}
 	// The public page builds on exact fragments of the explorer markup.
 	if page := callSurface(h, "GET", "/", "").Body.String(); !strings.Contains(page, `</div>
   <footer><a href="https://platform.grepstein.io/docs">Developer API</a>`) || strings.Count(page, "<script") != 1 {
