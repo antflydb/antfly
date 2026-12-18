@@ -5534,3 +5534,12 @@ Required work, obsolete scan reclamation and full chains bypass this
 delay. Compare the trigger mix, checkpoint bytes per insert, serving
 skips and time through final consolidation with shipping. Measure the
 quiet tail too, since delaying discretionary work may shift cost there.
+
+The comparison joins the first deferred WAL prefix to a successful
+worker, handoff and publication by generation, sequence, kind and
+attempt. `resumed_layouts.advanced` requires growth in both source
+sequence and prefix bytes. `deferred_only` counts postponement without
+that evidence. Neither proves a checkpoint disappeared. Use all
+checkpoint bytes per inserted row through shutdown, guest writes,
+convergence and recovery to assess net savings. A failed, mismatched
+or incomplete resumption requires review.

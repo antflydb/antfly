@@ -7921,7 +7921,11 @@ pub const HBCIndex = struct {
     experimental_posting_capture_started_ns: u64 = 0,
     row_checkpoint_schedule: RowCheckpointSchedule = .{},
     // Serialized by experimental_posting_checkpoint_build_mu.
-    wide_maintenance_deferred: bool = false,
+    wide_maintenance_deferred: ?struct {
+        wal_generation: u64,
+        prefix: u64,
+        sequence: u64,
+    } = null,
     posting_capture_observations_skipped: AtomicU64 = .init(0),
     posting_publication_lock_deferrals: @import("antfly_platform").atomic.Value(u64) = .init(0),
     /// Native authority can become durable while an opportunistic checkpoint
@@ -12395,12 +12399,25 @@ pub const HBCIndex = struct {
         const source_sequence = source_generation.covered_source_sequence.load(.acquire);
         const root = experimentalPostingRootState(source_generation);
         const compact_obsolete_scans = if (root) |state| state.compact_obsolete_scans else false;
+        if (source_wal_generation != posting_store.wal_generation or
+            source_wal_bytes > posting_store.wal_committed_bytes)
+        {
+            source_generation.release();
+            return error.PostingCheckpointSourceBoundaryMismatch;
+        }
         if (!compact_obsolete_scans and kind_override == null and
             (trigger == .idle_wal or trigger == .acceleration) and
             @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DEFER_WIDE_MAINTENANCE") and
             deferWideMaintenance(&self.row_checkpoint_schedule, trigger, source_wal_bytes, checkpoint.delta_segment_count, source_generation.search_view.node_count, source_generation.changed_scan_keys, nowNs()))
         {
-            self.wide_maintenance_deferred = true;
+            // Keep the first prefix so a later handoff distinguishes
+            // coalesced writes from the same work simply running later.
+            if (self.wide_maintenance_deferred == null or self.wide_maintenance_deferred.?.wal_generation != source_wal_generation)
+                self.wide_maintenance_deferred = .{
+                    .wal_generation = source_wal_generation,
+                    .prefix = source_wal_bytes,
+                    .sequence = source_sequence,
+                };
             source_generation.release();
             return false;
         }
@@ -12423,12 +12440,6 @@ pub const HBCIndex = struct {
         else
             ExperimentalPostingCheckpointKind.full;
         const projection_revision = self.nativeProjectionBuildRevision();
-        if (source_wal_generation != posting_store.wal_generation or
-            source_wal_bytes > posting_store.wal_committed_bytes)
-        {
-            source_generation.release();
-            return error.PostingCheckpointSourceBoundaryMismatch;
-        }
         const scan_only = trigger == .acceleration and kind == .delta and source_wal_bytes == 0;
         // Row debt can mature while the projection revision stays unchanged.
         const retry = if (scan_only) &self.native_acceleration_retry else &self.row_repack_retry;
@@ -12557,9 +12568,12 @@ pub const HBCIndex = struct {
         if (!scan_only) self.row_checkpoint_schedule.last_checkpoint_activity.store(nowNs(), .release);
         build.lock_deferrals_at_start = self.posting_publication_lock_deferrals.load(.monotonic);
         build.skipped_observations_at_start = self.posting_capture_observations_skipped.load(.monotonic);
-        if (self.wide_maintenance_deferred) {
-            self.wide_maintenance_deferred = false;
-            std.log.info("dense posting wide maintenance resumed sequence={} trigger={s}", .{ build.covered_source_sequence, @tagName(trigger) });
+        if (self.wide_maintenance_deferred) |pending| {
+            self.wide_maintenance_deferred = null;
+            if (pending.wal_generation == source_wal_generation and pending.prefix <= build.flattened_wal_bytes and pending.sequence <= build.covered_source_sequence)
+                std.log.info("dense posting checkpoint resumed generation={} sequence={} kind={s} attempt={}_{} deferred_prefix={} deferred_sequence={}", .{
+                    build.segment_generation, build.covered_source_sequence, @tagName(build.kind), build.queued_ns, build.attempt, pending.prefix, pending.sequence,
+                });
         }
         std.log.info("dense posting checkpoint build started generation={} sequence={} wal_prefix_bytes={} kind={s} chain_deltas={} obsolete_scan_bytes={} trigger={s} broad_rewrite={} broad_eligible={} changed_scan_keys={} node_count={} attempt={}_{}", .{
             build.segment_generation,
