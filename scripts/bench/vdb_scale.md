@@ -8563,3 +8563,50 @@ from recovery alone cannot qualify this policy. Compare ordered rankings,
 search skips, foreground latency and time through searchable convergence
 against both controls. A lower skip count bought by starving replay would
 fail the release criteria. The policy is disabled by default.
+
+### Replay pacing under a read IOPS cap
+
+Build the focused Linux binary using `zig build install-cold-storage-tests`
+from the Zig workspace with the Docker VM's target architecture. Run
+`scripts/bench/run_replay_device.sh BINARY NEW_DIRECTORY DEVICE MAJOR:MINOR`
+from the repository root. Use a dedicated local Docker device. The script
+requires a 300 read IOPS limit on that device and cold reads of exactly
+one 4 KiB page per request. It rejects extra device traffic or cache hits
+that change those totals. No host cache flush is required.
+
+Eight readers start 500 ms apart. Each retrieves 64 distinct pages with
+a 1 ms pause between reads. Concurrent replay retrieves 2,048 different
+pages in 32-page batches through the production positional read dispatcher.
+The fixture checks the stored page number at each position. It measures
+device contention only. It does not execute HBC scoring, apply mutations,
+acquire database admission or measure recall.
+
+The final arm adds `ANTFLY_EXPERIMENT_PACE_COLD_REPLAY=1` to `query_scope`.
+After a replay request takes at least 2 ms in the read callback, the caller
+can yield before its next permit while foreground sessions are active.
+The signal expires after 100 ms. At most twelve 8 ms sleeps are requested
+per batch. Shutdown bypasses remaining yields. This limits requested sleep
+time per batch, and does not bound elapsed time or aggregate apply duration.
+For sustained trials use `--policy paced_replay` with shipping, storage_io,
+query_scope and paced_replay receipts. Require actual pacing during ingestion
+and check replay completion alongside latency.
+
+Two local Linux main fixture runs in opposite orders, 4 vCPUs and 8 GiB,
+produced the following timings in seconds. Each concurrent run issued
+2,560 reads and transferred 10 MiB. The single-workload control issued 512
+reads and transferred 2 MiB.
+
+| Policy | Scheduled wave | Slowest reader | Replay completion |
+| --- | ---: | ---: | ---: |
+| Readers alone | 3.708–3.711 | 0.211–0.213 | — |
+| Shipping dispatcher | 8.468–8.517 | 6.259–6.311 | 8.355–8.411 |
+| Storage permits | 7.475–8.171 | 4.473–4.968 | 8.462–8.476 |
+| Query-scoped helpers | 6.852–7.009 | 3.448–4.109 | 8.451–8.508 |
+| Bounded pacing | 3.863–3.873 | 0.365–0.373 | 8.461–8.465 |
+
+In both paced runs replay had read 664 pages when the readers finished.
+Repeating on v0.3.x yielded 8.468–8.475 s with shipping dispatch and
+3.794–3.875 s with pacing. Replay took 8.360–8.365 s and 8.464–8.469 s
+respectively, with 655–664 pages completed at the paced wave boundary.
+The two runs screen for contention and cannot establish a steady-state
+throughput bound. Keep pacing off by default pending sustained results.

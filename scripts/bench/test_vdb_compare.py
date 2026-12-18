@@ -2182,6 +2182,23 @@ class CompareTests(unittest.TestCase):
             )
             m["checkpoint_work"] = checkpoint_work(path)
             self.assertEqual([], issues())
+            all_trials = dict(trials, paced_replay=fixture("paced_replay"))
+            paced = all_trials["paced_replay"][1]
+            paced["worker_windows"] = m["worker_windows"]
+
+            def paced_issues():
+                return compare(all_trials, policy="paced_replay")["arms"][
+                    "paced_replay"
+                ]["review"]
+
+            path.write_text("dense replay paced delay_ms=8 at_ns=420\n")
+            paced["checkpoint_work"] = checkpoint_work(path)
+            self.assertIn("checkpoint_policy_not_exercised", paced_issues())
+            path.write_text("dense replay paced delay_ms=8 at_ns=240\n")
+            paced["checkpoint_work"] = checkpoint_work(path)
+            self.assertEqual([], paced_issues())
+            m["checkpoint_work"]["replay_paced_ns"] = [310]
+            self.assertIn("unexpected_replay_paced_query_scope", paced_issues())
             stats["checkpoint_work"]["query_gap_ns"] = [301]
             self.assertIn("unexpected_query_gap_storage_io", issues())
             ctrl["_ranking_proof"]["before"].reverse()
