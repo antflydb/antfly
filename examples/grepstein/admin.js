@@ -30,7 +30,7 @@
   };
   const pipeline = label("Generation", ["v1", "v2"]);
   const id = label("Document ID");
-  const selection = label("Retry", ["incomplete","needs_review"]);
+  const selection = globalThis.grepsteinExactKey ? label("Retry", ["incomplete","needs_review"]) : null;
   const sections = node(root, "div");
   const result = node(root, "section");
   result.setAttribute("aria-live", "polite");
@@ -122,7 +122,8 @@
   button(corpus,"Index coverage","overview");
   button(corpus,"Compare document","compare");
   button(corpus,"Find flagged pages","discover");
-  button(corpus,"Retry selected document","retry",true);
+  if (selection) button(corpus,"Retry selected document","retry",true);
+  else node(corpus,"p","Single-document retry is disabled until the server supports exact document selection.");
   button(corpus,"Import progress","imports");
   const backfill=group("Bounded backfill");
   node(backfill,"p","Incomplete documents only. Each advance scans up to 20 documents per shard.");

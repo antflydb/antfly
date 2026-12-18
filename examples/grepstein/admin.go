@@ -140,7 +140,7 @@ func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Hand
 	if !audiencePattern.MatchString(aud) || c.ID == "" || reviewHandler(c.tableURL, client) == nil || os.Getenv("GREPSTEIN_REVIEWERS") != "" {
 		return nil, errors.New("admin requires IAP, a dedicated reviewer key and a private journal")
 	}
-	ops := adminOps{collection: c, client: client, operator: os.Getenv("GREPSTEIN_OPERATOR_KEY"), jobs: os.Getenv("GREPSTEIN_RUN_JOBS")}
+	ops := adminOps{exactKey: os.Getenv("GREPSTEIN_EXACT_KEY") == "true", collection: c, client: client, operator: os.Getenv("GREPSTEIN_OPERATOR_KEY"), jobs: os.Getenv("GREPSTEIN_RUN_JOBS")}
 	if ops.jobs != "" {
 		if !regexp.MustCompile(`^projects/[a-z0-9-]+/locations/[a-z0-9-]+/jobs/grepstein-$`).MatchString(ops.jobs) {
 			return nil, errors.New("invalid job prefix")
@@ -165,6 +165,7 @@ func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Hand
 	})
 	m.HandleFunc("GET /admin.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")
+		fmt.Fprintf(w, "globalThis.grepsteinExactKey=%t;\n", ops.exactKey)
 		fmt.Fprint(w, adminJS)
 	})
 	m.Handle("/api/operations", ops)
@@ -173,6 +174,7 @@ func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Hand
 }
 
 type adminOps struct {
+	exactKey       bool
 	collection     explorerCollection
 	client, run    *http.Client
 	operator, jobs string
@@ -354,7 +356,7 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 		}
 		return post(path+"/"+cmd.Action, map[string]any{})
 	case "retry":
-		if !validDocumentID(cmd.ID) || cmd.Selection != "incomplete" && cmd.Selection != "needs_review" {
+		if !o.exactKey || !validDocumentID(cmd.ID) || cmd.Selection != "incomplete" && cmd.Selection != "needs_review" {
 			return nil, errOperation
 		}
 		// The single-document route forces regeneration and ignores selection.
