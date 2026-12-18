@@ -43,19 +43,30 @@ shasum -a 256 "$fixture" >"$out/sha256"
 digest=$(cut -d ' ' -f 1 "$out/sha256")
 # Separate device diagnostic. Exclude these synthetic staging measurements
 # from the four search gates and never mix them into lifecycle reports.
-if [[ ${ANTFLY_BENCH_DIRECTORY_STREAM:-0} == 1 ]]; then
+discovery=${ANTFLY_BENCH_MEMBER_DISCOVERY:-0}
+if [[ ${ANTFLY_BENCH_DIRECTORY_STREAM:-0} == 1 || $discovery == 1 ]]; then
     for mixed in 0 1; do
         for turn in 0 1 2 3; do
             pair=0
             if [[ $turn == 1 || $turn == 2 ]]; then pair=1; fi
             log="$out/stream-$mixed-$turn.log"
+            policy=(-e ANTFLY_EXPERIMENT_SCAN_EDGES=1 -e ANTFLY_EXPERIMENT_RESERVE_SCAN_EDGES=1
+                    -e "ANTFLY_EXPERIMENT_PAIR_SCAN_EDGES=$pair")
+            if [[ $discovery == 1 ]]; then
+                log="$out/discovery-$mixed-$turn.log"
+                policy=(-e ANTFLY_BENCH_MEMBER_DISCOVERY=1 -e ANTFLY_BENCH_SMALL_STREAM=1
+                        -e "ANTFLY_EXPERIMENT_DELTA_MEMBER_HINT=$pair")
+                if [[ ${ANTFLY_BENCH_DISCOVERY_PAIRED:-0} == 1 ]]; then
+                    policy+=(-e ANTFLY_EXPERIMENT_SCAN_EDGES=1 -e ANTFLY_EXPERIMENT_RESERVE_SCAN_EDGES=1
+                             -e ANTFLY_EXPERIMENT_PAIR_SCAN_EDGES=1)
+                fi
+            fi
             # shellcheck disable=SC2016
             docker run --rm --network=none --cpus=4 --memory=8g --memory-swap=8g \
                 --device-read-iops "$device:300" -v /work -w /work "${input[@]}" \
                 -e "FIXTURE_SHA256=$digest" -e "ANTFLY_BENCH_DENSE_IO_DEVICE=$number" \
                 -e ANTFLY_BENCH_DIRECTORY_STREAM=1 -e "ANTFLY_BENCH_MIXED_STREAM=$mixed" \
-                -e ANTFLY_EXPERIMENT_SCAN_EDGES=1 -e ANTFLY_EXPERIMENT_RESERVE_SCAN_EDGES=1 \
-                -e "ANTFLY_EXPERIMENT_PAIR_SCAN_EDGES=$pair" \
+                "${policy[@]}" \
                 "${ANTFLY_BENCH_ALPINE_IMAGE:-alpine:3.22}" sh -ec '
                     if [ "${STREAM_FIXTURE:-0}" = 1 ]; then
                         cat >/fixture
@@ -69,6 +80,11 @@ if [[ ${ANTFLY_BENCH_DIRECTORY_STREAM:-0} == 1 ]]; then
             grep -q '^1 passed;' "$log"
             grep '^checkpoint_device .*phase=stage ' "$log"
             grep '^checkpoint_stream ' "$log"
+            if [[ $discovery == 1 ]]; then
+                expected=false
+                if [[ $pair == 1 ]]; then expected=true; fi
+                grep "^checkpoint_discovery capture=$expected " "$log"
+            fi
         done
     done
     exit 0

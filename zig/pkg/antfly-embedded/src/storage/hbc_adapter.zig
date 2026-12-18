@@ -3132,6 +3132,10 @@ const ExperimentalPostingReadState = struct {
     fn hasCurrentScanDiagnosed(self: *ExperimentalPostingReadState, id: u64, require_projection: bool, payload_checks: ?*u64, member_hints: ?*u64) !bool {
         var reason: vectorindex_search_types.NativeLeafMiss = .no_row;
         const source = try self.resolveScanSource(id, &reason) orelse return false;
+        return currentScanMembers(source, id, require_projection, payload_checks, member_hints);
+    }
+
+    fn currentScanMembers(source: ScanSource, id: u64, require_projection: bool, payload_checks: ?*u64, member_hints: ?*u64) !bool {
         if (source.singleton != null) {
             if (try source.directory.resolvedSingletonMembership(require_projection)) |known| {
                 if (member_hints) |count| count.* += 1;
@@ -44380,12 +44384,26 @@ test "checkpoint patch window stages a mapped singleton stream under node pressu
     defer mapped.deinit();
     const write_ns = elapsedSince(begin);
     try bench.reportIo(label, "output", start);
+    // The second checkpoint visits only unchanged singletons. Keep the
+    // verified reader alive but evict the underlying disposable file, so
+    // resident OS pages cannot mask a metadata lookup.
+    const discovery = platform.env.getenvBool("ANTFLY_BENCH_MEMBER_DISCOVERY");
+    const capture = discovery and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DELTA_MEMBER_HINT");
+    const readers = try alloc.alloc(vectorindex_quantized_directory.VerifiedReader, if (discovery) count else 0);
+    defer alloc.free(readers);
+    var live: usize = 0;
+    defer for (readers[0..live]) |*reader| reader.deinit();
     const before = try bench.IoStart.capture();
     const stage = nowNs();
     var admitted: u64 = 0;
     for (0..count) |i| {
         var reader = try vectorindex_quantized_directory.VerifiedReader.init(alloc, mapped.bytes[offsets[i]..][0..encoded[choices[i]].len]);
-        defer reader.deinit();
+        defer if (!discovery) reader.deinit();
+        if (discovery) {
+            readers[i] = reader;
+            live += 1;
+            if (capture) try readers[i].captureSingletonMembership(1);
+        }
         admitted += reader.scanBytes(1, false) orelse return error.InvalidQuantizedDirectory;
     }
     const stage_ns = elapsedSince(stage);
@@ -44394,6 +44412,33 @@ test "checkpoint patch window stages a mapped singleton stream under node pressu
     try std.testing.expectEqual(expected, admitted);
     try std.testing.expect(admitted > 0);
     try std.testing.expect(advised <= (if (small) @as(usize, 2) else 32) * 1024 * 1024);
+    if (!discovery) return;
+
+    const device = @import("benchmark_device_io.zig");
+    const file = try std.Io.Dir.cwd().openFile(std.testing.io, tmp.path(), .{});
+    defer file.close(std.testing.io);
+    try file.sync(std.testing.io);
+    const pages = try device.evictSyncedFixture(alloc, file, mapped.bytes);
+    const initial = try device.Device.sample() orelse return error.MissingBenchmarkDevice;
+    const started = nowNs();
+    var checked: usize = 0;
+    var hints: u64 = 0;
+    var payloads: u64 = 0;
+    const singleton: vectorindex_quantized_directory.ScanBytes = .{};
+    for (readers, 0..) |*reader, i| {
+        if (i % 5 != 0) continue;
+        const source = ExperimentalPostingReadState.ScanSource{ .directory = reader, .singleton = &singleton };
+        if (!try ExperimentalPostingReadState.currentScanMembers(source, 1, false, &payloads, &hints)) return error.MissingScan;
+        checked += 1;
+    }
+    const elapsed = elapsedSince(started);
+    const end = try device.Device.sample() orelse return error.MissingBenchmarkDevice;
+    const cost = try end.difference(initial);
+    std.debug.print("checkpoint_discovery capture={} pages={} checked={} hints={} payloads={} reads={} read_bytes={} elapsed_ns={}\n", .{ capture, pages, checked, hints, payloads, cost.reads, cost.bytes, elapsed });
+    try std.testing.expectEqual((count + 4) / 5, checked);
+    try std.testing.expectEqual(if (capture) checked else 0, hints);
+    try std.testing.expectEqual(0, payloads);
+    if (!capture and cost.reads == 0) return error.MissingColdBaseReads;
 }
 
 test "segmented HBC compares checkpoint layouts at equal replay boundaries" {

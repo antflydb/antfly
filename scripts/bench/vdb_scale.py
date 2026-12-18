@@ -896,6 +896,8 @@ POLICY_FLAGS["row_inherit"] = (*POLICY_FLAGS["row_nodes"], "INHERIT_DELTA_SCANS"
 POLICY_FLAGS["row_lifecycle"] = (*POLICY_FLAGS["row_inherit"], "ADAPTIVE_ROW_IDLE")
 POLICY_FLAGS["row_reserved"] = (*POLICY_FLAGS["row_lifecycle"], "RESERVE_SCAN_EDGES")
 POLICY_FLAGS["row_paired"] = (*POLICY_FLAGS["row_reserved"], "PAIR_SCAN_EDGES")
+POLICY_FLAGS["delta_paired"] = (*POLICY_FLAGS["delta_reserved"], "PAIR_SCAN_EDGES")
+POLICY_FLAGS["paired_members"] = (*POLICY_FLAGS["delta_paired"], "DELTA_MEMBER_HINT")
 POLICY_FLAGS["row_io"] = (*POLICY_FLAGS["row_edges"], "PATCH_WINDOW")
 
 
