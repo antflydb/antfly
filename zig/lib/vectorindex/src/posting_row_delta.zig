@@ -100,7 +100,17 @@ pub const ManifestStats = struct {
     pub fn withLayoutDebt(stats: ManifestStats, bytes: []const u8, layout: ?Layout) ManifestStats {
         const compact = layout orelse return stats;
         if (!std.meta.eql(stats.identity, compact.identity) or stats.revision < compact.revision) return stats;
+        // A tail repack leaves the older, unredirected first chunk in
+        // place. A manifest already naming the exact compact target and
+        // a complete prefix has no outstanding translation for that prefix.
+        // Keep the original age of its packing debt. Older WAL manifests
+        // without this target still take the conservative redirect path.
+        const prefix_retained = stats.runs >= 2 and stats.physical_rows == stats.rows and
+            get(u64, bytes, manifest_header_len) <= std.math.maxInt(u63) and
+            get(u64, bytes, manifest_header_len + 8) < compact.revision and
+            get(u64, bytes, manifest_header_len + run_len) == compact.serial;
         for (0..stats.runs) |i| {
+            if (i == 0 and prefix_retained) continue;
             const off = manifest_header_len + i * run_len;
             if (get(u64, bytes, off) == compact.serial or get(u64, bytes, off + 8) > compact.revision) continue;
             var result = stats;
@@ -1074,6 +1084,57 @@ pub const Repack = struct {
         return bytes;
     }
 
+    pub const Checkpoint = struct {
+        // Only this set of inputs receives redirects. A retained prefix
+        // stays addressable under its original physical chunk serial.
+        replaced: Repack,
+        published: Snapshot,
+        retained_bytes: usize,
+
+        pub fn deinit(self: *@This()) void {
+            self.published.deinit();
+            self.replaced.deinit();
+            self.* = undefined;
+        }
+    };
+
+    // The caller has already determined a repack is due. Only a young,
+    // append-only leaf over the soft chunk limit may keep its base. A
+    // second compaction of the same tail must flatten it rather than
+    // building another level of redirects. Never reset the debt clock.
+    fn retainPrefix(base: *const Snapshot, age_ns: u64) bool {
+        const policy = Policy{};
+        if (age_ns >= policy.max_age_ns or base.physical_bytes > policy.soft_bytes or
+            base.chunk_count <= policy.soft_chunks or base.runs.len > policy.soft_runs or
+            base.chunk_count != base.runs.len or base.physical_rows != base.row_count or
+            policy.tailDue(base.row_count, base.runs[0].len)) return false;
+        for (base.runs) |run| {
+            if (run.start != 0 or run.len != run.chunk.view.count or
+                run.chunk.serial > std.math.maxInt(u63)) return false;
+        }
+        return true;
+    }
+
+    pub fn prepareCheckpoint(base: *const Snapshot, serial: u64, age_ns: u64, allow_tail: bool) !Checkpoint {
+        if (!allow_tail or !retainPrefix(base, age_ns)) {
+            var all = try prepare(base, serial);
+            errdefer all.deinit();
+            return .{ .replaced = all, .published = try all.rebase(base), .retained_bytes = 0 };
+        }
+        const prefix = base.runs[0];
+        if (prefix.chunk.serial == serial) return error.PostingChunkIdentityConflict;
+        var tail = try Snapshot.initValidated(base.alloc, base.identity, base.revision, base.coverage, base.runs[1..], false, false);
+        defer tail.deinit();
+        var replacement = try prepare(&tail, serial);
+        errdefer replacement.deinit();
+        const chunk = replacement.compact orelse return error.InvalidPostingRows;
+        var published = try Snapshot.initValidated(base.alloc, base.identity, base.revision, base.coverage, &.{
+            prefix, .{ .chunk = chunk, .start = 0, .len = @intCast(tail.row_count) },
+        }, false, false);
+        published.first_debt_revision = base.first_debt_revision;
+        return .{ .replaced = replacement, .published = published, .retained_bytes = prefix.chunk.bytes.len };
+    }
+
     pub fn prepare(base: *const Snapshot, serial: u64) !Repack {
         var pinned = try base.clone();
         errdefer pinned.deinit();
@@ -1310,6 +1371,88 @@ test "posting row deltas preserve revision identity and old query leases" {
         defer deleted_new.deinit();
         try expectIds(&deleted_new, &.{ 10, 30, 40, 50 });
     }
+}
+
+test "posting row append checkpoint keeps prefix and resolves newer WAL through tail redirects" {
+    const a = std.testing.allocator;
+    var ids: [20]u64 = undefined;
+    for (&ids, 0..) |*id, i| id.* = i + 1;
+    const first = try testChunk(a, 1, 1, ids[0..16], .cosine);
+    defer first.release();
+    var leaf = try Snapshot.init(a, test_identity, 1, 100, &.{.{ .chunk = first, .start = 0, .len = 16 }});
+    defer leaf.deinit();
+    for (2..6) |serial| {
+        const extra = try testChunk(a, serial, serial, ids[14 + serial ..][0..1], .cosine);
+        defer extra.release();
+        const next = try leaf.mutate(serial - 1, serial, 99 + serial, &.{}, extra);
+        leaf.deinit();
+        leaf = next;
+    }
+    const target = (@as(u64, 1) << 63) | 100;
+    const Attempt = struct {
+        fn run(alloc: Allocator, source: *const Snapshot) !void {
+            var borrowed = try Snapshot.initValidated(alloc, source.identity, source.revision, source.coverage, source.runs, false, false);
+            defer borrowed.deinit();
+            var candidate = try Repack.prepareCheckpoint(&borrowed, target, 0, true);
+            defer candidate.deinit();
+            try std.testing.expect(candidate.retained_bytes != 0);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Attempt.run, .{@as(*const Snapshot, &leaf)});
+    try std.testing.expectError(error.PostingChunkIdentityConflict, Repack.prepareCheckpoint(&leaf, first.serial, 0, true));
+    var checkpoint = try Repack.prepareCheckpoint(&leaf, target, 0, true);
+    defer checkpoint.deinit();
+    try std.testing.expectEqual(first.bytes.len, checkpoint.retained_bytes);
+    try std.testing.expectEqual(leaf.first_debt_revision, checkpoint.published.first_debt_revision);
+    try std.testing.expectEqual(@as(usize, 2), checkpoint.published.chunk_count);
+    try std.testing.expectEqual(first, checkpoint.published.runs[0].chunk);
+    try expectIds(&checkpoint.published, &ids);
+    const publication = try checkpoint.published.encode();
+    defer a.free(publication);
+    const descriptor = try ManifestStats.decode(publication);
+    const after = descriptor.withLayoutDebt(publication, try ManifestStats.compactLayout(publication));
+    try std.testing.expectEqualDeep(descriptor, after);
+    try std.testing.expectEqual(@as(u64, 2), after.first_debt_revision);
+    try std.testing.expectError(error.PostingRowsSuperseded, checkpoint.replaced.encodeRedirect(first));
+    var expired = try Repack.prepareCheckpoint(&leaf, target, (Policy{}).max_age_ns, true);
+    defer expired.deinit();
+    try std.testing.expectEqual(@as(usize, 0), expired.retained_bytes);
+    try std.testing.expectEqual(@as(usize, 1), expired.published.chunk_count);
+    try std.testing.expect(checkpoint.replaced.compact.?.bytes.len < expired.replaced.compact.?.bytes.len);
+
+    const last = try testChunk(a, 6, 6, &.{21}, .cosine);
+    defer last.release();
+    var newer = try leaf.mutate(5, 6, 105, &.{ .{ .chunk = 1, .row = 0 }, .{ .chunk = 3, .row = 0 } }, last);
+    defer newer.deinit();
+    try std.testing.expect(!Repack.retainPrefix(&newer, 0));
+    const encoded = try newer.encode();
+    defer a.free(encoded);
+    const Resolver = struct {
+        prefix: *Chunk,
+        compact: *Chunk,
+        extra: *Chunk,
+        redirects: [4][]u8 = undefined,
+        pub fn get(self: *const @This(), serial: u64) !?*Chunk {
+            for ([_]*Chunk{ self.prefix, self.compact, self.extra }) |chunk| if (chunk.serial == serial) return chunk;
+            return null;
+        }
+        pub fn redirect(self: *const @This(), serial: u64) !?Redirect {
+            if (serial < 2 or serial > 5) return null;
+            return try Redirect.init(self.redirects[serial - 2]);
+        }
+    };
+    var resolver = Resolver{ .prefix = first, .compact = checkpoint.replaced.compact.?, .extra = last };
+    var built: usize = 0;
+    defer for (resolver.redirects[0..built]) |bytes| a.free(bytes);
+    for (leaf.runs[1..], 0..) |run, i| {
+        resolver.redirects[i] = try checkpoint.replaced.encodeRedirect(run.chunk);
+        built += 1;
+    }
+    var recovered = try Snapshot.decode(a, encoded, &resolver);
+    defer recovered.deinit();
+    try std.testing.expectEqual(@as(u64, 105), recovered.coverage);
+    try expectIds(&recovered, &.{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21 });
+    try expectIds(&leaf, &ids);
 }
 
 test "posting row durable redirects preserve repacking across newer manifests" {

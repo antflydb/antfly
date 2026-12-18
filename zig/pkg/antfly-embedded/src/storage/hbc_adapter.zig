@@ -7206,6 +7206,7 @@ test "checkpoint patch window bounds full node fallback and excludes compaction"
 const CheckpointPatchStats = struct {
     scan_edge_bytes: usize = 0,
     scan_padding_bytes: usize = 0,
+    retained_row_base_bytes: u64 = 0,
     delta_prime_calls: usize = 0,
     delta_prime_bytes: usize = 0,
     delta_group_calls: usize = 0,
@@ -7246,6 +7247,7 @@ const CheckpointPatchStats = struct {
         try w.print("page_plan_calls={} page_plan_bytes={} directory_plan_calls={} directory_plan_bytes={}", .{
             self.page_plan_calls, self.page_plan_bytes, self.directory_plan_calls, self.directory_plan_bytes,
         });
+        if (self.retained_row_base_bytes != 0) try w.print(" retained_row_base_bytes={}", .{self.retained_row_base_bytes});
         if (self.member_hints != 0) try w.print(" member_hints={}", .{self.member_hints});
         if (self.scan_plan_calls != 0) try w.print(" scan_plan_calls={} scan_plan_bytes={}", .{ self.scan_plan_calls, self.scan_plan_bytes });
         if (self.node_reuse_peak_bytes != 0 or self.deferred_patches != 0) {
@@ -7486,6 +7488,7 @@ const ExperimentalPostingCheckpointBuild = struct {
     // and can force a full rewrite without repairing a single scan.
     scan_only: bool = false,
     ingest_repack: bool = false,
+    allow_tail_repack: bool = false,
     idle_repack: bool = false,
     wal_generation: u64,
     staging_store: posting_segment_store_mod.Store,
@@ -7836,7 +7839,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.projection_source,
             &writer,
             self.kind == .compact_deltas,
-            if (self.scan_only) null else .{ .generation = self.segment_generation, .ingest = self.ingest_repack, .idle = self.idle_repack, .wal_bytes = self.flattened_wal_bytes },
+            if (self.scan_only) null else .{ .generation = self.segment_generation, .ingest = self.ingest_repack, .idle = self.idle_repack, .tail = self.allow_tail_repack, .wal_bytes = self.flattened_wal_bytes },
         );
         self.delta_append_ns = elapsedSince(append_start);
         result.patch_stats.edge_hint_bytes = writer.sink.retainedEdgeBytes();
@@ -12893,6 +12896,8 @@ pub const HBCIndex = struct {
             .flattened_wal_bytes = source_wal_bytes,
             .scan_only = scan_only,
             .idle_repack = kind != .compact_deltas and (trigger == .idle_wal or trigger == .row_idle or trigger == .row_burst),
+            .allow_tail_repack = kind == .delta and trigger == .wal and
+                @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_REPACK_APPEND_TAIL"),
             .ingest_repack = kind == .delta and (trigger == .wal or trigger == .row_ingest) and
                 self.resource_manager != null and self.resource_manager.?.dense_ingest_row_repack,
             .wal_generation = posting_store.wal_generation,
@@ -14852,24 +14857,24 @@ pub const HBCIndex = struct {
         }
     }
 
-    fn appendRowRepack(alloc: Allocator, writer: anytype, sink: anytype, snapshot: *const posting_rows.Snapshot, sequence: u64, serial_namespace: u64, age_ns: u64, absorb_tail: bool, emitted: *std.AutoHashMapUnmanaged(u64, void)) !bool {
+    fn appendRowRepack(alloc: Allocator, writer: anytype, sink: anytype, snapshot: *const posting_rows.Snapshot, sequence: u64, serial_namespace: u64, age_ns: u64, absorb_tail: bool, retained: ?*u64, emitted: *std.AutoHashMapUnmanaged(u64, void)) !bool {
         var policy = posting_rows.Policy{};
         if (absorb_tail) policy.max_age_ns = 0;
         if (!policy.needsRepack(snapshot, age_ns)) return false;
         const posting_id = snapshot.identity.leaf;
         if (serial_namespace >= (@as(u64, 1) << 31) or posting_id > std.math.maxInt(u32)) return error.PostingRowIdentityExhausted;
         const serial = (@as(u64, 1) << 63) | (serial_namespace << 32) | posting_id;
-        var repack = try posting_rows.Repack.prepare(snapshot, serial);
-        defer repack.deinit();
-        var compact = try repack.rebase(snapshot);
-        defer compact.deinit();
-        const manifest = try compact.encode();
+        var checkpoint = try posting_rows.Repack.prepareCheckpoint(snapshot, serial, age_ns, retained != null and !absorb_tail);
+        defer checkpoint.deinit();
+        if (retained) |counter| counter.* +|= checkpoint.retained_bytes;
+        const repack = &checkpoint.replaced;
+        const manifest = try checkpoint.published.encode();
         defer alloc.free(manifest);
         if (repack.compact) |chunk| {
             if (comptime @TypeOf(writer) == *StreamingPostingWriter) try writer.retainCompact(chunk.bytes.len);
             try appendRowCheckpointValue(writer, sink, serial, .row_chunk, sequence, chunk.bytes);
         }
-        for (snapshot.runs) |run| {
+        for (repack.base.runs) |run| {
             if ((try emitted.getOrPut(alloc, run.chunk.serial)).found_existing) continue;
             const redirect = try repack.encodeRedirect(run.chunk);
             defer alloc.free(redirect);
@@ -14941,7 +14946,7 @@ pub const HBCIndex = struct {
                 !(posting_rows.Policy{}).needsRepack(&snapshot, age_ns) and
                 idle.charge(snapshot.physical_bytes, manager == null or pacing == null or
                     pacing.?.forced.load(.acquire) or manager.?.storage_io.readPressure());
-            if (try appendRowRepack(alloc, writer, sink, &snapshot, sequence, serial_namespace, age_ns, absorb, emitted)) {
+            if (try appendRowRepack(alloc, writer, sink, &snapshot, sequence, serial_namespace, age_ns, absorb, null, emitted)) {
                 idle.repacked += 1;
                 for (snapshot.runs) |run| if (reclaimer) |pages| pages.observe(run.chunk.bytes);
                 return;
@@ -15763,7 +15768,7 @@ pub const HBCIndex = struct {
         projection_source: ?vectorindex_hbc_runtime.NativeProjectionBuildSource,
         writer: anytype,
         compact_deltas: bool,
-        row_repack: ?struct { generation: u64, ingest: bool = false, idle: bool = false, wal_bytes: u64 = 0 },
+        row_repack: ?struct { generation: u64, ingest: bool = false, idle: bool = false, tail: bool = false, wal_bytes: u64 = 0 },
     ) !ExperimentalPostingCheckpointBuildResult {
         var scan: PostingCheckpointScan = .{ .manager = foreground_manager, .pacing = pacing };
         const filter_anchors = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_CHECKPOINT_ANCHOR_FILTER");
@@ -15824,6 +15829,7 @@ pub const HBCIndex = struct {
             owned = false;
             try latest.put(alloc, value_key, resolved.bytes);
         }
+        var retained_row_base_bytes: u64 = 0;
         var repacked_leaves: usize = 0;
         var repacked = std.AutoHashMapUnmanaged(u64, void).empty;
         defer repacked.deinit(alloc);
@@ -15847,7 +15853,11 @@ pub const HBCIndex = struct {
                 defer snapshot.deinit();
                 if (snapshot.identity.leaf != id or snapshot.coverage > covered_source_sequence) return error.Corrupted;
                 if (!std.meta.eql(snapshot.identity, debt.stats.identity) or snapshot.revision != debt.stats.revision) return error.PostingRowsSuperseded;
-                if (try appendRowRepack(alloc, writer, null, &snapshot, covered_source_sequence, policy.generation, repack_at_ns -| debt.observed_ns, debt.deadline() > repack_at_ns, &redirected_chunks)) {
+                // Only an ordinary appending delta keeps all earlier files.
+                // A base captured in this WAL still needs serialization.
+                const keep = policy.tail and !compact_deltas and snapshot.runs.len > 0 and
+                    resolver.redirects.count() == 0 and !latest.contains(experimentalPostingValueKey(snapshot.runs[0].chunk.serial, .row_chunk));
+                if (try appendRowRepack(alloc, writer, null, &snapshot, covered_source_sequence, policy.generation, repack_at_ns -| debt.observed_ns, debt.deadline() > repack_at_ns, if (keep) &retained_row_base_bytes else null, &redirected_chunks)) {
                     repacked_leaves += 1;
                 } else {
                     // A newer manifest may already resolve through durable
@@ -16067,6 +16077,7 @@ pub const HBCIndex = struct {
             compact_deltas,
         ) else ExperimentalPostingScanBuildStats{};
         if (streaming) patch_stats.scan_edge_bytes = writer.sink.retainedEdgeBytes() - prior_hints;
+        patch_stats.retained_row_base_bytes = retained_row_base_bytes;
         patch_stats.member_hints = scan_build.member_hints;
         patch_stats.page_plan_calls = pages.calls;
         patch_stats.page_plan_bytes = pages.bytes;
@@ -44824,6 +44835,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             }
             std.debug.print("checkpoint_component layout={s} through={} kind=framing entries=1 bytes={} deferred_append_repack={} repacked_leaves={}\n", .{ @tagName(layout), through, overhead, @intFromBool(result.deferred_append_repack), result.repacked_leaves });
             const patches = result.patch_stats;
+            if (layout == .rows) std.debug.print("checkpoint_repack through={} retained_row_base_bytes={}\n", .{ through, patches.retained_row_base_bytes });
             if (cold_chain) {
                 std.debug.print("checkpoint_members through={} checked={} hints={} discovery_ns={} padding_bytes={} tight={}\n", .{
                     through, result.scan_build.pending_checked, patches.member_hints, result.scan_build.discovery_ns, patches.scan_padding_bytes, platform.env.getenvBool("ANTFLY_BENCH_TIGHT_SCAN_EDGES"),
