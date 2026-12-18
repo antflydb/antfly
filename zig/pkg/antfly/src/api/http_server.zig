@@ -12540,6 +12540,20 @@ pub const ApiHttpServer = struct {
         return self.validateTableWritesAgainstSchemaWithContext(.{}, table_name, writes);
     }
 
+    fn validatePrimaryWriteSchema(alloc: std.mem.Allocator, owner_prepares: bool, schema_json: []const u8, writes: anytype) !void {
+        if (schema_json.len == 0) return;
+        if (owner_prepares and std.mem.eql(u8, schema_json, tables_api.default_schema_json)) return;
+        var schema = try tables_api.parseValidatedTableSchema(alloc, schema_json);
+        defer schema.deinit(alloc);
+        // A mounted shard's preparation schema can lag a completed remote DDL.
+        // Check plain documents against the authoritative catalog revision too.
+        // Native preparation alone evaluates defaults and generated values so
+        // a volatile expression never runs on a discarded preflight copy.
+        if (owner_prepares and (schema.storage_mode != .document or schema.column_defaults != null or
+            schema.generated_columns != null or schema.external_base_source != null)) return;
+        try tables_api.validateWritesAgainstTableSchema(alloc, schema, writes);
+    }
+
     pub fn validateTableWritesAgainstSchemaWithContext(self: *ApiHttpServer, context: api_operation.RequestContext, table_name: []const u8, writes: anytype) !void {
         try context.ensureActive();
         if (writes.len == 0) return;
@@ -12550,15 +12564,7 @@ pub const ApiHttpServer = struct {
             var parsed = try std.json.parseFromSlice(@import("../system_catalog/projection.zig").WriteValidation, self.alloc, bytes, .{});
             defer parsed.deinit();
             try context.ensureActive();
-            // Native preparation owns the actual values that will commit,
-            // including volatile defaults. Keep extension-shape admission here;
-            // evaluating the primary defaults in a discarded preflight copy
-            // would require unrelated I/O and could validate different values.
-            if (!owner_prepares and parsed.value.schema_json.len != 0) {
-                var schema = try tables_api.parseValidatedTableSchema(self.alloc, parsed.value.schema_json);
-                defer schema.deinit(self.alloc);
-                try tables_api.validateWritesAgainstTableSchema(self.alloc, schema, writes);
-            }
+            try validatePrimaryWriteSchema(self.alloc, owner_prepares, parsed.value.schema_json, writes);
             for (parsed.value.data_shapes) |shape| {
                 try context.ensureActive();
                 try validateExtensionDataShapeSchema(self.alloc, shape);
@@ -12577,11 +12583,7 @@ pub const ApiHttpServer = struct {
         var snapshot = snapshot_opt orelse return;
         defer self.source.freeAdminSnapshot(&snapshot);
         const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-        if (!owner_prepares and table.schema_json.len != 0) {
-            var parsed_schema = try tables_api.parseValidatedTableSchema(self.alloc, table.schema_json);
-            defer parsed_schema.deinit(self.alloc);
-            try tables_api.validateWritesAgainstTableSchema(self.alloc, parsed_schema, writes);
-        }
+        try validatePrimaryWriteSchema(self.alloc, owner_prepares, table.schema_json, writes);
         try validateWritesAgainstExtensionDataShapes(self.alloc, &snapshot, table_name, writes);
         try context.ensureActive();
     }
@@ -40682,6 +40684,23 @@ test "api http server serves extension catalog reads" {
     var write_resp = try executeHttpxTestRequest(&server, .{ .method = .POST, .uri = "/extensions/v1/installed/memoryaf/update", .body = "{}" });
     defer write_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 405), write_resp.status);
+}
+
+test "catalog document validation precedes native batch and transaction preparation" {
+    const alloc = std.testing.allocator;
+    const schema =
+        \\{"default_type":"doc","enforce_types":true,"document_schemas":{"doc":{"schema":{"type":"object","properties":{"value":{"type":"string"}},"additionalProperties":false}}}}
+    ;
+    inline for (.{ db_mod.types.BatchWrite, db_mod.types.TransactionWrite }) |Write| {
+        const writes = [_]Write{
+            .{ .key = "current", .value = "{\"value\":\"current\"}" },
+            .{ .key = "stale", .value = "{\"value\":2}" },
+        };
+        for ([_]bool{ false, true }) |native| {
+            try ApiHttpServer.validatePrimaryWriteSchema(alloc, native, schema, writes[0..1]);
+            try std.testing.expectError(error.InvalidBatchRequest, ApiHttpServer.validatePrimaryWriteSchema(alloc, native, schema, &writes));
+        }
+    }
 }
 
 test "system catalog validates writes against table-specific extension data shapes" {

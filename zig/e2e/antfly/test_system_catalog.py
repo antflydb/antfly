@@ -3351,8 +3351,37 @@ def test_catalog_failures_use_shared_error_contract(stateful_api):
         api.delete(f"/databases/{name}")
 
 
+def _read_committed_document(api, path, expected_status=200):
+    # A cold process can serve catalog requests before its shard has a
+    # quorum read proof. Never retry an incorrect value or a missing row.
+    def read():
+        response = api._request("GET", path + "?consistency=read_index")
+        if response.status_code == 503:
+            return None
+        assert response.status_code == expected_status, response.text
+        return response
+
+    response = wait_until(
+        read, timeout_s=40, ready_when=lambda result: result is not None
+    )
+    assert response is not None, f"quorum read unavailable for {path}"
+    return response.json() if expected_status == 200 else None
+
+
 def test_catalog_relational_rows_keep_scope_and_identity_after_rename(stateful_api):
-    api = stateful_api
+    _assert_scoped_relational_rows(stateful_api)
+
+
+@both_replication_backends
+def test_distributed_relational_rows_keep_scope_and_identity_after_rename(
+    three_by_three_backup_cluster, replicated_api
+):
+    _assert_scoped_relational_rows(
+        replicated_api, cluster=three_by_three_backup_cluster
+    )
+
+
+def _assert_scoped_relational_rows(api, *, cluster=None):
     database = "relational_" + uuid.uuid4().hex[:10]
     renamed = database + "_renamed"
     api.post(f"/databases/{database}", {})
@@ -3379,6 +3408,9 @@ def test_catalog_relational_rows_keep_scope_and_identity_after_rename(stateful_a
     created = response.json()
     literal = f"{database}.public.rows"
     api.post(f"/tables/{literal}", {})
+    if cluster is not None:
+        _read_committed_document(api, path + "/documents/row1", 404)
+        _read_committed_document(api, f"/tables/{literal}/documents/row1", 404)
     api.post(
         f"/tables/{literal}/batch",
         {"inserts": {"row1": {"scope": "literal"}}, "sync_level": "full_index"},
@@ -3413,13 +3445,21 @@ def test_catalog_relational_rows_keep_scope_and_identity_after_rename(stateful_a
     api.post(f"/databases/{database}/rename", {"name": renamed})
     destination = f"/databases/{renamed}/namespaces/public/tables/events"
     assert api.get(destination)["table_id"] == created["table_id"]
-    api.restart_server()
+    if cluster is None:
+        api.restart_server()
+    else:
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        api = type(api)(api.s, cluster.data_api_urls[1], None)
     assert api.get(destination)["table_id"] == created["table_id"]
-    assert api.get(destination + "/documents/row1") == row
-    assert api.get(f"/tables/{literal}/documents/row1") == {"scope": "literal"}
-    api.delete(destination)
-    api.delete(f"/databases/{renamed}")
-    api.delete(f"/tables/{literal}")
+    assert _read_committed_document(api, destination + "/documents/row1") == row
+    assert _read_committed_document(api, f"/tables/{literal}/documents/row1") == {
+        "scope": "literal"
+    }
+    if cluster is None:
+        api.delete(destination)
+        api.delete(f"/databases/{renamed}")
+        api.delete(f"/tables/{literal}")
 
 
 @pytest.mark.parametrize("scoped", [False, True])
@@ -3548,12 +3588,10 @@ def test_catalog_transaction_session_keeps_bound_identity_through_rename(statefu
 @both_replication_backends
 @pytest.mark.parametrize("first_use", [False, True], ids=["activated", "first-use"])
 def test_distributed_session_binding_survives_name_reuse(
-    three_by_three_backup_cluster, monkeypatch, request, first_use
+    three_by_three_backup_cluster, replicated_api, first_use
 ):
     cluster = three_by_three_backup_cluster
-    monkeypatch.setenv("ANTFLY_STATEFUL_URL", cluster.data_urls[0])
-    monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "/db/v1")
-    api = request.getfixturevalue("stateful_api")
+    api = replicated_api
 
     def reopen():
         cluster.restart_cold_majority(metadata=True)
@@ -3671,7 +3709,20 @@ def _assert_session_binding(api, reopen, *, cluster=None, first_use=False):
 
 
 def test_catalog_write_validation_refreshes_after_schema_change(stateful_api):
-    api = stateful_api
+    _assert_schema_validation(stateful_api, stateful_api, stateful_api)
+
+
+@both_replication_backends
+def test_distributed_schema_validation_across_gateways(
+    three_by_three_backup_cluster, replicated_api
+):
+    cluster = three_by_three_backup_cluster
+    api = replicated_api
+    editor, reader = (type(api)(api.s, url, None) for url in cluster.data_api_urls[1:])
+    _assert_schema_validation(api, editor, reader, cluster=cluster)
+
+
+def _assert_schema_validation(api, editor, reader, *, cluster=None):
     database = "validation_" + uuid.uuid4().hex[:10]
     api.post(f"/databases/{database}", {})
     path = f"/databases/{database}/namespaces/public/tables/events"
@@ -3691,44 +3742,64 @@ def test_catalog_write_validation_refreshes_after_schema_change(stateful_api):
             },
         }
 
-    api.post(path, {"schema": schema("integer")})
+    def reject_stale_batch(gateway):
+        invalid = gateway._request(
+            "POST",
+            path + "/batch",
+            payload={"inserts": {"partial": {"value": "valid"}, "bad": {"value": 2}}},
+        )
+        assert invalid.status_code == 400, invalid.text
+
+    def assert_contents(gateway):
+        assert _read_committed_document(gateway, path + "/documents/good") == {
+            "value": "current"
+        }
+        for key in ("bad", "partial"):
+            _read_committed_document(gateway, path + f"/documents/{key}", 404)
+
+    api.post(path, {"schema": schema("integer"), "num_shards": 1})
     try:
+        if cluster is not None:
+            _read_committed_document(api, path + "/documents/warm", 404)
         api.post(
             path + "/batch",
             {"inserts": {"warm": {"value": 1}}, "sync_level": "full_index"},
         )
         api.post(path + "/batch", {"deletes": ["warm"], "sync_level": "full_index"})
-        updated = api.put(path + "/schema", schema("string"))
+        updated = editor.put(path + "/schema", schema("string"))
         version = updated["schema"]["version"]
 
         def stable():
-            current = api.get(path)
+            current = reader.get(path)
             return (
                 current["schema"]["version"] == version
                 and current.get("migration") is None
             )
 
         assert wait_until(stable, timeout_s=120, interval_s=0.1)
-        patched = api._request(
+        patched = editor._request(
             "PATCH", path + "/schema", payload={"description": "validated events"}
         )
         assert patched.status_code == 200, patched.text
         assert patched.json()["schema"]["version"] == version + 1
         version += 1
         assert wait_until(stable, timeout_s=120, interval_s=0.1)
-        invalid = api._request(
-            "POST", path + "/batch", payload={"inserts": {"bad": {"value": 2}}}
-        )
-        assert invalid.status_code == 400, invalid.text
+        reject_stale_batch(api)
         api.post(
             path + "/batch",
             {"inserts": {"good": {"value": "current"}}, "sync_level": "full_index"},
         )
-        assert api.get(path + "/documents/good") == {"value": "current"}
-        assert api._request("GET", path + "/documents/bad").status_code == 404
+        assert_contents(reader)
+        if cluster is not None:
+            cluster.restart_cold_majority(metadata=True)
+            cluster.restart_cold_majority(metadata=False)
+            assert wait_until(stable, timeout_s=40), cluster.debug_logs()
+            reject_stale_batch(reader)
+            assert_contents(editor)
     finally:
-        api.delete(path)
-        api.delete(f"/databases/{database}")
+        if cluster is None:
+            api.delete(path)
+            api.delete(f"/databases/{database}")
 
 
 def test_catalog_concurrent_reads_follow_rename_and_deletion(stateful_api):

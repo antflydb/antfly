@@ -3310,6 +3310,16 @@ def _reusable_stateful_runtime():
     server.stop(test_failed=runtime.test_failed)
 
 
+@pytest.fixture
+def replicated_api(three_by_three_backup_cluster, monkeypatch, request):
+    """Use the standard API client against the first hosted data gateway."""
+    monkeypatch.setenv(
+        "ANTFLY_STATEFUL_URL", three_by_three_backup_cluster.data_urls[0]
+    )
+    monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "/db/v1")
+    return request.getfixturevalue("stateful_api")
+
+
 @pytest.fixture(scope="function")
 def stateful_api(request: pytest.FixtureRequest):
     base_url = os.environ.get("ANTFLY_STATEFUL_URL")
