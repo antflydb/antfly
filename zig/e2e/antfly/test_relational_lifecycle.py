@@ -450,9 +450,16 @@ def test_distributed_failed_index_retry(three_by_three_backup_cluster, replicate
     owner = status["ranges"][0]
     assert owner["failure"] == "key_too_large"
     proof = _index_proof(status)
-    accepted = api.post(path + "/retry", proof)
+    # A gateway timeout can follow durable admission. The exact owner proof
+    # identifies the maintenance transaction. Never refresh it on replay.
+    alternate = type(api)(api.s, cluster.data_api_urls[1], None)
+    reply = api._request("POST", path + "/retry", proof)
+    if reply.status_code == 504:
+        reply = alternate._request("POST", path + "/retry", proof)
+    assert reply.status_code == 200, (reply.text, cluster.debug_logs())
+    accepted = reply.json()
     assert accepted["acknowledged_groups"] == [owner["group_id"]]
-    assert api.post(scoped + "/retry", proof) == accepted
+    assert alternate.post(scoped + "/retry", proof) == accepted
     again = wait_until(failed, timeout_s=45)
     assert again is not None, cluster.debug_logs()
     observed = again["ranges"][0]
