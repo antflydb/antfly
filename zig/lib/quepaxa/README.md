@@ -186,6 +186,14 @@ the owner. A surviving server resumes cleanup from the catalog, leaving
 the committed manifest unchanged and recording the release only on the
 original capture node.
 
+Another case kills the coordinator after shard export and before aggregate
+publication. The fixture simulates expiration of the cluster reservation
+and then the table writer lease. Cleanup must preserve the pin and exported
+bytes while the writer lease is live. After both expire it must retire the
+pin and remove the unpublished artifact. When an attempt marker disappears,
+recovery rechecks the aggregate manifest on local and remote repositories.
+An oversized remote record or a read error prevents cancellation.
+
 The shared host enrollment binds a fresh disk to an independently authorized
 successor configuration and sealed predecessor cut. Its directory claim and
 WAL encode that same identity. The host may reopen an activated successor WAL

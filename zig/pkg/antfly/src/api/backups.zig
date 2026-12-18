@@ -3491,17 +3491,28 @@ fn tableManifestRecordExistsForReconciliationWithCancellation(
     backup_id: []const u8,
     cancellation: CancellationToken,
 ) !bool {
+    return manifestRecordExistsForReconciliation(metadataPath, alloc, io, location, backup_id, cancellation);
+}
+
+fn manifestRecordExistsForReconciliation(
+    comptime pathFor: anytype,
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    location: *BackupLocation,
+    backup_id: []const u8,
+    cancellation: CancellationToken,
+) !bool {
     try cancellation.check();
     return switch (location.*) {
         .file => |backup_root| blk: {
-            const path = try metadataPath(alloc, backup_root, backup_id);
+            const path = try pathFor(alloc, backup_root, backup_id);
             defer alloc.free(path);
             const exists = try pathExistsWithIo(io, path);
             try cancellation.check();
             break :blk exists;
         },
         .remote => |*store| blk: {
-            const suffix = try metadataPath(alloc, "", backup_id);
+            const suffix = try pathFor(alloc, "", backup_id);
             defer alloc.free(suffix);
             const body = store.readBytesAllocLimitedWithCancellation(
                 alloc,
@@ -8050,9 +8061,11 @@ pub fn cleanupClusterBackupAttemptByIdAtLocation(
 /// True proves this attempt cannot subsequently publish, including a delayed
 /// writer. A missing manifest alone is never such a proof.
 pub fn fenceUnpublishedCohortAttempt(alloc: std.mem.Allocator, io: std.Io, location: *BackupLocation, backup_id: []const u8, attempt_id: []const u8, now_unix_ns: u64) !bool {
-    if (try clusterManifestExistsAtLocationWithIo(alloc, io, location, backup_id)) return false;
+    // Admission can skip remote reads for write-only connections. Recovery
+    // needs positive evidence of absence *after* observing marker retirement:
+    // a publisher may have committed since the caller's initial manifest miss.
     var marker = readClusterBackupAttemptMarker(alloc, io, location, attempt_id) catch |err| switch (err) {
-        error.FileNotFound => return true,
+        error.FileNotFound => return !try manifestRecordExistsForReconciliation(clusterMetadataPath, alloc, io, location, backup_id, .none),
         else => return err,
     };
     defer marker.deinit();
@@ -8060,7 +8073,7 @@ pub fn fenceUnpublishedCohortAttempt(alloc: std.mem.Allocator, io: std.Io, locat
     var budget: usize = backup_attempt_cleanup_object_budget;
     _ = try reclaimClusterBackupAttemptMarker(alloc, io, location, &marker.value, now_unix_ns, &budget);
     var remaining = readClusterBackupAttemptMarker(alloc, io, location, attempt_id) catch |err| switch (err) {
-        error.FileNotFound => return !try clusterManifestExistsAtLocationWithIo(alloc, io, location, backup_id),
+        error.FileNotFound => return !try manifestRecordExistsForReconciliation(clusterMetadataPath, alloc, io, location, backup_id, .none),
         else => return err,
     };
     remaining.deinit();
@@ -15544,6 +15557,17 @@ test "expired recovery preserves an oversized remote commit record" {
         "application/json",
     );
 
+    // The coordinator can retire its marker after publishing, between
+    // recovery's initial manifest miss and its marker lookup. Even an
+    // unreadable commit record must prevent cancellation of the native pins.
+    try std.testing.expect(!try fenceUnpublishedCohortAttempt(
+        alloc,
+        io,
+        &location,
+        "cluster-snap",
+        "attempt-snap",
+        std.math.maxInt(u64),
+    ));
     try std.testing.expect(!try reclaimExpiredClusterBackupAttemptAtLocation(
         alloc,
         io,

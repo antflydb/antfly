@@ -1362,7 +1362,7 @@ class BackupReplyFault(OwnerLinkFault):
         self.crashed = threading.Event()
 
     def block(self, index, body):
-        if not super().block(index, body):
+        if self.window == "backup_export_crash" or not super().block(index, body):
             return False
         # Release is issued only after the aggregate manifest is durable.
         # Cut delivery before the owner can write its release tombstone.
@@ -1381,6 +1381,7 @@ class BackupReplyFault(OwnerLinkFault):
             "backup_shard_reply": "backup_id",
             "backup_release_reply": "release",
             "backup_release_crash": "release",
+            "backup_export_crash": "backup_id",
         }[self.window]
         return field in body and body.get("_fault_path", "").endswith("/backup-shard")
 
@@ -1392,7 +1393,7 @@ class BackupReplyFault(OwnerLinkFault):
             with self.lock:
                 if "seal" in body:
                     self.seals.append((index, response.json()))
-                if self.window == "backup_release_crash" and "backup_id" in body:
+                if self.replica_root is not None and "backup_id" in body:
                     # Once the aggregate commits, a surviving worker may
                     # reclaim locally before the client sees the disconnect.
                     pins = list(self.replica_root.rglob("cohort-pin-*"))
@@ -1400,6 +1401,14 @@ class BackupReplyFault(OwnerLinkFault):
                         self.live_pin = pins[0]
                 if self.matches(body):
                     self.replies.append((index, body, response.json()))
+                    if (
+                        self.window == "backup_export_crash"
+                        and not self.crashed.is_set()
+                    ):
+                        self.hits.add(index)
+                        self.coordinator.kill()
+                        self.coordinator.wait(timeout=10)
+                        self.crashed.set()
 
 
 @pytest.fixture
@@ -1409,6 +1418,7 @@ def owner_link_fault(request, monkeypatch):
         "backup_pin_reply",
         "backup_release_reply",
         "backup_release_crash",
+        "backup_export_crash",
     ):
         fault_type = BackupReplyFault
     elif request.param.startswith("cdc_"):
@@ -1671,6 +1681,7 @@ def faulted_merge_cluster(owner_link_fault, three_by_three_backup_cluster):
         "backup_pin_reply",
         "backup_release_reply",
         "backup_release_crash",
+        "backup_export_crash",
     ],
     indirect=True,
 )
@@ -1699,7 +1710,8 @@ def test_backup_recovers_lost_owner_reply(
             if item.is_file()
         }
 
-    crash = owner_link_fault.window == "backup_release_crash"
+    unpublished = owner_link_fault.window == "backup_export_crash"
+    crash = unpublished or owner_link_fault.window == "backup_release_crash"
     pin = owner_link_fault.window != "backup_shard_reply"
     with requests.Session() as session, ExitStack() as stack:
         backups._create_cluster_table_when_admitted(
@@ -1740,7 +1752,38 @@ def test_backup_recovers_lost_owner_reply(
                 submit(request)
             assert owner_link_fault.crashed.wait(10), cluster.debug_logs()
             assert owner_link_fault.coordinator.poll() is not None
-            committed = aggregate_path.read_bytes()
+            if unpublished:
+                assert not aggregate_path.exists()
+                ((_, export, accepted),) = owner_link_fault.replies
+                snapshot = repository / accepted["shards"][0]["snapshot_path"]
+                saved = artifact_contents(snapshot)
+                assert saved
+                reservation = repository / ".antfly-cluster-reservation"
+                writer = repository / f"{export['backup_id']}-writer-lease"
+
+                # The coordinator is dead and the shard has completed its
+                # export. Simulate expiry on those two isolated fixture leases
+                # in order, preserving their exact generation identities.
+                def expire(path):
+                    owner, deadline = path.read_bytes().splitlines()
+                    assert int(deadline) > time.time_ns()
+                    staged = path.with_name(path.name + ".expired")
+                    staged.write_bytes(owner + b"\n1\n")
+                    staged.replace(path)
+                    return owner
+
+                attempt = expire(reservation)
+                assert wait_until(
+                    lambda: reservation.read_bytes().startswith(
+                        b"antfly-cleanup:" + attempt + b"\n"
+                    ),
+                    timeout_s=30,
+                ), cluster.debug_logs()
+                assert artifact_contents(snapshot) == saved
+                assert owner_link_fault.live_pin.is_dir()
+                expire(writer)
+            else:
+                committed = aggregate_path.read_bytes()
             assert owner_link_fault.live_pin is not None
             owner_link_fault.heal()
         else:
@@ -1800,6 +1843,11 @@ def test_backup_recovers_lost_owner_reply(
                 owner_link_fault.replies,
                 cluster.debug_logs(),
             )
+            if unpublished:
+                assert not snapshot.exists()
+                assert not aggregate_path.exists()
+                assert not reservation.exists()
+                return
             if crash:
                 assert aggregate_path.read_bytes() == committed
             aggregate = json.loads(aggregate_path.read_bytes())
