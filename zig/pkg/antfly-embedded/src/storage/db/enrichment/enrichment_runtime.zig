@@ -23646,8 +23646,46 @@ fn writeDocumentExtractionFailureManifest(
     defer runtime.alloc.free(manifest);
 
     if (ordered) |token| {
-        if (previous_state.unit_keys.len != 0 or previous_state.chunk_keys.len != 0) return error.ArtifactPublicationPending;
-        return publishOrderedExtraction(runtime, request, token, manifest_key, manifest, null);
+        if (previous_state.chunk_keys.len != 0 or previous_state.recovered_from_store_scan) return error.ArtifactPublicationPending;
+        if (previous_state.unit_keys.len == 0) return publishOrderedExtraction(runtime, request, token, manifest_key, manifest, null);
+        // Preserve the prior successful units in the failed generation.
+        // Staging may flush private writes, so release each probe first.
+        const a = runtime.alloc;
+        const attempt = try std.fmt.allocPrint(a, "retained:{d}:{d}:{d}", .{
+            to_generation,
+            if (currentGeneratedWriteFence(runtime)) |fence| fence.epoch else 0,
+            runtime.activity_epoch,
+        });
+        defer a.free(attempt);
+        var spool = try RuntimeDocumentPublicationSpool.init(runtime, &runtime.store, a, doc_key, artifact_name, attempt);
+        defer spool.deinit();
+        for (previous_state.unit_keys) |key| {
+            try heartbeatEnrichmentLease(runtime);
+            try runtime.active_provider_guard.check();
+            const value = blk: {
+                var read = try runtime.store.beginProbe();
+                defer read.abort();
+                var input = try @import("../artifact_extraction_generation.zig").captureInput(a, &read, key);
+                defer input.deinit();
+                // Check the fixed-size head on each read. The ordered writer
+                // rechecks the full source and output guards on each append.
+                const head = input.head_key orelse return error.EnrichmentSourceChanged;
+                const actual = try ordered_publication.guardDigest(head, input.head_value orelse return error.EnrichmentSourceChanged);
+                const expected = for (token.preconditions.items) |guard| {
+                    if (std.mem.eql(u8, guard.key, head)) break guard.content_digest orelse return error.EnrichmentSourceChanged;
+                } else return error.EnrichmentSourceChanged;
+                if (!std.mem.eql(u8, &actual, &expected)) return error.EnrichmentSourceChanged;
+                break :blk try a.dupe(u8, input.value orelse return error.EnrichmentSourceChanged);
+            };
+            defer a.free(value);
+            try spool.stageUpsert(key, value, &.{}, false);
+        }
+        try spool.seal();
+        return publishOrderedExtraction(runtime, request, token, manifest_key, manifest, .{
+            .spool = &spool,
+            .manager = runtime.config.resource_manager orelse runtime.index_manager.resource_manager,
+            .keys = previous_state.unit_keys,
+        });
     }
     // Keep the last successfully materialized state and child artifacts. The
     // failed manifest and repair ledger make the source stale/observable, while
@@ -39256,6 +39294,7 @@ const OrderedExtractionUnits = struct {
         plan: *const @import("../artifact_extraction_generation.zig").Plan,
         options: ProducerPublicationOptions,
         checkpoint: @import("../artifact_chunk_manifest.zig").Manifest,
+        initial_root: ?ordered_publication.Mutation = null,
 
         fn flush(self: *const @This(), runtime: *EnrichmentRuntime, effects: []const ordered_publication.Mutation, previous: Builder, next: Builder) !void {
             if (effects.len == 0) return;
@@ -39279,11 +39318,22 @@ const OrderedExtractionUnits = struct {
             var segment = try self.spool.readReplaySegment(a, self.manager, index);
             defer segment.deinit();
             if (segment.next_record_index <= index) return error.InvalidDocumentPublicationSpool;
+            const first = index == 0;
             index = segment.next_record_index;
             var page: [128]ordered_publication.Mutation = undefined;
             var count: usize = 0;
             var bytes: usize = 0;
             var previous = output.*;
+            // The root is already in the running digest. Stage it with the
+            // first units when they fit, keeping the original empty checkpoint.
+            if (first) if (append) |writer| {
+                if (writer.initial_root) |root| {
+                    previous = Builder.init();
+                    page[0] = root;
+                    count = 1;
+                    bytes = root.value.?.len +| writer.plan.core.row_prefix.len *| 3 +| 640;
+                }
+            };
             for (segment.items) |item| {
                 const record = item.record.value;
                 if (record.action != .upsert or !internal_keys.isDocumentUnitArtifactRecordKey(record.final_key)) continue;
@@ -39353,7 +39403,9 @@ fn publishOrderedExtraction(runtime: *EnrichmentRuntime, request: enrichment_typ
         .{ .family = .document_artifact, .key = plan.core.head_key, .value = &encoded, .source_index = 0 },
     };
     var options: ProducerPublicationOptions = .{ .budget_error = error.PublicationEncoderAdmissionDenied, .flight_owner = logicalRequestFingerprint(request) };
-    if (existing == null or existing.?.progress.count == 0) {
+    const needs_root = existing == null or existing.?.progress.count == 0;
+    const combine = needs_root and units != null and units.?.keys.len != 0;
+    if (needs_root and !combine) {
         command.mode = .append_chunks;
         command.mutations = effects[0..1];
         command.chunk_generation = .{ .spec = encoded, .previous = start };
@@ -39362,9 +39414,9 @@ fn publishOrderedExtraction(runtime: *EnrichmentRuntime, request: enrichment_typ
     }
     if (units) |items| {
         var replay = after_root;
-        const checkpoint = if (existing) |state| state.progress else after_root.finish();
+        const checkpoint = if (combine) start else if (existing) |state| state.progress else after_root.finish();
         if (checkpoint.count == 1 and !std.meta.eql(checkpoint, after_root.finish())) return error.EnrichmentSourceChanged;
-        try items.walk(runtime, &replay, .{ .token = token, .command = &command, .plan = &plan, .options = options, .checkpoint = checkpoint });
+        try items.walk(runtime, &replay, .{ .token = token, .command = &command, .plan = &plan, .options = options, .checkpoint = checkpoint, .initial_root = if (combine) effects[0] else null });
         if (!std.meta.eql(replay.finish(), spec.output)) return error.EnrichmentSourceChanged;
     }
     command.mode = .publish;

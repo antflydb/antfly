@@ -203,15 +203,26 @@ pub const Plan = struct {
         if (!std.mem.eql(u8, root, expected)) return error.InvalidBatchRequest;
     }
 
-    pub fn unitAt(self: *const Plan, alloc: std.mem.Allocator, txn: anytype, ordinal: u32) !Entry {
+    /// Verify both lookup directions without reading the unit payload. The
+    /// entry digest covers the canonical unit name and its complete value.
+    pub fn unitDescriptorAt(self: *const Plan, alloc: std.mem.Allocator, txn: anytype, ordinal: u32) !Descriptor {
         if (ordinal == 0 or ordinal >= self.core.spec.output.count) return error.InvalidBatchRequest;
         const reverse = try self.ordinalKey(alloc, ordinal);
         defer alloc.free(reverse);
         const raw = txn.get(reverse) catch |err| if (err == error.NotFound) return error.ArtifactCatalogCorrupt else return err;
         const descriptor = try Descriptor.decode(raw, self.core.spec.id());
         if (descriptor.ordinal != ordinal or descriptor.name.len < 2 or descriptor.name[0] != 1) return error.ArtifactCatalogCorrupt;
+        const forward = try self.nameKey(alloc, descriptor.name);
+        defer alloc.free(forward);
+        const by_name = txn.get(forward) catch |err| if (err == error.NotFound) return error.ArtifactCatalogCorrupt else return err;
+        if (!std.mem.eql(u8, raw, by_name)) return error.ArtifactCatalogCorrupt;
+        return descriptor;
+    }
+
+    pub fn unitAt(self: *const Plan, alloc: std.mem.Allocator, txn: anytype, ordinal: u32) !Entry {
+        const descriptor = try self.unitDescriptorAt(alloc, txn, ordinal);
         const view: View(@TypeOf(txn.*)) = .{ .txn = txn, .plan = self.* };
-        const value = (try view.get(alloc, descriptor.name)) orelse return error.ArtifactCatalogCorrupt;
+        const value = try view.readEntry(alloc, descriptor);
         return .{ .name = descriptor.name[1..], .value = value };
     }
 
@@ -337,6 +348,10 @@ pub fn View(comptime Txn: type) type {
         }
         pub fn get(self: *const @This(), alloc: std.mem.Allocator, name: []const u8) !?[]const u8 {
             const found = (try self.findDescriptor(alloc, name)) orelse return null;
+            return try self.readEntry(alloc, found);
+        }
+        fn readEntry(self: *const @This(), alloc: std.mem.Allocator, found: Descriptor) ![]const u8 {
+            const name = found.name;
             const key = try numberedKey(alloc, self.plan.core.row_prefix, found.ordinal);
             defer alloc.free(key);
             const payload = self.txn.get(key) catch |err| if (err == error.NotFound) return error.ArtifactCatalogCorrupt else return err;
