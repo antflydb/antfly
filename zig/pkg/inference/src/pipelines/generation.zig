@@ -5595,6 +5595,11 @@ pub const NativeGenerationPipeline = struct {
                     }
 
                     if (plain_kv and plainKvStepServes(decode_state, seq_len.*)) {
+                        // A shared model's step runs in this request's turn.
+                        if (self.execution_lock != null and !direct_decode_turn_acquired) {
+                            try self.scheduler.?.awaitTurnControlled(self.scheduler_lease.?, .decode, self.io.?, self.execution_control);
+                            direct_decode_turn_acquired = true;
+                        }
                         const phase_timer = @import("antfly_readers").pipeline_metrics.start(.decode);
                         defer phase_timer.finish();
                         // A greedy step picks its token on the device and reads
@@ -8006,8 +8011,15 @@ pub const NativeGenerationPipeline = struct {
         return self.compiled_partition_backend != null and self.compiled_attachment_target == .whole_model and self.graph_cache != null;
     }
 
+    /// A request that shares the model takes the planned step only where it
+    /// can claim the scheduler's decode turn for each step: on Metal, whose
+    /// server requests otherwise decode eagerly (about 13 against 357 tok/s
+    /// on Qwen3-0.6B). CUDA's shared requests keep one numeric path while
+    /// peers come and go (cooperative decode).
     fn plainKvEnabled(self: *const NativeGenerationPipeline) bool {
-        return PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), self.execution_lock == null);
+        const turn_taking = self.execution_lock == null or
+            (self.cb.kind() == .metal and self.scheduler != null and self.scheduler_lease != null and self.io != null);
+        return PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), turn_taking);
     }
 
     /// Whether this model decodes through planned steps by default. Gemma 4's

@@ -39,6 +39,9 @@ pub const PlannedBatch = struct {
     cb: ComputeBackend,
     plan: *plan_mod.PlanCompute,
     caches: std.AutoHashMapUnmanaged(Key, *gpt_arch.PlainKvCache) = .empty,
+    /// Steps run; with plan stats requested they are logged every 64, since
+    /// a server's batch lives until shutdown.
+    steps: u64 = 0,
 
     /// A decode state's process-unique identity: manager addresses and
     /// sequence ids recur across requests.
@@ -134,6 +137,8 @@ pub const PlannedBatch = struct {
                     break :blk err;
                 };
                 for (caches[0..items.len], positions[0..items.len]) |cache, position| cache.positions = position + 1;
+                self.steps += 1;
+                if (self.steps % 64 == 0 and plan_mod.stats_requested()) plan_mod.logStats(self.plan);
                 return out;
             };
             self.plan.abandon();
