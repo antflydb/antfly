@@ -2139,6 +2139,34 @@ class CompareTests(unittest.TestCase):
                 },
             )
 
+    def test_repeated_capacity_rejections_are_scoped_to_index_sequence(self):
+        prefix = "dense posting WAL publication failed before applied watermark "
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            log.write_text(
+                "".join(
+                    prefix + ident + " err=PostingWalTooLarge\n"
+                    for ident in (
+                        "index=a sequence=8411",
+                        "index=b sequence=8411",
+                        "index=a sequence=8411",
+                        "index=a sequence=8412",
+                        "index=a sequence=8411",
+                        "",
+                    )
+                )
+            )
+            self.assertEqual(
+                checkpoint_work(log)["wal_rejections"],
+                dict(
+                    total=6,
+                    unattributed=1,
+                    distinct_index_sequences=3,
+                    repeated=2,
+                    most_at_one_index_sequence=3,
+                ),
+            )
+
     def test_layouts_isolates_native_rows_and_measures_net_checkpoint_bytes(self):
         self.assertEqual(
             arm_args("rows"),

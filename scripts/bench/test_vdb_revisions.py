@@ -234,6 +234,43 @@ class Revisions(unittest.TestCase):
             rev.warm_evidence(base, candidate)["replacement"]["decision"], "regression"
         )
 
+    def test_full_ingestion_without_convergence_preserves_the_other_base(self):
+        stalled = dict(self.base, complete=False, drain_outcome="deadline")
+        diagnosis = dict(
+            acknowledged=250000,
+            ingestion_s=1600,
+            rows_per_s=156.25,
+            observed_drain_s=7195,
+            drain_outcome="deadline",
+            drain_budget_s=7200,
+            last_dense_rows=1063232,
+            last_backlog_rows=186768,
+            serving_phases={},
+            io_through_last_sample={},
+            checkpoint_work={"wal_rejections": {"repeated": 11}},
+        )
+        runs = {"m": stalled, "r": stalled, "p": self.pr}
+        with (
+            patch.object(rev, "receipt", side_effect=lambda path, sha: runs[path]),
+            patch.object(rev, "diagnose", return_value=diagnosis) as diagnose,
+            patch.object(rev, "read", return_value=(self.pr, {})),
+            patch.object(rev, "performance", return_value={"passed": True}),
+        ):
+            report = rev.compare_bases("m", "1", "r", "2", "p", "3")
+            self.assertEqual(report["decision"], "inconclusive")
+            self.assertEqual(diagnose.call_count, 2)
+            main = report["comparisons"]["main"]
+            self.assertEqual(main["base"]["observed_drain_s"], 7195)
+            self.assertEqual(main["base"]["wal_rejections"]["repeated"], 11)
+            self.assertNotIn("faster_searchable_convergence", main)
+            runs["p"] = dict(self.pr, complete=False, drain_outcome="deadline")
+            report = rev.compare_bases("m", "1", "r", "2", "p", "3")
+            self.assertIn("main:pr_drain_deadline", report["failed"])
+            self.assertEqual(report["decision"], "fail")
+            runs["p"]["catchup_s"] = 1
+            with self.assertRaises(ValueError):
+                rev.compare("m", "1", "p", "3")
+
     def test_both_bases_require_convergence_and_ordered_recovered_results(self):
         success = {
             "diagnostic_only": False,

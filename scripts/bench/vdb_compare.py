@@ -1249,6 +1249,7 @@ def checkpoint_work(path):
     close_durations = {}
     invalid_closes = 0
     counts = {}
+    rejected_sequences = Counter()
     stages = {}
     work = {}
     counted = {
@@ -1394,6 +1395,12 @@ def checkpoint_work(path):
                 counts["wal_capacity_rejection"] = (
                     counts.get("wal_capacity_rejection", 0) + 1
                 )
+                match = re.search(
+                    r"\bindex=(\S+) sequence=(\d+)\s+err=PostingWalTooLarge(?:\s|$)",
+                    line,
+                )
+                if match:
+                    rejected_sequences[match.groups()] += 1
             if (
                 "dense posting checkpoint build started " in line
                 and "broad_rewrite=true" in line
@@ -1824,6 +1831,16 @@ def checkpoint_work(path):
                         stages.setdefault(handoff + "." + stage, []).append(ms)
     return {
         "events": counts,
+        # Each failed publication is a retry opportunity. Aggregate across
+        # owners without exporting index names or individual sequence IDs.
+        "wal_rejections": {
+            "total": counts.get("wal_capacity_rejection", 0),
+            "unattributed": counts.get("wal_capacity_rejection", 0)
+            - sum(rejected_sequences.values()),
+            "distinct_index_sequences": len(rejected_sequences),
+            "repeated": sum(rejected_sequences.values()) - len(rejected_sequences),
+            "most_at_one_index_sequence": max(rejected_sequences.values(), default=0),
+        },
         "segment_output": segment_output(attempts, direct_outputs, observed),
         "replay_pressure_ns": replay_pressure,
         "watchdog_exits": shutdown_timeouts,

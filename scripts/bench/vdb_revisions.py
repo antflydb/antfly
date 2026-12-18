@@ -24,6 +24,7 @@ from vdb_compare import (
     absolute_latency_limits,
     check,
     consolidated_wave,
+    diagnose,
     inserted,
     paired_warm_p95,
     read,
@@ -161,6 +162,7 @@ def performance(r, m):
     output = m["checkpoint_work"].get("segment_output", {})
     return {
         "segment_output": output,
+        "wal_rejections": m["checkpoint_work"].get("wal_rejections"),
         "completed_segment_bytes_per_row": m.get("completed_segment_bytes_per_row"),
         "observed_search_write_bytes_per_row": m.get(
             "observed_search_write_bytes_per_row"
@@ -256,6 +258,41 @@ def compare(base_path, base_sha, pr_path, pr_sha):
             **prefix_metrics(base_path, base, pr_path, pr, ("base", "pr")),
         }
     device = key(base)["cap"]["device"]
+    # A fully acknowledged run may never reach a searchable frontier.
+    # Preserve the observed lower bound without admitting an incomplete
+    # comparison or demanding post-restart rankings that cannot exist.
+    if any(r.get("drain_outcome") in ("deadline", "interrupted") for r in (base, pr)):
+        report = dict(result, diagnostic_only=True, incomplete_drain=True)
+        for name, path, r in (("base", base_path, base), ("pr", pr_path, pr)):
+            outcome = r.get("drain_outcome")
+            if outcome in ("deadline", "interrupted"):
+                check(
+                    r.get("complete") is False and r.get("catchup_s") is None,
+                    "contradictory drain receipt",
+                )
+                observation = diagnose(path, device)
+                report[name] = {
+                    k: observation[k]
+                    for k in (
+                        "acknowledged",
+                        "ingestion_s",
+                        "rows_per_s",
+                        "observed_drain_s",
+                        "drain_outcome",
+                        "drain_budget_s",
+                        "last_dense_rows",
+                        "last_backlog_rows",
+                        "serving_phases",
+                        "io_through_last_sample",
+                    )
+                }
+                report[name]["wal_rejections"] = observation["checkpoint_work"][
+                    "wal_rejections"
+                ]
+            else:
+                completed, metrics = read(path, device)
+                report[name] = performance(completed, metrics)
+        return report
     runs = [read(p, device) for p in (base_path, pr_path)]
     check(
         all(r.get("_ranking_proof") and "effort_sweep" in m for r, m in runs),
@@ -338,6 +375,17 @@ def compare_bases(
     failed, missing = [], []
     for name, report in reports.items():
         if report["diagnostic_only"]:
+            if report.get("incomplete_drain"):
+                for side in ("base", "pr"):
+                    outcome = report[side].get("drain_outcome")
+                    if outcome in ("deadline", "interrupted"):
+                        target = (
+                            failed
+                            if side == "pr" and outcome == "deadline"
+                            else missing
+                        )
+                        target.append(f"{name}:{side}_drain_{outcome}")
+                continue
             missing.append(
                 f"{name}:profiled" if "pr_over_base" in report else f"{name}:incomplete"
             )
