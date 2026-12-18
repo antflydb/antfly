@@ -2773,7 +2773,9 @@ pub const RaftTableApplyStateMachine = struct {
     }
 
     fn isApplyRetryable(_: *anyopaque, _: u64, err: anyerror) bool {
-        return err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending;
+        // A group outside the committed placement (staged, or awaiting its
+        // replica removal) keeps its Ready until placement settles.
+        return err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending or err == error.ApplyStoreGroupRetired;
     }
 
     fn applyReady(
@@ -12744,7 +12746,7 @@ pub const DataServer = struct {
 
     fn handleRaftProgressError(err: anyerror) !void {
         switch (err) {
-            error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => return,
+            error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending, error.ApplyStoreGroupRetired => return,
             else => return err,
         }
     }
@@ -67035,6 +67037,8 @@ fn implementationTests() type {
             try std.testing.expect(apply_sm.stateMachine().isApplyRetryable(group_id, error.StorageOwnerAdmissionPending));
             try DataServer.handleRaftProgressError(error.RaftApplyWriterUnavailable);
             try DataServer.handleRaftProgressError(error.StorageOwnerAdmissionPending);
+            try DataServer.handleRaftProgressError(error.ApplyStoreGroupRetired);
+            try std.testing.expect(apply_sm.stateMachine().isApplyRetryable(group_id, error.ApplyStoreGroupRetired));
             try std.testing.expectError(error.OutOfMemory, DataServer.handleRaftProgressError(error.OutOfMemory));
 
             try RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &extended_entries, &.{});

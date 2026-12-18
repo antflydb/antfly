@@ -127,7 +127,9 @@ fn metadataControl(ptr: *anyopaque) !void {
 }
 fn dataRaft(ptr: *anyopaque) !void {
     const server: *data_runtime.DataServer = @ptrCast(@alignCast(ptr));
-    server.runRaftRoundOnly() catch |err| return progressFailure("dataRaft/runRaftRoundOnly", err, @errorReturnTrace());
+    // Use the production ticker's transient classification, as the
+    // deterministic-runtime seam intends; anything else stays terminal.
+    server.runRaftProgressRoundOnly() catch |err| return progressFailure("dataRaft/runRaftProgressRoundOnly", err, @errorReturnTrace());
 }
 fn dataControl(ptr: *anyopaque) !void {
     const server: *data_runtime.DataServer = @ptrCast(@alignCast(ptr));
