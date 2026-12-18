@@ -87,6 +87,10 @@ def compare_probes(sync_path, async_path, revision):
         "changed serving rankings",
     )
     report = {"diagnostic_only": True, "revision": revision, "arm": sync["arm"]}
+    check(
+        sync["acknowledged"] == background["acknowledged"] == inserted(sync),
+        "partial probe comparison",
+    )
     proofs = []
     for mode, path in (("sync", sync_path), ("async", async_path)):
         r, m = read(path, a["cap"]["device"])
@@ -99,6 +103,11 @@ def compare_probes(sync_path, async_path, revision):
             and "vector_probe_writes" in timing,
             "missing or mixed probe timing",
         )
+        overlap = timing["vector_probe_writes"]
+        check(
+            not overlap["writes_overlapping"] or mode == "async",
+            "synchronous probe overlapped a write",
+        )
         proofs.append(r.get("_ranking_proof"))
         report[mode] = {
             "ingestion_s": r["ingestion_s"],
@@ -106,6 +115,9 @@ def compare_probes(sync_path, async_path, revision):
             "rows_s": m["rows_per_s"],
             "searchable_rows_s": m["rows_per_s_through_catchup"],
             "driver_timing": timing,
+            "probe_fraction_of_ingestion": timing[lane]["vector_probe"]
+            / r["ingestion_s"],
+            "elapsed_to_searchable_s": r["ingestion_s"] + r["catchup_s"],
             "checkpoint_bytes_per_row": m["checkpoint_bytes_per_row"],
             "skips": r["skips"],
             "errors": r["errors"],
@@ -113,6 +125,16 @@ def compare_probes(sync_path, async_path, revision):
             "complete": r["complete"],
         }
     check(proofs[0] and proofs[0] == proofs[1], "missing or changed ranking proof")
+    # A faster writer may only move work into the drain. Keep the two
+    # components signed so the end-to-end change is directly auditable.
+    before, after = report["sync"], report["async"]
+    report["seconds_saved"] = {
+        k: before[k] - after[k]
+        for k in ("ingestion_s", "catchup_s", "elapsed_to_searchable_s")
+    }
+    report["observed_write_overlap"] = (
+        after["driver_timing"]["vector_probe_writes"]["writes_overlapping"] > 0
+    )
     report["async_over_sync"] = {
         metric: report["async"][metric] / report["sync"][metric]
         for metric in ("rows_s", "searchable_rows_s")
