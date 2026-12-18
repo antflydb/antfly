@@ -868,6 +868,11 @@ POLICY_FLAGS = {
         "DELTA_METADATA_RANGES",
     ),
 }
+POLICY_FLAGS["flatten_stages"] = (
+    *POLICY_FLAGS["flatten_scans"],
+    "FLATTEN_PAGE_PLAN",
+    "FLATTEN_DIRECTORY_PLAN",
+)
 POLICY_FLAGS["broad_directory"] = (
     *POLICY_FLAGS["broad_flatten"],
     "FLATTEN_DIRECTORY_PLAN",
@@ -897,6 +902,7 @@ POLICY_FLAGS["row_lifecycle"] = (*POLICY_FLAGS["row_inherit"], "ADAPTIVE_ROW_IDL
 POLICY_FLAGS["row_reserved"] = (*POLICY_FLAGS["row_lifecycle"], "RESERVE_SCAN_EDGES")
 POLICY_FLAGS["row_paired"] = (*POLICY_FLAGS["row_reserved"], "PAIR_SCAN_EDGES")
 POLICY_FLAGS["delta_paired"] = (*POLICY_FLAGS["delta_reserved"], "PAIR_SCAN_EDGES")
+POLICY_FLAGS["planned_paired"] = (*POLICY_FLAGS["planned_reserved"], "PAIR_SCAN_EDGES")
 POLICY_FLAGS["paired_members"] = (*POLICY_FLAGS["delta_paired"], "DELTA_MEMBER_HINT")
 POLICY_FLAGS["row_io"] = (*POLICY_FLAGS["row_edges"], "PATCH_WINDOW")
 

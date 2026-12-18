@@ -29,16 +29,25 @@ printf '%s\n' "$digest" >"$out/binary.sha256"
 dims=${ANTFLY_BENCH_SYNTHETIC_DIMS:-384}
 [[ "$dims" == 128 || "$dims" == 384 || "$dims" == 1536 ]] || exit 2
 echo "$dims" >"$out/dims.txt"
-for spec in 1-window 1-defer 1-plan 1-shipping 2-shipping 2-plan 2-defer 2-window; do
+extra=${ANTFLY_BENCH_FLATTEN_STAGES:-0}
+[[ "$extra" == 0 || "$extra" == 1 ]] || exit 2
+arms=(1-window 1-defer 1-plan 1-shipping 2-shipping 2-plan 2-defer 2-window)
+if [[ "$extra" == 1 ]]; then
+    arms=(1-combined 1-defer 1-plan 1-shipping 2-shipping 2-plan 2-defer 2-combined)
+    echo stages >"$out/profile"
+fi
+for spec in "${arms[@]}"; do
     log="$out/$spec.log"
     arm=${spec#*-}
     deferred=1
     plan=0
     window=0
+    combined=0
     case "$arm" in
         shipping) deferred=0 ;;
         plan) plan=1 ;;
         window) window=1 ;;
+        combined) plan=1; combined=1 ;;
     esac
     docker run --rm -i --network=none --cpus=4 --memory=8g --memory-swap=8g \
         --device-read-iops "$device:300" -v /work -w /work \
@@ -47,6 +56,8 @@ for spec in 1-window 1-defer 1-plan 1-shipping 2-shipping 2-plan 2-defer 2-windo
         -e ANTFLY_BENCH_COLD_FLATTEN=1 -e ANTFLY_BENCH_SYNTHETIC_ROWS=4096 \
         -e ANTFLY_CHECKPOINT_PREFIX=3840 -e "ANTFLY_BENCH_SYNTHETIC_DIMS=$dims" \
         -e "ANTFLY_EXPERIMENT_DEFER_CHECKPOINT_PATCHES=$deferred" \
+        -e "ANTFLY_EXPERIMENT_FLATTEN_PAGE_PLAN=$combined" \
+        -e "ANTFLY_EXPERIMENT_FLATTEN_DIRECTORY_PLAN=$combined" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_SCAN_PLAN=$plan" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_SCAN_WINDOW=$window" \
         "${ANTFLY_BENCH_ALPINE_IMAGE:-alpine:3.22}" sh -ec '
@@ -61,7 +72,7 @@ for spec in 1-window 1-defer 1-plan 1-shipping 2-shipping 2-plan 2-defer 2-windo
     grep -q '^1 passed; 0 skipped; 0 failed; 0 leaked.' "$log"
     grep -q '^checkpoint_suffix arm=delta .*recall_total=800$' "$log"
     proof=$(grep -E '^checkpoint_order queries=8 boundaries=5 sha256=[0-9a-f]{64}$' "$log")
-    if [[ "$spec" == 1-window ]]; then
+    if [[ "$spec" == "${arms[0]}" ]]; then
         printf '%s\n' "$proof" >"$out/ordered.txt"
     fi
     [[ "$proof" == "$(cat "$out/ordered.txt")" ]] || { echo "Order mismatch: $spec" >&2; exit 1; }

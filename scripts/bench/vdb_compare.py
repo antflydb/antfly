@@ -1127,6 +1127,18 @@ def checkpoint_work(path):
                         counts.get("invalid_delta_prime", 0) + 1
                     )
             if name == "published" and fields.get("kind") == "full":
+                if all(
+                    fields.get(k, "").isdecimal() and int(fields[k]) > 0
+                    for k in (
+                        "deferred_patches",
+                        "scan_plan_calls",
+                        "page_plan_calls",
+                        "directory_plan_calls",
+                    )
+                ):
+                    counts["combined_full_plans"] = (
+                        counts.get("combined_full_plans", 0) + 1
+                    )
                 values = [
                     fields.get("window_" + key, "0")
                     for key in ("calls", "entries", "bytes")
@@ -2772,6 +2784,7 @@ def grouped_reads(work):
 
 POLICY_PARENT = {
     "flatten_scans": "flatten_defer",
+    "flatten_stages": "flatten_scans",
     "flatten_window": "flatten_defer",
     "broad_flatten": "broad",
     "broad_directory": "broad_flatten",
@@ -2781,6 +2794,7 @@ POLICY_PARENT = {
     "delta_paired": "delta_reserved",
     "paired_members": "delta_paired",
     "planned_reserved": "checkpoint_plan",
+    "planned_paired": "planned_reserved",
     "planned_refill": "checkpoint_plan",
     "row_reserved": "row_lifecycle",
     "row_paired": "row_reserved",
@@ -2841,7 +2855,9 @@ def comparison_arms(checkpoint_policies, policy):
         if policy in (
             "broad_directory",
             "broad_refill",
+            "flatten_stages",
             "delta_paired",
+            "planned_paired",
             "paired_members",
         ):
             return (*comparison_arms(False, POLICY_PARENT[policy]), policy)
@@ -2937,6 +2953,7 @@ def review_scan_edges(arm, parent, receipts, report):
                 "delta_reserved",
                 "delta_paired",
                 "planned_reserved",
+                "planned_paired",
             ) and any(
                 stats.get("work", {})
                 .get(f"published.{kind}.edge_hint_bytes", {})
@@ -2967,7 +2984,7 @@ def review_scan_edges(arm, parent, receipts, report):
                     report["scan_edge_share"] = [selected["total"] / hinted]
                     if selected["total"] == 0:
                         report["review"].append("no_directory_edges_retained")
-            if arm == "planned_reserved":
+            if arm in ("planned_reserved", "planned_paired"):
                 work = stats.get("work", {})
                 if stats.get("events", {}).get("invalid_page_plan"):
                     report["review"].append("invalid_page_plan")
@@ -2976,7 +2993,7 @@ def review_scan_edges(arm, parent, receipts, report):
                     "samples"
                 ):
                     report["review"].append("missing_planned_publications")
-                if trial is reference and hinted:
+                if arm == "planned_reserved" and trial is reference and hinted:
                     report["review"].append("metadata_hints_in_planner_control")
             if parent:
                 selected = stats.get("work", {}).get(
@@ -3007,7 +3024,7 @@ def review_scan_edges(arm, parent, receipts, report):
     if arm != "metadata_pages":
         if parent:
             shares = report.get("scan_edge_share", [])
-            if arm in ("row_paired", "delta_paired"):
+            if arm in ("row_paired", "delta_paired", "planned_paired"):
                 # More useful boundaries can fit in fewer advised pages.
                 # Verify actual padding, then rely on the I/O and time gates.
                 for side in (reference, m):
@@ -3036,6 +3053,7 @@ def review_scan_edges(arm, parent, receipts, report):
                 "delta_reserved",
                 "delta_paired",
                 "planned_reserved",
+                "planned_paired",
             ):
                 for key in ("guest_reads_per_row", "reads_per_row_through_validation"):
                     if not 0 < m.get(key, 0) < control.get(key, 0):
@@ -3690,9 +3708,10 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 "delta_reserved",
                 "delta_paired",
                 "planned_reserved",
+                "planned_paired",
             ):
                 triggered = review_scan_edges(arm, parent, receipts, report)
-                if arm in ("planned_reserved", "delta_paired"):
+                if arm in ("planned_reserved", "delta_paired", "planned_paired"):
                     for baseline in ("shipping", parent):
                         for field in (
                             "guest_write_bytes_per_row",
@@ -3824,6 +3843,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 "flatten_nodes",
                 "flatten_defer",
                 "flatten_scans",
+                "flatten_stages",
                 "flatten_window",
             ):
                 work = counters.get("work", {})
@@ -3838,7 +3858,67 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 windows = work.get(prefix + "window_calls", {}).get("total", 0)
                 if counters.get("events", {}).get("invalid_scan_window"):
                     report["review"].append("invalid_scan_window")
-                if arm in ("flatten_scans", "flatten_window"):
+                if arm == "flatten_stages":
+                    # Require the extra work on a published full rewrite. Delta
+                    # planner activity alone cannot demonstrate this treatment.
+                    triggered = (
+                        counters.get("events", {}).get("combined_full_plans", 0)
+                        and deferred
+                        and plans
+                        and work.get(prefix + "page_plan_calls", {}).get("total", 0)
+                        and work.get(prefix + "directory_plan_calls", {}).get(
+                            "total", 0
+                        )
+                    )
+                    for label in ("shipping", "flatten_defer", "flatten_scans", arm):
+                        before, stats = receipts[label]
+                        history = stats.get("checkpoint_work", {})
+                        for planner in ("page", "directory"):
+                            if history.get("events", {}).get(
+                                "invalid_" + planner + "_plan"
+                            ):
+                                report["review"].append(
+                                    "invalid_" + planner + "_plan_" + label
+                                )
+                            if label != arm and history.get("work", {}).get(
+                                prefix + planner + "_plan_calls", {}
+                            ).get("total"):
+                                report["review"].append(
+                                    "contaminated_" + planner + "_plan_" + label
+                                )
+                        if label == arm:
+                            continue
+                        if not before.get("_ranking_proof") or before[
+                            "_ranking_proof"
+                        ] != r.get("_ranking_proof"):
+                            report["review"].append("replacement_order_vs_" + label)
+                        for field in (
+                            "guest_reads_per_row",
+                            "reads_per_row_through_validation",
+                        ):
+                            if not 0 < m.get(field, 0) < stats.get(field, 0):
+                                report["review"].append(
+                                    "no_saving_" + field + "_vs_" + label
+                                )
+                        for field in (
+                            "guest_write_bytes_per_row",
+                            "write_bytes_per_row_through_validation",
+                        ):
+                            if not 0 < m.get(field, 0) < stats.get(field, 0) * 1.05:
+                                report["review"].append(
+                                    "write_amplification_" + field + "_vs_" + label
+                                )
+                    prior = (
+                        receipts["flatten_scans"][1]
+                        .get("checkpoint_work", {})
+                        .get("work", {})
+                    )
+                    if not all(
+                        prior.get(prefix + key, {}).get("total")
+                        for key in ("deferred_patches", "scan_plan_calls")
+                    ):
+                        report["review"].append("missing_scan_plan_control")
+                elif arm in ("flatten_scans", "flatten_window"):
                     triggered = deferred and (
                         plans if arm == "flatten_scans" else windows
                     )
@@ -3883,7 +3963,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     or (hits or peak)
                     and arm != "flatten_nodes"
                     or plans
-                    and arm != "flatten_scans"
+                    and arm not in ("flatten_scans", "flatten_stages")
                     or windows
                     and arm != "flatten_window"
                 ):

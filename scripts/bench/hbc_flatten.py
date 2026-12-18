@@ -21,6 +21,26 @@ import sys
 from pathlib import Path
 
 
+def phase_costs(text, cold):
+    phases = ("overlay", "topology", "scans", "directory", "seal_readers_publish")
+    records = [
+        dict(item.split("=") for item in line.split()[1:])
+        for line in text.splitlines()
+        if line.startswith("checkpoint_flatten_phase ")
+    ]
+    if tuple(row["phase"] for row in records) != phases or any(
+        int(row["through"]) != cold["through"] for row in records
+    ):
+        raise ValueError("missing or mismatched full rewrite phase")
+    counters = ("reads", "read_bytes", "writes", "write_bytes")
+    costs = {row["phase"]: {key: int(row[key]) for key in counters} for row in records}
+    for key in counters:
+        samples = [row[key] for row in costs.values()]
+        if min(samples) < 0 or sum(samples) != cold[key]:
+            raise ValueError("unbalanced full rewrite counters")
+    return costs
+
+
 def read_run(path):
     text = path.read_text()
 
@@ -53,6 +73,7 @@ def read_run(path):
     flat = {k: int(v) for k, v in one("checkpoint_flatten").items()}
     final = one("checkpoint_suffix arm=delta")
     require(int(final["recall_total"]) == 800 and int(final["inserted"]) == 256)
+    require(0 <= int(final["recall_hits"]) <= 800)
     require(cold["through"] == flat["through"] == int(fixture["rows"]) == 4096)
     require(cold["wall_ns"] == flat["build_ns"] + flat["publish_ns"])
     require(
@@ -77,6 +98,17 @@ def read_run(path):
     require(flat["window_entries"] <= flat["window_bytes"] <= 1048576 * calls)
     require(0 <= 8192 * hints <= flat["scan_plan_bytes"] <= 1048576 * hints)
     require(not hints or flat["deferred_patches"] > 0)
+    if "checkpoint_flatten_phase " in text or "checkpoint_flatten_advice " in text:
+        advice = {k: int(v) for k, v in one("checkpoint_flatten_advice").items()}
+        require(advice.pop("through") == cold["through"])
+        for kind in ("topology", "directory"):
+            calls, size = advice[kind + "_calls"], advice[kind + "_bytes"]
+            limit = 256 * 1024 if kind == "directory" else 1024 * 1024
+            require(
+                calls == size == 0
+                or (0 < calls * 8192 <= size <= limit * calls and size % 4096 == 0)
+            )
+        cold.update(advice, phases=phase_costs(text, cold))
     proof = (fixture, order, final["recall_hits"], flat["wal"], flat["written"])
     return proof, dict(cold, **{k: v for k, v in flat.items() if k != "through"})
 
@@ -89,7 +121,11 @@ def summarize(folder):
     digest = (folder / "binary.sha256").read_text().strip()
     if not re.fullmatch("[0-9a-f]{64}", digest):
         raise ValueError("Missing binary identity")
-    for arm in ("shipping", "defer", "plan", "window"):
+    stages = (folder / "profile").exists()
+    if stages and (folder / "profile").read_text().strip() != "stages":
+        raise ValueError("unknown rewrite profile")
+    arms = ("shipping", "defer", "plan", "combined" if stages else "window")
+    for arm in arms:
         trials[arm] = []
         for n in (1, 2):
             path = folder / f"{n}-{arm}.log"
@@ -104,18 +140,25 @@ def summarize(folder):
                 deferred = m["deferred_patches"]
             if m["deferred_patches"] != (0 if arm == "shipping" else deferred):
                 raise ValueError(f"{path}: different deferred work")
+            if stages and "phases" not in m:
+                raise ValueError(f"{path}: missing phase attribution")
             for name, metric in (
                 ("plan", "scan_plan_calls"),
                 ("window", "window_calls"),
+                ("combined", "topology_calls"),
+                ("combined", "directory_calls"),
             ):
-                if name != arm and m[metric]:
+                expected = name == arm or (name == "plan" and arm == "combined")
+                if not expected and m.get(metric):
                     raise ValueError(f"{path}: unexpected {metric}")
-                if name == arm and not m[metric]:
-                    missing.append(path.name)
+                if expected and not m[metric]:
+                    missing.append(path.name + ":" + metric)
             trials[arm].append(m)
     screens = {}
-    for arm in ("defer", "plan", "window"):
+    for arm in arms[1:]:
         controls = trials["shipping"] + ([] if arm == "defer" else trials["defer"])
+        if arm == "combined":
+            controls += trials["plan"]
         screens[arm] = {
             key: max(m[key] for m in trials[arm]) < min(m[key] for m in controls)
             for key in ("reads", "build_ns", "wall_ns")

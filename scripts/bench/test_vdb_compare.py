@@ -1152,6 +1152,31 @@ class CompareTests(unittest.TestCase):
                 ] = {"total": 8, "samples": 1}
             self.assertEqual([0, 0.5], combined()["scan_edge_share"])
             self.assertEqual([], combined()["review"])
+            self.assertEqual(
+                arm_args("planned_paired"),
+                arm_args("planned_reserved")
+                + ["-e", "ANTFLY_EXPERIMENT_PAIR_SCAN_EDGES=1"],
+            )
+            padded = fixture("planned_paired")
+            padded[1].update(deepcopy(planned["planned_reserved"][1]))
+            padded[1].update(guest_reads_per_row=1, reads_per_row_through_validation=1)
+            stats = padded[1]["checkpoint_work"]
+            for field in ("reader_latest", "reader_blocks"):
+                stats["stages_ms"]["worker.delta.true." + field]["total"] /= 2
+
+            def padded_review():
+                return compare(
+                    {**planned, "planned_paired": padded}, policy="planned_paired"
+                )["arms"]["planned_paired"]["review"]
+
+            self.assertIn("missing_or_unmatched_directory_padding", padded_review())
+            for sample, padding in ((planned["planned_reserved"], 0), (padded, 128)):
+                sample[1]["checkpoint_work"]["work"][
+                    "published.delta.scan_padding_bytes"
+                ] = {"total": padding, "samples": 1}
+            self.assertEqual([], padded_review())
+            stats["work"]["published.delta.page_plan_calls"]["total"] = 0
+            self.assertIn("missing_planned_publications", padded_review())
             planned["planned_reserved"][1]["guest_write_bytes_per_row"] = 105
             self.assertIn(
                 "write_amplification_guest_write_bytes_per_row_vs_checkpoint_plan",
@@ -3089,6 +3114,53 @@ class CompareTests(unittest.TestCase):
             self.assertIn("checkpoint_policy_not_exercised", issues(kind="full"))
             self.assertIn("contaminated_membership_control", issues(existing=3))
             self.assertIn("no_saving_guest_reads_per_row", issues(reads=2))
+
+    def test_full_rewrite_needs_both_new_plans(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            trials = {}
+            flags = ""
+            for n, (arm, new) in enumerate(
+                (
+                    ("shipping", ""),
+                    ("flatten_defer", " deferred_patches=10"),
+                    ("flatten_scans", " scan_plan_calls=1 scan_plan_bytes=8192"),
+                    (
+                        "flatten_stages",
+                        " page_plan_calls=2 page_plan_bytes=16384 directory_plan_calls=1 directory_plan_bytes=8192",
+                    ),
+                )
+            ):
+                flags += new
+                path.write_text(
+                    "dense posting checkpoint published kind=full bytes=42" + flags
+                )
+                trials[arm] = fixture(arm)
+                trials[arm][1].update(
+                    checkpoint_work=checkpoint_work(path),
+                    guest_reads_per_row=4 - n,
+                    reads_per_row_through_validation=4 - n,
+                    guest_write_bytes_per_row=100,
+                    write_bytes_per_row_through_validation=100,
+                )
+
+            def issues():
+                return compare(trials, policy="flatten_stages")["arms"][
+                    "flatten_stages"
+                ]["review"]
+
+            self.assertEqual([], issues())
+            candidate = trials["flatten_stages"][1]
+            events = candidate["checkpoint_work"]["events"]
+            self.assertEqual(1, events.pop("combined_full_plans"))
+            self.assertIn("checkpoint_policy_not_exercised", issues())
+            events["combined_full_plans"] = 1
+            candidate["guest_reads_per_row"] = 2
+            self.assertIn("no_saving_guest_reads_per_row_vs_flatten_scans", issues())
+            candidate["checkpoint_work"]["work"]["published.full.directory_plan_calls"][
+                "total"
+            ] = 0
+            self.assertIn("checkpoint_policy_not_exercised", issues())
 
     def test_scan_planner_requires_deferred_parent_and_incremental_saving(self):
         with tempfile.TemporaryDirectory() as tmp:

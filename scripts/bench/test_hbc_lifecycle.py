@@ -20,9 +20,11 @@ from hbc_lifecycle import (
     check_lifecycle,
     check_orders,
     cold_chain,
+    compare_members,
     compare_node_budget,
     lifecycle_costs,
     lifecycle_failures,
+    member_chain,
     summarize,
 )
 
@@ -73,6 +75,36 @@ def receipt(arms=("defaults", "rows")):
 
 
 class Lifecycle(unittest.TestCase):
+    def test_rewrite_phases_must_balance_and_match_the_boundary(self):
+        from hbc_flatten import phase_costs
+
+        cold = {
+            "through": 4096,
+            "reads": 5,
+            "read_bytes": 20480,
+            "writes": 0,
+            "write_bytes": 0,
+        }
+        log = "\n".join(
+            f"checkpoint_flatten_phase through=4096 phase={name} reads=1 read_bytes=4096 writes=0 write_bytes=0"
+            for name in (
+                "overlay",
+                "topology",
+                "scans",
+                "directory",
+                "seal_readers_publish",
+            )
+        )
+        self.assertEqual(phase_costs(log, cold)["directory"]["reads"], 1)
+        for old, new in (
+            ("reads=1", "reads=0"),
+            ("through=4096", "through=4080"),
+            ("phase=topology", "phase=overlay"),
+            ("writes=0", "writes=-1"),
+        ):
+            with self.subTest(field=old), self.assertRaises(ValueError):
+                phase_costs(log.replace(old, new, 1), cold)
+
     def test_mixed_checkpoint_boundaries(self):
         from hbc_lifecycle import mixed_checkpoint
 
@@ -203,6 +235,52 @@ class Lifecycle(unittest.TestCase):
         lines.append("1 passed; 0 skipped; 0 failed; 0 leaked.")
         log = "\n".join(lines)
         self.assertEqual(cold_chain(log)["phases"]["patch"]["read_bytes"], 16384)
+
+        def receipt(pad, hits):
+            layout = log.replace(
+                "written=64",
+                f"written={64 + pad} wal=10 scan_edge_bytes={4096 if pad else 0}",
+            )
+            return (
+                layout
+                + "\n"
+                + "\n".join(
+                    [
+                        *(
+                            f"checkpoint_members through={cut} checked=8 hints={hits} discovery_ns=10 padding_bytes={pad} tight=true"
+                            for cut in (8, 12, 16, 20)
+                        ),
+                        f"checkpoint_suffix arm=delta written={256 + 4 * pad} wal=40 reopen_ns=27 recall_hits=9 recall_total=10",
+                        *(
+                            f"checkpoint_device arm=delta phase={phase} reads=2 read_bytes=8192 writes=0 write_bytes=0"
+                            for phase in ("reopen", "reopened_search")
+                        ),
+                    ]
+                )
+            )
+
+        base, paired, hinted = (
+            member_chain(receipt(p, h)) for p, h in ((0, 0), (8, 0), (8, 2))
+        )
+        self.assertTrue(compare_members(base, paired, hinted)["diagnostic_only"])
+        self.assertEqual(hinted["member_hits"], 8)
+        self.assertEqual(hinted["checkpoint_reads"], 16)
+        for field, value in (
+            ("member_hits", 0),
+            ("checked_by_cut", [1] * 4),
+            ("segment_by_cut", [99] * 4),
+            ("recall", [(8, 10)]),
+            ("tight", "false"),
+        ):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                compare_members(base, paired, {**hinted, field: value})
+        for old, new in (
+            ("hints=2", "hints=9"),
+            ("through=8 checked", "through=12 checked"),
+            ("phase=reopened_search", "phase=wrong"),
+        ):
+            with self.assertRaises(ValueError):
+                member_chain(receipt(8, 2).replace(old, new, 1))
         hints = "checkpoint_apply arm=delta through=8\ncheckpoint_prime through=8 calls=1 bytes=4100\ncheckpoint_apply arm=rows through=8\ncheckpoint_prime through=8 calls=8 bytes=65536\n"
         self.assertEqual(cold_chain(hints + log)["hint_calls"], 1)
         grouped = hints.replace("bytes=4100", "bytes=4100 grouped=3")

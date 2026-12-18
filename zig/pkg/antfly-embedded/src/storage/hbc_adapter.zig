@@ -7823,7 +7823,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             writer.retain_edges = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DELTA_SCAN_EDGES");
         defer writer.writer.deinit();
         if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_TIGHT_SCAN_EDGES") and
-            platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE") and !platform.env.getenvBool("ANTFLY_BENCH_SEARCH_LIFECYCLE"))
+            (platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE") or platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_CHAIN")) and !platform.env.getenvBool("ANTFLY_BENCH_SEARCH_LIFECYCLE"))
             writer.sink.capEdgeBudgetForTest(384 * 1024);
         const append_start = nowNs();
         var result = try HBCIndex.appendExperimentalPostingDeltaFromGenerationMode(
@@ -7922,7 +7922,7 @@ const PostingCheckpointPacing = struct {
     pause_for_close: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     // Test-only samples taken by the builder. Capture counters before the
     // publication call can release the completed worker and its staging data.
-    phase_io: if (builtin.is_test) [3]?Device else void = if (builtin.is_test) @splat(null) else {},
+    phase_io: if (builtin.is_test) [4]?Device else void = if (builtin.is_test) @splat(null) else {},
 
     forced: std.atomic.Value(bool) = .init(false),
     serving_debt: std.atomic.Value(bool) = .init(false),
@@ -7931,6 +7931,11 @@ const PostingCheckpointPacing = struct {
     foreground_pause_ns: u64 = work_slice_ns,
     waited_ns: u64 = 0,
     const Device = @import("benchmark_device_io.zig").Device;
+    fn sampleFlattenPhase(self: *@This(), comptime index: usize) void {
+        if (!builtin.is_test or !platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN")) return;
+        self.phase_io[index] = Device.sample() catch null;
+    }
+
     fn samplePhase(self: *@This(), comptime index: usize) void {
         if (!builtin.is_test or !platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_CHAIN")) return;
         self.phase_io[index] = Device.sample() catch null;
@@ -14984,6 +14989,7 @@ pub const HBCIndex = struct {
         );
         root.discardDeltaPayloadResidency();
         const overlay_finished_ns = nowNs();
+        if (builtin.is_test) if (pacing) |worker| worker.sampleFlattenPhase(0);
         var base_reclaimer = ExperimentalPostingSequentialReclaimer.init(root.retained_segments[0]);
         defer base_reclaimer.reclaimObserved();
 
@@ -15174,6 +15180,7 @@ pub const HBCIndex = struct {
         // mmap readers. Its header is patched in place before the enclosing
         // index is finalized, all still inside the unpublished temp file.
         const topology_finished_ns = nowNs();
+        if (builtin.is_test) if (pacing) |worker| worker.sampleFlattenPhase(1);
         const reuse_rows = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_REUSE_POSTING_ROWS");
         var reused_rows: u64 = 0;
         var reused_bytes: u64 = 0;
@@ -15396,6 +15403,7 @@ pub const HBCIndex = struct {
         );
         nodes.release(alloc);
         const scans_finished_ns = nowNs();
+        if (builtin.is_test) if (pacing) |worker| worker.sampleFlattenPhase(2);
 
         var vector_overrides = std.ArrayListUnmanaged(ExperimentalVectorOverride).empty;
         defer vector_overrides.deinit(alloc);
@@ -15474,6 +15482,7 @@ pub const HBCIndex = struct {
         base_reclaimer.reclaimObserved();
 
         const directory_finished_ns = nowNs();
+        if (builtin.is_test) if (pacing) |worker| worker.sampleFlattenPhase(3);
         const finish = try writer.finishChecked(sink, PostingFinishControl{
             .manager = foreground_manager,
             .pacing = pacing,
@@ -44759,6 +44768,15 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 const last_io = try device_io.Device.sample() orelse return error.MissingBenchmarkDevice;
                 const delta = try last_io.difference(first);
                 if (delta.reads == 0 or delta.bytes == 0) return error.MissingColdBaseReads;
+                if (collapse) {
+                    var prior = first;
+                    for (phase_io ++ [_]?device_io.Device{last_io}, [_][]const u8{ "overlay", "topology", "scans", "directory", "seal_readers_publish" }) |sample, name| {
+                        const boundary = sample orelse return error.MissingPhaseCounter;
+                        const part = try boundary.difference(prior);
+                        std.debug.print("checkpoint_flatten_phase through={} phase={s} reads={} read_bytes={} writes={} write_bytes={}\n", .{ through, name, part.reads, part.bytes, part.writes.?, part.written.? });
+                        prior = boundary;
+                    }
+                }
                 if (cold_chain) {
                     var prior = first;
                     for ([_]?device_io.Device{ phase_io[0], phase_io[1], phase_io[2], last_io }, [_][]const u8{ "patch", "scan_and_seal", "readers", "publish" }) |sample, name| {
@@ -44806,8 +44824,14 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             }
             std.debug.print("checkpoint_component layout={s} through={} kind=framing entries=1 bytes={} deferred_append_repack={} repacked_leaves={}\n", .{ @tagName(layout), through, overhead, @intFromBool(result.deferred_append_repack), result.repacked_leaves });
             const patches = result.patch_stats;
+            if (cold_chain) {
+                std.debug.print("checkpoint_members through={} checked={} hints={} discovery_ns={} padding_bytes={} tight={}\n", .{
+                    through, result.scan_build.pending_checked, patches.member_hints, result.scan_build.discovery_ns, patches.scan_padding_bytes, platform.env.getenvBool("ANTFLY_BENCH_TIGHT_SCAN_EDGES"),
+                });
+            }
             if (collapse) {
                 if (segments.len != 1) return error.IncompleteFlatten;
+                std.debug.print("checkpoint_flatten_advice through={} topology_calls={} topology_bytes={} directory_calls={} directory_bytes={}\n", .{ through, patches.page_plan_calls, patches.page_plan_bytes, patches.directory_plan_calls, patches.directory_plan_bytes });
                 std.debug.print("checkpoint_flatten through={} wal={} written={} build_ns={} publish_ns={} node_reuse_hits={} node_reuse_peak_bytes={} deferred_patches={} scan_plan_calls={} scan_plan_bytes={} window_calls={} window_entries={} window_bytes={}\n", .{ through, wal, result.segment_len, prepared - started, installed - prepared, patches.node_reuse_hits, patches.node_reuse_peak_bytes, patches.deferred_patches, patches.scan_plan_calls, patches.scan_plan_bytes, patches.window_calls, patches.window_entries, patches.window_bytes });
                 if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_NODES") and patches.node_reuse_hits == 0) return error.MissingNodeReuse;
                 if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DEFER_CHECKPOINT_PATCHES") and patches.deferred_patches == 0) return error.MissingPatchDeferral;
