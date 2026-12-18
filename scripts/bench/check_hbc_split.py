@@ -16,9 +16,9 @@
 """Check matched quick-HBC control, immediate reuse and rollback receipts."""
 
 import argparse
-from pathlib import Path
 import random
 import re
+from pathlib import Path
 
 
 def read(path, rows):
@@ -45,33 +45,21 @@ def read(path, rows):
     return digest, scores, int(loads), reads
 
 
-def lifecycle(path, rows, arm):
-    text = path.read_text()
-    if not text.rstrip().endswith(f"\nlife_complete immediate={arm}"):
-        raise ValueError(f"{path} missing successful exit or wrong arm")
-    phases = {
-        "ingest_pinned": 4096,
-        "ingest_tip": 4096 + rows // 256 * 128,
-        **dict.fromkeys(
-            ("fragmented", "consolidating", "published", "settled", "reopened"),
-            4096 + rows,
-        ),
-    }
+def lifecycle_scores(path, text, phases, seq, reference):
     summaries = re.findall(
         r"^life_recall phase=(\w+) rows=(\d+) queries=(\d+) hits=(\d+) possible=(\d+) ordered_hash=([a-f0-9]+)$",
         text,
-        re.M,
+        re.MULTILINE,
     )
     if [s[0] for s in summaries] != list(phases):
         raise ValueError(f"{path} incomplete lifecycle")
-    seq = 4096 + rows
     proof = rf"^life_debt pass=\d+ durable={seq} applied={seq} searchable={seq} consolidated={seq} segments=1 overlays=0 debt_leaves=0 dirty=0$"
-    if len(re.findall(proof, text, re.M)) != 1:
+    if len(re.findall(proof, text, re.MULTILINE)) != 1:
         raise ValueError(f"{path} missing settlement proof")
     results = {}
     for phase, visible, count, hits, possible, digest in summaries:
         pairs = re.findall(
-            rf"^life_query phase={phase} query=(\d+) hits=(\d+)$", text, re.M
+            rf"^life_query phase={phase} query=(\d+) hits=(\d+)$", text, re.MULTILINE
         )
         scores = [int(s) for _, s in pairs]
         if (
@@ -91,12 +79,43 @@ def lifecycle(path, rows, arm):
         ):
             raise ValueError(f"{path} consolidation changed hits")
         if (
-            phase in ("published", "settled", "reopened")
-            and (scores, digest) != results["fragmented"]
+            phase != reference
+            and phase in ("published", "settled", "reopened")
+            and (scores, digest) != results[reference]
         ):
             raise ValueError(f"{path} changed {phase} results")
         results[phase] = scores, digest
-    inputs = re.findall(r"^quick_input .*", text, re.M)
+    return results
+
+
+def verify_checkpoint_quality(path, text):
+    hashes = re.findall(
+        r"^quick_quality through=(\d+) ordered_hash=([a-f0-9]+)$", text, re.MULTILINE
+    )
+    if [int(row) for row, _ in hashes] != [26624, 27648, 28672]:
+        raise ValueError(f"{path} wrong checkpoint boundaries")
+    phases = dict.fromkeys(("published", "settled", "reopened"), 28672)
+    results = lifecycle_scores(path, text, phases, 28672, "published")
+    if results["published"][1] != hashes[-1][1]:
+        raise ValueError(f"{path} changed checkpoint results")
+    return results["published"]
+
+
+def lifecycle(path, rows, arm):
+    text = path.read_text()
+    if not text.rstrip().endswith(f"\nlife_complete immediate={arm}"):
+        raise ValueError(f"{path} missing successful exit or wrong arm")
+    phases = {
+        "ingest_pinned": 4096,
+        "ingest_tip": 4096 + rows // 256 * 128,
+        **dict.fromkeys(
+            ("fragmented", "consolidating", "published", "settled", "reopened"),
+            4096 + rows,
+        ),
+    }
+    seq = 4096 + rows
+    results = lifecycle_scores(path, text, phases, seq, "fragmented")
+    inputs = re.findall(r"^quick_input .*", text, re.MULTILINE)
     if len(inputs) > 1 or ("dims=1536" in text.splitlines()[0] and not inputs):
         raise ValueError(f"{path} missing or repeated input identity")
     dims = re.search(r"\bdims=(\d+)\b", text.splitlines()[0])
@@ -106,7 +125,7 @@ def lifecycle(path, rows, arm):
         rf"quick_input rows={seq} dims=(128|1536) queries=256 hash=[a-f0-9]+", inputs[0]
     ):
         raise ValueError(f"{path} invalid input shape")
-    policy = re.findall(r"^quick_allocator .*", text, re.M)
+    policy = re.findall(r"^quick_allocator .*", text, re.MULTILINE)
     if len(policy) > 1 or (
         policy and not re.fullmatch(r"quick_allocator process=(true|false)", policy[0])
     ):

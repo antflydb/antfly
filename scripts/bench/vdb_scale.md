@@ -5357,3 +5357,42 @@ records and zero on scan directories. In the second checkpoint, opening
 8,506 latest directory rows took 242.93 s of 265.06 s of reader setup.
 The counter measures exclusion from cache discard. Actual residency
 and the benefit of reservation still require a device comparison.
+
+### Checking mapped delta refill through consolidation
+
+Run the isolated ReleaseFast binary on each input in a separate output
+folder. The harness compares ordinary deltas with checkpoint planning
+and sampled refill for both the base and mapped delta directories.
+
+```bash
+bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/quality-refill" \
+  /dev/vda 254:0 layouts-quality-refill "$out/sample.f32"
+```
+
+Three append boundaries must preserve all ordered top-ten IDs across
+publication. At the last boundary the driver scores 256 queries against
+exhaustive cosine search with ties at the cutoff. It finishes pending
+maintenance, checks a single consolidated segment at the final durable,
+applied and searchable sequence, and repeats the oracle after both
+settlement and restart. The comparison checks every query's hit count
+and ordered digests across both arms. This is an untimed correctness
+test. The separate evicted-page trial establishes the refill I/O cost.
+
+The following diagnostic compares two pairs of combined runs per input
+before and after applying the mapped reader settings to delta directories.
+The binaries changed from `e594078cc2` to `0268ef976e`. Both used the
+same samples, checkpoint sizes, WAL boundaries and ordered digests. This
+cross-build comparison also includes changes to recovery wave scheduling.
+The WAL planner was disabled in these tests. The table uses the same three
+publication and successor search stages as the earlier combined trial.
+
+| Input | Mapped directories with refill | Stage sum (s) | Reads | MB read |
+|---|---|---:|---:|---:|
+| Broad | Base | 8.86–9.15 | 2,582–2,599 | 176.84–176.90 |
+| Broad | Base and deltas | 7.99–8.49 | 2,431–2,445 | 176.82–176.88 |
+| Localized | Base | 7.98–8.16 | 2,411–2,466 | 100.23–100.47 |
+| Localized | Base and deltas | 6.73–6.85 | 2,041–2,069 | 99.77–99.89 |
+
+The stage sum spans three cycles with concurrent readers. The separate
+eight-query OfficeQA cold-wave target measures one scheduled request
+wave through the public API.
