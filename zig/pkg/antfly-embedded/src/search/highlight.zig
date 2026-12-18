@@ -288,6 +288,12 @@ pub fn highlightStored(a: Allocator, scratch: Allocator, source: @import("../sec
     defer boundaries.deinit();
     return try selectFragments(a, arena.allocator(), &spans, .{ .stored = &boundaries }, count, size, &poller);
 }
+/// Positional passage matches share the normal density ranking and UTF-8 windows.
+pub fn passageFragments(arena: Allocator, text: []const u8, spans: *std.ArrayListUnmanaged(Span), count: u32, size: u32, control: Control) ![]Fragment {
+    var poller: Poller = .{ .control = control };
+    return selectFragments(arena, arena, spans, .{ .text = text }, count, size, &poller);
+}
+
 fn selectFragments(alloc: Allocator, temporary: Allocator, spans: *std.ArrayListUnmanaged(Span), source: TextSource, max_fragments: u32, fragment_size: u32, poller: *Poller) ![]Fragment {
     if (spans.items.len == 0) return &.{};
     try normalizeSpans(temporary, spans, poller);

@@ -105,15 +105,41 @@ func publicFields(m map[string]any, keys ...string) map[string]any {
 	}
 	return out
 }
-func publicHits(raw json.RawMessage, limit int) (json.RawMessage, bool, error) {
+
+type passageFragment struct {
+	Text   string `json:"text"`
+	Offset int    `json:"offset"`
+	Spans  []struct {
+		Start int `json:"start"`
+		End   int `json:"end"`
+	} `json:"spans"`
+}
+
+// Never forward unprojected text or invalid byte offsets from a shard.
+func (f passageFragment) valid(text string) bool {
+	if len(f.Text) > 326 || f.Offset < 0 || f.Offset > len(text) || !strings.HasPrefix(text[f.Offset:], f.Text) || len(f.Spans) == 0 {
+		return false
+	}
+	end := 0
+	for _, span := range f.Spans {
+		if span.Start < end || span.Start >= span.End || span.End > len(f.Text) || !utf8.RuneStart(f.Text[span.Start]) || span.End < len(f.Text) && !utf8.RuneStart(f.Text[span.End]) {
+			return false
+		}
+		end = span.End
+	}
+	return true
+}
+
+func publicHits(raw json.RawMessage, limit int) (json.RawMessage, error) {
 	var hits struct {
 		Hits []struct {
 			ID        string         `json:"_id"`
 			Source    map[string]any `json:"_source"`
 			Hierarchy struct {
 				Matches []struct {
-					Source    struct{ Text string } `json:"_source"`
-					Hierarchy struct {
+					Highlights map[string][]passageFragment `json:"_highlights"`
+					Source     struct{ Text string }        `json:"_source"`
+					Hierarchy  struct {
 						Ancestors struct {
 							Unit struct {
 								Artifact   string `json:"artifact_name"`
@@ -126,17 +152,13 @@ func publicHits(raw json.RawMessage, limit int) (json.RawMessage, bool, error) {
 			}
 		}
 	}
-	if err := json.Unmarshal(raw, &hits); err != nil || hits.Hits == nil || len(hits.Hits) > limit+1 {
-		return nil, false, errors.New("invalid hits")
-	}
-	hasMore := len(hits.Hits) > limit
-	if hasMore {
-		hits.Hits = hits.Hits[:limit]
+	if err := json.Unmarshal(raw, &hits); err != nil || hits.Hits == nil || len(hits.Hits) > limit {
+		return nil, errors.New("invalid hits")
 	}
 	out := []any{}
 	for _, h := range hits.Hits {
 		if !validDocumentID(h.ID) || len(h.Hierarchy.Matches) > 3 {
-			return nil, false, errors.New("invalid public result")
+			return nil, errors.New("invalid public result")
 		}
 		src := publicFields(h.Source, "title", "version")
 		src["metadata"] = publicFields(object(h.Source["metadata"]), "page_start", "page_end", "original_pages")
@@ -155,12 +177,15 @@ func publicHits(raw json.RawMessage, limit int) (json.RawMessage, bool, error) {
 			if spans, ok := p["transcript_spans"].([]any); ok && len(spans) > 0 {
 				evidence["transcript_spans"] = []any{publicFields(object(spans[0]), "start_ms", "end_ms")}
 			}
-			matches = append(matches, map[string]any{"_source": map[string]string{"text": m.Source.Text}, "hierarchy": map[string]any{"ancestors": map[string]any{"unit": map[string]any{"artifact_name": u.Artifact, "provenance": evidence}}}})
+			match := map[string]any{"_source": map[string]string{"text": m.Source.Text}, "hierarchy": map[string]any{"ancestors": map[string]any{"unit": map[string]any{"artifact_name": u.Artifact, "provenance": evidence}}}}
+			if f := m.Highlights["text"]; len(f) == 1 && f[0].valid(m.Source.Text) {
+				match["_highlights"] = map[string]any{"text": f}
+			}
+			matches = append(matches, match)
 		}
 		out = append(out, map[string]any{"_id": h.ID, "_source": src, "hierarchy": map[string]any{"matches": matches}})
 	}
-	raw, err := json.Marshal(map[string]any{"hits": out})
-	return raw, hasMore, err
+	return json.Marshal(map[string]any{"hits": out})
 }
 func validDocumentID(id string) bool {
 	return utf8.ValidString(id) && !strings.ContainsRune(id, utf8.RuneError) && id != "" && len(id) <= 1024 && id != "." && id != ".." && !strings.ContainsAny(id, "/\\\x00")

@@ -342,7 +342,7 @@ func TestProjectionGuards(t *testing.T) {
 	if w := callSurface(h, "GET", "/v1/tables/pdf/indexes/"+corpusUnitsIndex, ""); !strings.Contains(w.Body.String(), "9007199254740993") {
 		t.Fatal(w.Body.String())
 	}
-	out, _, err := publicHits([]byte(`{"hits":[{"_id":"doc","_source":{"title":{"private":"x"},"metadata":{"page_start":["private"]}}}]}`), 1)
+	out, err := publicHits([]byte(`{"hits":[{"_id":"doc","_source":{"title":{"private":"x"},"metadata":{"page_start":["private"]}}}]}`), 1)
 	if err != nil || strings.Contains(string(out), "private") {
 		t.Fatal(err, string(out))
 	}
@@ -477,7 +477,7 @@ func TestAnyPublicCollectionCanContinue(t *testing.T) {
 	t.Setenv("ANTFLY_API_KEY", "read-only-fixture")
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var q struct{ Limit, Offset int }
-		if json.NewDecoder(r.Body).Decode(&q) != nil || q.Limit != 11 || q.Offset != 10 {
+		if json.NewDecoder(r.Body).Decode(&q) != nil || !(q.Limit == 20 && q.Offset == 0 || q.Limit == 21 && q.Offset == 20) {
 			t.Error(q)
 		}
 		hits := []map[string]string{}
@@ -494,7 +494,7 @@ func TestAnyPublicCollectionCanContinue(t *testing.T) {
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req.WithContext(context.WithValue(req.Context(), publicPage{}, 1)))
 	body := w.Body.String()
-	if w.Code != 200 || !strings.Contains(body, `"has_more":true`) || !strings.Contains(body, "audio:19") || strings.Contains(body, "audio:20") {
+	if w.Code != 200 || !strings.Contains(body, `"has_more":true`) || !strings.Contains(body, "audio:39") || strings.Contains(body, "audio:40") {
 		t.Fatal(w.Code, body)
 	}
 }
@@ -569,6 +569,20 @@ func TestDiscoveryMarksTruncatedInventoryAndRejectsPartialResponses(t *testing.T
 		b, _ := json.Marshal(result)
 		if err != nil || !strings.Contains(string(b), `"partial_inventory":1`) || !strings.Contains(string(b), `"unknown":100`) {
 			t.Fatal(err, string(b))
+		}
+	}
+}
+
+func TestPublicPassageEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		offset int
+		text   string
+		want   bool
+	}{{4, "red", true}, {2, "red", false}, {4, "bad", false}} {
+		raw := json.RawMessage(fmt.Sprintf(`{"hits":[{"_id":"ok","hierarchy":{"matches":[{"_source":{"text":"🦊red"},"_highlights":{"text":[{"text":"%s","offset":%d,"spans":[{"start":0,"end":3}]}],"private":[]}}]}}]}`, tc.text, tc.offset))
+		got, err := publicHits(raw, 1)
+		if err != nil || strings.Contains(string(got), "private") || strings.Contains(string(got), "_highlights") != tc.want {
+			t.Fatal(err, string(got))
 		}
 	}
 }

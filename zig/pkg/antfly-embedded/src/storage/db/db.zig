@@ -56247,6 +56247,9 @@ pub const DB = struct {
             });
         }
         if (indexed_queries.items.len == 0) return;
+        if (types.projectsPassageText(req)) {
+            try db_query_search.attachPassageHighlights(alloc, options, indexed_queries.items, result.hits, req.cancellation orelse .none);
+        }
         try db_query_search.attachHighlightsWithIndexQueries(
             alloc,
             options,

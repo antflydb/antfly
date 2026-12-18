@@ -324,7 +324,7 @@ func registerDocs(m *http.ServeMux) {
 		}
 		switch path {
 		case "search":
-			op["description"] = "Full text searches one passage for all words. Use double quotes for phrases, uppercase AND, OR and NOT, parentheses and trailing * for prefixes of at least two characters. The response includes has_more when another page can be requested (pages 1–50). A false value indicates the end of results or the page limit."
+			op["description"] = "Full text searches one passage for all words. Use double quotes for phrases, uppercase AND, OR and NOT, parentheses and trailing * for prefixes of at least two characters. The response includes has_more when another page can be requested (pages 1–50). A false value indicates the end of results or the page limit. Slots are shared across independently ranked collections. Optional hierarchy.matches[]._highlights.text fragments use UTF-8 byte offsets within the passage and half-open spans within the fragment."
 			op["responses"].(map[string]any)["400"] = map[string]string{"description": "Invalid search syntax or parameters. The response body contains a correction hint."}
 			add("q", "query", true)
 			for _, k := range []string{"collection", "mode", "page"} {

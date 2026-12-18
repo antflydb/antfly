@@ -775,7 +775,9 @@ func checkPassageSearch(t *testing.T, client *http.Client, tableURL string) {
 						ID        string `json:"_id"`
 						Hierarchy struct {
 							Matches []struct {
-								Hierarchy struct {
+								Highlights map[string][]passageFragment `json:"_highlights"`
+								Source     struct{ Text string }        `json:"_source"`
+								Hierarchy  struct {
 									Ancestors struct {
 										Unit struct {
 											Provenance struct {
@@ -799,6 +801,21 @@ func checkPassageSearch(t *testing.T, client *http.Client, tableURL string) {
 			ids = append(ids, hit.ID)
 			if len(hit.Hierarchy.Matches) != 1 || hit.Hierarchy.Matches[0].Hierarchy.Ancestors.Unit.Provenance.Page != 1 {
 				t.Errorf("missing page for %s: %.550s", hit.ID, w.Body.String())
+				continue
+			}
+			match := hit.Hierarchy.Matches[0]
+			fragments := match.Highlights["text"]
+			if len(fragments) != 1 || !fragments[0].valid(match.Source.Text) {
+				t.Errorf("missing evidence for %s in %s: %.550s", tc.q, hit.ID, w.Body.String())
+				continue
+			}
+			f := fragments[0]
+			marks := []string{}
+			for _, span := range f.Spans {
+				marks = append(marks, f.Text[span.Start:span.End])
+			}
+			if tc.q == `"Eric Trump"` && strings.Join(marks, "|") != "Eric Trump" || strings.Contains(tc.q, "flight*") && (len(marks) != 2 || !strings.HasPrefix(marks[1], "flight")) {
+				t.Errorf("%s: unexpected marks %v", tc.q, marks)
 			}
 		}
 		sort.Strings(ids)
