@@ -1250,7 +1250,7 @@ pub const BoundTableWriteSource = struct {
         const self: *BoundTableWriteSource = @ptrCast(@alignCast(ptr));
         if (!std.mem.eql(u8, self.table_name, table_name)) return null;
         if (cancellation.isCancelled()) return error.Canceled;
-        if (control) |decision| return (try self.activeDb()).applyGraphMetricControl(alloc, index_name, metric_name, decision);
+        if (control) |decision| return try (try self.activeDb()).applyGraphMetricControl(alloc, index_name, metric_name, decision);
         return try applyGraphMetricActionToDb(alloc, try self.activeDb(), index_name, metric_name, action);
     }
 
