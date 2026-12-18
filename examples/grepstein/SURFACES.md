@@ -79,7 +79,7 @@ Stage producers using the existing migration command. The admin service can
 invoke fixed jobs without supplying overrides. Attach creates missing indexes,
 validate checks the sealed inventory and both indexes without moving the
 alias, promote revalidates before switching from v1, and restore requires the
-alias still target v2. Inspect execution history and current alias after a
+alias still target v2 and both v1 indexes be complete and queryable. Inspect execution history and current alias after a
 job finishes. Submission alone does not confirm cutover.
 
 ## Local verification

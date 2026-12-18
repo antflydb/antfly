@@ -269,8 +269,13 @@ func TestPrivateTransport(t *testing.T) {
 }
 
 func TestSelectiveRetryScope(t *testing.T) {
+	t.Setenv("ANTFLY_API_KEY", "read")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer restricted" {
+		want := "Bearer restricted"
+		if r.Method == "GET" {
+			want = "Bearer read"
+		}
+		if r.Header.Get("Authorization") != want {
 			t.Error("wrong scope")
 		}
 		switch r.Method + " " + r.URL.Path {
@@ -345,5 +350,68 @@ func TestImportProgress(t *testing.T) {
 	data, _ := json.Marshal(rows)
 	if e != nil || !strings.Contains(string(data), `"loaded_records":12`) || strings.Contains(string(data), "private") {
 		t.Fatal(e, string(data))
+	}
+}
+
+func TestHostedRestoreChecksBothStreams(t *testing.T) {
+	t.Setenv("GREPSTEIN_COLLECTIONS", "")
+	for _, ready := range []bool{false, true} {
+		var writes int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/tables/docs/indexes/document_units_text", "/tables/docs/indexes/document_text":
+				artifact := originalPipeline.chunks
+				complete := true
+				if strings.HasSuffix(r.URL.Path, originalPipeline.pages) {
+					artifact = originalPipeline.units
+					complete = ready
+				}
+				fmt.Fprintf(w, `{"config":{"type":"full_text","field":"text","sources":[{"artifact":%q}]},"status":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}},"shard_status":{"s":{"milestones":{"complete":{"reached":%t},"queryable":{"reached":true}}}}}`, artifact, complete)
+			case "/tables/docs/index-aliases/document_search":
+				if r.Method == "PUT" {
+					var body map[string]any
+					if json.NewDecoder(r.Body).Decode(&body) != nil || body["require"] != "complete" {
+						t.Error(body)
+					}
+					writes++
+				}
+				fmt.Fprint(w, `{"index":"document_text","idempotency_key":"restore"}`)
+			default:
+				t.Error(r.URL)
+			}
+		}))
+		err := migratePipeline([]string{"--url", server.URL, "--table", "docs", "--pipeline", "v1", "--action", "restore", "--expected-index", "document_text_v2", "--idempotency-key", "restore"}, io.Discard, true)
+		server.Close()
+		if (err == nil) != ready || (writes == 1) != ready {
+			t.Fatal(ready, err, writes)
+		}
+	}
+}
+
+func TestNativeMemberProjection(t *testing.T) {
+	body := `{"limit":2,"order_by":[{"field":"_hierarchy.position"}],"hierarchy":{"children":{"artifact":"document_units_v1","parent":{"level":"source","ids":["doc"]},"level":"member"}},"remote_snapshot":"cut","search_after":["a","b"]}`
+	for _, code := range []int{413, 502, 200} {
+		h := platformFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			var q grepRequest
+			if json.NewDecoder(r.Body).Decode(&q) != nil || q.Snapshot != "cut" || len(q.Cursor) != 2 {
+				t.Error("lost snapshot or cursor")
+			}
+			if code == 413 {
+				chunk := strings.Repeat("x", 1<<20)
+				for range 17 {
+					io.WriteString(w, chunk)
+				}
+				return
+			}
+			source := "{}"
+			if code == 200 {
+				source = `{"text":"content"}`
+			}
+			fmt.Fprintf(w, `{"responses":[{"status":200,"remote_snapshot":"cut","hits":{"hits":[{"_id":"member","_sort":["c","d"],"hierarchy":{"parent_doc_key":"doc","artifact":{"name":"document_units_v1"}},"_source":%s}]}}]}`, source)
+		})
+		w := callSurface(h, "POST", "/v1/tables/pdf/query", body)
+		if w.Code != code {
+			t.Fatal(code, w.Code, w.Body.String())
+		}
 	}
 }

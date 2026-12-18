@@ -189,7 +189,12 @@ func (c explorerCollection) handler(client *http.Client, bucket string, storageC
 		}
 		raw, err := corpusRequestWithContext(r.Context(), client, "GET", tableURL+"/documents/"+url.PathEscape(id)+"?fields=version,original_url", nil)
 		if err != nil {
-			http.NotFound(w, r)
+			var upstream *corpusHTTPError
+			if errors.As(err, &upstream) && upstream.StatusCode == 404 {
+				http.NotFound(w, r)
+			} else {
+				http.Error(w, "Source lookup unavailable", 502)
+			}
 			return
 		}
 		var doc map[string]any
@@ -243,7 +248,14 @@ func (c explorerCollection) handler(client *http.Client, bucket string, storageC
 			return
 		}
 		defer response.Body.Close()
-		if response.StatusCode != 200 && response.StatusCode != 206 && response.StatusCode != 416 {
+		if response.StatusCode == 416 {
+			if value := response.Header.Get("Content-Range"); value != "" {
+				w.Header().Set("Content-Range", value)
+			}
+			w.WriteHeader(416)
+			return
+		}
+		if response.StatusCode != 200 && response.StatusCode != 206 {
 			http.Error(w, "Source unavailable", 502)
 			return
 		}
@@ -255,11 +267,11 @@ func (c explorerCollection) handler(client *http.Client, bucket string, storageC
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "private, no-store")
-		if r.Context().Value(cacheOriginal{}) == true && u.Scheme == "gs" && reviewVersion.MatchString(r.URL.Query().Get("version")) && response.StatusCode != 416 {
+		if r.Context().Value(cacheOriginal{}) == true && u.Scheme == "gs" && reviewVersion.MatchString(r.URL.Query().Get("version")) {
 			w.Header().Set("Cache-Control", "public, max-age=300, s-maxage=3600, immutable")
 		}
 		w.WriteHeader(response.StatusCode)
-		if r.Method != http.MethodHead && response.StatusCode != 416 {
+		if r.Method != http.MethodHead {
 			io.Copy(w, response.Body)
 		}
 	}

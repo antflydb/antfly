@@ -200,6 +200,12 @@ func TestAudioOriginalRangeHeadAndProfileBoundaries(t *testing.T) {
 			res.Header.Set("Content-Length", "100")
 			return res, nil
 		}
+		if r.Header.Get("Range") == "bytes=200-" {
+			res := response(416, "private")
+			res.Header.Set("Content-Length", "7")
+			res.Header.Set("Content-Range", "bytes */100")
+			return res, nil
+		}
 		if r.Header.Get("Range") != "bytes=2-5" {
 			t.Error("audio seek range lost")
 		}
@@ -229,12 +235,18 @@ func TestAudioOriginalRangeHeadAndProfileBoundaries(t *testing.T) {
 	if out.Code != 416 || reads.Load() != 2 {
 		t.Fatal("multipart range accepted")
 	}
+	req.Header.Set("Range", "bytes=200-")
+	out = httptest.NewRecorder()
+	h.ServeHTTP(out, req)
+	if out.Code != 416 || out.Body.Len() != 0 || out.Header().Get("Content-Length") != "" || out.Header().Get("Content-Range") != "bytes */100" {
+		t.Fatal("invalid unsatisfied range response", out)
+	}
 	for _, bad := range []string{strings.Replace(source, ".m4a", ".pdf", 1), strings.Replace(source, "private-originals", "another-bucket", 1), strings.Replace(source, "generation=123", "generation=123&generation=456", 1)} {
 		source = bad
 		req.Header.Del("Range")
 		out = httptest.NewRecorder()
 		h.ServeHTTP(out, req)
-		if out.Code != 404 || reads.Load() != 2 {
+		if out.Code != 404 || reads.Load() != 3 {
 			t.Fatal("source escaped audio profile")
 		}
 	}

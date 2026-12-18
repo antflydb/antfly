@@ -288,7 +288,9 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 
 		}
 		for _, target := range []struct{ name, artifact string }{{p.pages, p.units}, {p.text, p.chunks}} {
-			if p == originalPipeline && target.name == p.pages {
+			// The hosted adapter follows this alias for both native streams.
+			// Local bootstraps can still create a text-only v1 alias.
+			if !sealed && p == originalPipeline && target.name == p.pages {
 				continue
 			}
 			path := "/indexes/" + target.name
@@ -307,7 +309,7 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 			if !pipelineTextIndex(raw, target.artifact) {
 				return fmt.Errorf("unexpected source for %s", target.name)
 			}
-			if *action == "promote" || *action == "validate" {
+			if *action == "promote" || *action == "validate" || sealed && restore {
 				ready, e := indexComplete(raw)
 				if e != nil {
 					return e
@@ -321,7 +323,7 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 			return report.Encode(q)
 		}
 		require := "complete"
-		if restore {
+		if restore && !sealed {
 			require = "queryable"
 		}
 		body := map[string]any{"index": p.text, "require": require, "idempotency_key": *key}

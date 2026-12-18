@@ -321,7 +321,7 @@ document.querySelector("#search").onsubmit = async (e) => {
     resultQualityFilter(pdfRows);
     status.textContent =
       total +
-      " results. Semantic and graph modes require their enrichment stages to finish.";
+      (platform ? " results on this page." : " results. Semantic and graph modes require their enrichment stages to finish.");
   } catch (error) {
     if (request === current && error.name !== "AbortError") status.textContent = error.message;
   }

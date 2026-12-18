@@ -232,6 +232,11 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 			return
 		}
 		raw, e := corpusRequestHeaders(r.Context(), client, "POST", c.tableURL+"/query", body, http.Header{"Prefer": {"retained-snapshot"}}, nil)
+		// GrepAF halves ordered pages on 413, while 502 retries the same page.
+		if errors.Is(e, errCorpusResponseTooLarge) {
+			http.Error(w, "Reduce traversal page size", 413)
+			return
+		}
 		var native *corpusHTTPError
 		if errors.As(e, &native) && slices.Contains([]int{400, 409, 413, 422, 429}, native.StatusCode) {
 			http.Error(w, "Traversal rejected", native.StatusCode)
@@ -292,7 +297,11 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 						return
 					}
 					info["artifact"] = publicFields(a, "name", "revision", "kind", "unit_id", "chunk_id")
-					text, _ := s["text"].(string)
+					text, present := s["text"].(string)
+					if !present {
+						http.Error(w, "Incomplete member projection", 502)
+						return
+					}
 					item["_source"] = map[string]any{"text": text, "provenance": publicFields(object(s["provenance"]), "page_number", "page_label", "page_bbox", "page_rotation", "char_start", "char_end")}
 				}
 				item["hierarchy"] = info

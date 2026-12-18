@@ -278,6 +278,9 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 						view[key] = v
 					}
 				}
+				if generation := string(view["generation"]); positiveJob(generation) {
+					view["generation"], _ = json.Marshal(generation)
+				}
 				out[name] = view
 			}
 			return out, nil
@@ -309,9 +312,9 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 	if o.operator == "" || cmd.Pipeline == "" {
 		return nil, errOperation
 	}
-	ctx = context.WithValue(ctx, reviewCredential{}, o.operator)
+	writeCtx := context.WithValue(ctx, reviewCredential{}, o.operator)
 	post := func(path string, body any) (json.RawMessage, error) {
-		return corpusRequestWithContext(ctx, o.client, "POST", c.tableURL+path, body)
+		return corpusRequestWithContext(writeCtx, o.client, "POST", c.tableURL+path, body)
 	}
 	jobs := "/artifacts/" + p.units + "/reprocess-jobs"
 	switch cmd.Action {

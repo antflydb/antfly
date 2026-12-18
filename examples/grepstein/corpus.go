@@ -689,6 +689,8 @@ func corpusRawRequestContext(ctx context.Context, client *http.Client, method, e
 	return corpusRequestHeaders(ctx, client, method, endpoint, body, nil, headers)
 }
 
+var errCorpusResponseTooLarge = errors.New("response too large")
+
 func corpusRequestHeaders(ctx context.Context, client *http.Client, method, endpoint string, body any, requestHeaders http.Header, headers *http.Header) ([]byte, error) {
 	var reader io.Reader
 	if body != nil {
@@ -742,7 +744,7 @@ func corpusRequestHeaders(ctx context.Context, client *http.Client, method, endp
 		return nil, &corpusHTTPError{Method: method, Path: req.URL.Path, StatusCode: resp.StatusCode, Body: data, RetryAfter: retryAfter}
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("response from %s exceeds %d MiB", req.URL.Path, maxBytes>>20)
+		return nil, fmt.Errorf("%w from %s (limit %d MiB)", errCorpusResponseTooLarge, req.URL.Path, maxBytes>>20)
 	}
 	return data, nil
 }
