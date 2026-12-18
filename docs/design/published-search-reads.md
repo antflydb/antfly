@@ -4,6 +4,13 @@
 
 **Current cutover gates**
 
+- [x] In the native cohort regression, install a matching logical cut on
+  another physical replica. Reject swapped bounds and roots. Require
+  placement rebind before the successor can sign. Reject the stale digest.
+  Both branches passed the ranked cohort and metadata targets with
+  `-Dstrip=true -j1`. This exercises installation and acknowledgment
+  directly. Live leader transfer remains a separate gate.
+
 - [x] On both branches, open a compiled owner, reject a swapped domain,
   replay an ordered baseline and row twice, reject a different group,
   close the range, reopen and verify exact time and receipt. Reject mixed

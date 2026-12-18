@@ -69,6 +69,31 @@ pub const Intent = struct {
         return true;
     }
 
+    /// Apply the committed range baseline on each replica. The caller
+    /// resolves the local member and database under the apply lease at this
+    /// position. Only the selected placement can sign the metadata receipt.
+    pub fn installReplica(self: Intent, a: std.mem.Allocator, mounted: Range, db: anytype, position: local.storage_db_apply_receipts.OrderedApplyReceipt, predecessor: u64) !visibility.InstalledBaseline {
+        _ = try self.digest(a);
+        const expected = for (self.ranges) |r| {
+            if (r.group == mounted.group) break r;
+        } else return error.InvalidTimelineOwner;
+        const p = mounted.placement;
+        if (p.node == 0 or p.store == 0 or p.replica == 0 or p.version == 0 or p.root == 0 or
+            mounted.shard != expected.shard or mounted.range != expected.range or !std.meta.eql(mounted.bounds, expected.bounds))
+            return error.InvalidTimelineOwner;
+        // Moving the selected database requires a new metadata preparation.
+        // A different replica must never adopt its peer's physical root.
+        if (p.replica == expected.placement.replica) {
+            if (!std.meta.eql(mounted, expected)) return error.InvalidTimelineOwner;
+        } else if (mounted.primary_root == expected.primary_root or p.root == expected.placement.root) return error.InvalidTimelineOwner;
+        return db.applyOrderedTimelineBaseline(.{
+            .owner = .{ .lineage = (try self.timeline()).lineage, .incarnation = try mounted.domain(self.table) },
+            .term = position.term,
+            .index = position.index,
+            .predecessor = predecessor,
+        }, Time.tick(self.baseline));
+    }
+
     pub fn timeline(self: Intent) !Timeline {
         // Reserve the next fence generation for prepare and the following
         // generation for publication. Never recycle the reserved epoch.
@@ -144,19 +169,13 @@ pub const Ack = struct {
     /// independently resolved local placement. Never derive the physical
     /// target from a caller's proposed acknowledgment.
     pub fn install(a: std.mem.Allocator, intent: Intent, group: u64, placement: Placement, db: anytype, position: local.storage_db_apply_receipts.OrderedApplyReceipt, predecessor: u64, signer: root_signing.State) !Ack {
-        _ = try intent.digest(a);
         const i = for (intent.ranges, 0..) |r, n| {
             if (r.group == group) break n;
         } else return error.InvalidTimelineOwner;
         const route = intent.ranges[i];
         if (placement.root != signer.root_incarnation or !std.meta.eql(route.placement, placement))
             return error.InvalidTimelineOwner;
-        const installed = try db.applyOrderedTimelineBaseline(.{
-            .owner = .{ .lineage = (try intent.timeline()).lineage, .incarnation = try route.domain(intent.table) },
-            .term = position.term,
-            .index = position.index,
-            .predecessor = predecessor,
-        }, Time.tick(intent.baseline));
+        const installed = try intent.installReplica(a, route, db, position, predecessor);
         return sign(a, intent, i, installed, signer);
     }
 
