@@ -5088,3 +5088,53 @@ sizes, output lengths and ordered results for each layout. The refill flag
 requests bounded reads for verified posting pages after eviction. Its
 presence alone cannot establish savings. Compare device operations,
 transferred bytes and warm serving on the same inputs.
+
+### Pinned-reader layout results and recovery control
+
+The public 1,536-dimensional fixture started with 25,600 vectors and
+inserted three batches of 1,024 vectors in groups of 128. Each run used
+four CPUs, 8 GiB and 300 read IOPS. Two trials per layout compared the
+same input and executable (SHA-256 prefix `7f216c39d96e`). The delta,
+full, full, delta sequence preceded two windowed delta trials. The driver
+evicted the posting bases before each checkpoint. Times and device reads
+sum the three checkpoints. The last column counts concurrent searches
+across all three intervals in each trial.
+
+| Updates | Writer | Installation (s) | Reader drain (s) | Device reads | Searches |
+|---|---|---:|---:|---:|---:|
+| Broad | Delta | 74.92–74.93 | 0.004–0.019 | 22,526–22,530 | 43,867–50,110 |
+| Broad | Full | 4.25–4.27 | 0.041–0.046 | 1,297 | 551–623 |
+| Broad | Windowed delta | 8.90–8.91 | 0.021–0.022 | 2,689–2,707 | 4,151–4,299 |
+| Localized | Delta | 16.34–16.54 | 12.09–12.29 | 8,632–8,650 | 3 |
+| Localized | Full | 27.53–27.84 | 0.79–1.12 | 8,525–8,701 | 7–9 |
+| Localized | Windowed delta | 6.14–6.52 | 17.59–17.79 | 7,229–7,292 | 3 |
+
+The ordered probes matched within each workload. For broad updates,
+the full writer emitted 99.19 MB versus 104.32 MB for deltas. Localized
+updates reversed that comparison (99.33 MB versus 20.06 MB). Each
+localized windowed cycle still had one slow search, reaching 8.41 s.
+Early publication alone therefore overstates the benefit to serving.
+The closed-loop reader issued more queries during long checkpoints.
+Device reads include that work. These small samples guide checkpoint
+selection experiments and cannot establish a steady-state latency gate.
+
+Use the separate `layouts-wal` profile to isolate recovery. It creates
+one full segment and two deltas, retains the last 1,024 committed inserts
+in the WAL, captures all 256 ordered top tens, evicts the three segment
+mappings and simulates interrupted teardown. The WAL itself may still be
+cached. The `wal_reopen` interval ends before the verification searches.
+The driver checks durable, applied and searchable progress, row count
+and every ordered result after recovery. The batched arm must exercise
+a positional read or a delta hint. A hint counts requested work only.
+Compare device counters separately.
+
+```sh
+bash scripts/bench/run_hbc_cycles.sh "$bin" "$out/recovery" \
+  /dev/vda 254:0 layouts-wal "$out/hot.f32"
+```
+
+`ANTFLY_EXPERIMENT_WAL_PATCH_READS=1` allows each recovery lane to
+allocate up to 1 MiB of scratch for cold immutable quantized entries
+(four lanes maximum). Small or warm isolated entries use the existing mapping.
+Verification still authenticates every privately read payload. This
+switch leaves live suffix publication and checkpoint selection unchanged.
