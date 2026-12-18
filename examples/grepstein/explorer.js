@@ -25,7 +25,7 @@ modePicker.onchange = () => {
   document.querySelector("#syntax").hidden = modePicker.value !== "text";
 };
 modePicker.onchange();
-let request, page = 1;
+let request, navigated = false;
 fetch(api("collections")).then(async response => {
   if (!response.ok) throw Error("Collections unavailable");
   const collections = await response.json();
@@ -36,7 +36,10 @@ fetch(api("collections")).then(async response => {
     collectionPicker.append(option);
     if (!platform && collection.reviews === "enabled") reviewQueue(collection);
   }
-}).catch(error => { status.textContent = error.message; }).then(restore);
+}).then(() => {
+  syncReader();
+  if (!navigated && new URLSearchParams(globalThis.location?.search).has("q")) return restore();
+}).catch(error => { if (!navigated) status.textContent = error.message; });
 
 function element(tag, text, className) {
   const el = document.createElement(tag);
@@ -81,7 +84,7 @@ function regionMap(info) {
   const [x, y, right, top] = info.box, width = right - x, height = top - y;
   const map = document.createElement("div"), rotate = document.createElement("button");
   const canvas = document.createElement("div"), label = document.createElement("small");
-  label.textContent = "Text regions on the page · select one for its coordinates";
+  const caption = element("span", "Text regions on the page · select one for its coordinates");
   rotate.type = "button";
   rotate.className = "text";
   rotate.textContent = "Rotate";
@@ -104,11 +107,11 @@ function regionMap(info) {
       background: "#8884", border: "1px solid #777",
       left: (l - x) / width * 100 + "%", top: (top - t) / height * 100 + "%",
       width: (r - l) / width * 100 + "%", height: (t - b) / height * 100 + "%" });
-    mark.onclick = () => { label.textContent = mark.title; };
+    mark.onclick = () => { caption.textContent = mark.title; };
     canvas.append(mark);
   }
   if (!canvas.children.length) return null;
-  label.append(" · ", rotate);
+  label.append(caption, " · ", rotate);
   map.append(label, canvas);
   return map;
 }
@@ -154,7 +157,7 @@ function pageView(info, url, offset, transcript, version, pattern) {
       "&page=" + page + "&version=" + encodeURIComponent(version) +
       (admin && info.pipeline ? "&pipeline=" + encodeURIComponent(info.pipeline) : "") +
       (info.artifact ? "&artifact=" + encodeURIComponent(info.artifact) : "");
-    fetch(endpoint, {signal: request && typeof AbortSignal !== "undefined" && AbortSignal.any ? AbortSignal.any([signal, request.signal]) : signal, redirect:"error"})
+    fetch(endpoint, {signal, redirect:"error"})
       .then(response => {
         if (!response.ok) throw new Error("Unavailable");
         return response.json();
@@ -193,6 +196,23 @@ function pagePanel(info, url, offset, transcript, version) {
 // open at a time: opening another closes it and stops its page requests.
 const viewer = document.querySelector("#viewer");
 let current;
+// The narrow reader covers the screen. Keep keyboard navigation and
+// scrolling in the visible pane, including when the viewport changes.
+const narrow = globalThis.matchMedia?.("(max-width: 63.99rem)");
+function syncReader() {
+  const modal = narrow?.matches && viewer.className === "open";
+  if (!narrow) return;
+  for (const el of document.querySelectorAll("#top, #results, #reader > details, footer")) el.inert = modal;
+  if (modal) {
+    viewer.setAttribute("role", "dialog");
+    viewer.setAttribute("aria-modal", "true");
+    viewer.focus();
+  } else {
+    viewer.removeAttribute("role");
+    viewer.removeAttribute("aria-modal");
+  }
+}
+narrow?.addEventListener("change", syncReader);
 function leave() {
   const was = current;
   current = null;
@@ -201,6 +221,7 @@ function leave() {
 }
 function emptyViewer() {
   viewer.className = "";
+  syncReader();
   viewer.replaceChildren();
 }
 globalThis.addEventListener?.("keydown", e => {
@@ -228,7 +249,10 @@ function resultQualityFilter(rows) {
   }
   if (picker.children.length < 2) return null;
   picker.onchange = () => {
-    for (const row of rows) row.card.hidden = !row.pages.some(filters.get(picker.value));
+    for (const row of rows) {
+      row.card.hidden = !row.pages.some(filters.get(picker.value));
+      if (row.card.hidden && current && row.card.contains(current.row)) leave();
+    }
   };
   return picker;
 }
@@ -241,21 +265,31 @@ function timeLabel(seconds) {
   const whole = Math.floor(seconds);
   return Math.floor(whole / 60) + ":" + String(whole % 60).padStart(2, "0");
 }
-// Stopgap until the search API returns match offsets: mark the words and quoted
-// phrases of a text query, allowing a short inflection (log, logs, logged).
+// Literal reading aids only. Avoid guessing inflections or marking excluded
+// terms. Leave complex negations unmarked rather than inventing evidence.
 function matchPattern(q, mode) {
-  if (mode === "semantic") return null;
-  const parts = [];
-  for (const [, phrase, word] of q.matchAll(/"([^"]+)"|([^\s"()]+)/g)) {
-    if (!phrase && /^(AND|OR|NOT)$/.test(word)) continue;
-    const prefix = !phrase && word.endsWith("*");
-    const term = (phrase ?? word).trim().replace(/^[+-]+|\*+$/g, "");
-    if ([...term].length < 2) continue;
+  if (mode !== "text") return null;
+  const parts = [], excluded = [false];
+  let negate = false;
+  for (const [token] of q.matchAll(/"[^"]*"|[()]|[^\s"()]+/gu)) {
+    if (token === "NOT" || token === "-") { negate = true; continue; }
+    if (token === "(") {
+      excluded.push(negate || excluded.at(-1));
+      negate = false;
+      continue;
+    }
+    if (token === ")") { excluded.pop(); continue; }
+    if (token === "AND" || token === "OR" || token === "+") continue;
+    const skip = excluded.at(-1) || negate || token.startsWith("-");
+    negate = false;
+    if (skip) continue;
+    const phrase = token.startsWith('"'), prefix = !phrase && token.endsWith("*");
+    const term = phrase ? token.slice(1, -1).trim() : token.replace(/^\+|\*$/g, "");
+    if (!term) continue;
     const body = term.split(/\s+/).map(w => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
-    parts.push(body + (prefix ? "[\\p{L}\\p{N}]*" : "[\\p{L}\\p{N}]{0,3}"));
-    if (parts.length === 32) break;
+    parts.push(body + (prefix ? "[\\p{L}\\p{M}\\p{N}]*" : ""));
   }
-  return parts.length ? new RegExp("(?<![\\p{L}\\p{N}])(?:" + parts.join("|") + ")(?![\\p{L}\\p{N}])", "giu") : null;
+  return parts.length ? new RegExp("(?<![\\p{L}\\p{M}\\p{N}])(?:" + parts.join("|") + ")(?![\\p{L}\\p{M}\\p{N}])", "giu") : null;
 }
 // Record text only ever becomes text nodes and <mark> text, never HTML.
 function mark(el, text, pattern) {
@@ -292,7 +326,7 @@ function passageRow(where, spoken, text, pattern, flag, act, repeat) {
   row.append(gutter, body);
   row.onclick = () => {
     if (current?.row === row) {
-      if (repeat) act();
+      if (repeat) { current.close?.(); current.close = act(); }
       else if (!act) leave();
       return;
     }
@@ -371,9 +405,15 @@ function record(hit, collection, pattern, pdfRows, labelled) {
     if (audioProfile) {
       const evidence = unitEvidence(match), start = timestamp(evidence, "start_ms"), end = timestamp(evidence, "end_ms");
       const play = () => {
-        const go = () => { player.currentTime = start; player.play().catch(() => { status.textContent = "Use the audio controls to start playback."; }); };
+        let active = true;
+        const go = () => {
+          if (!active) return;
+          player.currentTime = start;
+          player.play().catch(() => { if (active) status.textContent = "Use the audio controls to start playback."; });
+        };
         if (player.readyState >= 1) go();
         else { player.onloadedmetadata = () => { player.onloadedmetadata = null; go(); }; player.load(); }
+        return () => { active = false; player.onloadedmetadata = null; player.pause(); };
       };
       row = start === null ? passageRow("", "", text, pattern) :
         passageRow(timeLabel(start) + (end !== null && end >= start ? "–" + timeLabel(end) : ""), "Play ", text, pattern, "", play, true);
@@ -393,9 +433,10 @@ function record(hit, collection, pattern, pdfRows, labelled) {
         viewer.replaceChildren(top, view.node, recordDetails(hit, id, source, pinnedURL, qualityText(evidence, true)));
         viewer.className = "open";
         viewer.scrollTop = 0;
-        viewer.focus?.();
+        syncReader();
+        if (!narrow?.matches) viewer.focus?.();
         // Opening the reader narrows the list; keep the chosen passage in view.
-        row.scrollIntoView?.({ block: "nearest" });
+        if (!narrow?.matches) row.scrollIntoView?.({ block: "nearest" });
         return () => { view.close(); emptyViewer(); };
       });
     } else row = passageRow("", "", text, pattern);
@@ -406,6 +447,7 @@ function record(hit, collection, pattern, pdfRows, labelled) {
     const more = textButton(label);
     more.setAttribute("aria-expanded", "false");
     more.onclick = () => {
+      if (!rest.hidden && current && rest.contains(current.row)) leave();
       rest.hidden = !rest.hidden;
       more.textContent = rest.hidden ? label : "Fewer passages";
       more.setAttribute("aria-expanded", String(!rest.hidden));
@@ -416,22 +458,23 @@ function record(hit, collection, pattern, pdfRows, labelled) {
   if (!inReader) card.append(recordDetails(hit, id, source, pinnedURL));
   return card;
 }
-function pager(total) {
+function pager(submitted, hasMore) {
+  const {page} = submitted;
   const nav = element("nav", undefined, "pager");
   nav.setAttribute("aria-label", "Result pages");
   const go = (label, target) => {
     const control = element("button", label);
     control.type = "button";
-    control.onclick = () => { page = target; globalThis.scrollTo?.(0, 0); return search(true); };
+    control.onclick = () => { globalThis.scrollTo?.(0, 0); return search({...submitted, page: target}, true); };
     nav.append(control);
   };
   if (page > 1) go("Previous", page - 1);
   nav.append(element("span", "Page " + page));
-  if (total && page < 50) go("Next", page + 1);
+  if (hasMore && page < 50) go("Next", page + 1);
   return nav;
 }
 // The address carries the search, so a result page can be linked and revisited.
-function remember(q, mode, collection) {
+function remember({q, mode, collection, page}) {
   if (!globalThis.history?.pushState || !globalThis.location) return;
   const next = "?" + new URLSearchParams({ q, ...(collection !== "all" ? {collection} : {}),
     ...(mode !== "text" ? {mode} : {}), ...(page > 1 ? {page: String(page)} : {}) });
@@ -439,37 +482,53 @@ function remember(q, mode, collection) {
 }
 function restore() {
   const params = new URLSearchParams(globalThis.location?.search || ""), q = params.get("q");
-  if (request) request.abort();
-  if (!q) return false;
-  queryInput.value = q;
-  for (const [picker, value, fallback] of [[collectionPicker, params.get("collection"), "all"], [modePicker, params.get("mode"), "text"]]) {
-    picker.value = value || fallback;
-    if (picker.value !== (value || fallback)) picker.value = fallback;
+  navigated = true;
+  if (!q) {
+    request?.abort();
+    request = null;
+    queryInput.value = "";
+    collectionPicker.value = "all";
+    modePicker.value = "text";
+    modePicker.onchange();
+    leave();
+    results.replaceChildren();
+    results.setAttribute("aria-busy", "false");
+    if (document.documentElement) document.documentElement.className = "";
+    status.textContent = "";
+    return;
   }
-  modePicker.onchange();
   const n = Number(params.get("page"));
-  page = platform && Number.isSafeInteger(n) && n >= 1 && n <= 50 ? n : 1;
-  return search(false);
+  return search({
+    q, collection: params.get("collection") || "all", mode: params.get("mode") || "text",
+    page: platform && Number.isSafeInteger(n) && n >= 1 && n <= 50 ? n : 1,
+  }, false);
 }
-globalThis.addEventListener?.("popstate", () => {
-  if (restore() !== false) return;
-  queryInput.value = "";
-  leave();
-  results.replaceChildren();
-  if (document.documentElement) document.documentElement.className = "";
-  status.textContent = "";
-});
-document.querySelector("#search").onsubmit = (e) => {
+globalThis.addEventListener?.("popstate", restore);
+document.querySelector("#search").onsubmit = e => {
   e.preventDefault();
-  page = 1;
-  return search(true);
+  return search({q: queryInput.value, mode: modePicker.value, collection: collectionPicker.value, page: 1}, true);
 };
-async function search(push) {
-  if (request) request.abort();
+async function search(submitted, push) {
+  navigated = true;
+  request?.abort();
   const current = new AbortController();
   request = current;
-  const q = queryInput.value, mode = modePicker.value;
-  if (push) remember(q, mode, collectionPicker.value);
+  leave();
+  const {q, mode, collection, page} = submitted;
+  queryInput.value = q;
+  modePicker.value = mode;
+  collectionPicker.value = collection;
+  modePicker.onchange();
+  if (!modePicker.value || !collectionPicker.value) {
+    modePicker.value ||= "text";
+    collectionPicker.value ||= "all";
+    modePicker.onchange();
+    results.replaceChildren();
+    results.setAttribute("aria-busy", "false");
+    status.textContent = "This search mode or collection is unavailable. Choose another and search again.";
+    return;
+  }
+  if (push) remember(submitted);
   status.textContent = "Searching…";
   results.setAttribute("aria-busy", "true");
   if (document.documentElement) document.documentElement.className = "searched";
@@ -480,7 +539,7 @@ async function search(push) {
           q,
           ...(platform ? {page: String(page)} : {}),
           mode,
-          collection: collectionPicker.value,
+          collection,
         }),
       { signal: current.signal },
     );
@@ -509,7 +568,7 @@ async function search(push) {
     }
     const filter = resultQualityFilter(pdfRows);
     if (filter) nodes.unshift(filter);
-    if (platform && (total || page > 1)) nodes.push(pager(total));
+    if (platform && (total || page > 1)) nodes.push(pager(submitted, data.has_more ?? total > 0));
     leave();
     results.replaceChildren(...nodes);
     const count = total + (total === 1 ? " result." : " results.");

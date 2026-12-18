@@ -32,6 +32,8 @@ class Element {
   replaceChildren(...nodes) { this.children = nodes; }
   setAttribute(key, value) { this.attributes[key] = value; }
   set innerHTML(_) { throw Error("Record content must never become HTML"); }
+  contains(node) { return descendants(this).includes(node); }
+  pause() { this.paused = true; }
   play() { this.playCount++; return Promise.resolve(); }
   load() { this.readyState = 1; this.onloadedmetadata?.(); }
 }
@@ -360,7 +362,7 @@ test("a passage opens in steps and marks matched words without making HTML", asy
   const quote = row.children[1].children[0];
   assert.equal(quote.className, "quote clamp");
   assert.ok(text(quote).startsWith("… "));
-  assert.deepEqual(descendants(quote).filter(x => x.tagName === "mark").map(x => x.textContent), ["pilot", "flight logs"]);
+  assert.deepEqual(descendants(quote).filter(x => x.tagName === "mark").map(x => x.textContent), ["pilot"]);
   assert.ok(text(quote).includes("<b>daily</b>"));
   row.onclick();
   assert.equal(quote.className, "quote");
@@ -405,7 +407,13 @@ test("the address restores a search and paging keeps it current", async () => {
   assert.equal(f.ids.get("#status").textContent, "Page 3 · 1 result.");
   const nav = f.results.children.at(-1);
   assert.deepEqual(nav.children.map(x => x.textContent), ["Previous", "Page 3", "Next"]);
+  f.ids.get("#query").value = "unsubmitted";
+  f.ids.get("#mode").value = "semantic";
+  f.ids.get("#collection").value = "audio";
   await named(nav, "Next").onclick();
+  assert.equal(f.ids.get("#query").value, "ledger");
+  assert.equal(f.ids.get("#collection").value, "pdf");
+  assert.equal(f.ids.get("#mode").value, "text");
   assert.deepEqual(pushed, ["?q=ledger&collection=pdf&page=4"]);
   assert.equal(f.ids.get("#status").textContent, "No more results.");
   assert.deepEqual(f.results.children.at(-1).children.map(x => x.textContent), ["Previous", "Page 4"]);
@@ -425,4 +433,88 @@ test("a failed search clears stale results and reports a busy service plainly", 
   assert.equal(f.results.children.length, 0);
   assert.equal(f.ids.get("#status").textContent, "The service is busy. Try again in a moment.");
   assert.equal(f.results.attributes["aria-busy"], "false");
+});
+
+test("literal marks respect word boundaries, phrases, prefixes and excluded clauses", async () => {
+  const f = fixture(async () => reply({hits:[]}));
+  await flush();
+  const pattern = vm.runInContext("matchPattern", f.context);
+  const matches = (q, text) => Array.from(text.matchAll(pattern(q, "text")), m => m[0]);
+  assert.deepEqual(matches("flight OR (plane AND NOT log)", "flight log logger"), ["flight"]);
+  assert.deepEqual(matches('flight NOT ("pilot log" OR (jet AND plane)) -crew', "flight pilot log jet plane crew"), ["flight"]);
+  assert.deepEqual(matches('"flight log" OR pilot*', "flight logs flight log pilots"), ["flight log", "pilots"]);
+  assert.deepEqual(matches("log", "logger log logs"), ["log"]);
+  assert.equal(pattern("flight", "graph"), null);
+});
+
+test("the last page honors the platform continuation even when it has results", async () => {
+  const f = fixture(async () => reply({has_more:false, hits:[hit("last", [])]}),
+    {grepsteinPlatform:"https://platform.grepstein.io"});
+  await flush();
+  await f.submit();
+  assert.equal(named(f.results, "Next"), undefined);
+});
+
+test("returning home invalidates a pending search even if its response ignores abort", async () => {
+  let complete, back;
+  const f = fixture(() => new Promise(resolve => { complete = resolve; }), {
+    location:{search:""}, addEventListener(type, fn) { if (type === "popstate") back = fn; },
+  });
+  await flush();
+  const pending = f.submit();
+  back();
+  assert.ok(f.calls[0].options.signal.aborted);
+  complete(reply({hits:[hit("stale", [])]}));
+  await pending;
+  assert.equal(f.results.children.length, 0);
+  assert.equal(f.results.attributes["aria-busy"], "false");
+  assert.equal(f.ids.get("#status").textContent, "");
+});
+
+test("collection initialization cannot abort an early submission", async () => {
+  const f = fixture(async () => reply({hits:[hit("new", [])]}), {location:{search:"?q=old"}});
+  await f.submit();
+  await flush();
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].options.signal.aborted, false);
+  assert.ok(named(f.results, "new"));
+});
+
+test("collapsing or filtering a selected passage closes the reader", async () => {
+  const f = fixture(async () => reply({hits:[
+    hit("first", [{page_number:1}, {page_number:2}]),
+    hit("other", [{page_number:3,quality:{version:1,status:"accepted"}}]),
+  ]}));
+  await flush();
+  await f.submit();
+  const [picker, card] = f.results.children;
+  const more = named(card, "1 more passage");
+  more.onclick();
+  f.select(card, 1);
+  more.onclick();
+  assert.equal(f.viewer.className, "");
+  f.select(card);
+  picker.value = "Accepted";
+  picker.onchange();
+  assert.ok(card.hidden);
+  assert.equal(f.viewer.className, "");
+});
+
+test("switching passages stops audio and invalidates delayed metadata callbacks", async () => {
+  const f = fixture(async () => reply({responses:[
+    {collection:collections[1],hits:{hits:[hit("audio", [{start_time_ms:500}])]}},
+    {collection:collections[0],hits:{hits:[hit("pdf", [{page_number:1}])]}},
+  ]}));
+  await flush();
+  await f.submit();
+  const [audio, pdf] = f.results.children;
+  const player = descendants(audio).find(x => x.tagName === "audio");
+  player.readyState = 0;
+  player.load = () => {};
+  f.select(audio);
+  const late = player.onloadedmetadata;
+  f.select(pdf);
+  late();
+  assert.equal(player.playCount, 0);
+  assert.equal(player.paused, true);
 });

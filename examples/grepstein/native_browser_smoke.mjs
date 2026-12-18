@@ -61,6 +61,16 @@ try {
  await details.locator('summary').click();
  assert.ok(await details.locator('pre').isVisible());
  await details.locator('summary').click();
+ if (profile === 'pdf') {
+  await page.setViewportSize({width:390,height:844});
+  const reader = page.getByRole('dialog', {name:'Source page'});
+  await reader.waitFor();
+  assert.ok(await page.locator('#results').evaluate(el => el.inert));
+  assert.ok(await reader.evaluate(el => el.scrollWidth <= el.clientWidth));
+  await reader.getByRole('button', {name:'Close',exact:true}).click();
+  assert.ok(await cards.first().locator('button.hit').first().evaluate(el => el === document.activeElement));
+  await page.setViewportSize({width:1280,height:720});
+ }
  await page.screenshot({path:join(artifacts,'native-'+profile+'.png'),fullPage:true});
  await page.getByRole('textbox', {name:'Search records'}).fill('zzznomatchfixture');
  await page.getByRole('button', {name:'Search',exact:true}).click();

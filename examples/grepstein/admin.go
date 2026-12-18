@@ -115,6 +115,12 @@ func validAdminAction(r *http.Request) bool {
 	return r.URL.Path == "/api/reviews" && action == "review" || r.URL.Path == "/api/operations" && action == "operate"
 }
 
+func serveAdminPage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'self'; base-uri 'none'")
+	fmt.Fprint(w, strings.Replace(strings.Replace(explorerHTML, `<h1><a href="/">grepstein</a></h1>`, `<small>PRIVATE · `+html.EscapeString(iapActor(r.Context()))+`</small><h1>grepstein operations</h1><section id="operations"></section><h2>Find a document</h2>`, 1), "</html>", `<script src="/admin.js"></script></html>`, 1))
+}
+
 func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Handler) (http.Handler, error) {
 	seen := map[string]bool{}
 	for _, name := range []string{"ANTFLY_API_KEY", "GREPSTEIN_REVIEW_API_KEY", "GREPSTEIN_OPERATOR_KEY", "GREPSTEIN_CLOUD_TOKEN"} {
@@ -154,11 +160,7 @@ func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Hand
 		ops.run = run
 	}
 	m := http.NewServeMux()
-	m.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'self'; base-uri 'none'")
-		fmt.Fprint(w, strings.Replace(strings.Replace(explorerHTML, `<h1><a href="/">grepstein</a></h1>`, `<small>PRIVATE · `+html.EscapeString(iapActor(r.Context()))+`</small><h1>grepstein operations</h1><section id="operations"></section><h2>Find a document</h2>`, 1), "</html>", `<script src="/admin.js"></script></html>`, 1))
-	})
+	m.HandleFunc("GET /{$}", serveAdminPage)
 	m.HandleFunc("GET /explorer.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")
 		fmt.Fprint(w, "globalThis.grepsteinAdmin=true;\n", explorerJS, "\n", reviewJS)

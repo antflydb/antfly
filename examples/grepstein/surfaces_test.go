@@ -88,7 +88,7 @@ func TestPublishedProjection(t *testing.T) {
 	h := platformFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/query") {
 			var q map[string]any
-			if json.NewDecoder(r.Body).Decode(&q) != nil || q["limit"] != float64(20) || q["offset"] != float64(20) {
+			if json.NewDecoder(r.Body).Decode(&q) != nil || q["limit"] != float64(21) || q["offset"] != float64(20) {
 				t.Error(q)
 			}
 			fmt.Fprint(w, `{"errors":[],"responses":[{"status":200,"hits":{"hits":[{"_id":"doc","_source":{"title":"paper","original_url":"private","metadata":{"source_locator":"private"}},"hierarchy":{"matches":[{"_source":{"text":"passage"},"hierarchy":{"ancestors":{"unit":{"artifact_name":"document_units_v1","provenance":{"page_number":1,"secret":"private"}}}}}]}}]}}]}`)
@@ -342,7 +342,7 @@ func TestProjectionGuards(t *testing.T) {
 	if w := callSurface(h, "GET", "/v1/tables/pdf/indexes/"+corpusUnitsIndex, ""); !strings.Contains(w.Body.String(), "9007199254740993") {
 		t.Fatal(w.Body.String())
 	}
-	out, err := publicHits([]byte(`{"hits":[{"_id":"doc","_source":{"title":{"private":"x"},"metadata":{"page_start":["private"]}}}]}`), 1)
+	out, _, err := publicHits([]byte(`{"hits":[{"_id":"doc","_source":{"title":{"private":"x"},"metadata":{"page_start":["private"]}}}]}`), 1)
 	if err != nil || strings.Contains(string(out), "private") {
 		t.Fatal(err, string(out))
 	}
@@ -429,5 +429,72 @@ func TestNativeMemberProjection(t *testing.T) {
 		if w.Code != code {
 			t.Fatal(code, w.Code, w.Body.String())
 		}
+	}
+}
+
+func TestSearchLookahead(t *testing.T) {
+	for _, tc := range []struct {
+		page, count int
+		more        bool
+	}{{1, 0, false}, {1, 20, false}, {1, 21, true}, {50, 21, false}} {
+		h := platformFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			var q struct{ Limit, Offset int }
+			if json.NewDecoder(r.Body).Decode(&q) != nil || q.Limit != 21 || q.Offset != (tc.page-1)*20 {
+				t.Error(q)
+			}
+			hits := make([]map[string]string, tc.count)
+			for i := range hits {
+				hits[i] = map[string]string{"_id": fmt.Sprint(q.Offset + i)}
+			}
+			json.NewEncoder(w).Encode(map[string]any{"hits": map[string]any{"hits": hits}})
+		})
+		w := callSurface(h, "GET", fmt.Sprintf("/v1/search?q=ledger&page=%d", tc.page), "")
+		var body struct {
+			More      *bool `json:"has_more"`
+			Responses []struct {
+				Hits struct{ Hits []json.RawMessage }
+			}
+		}
+		if json.Unmarshal(w.Body.Bytes(), &body) != nil || body.More == nil || *body.More != tc.more || len(body.Responses) != 1 || len(body.Responses[0].Hits.Hits) != min(20, tc.count) {
+			t.Fatalf("%+v: %s", tc, w.Body.String())
+		}
+	}
+}
+
+func TestAdminExplorerMarkup(t *testing.T) {
+	req := httptest.NewRequest("GET", "/", nil)
+	w := httptest.NewRecorder()
+	serveAdminPage(w, req.WithContext(context.WithValue(req.Context(), iapIdentity{}, "reviewer@antfly.io")))
+	page := w.Body.String()
+	for _, fragment := range []string{"PRIVATE · reviewer@antfly.io", `id="operations"`, `id="viewer"`, `src="/admin.js"`, `src="/explorer.js"`} {
+		if strings.Count(page, fragment) != 1 {
+			t.Errorf("missing or duplicate %q", fragment)
+		}
+	}
+}
+
+func TestAnyPublicCollectionCanContinue(t *testing.T) {
+	t.Setenv("ANTFLY_API_KEY", "read-only-fixture")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var q struct{ Limit, Offset int }
+		if json.NewDecoder(r.Body).Decode(&q) != nil || q.Limit != 11 || q.Offset != 10 {
+			t.Error(q)
+		}
+		hits := []map[string]string{}
+		if strings.Contains(r.URL.Path, "audio_table") {
+			for i := range q.Limit {
+				hits = append(hits, map[string]string{"_id": fmt.Sprintf("audio:%d", q.Offset+i)})
+			}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"hits": map[string]any{"hits": hits}})
+	}))
+	defer upstream.Close()
+	h := explorerCollectionsHandler(collectionFixture(t, upstream.URL), upstream.Client(), "", nil)
+	req := httptest.NewRequest("GET", "/api/search?q=ledger", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req.WithContext(context.WithValue(req.Context(), publicPage{}, 1)))
+	body := w.Body.String()
+	if w.Code != 200 || !strings.Contains(body, `"has_more":true`) || !strings.Contains(body, "audio:19") || strings.Contains(body, "audio:20") {
+		t.Fatal(w.Code, body)
 	}
 }

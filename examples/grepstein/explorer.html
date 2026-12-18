@@ -112,7 +112,7 @@
     #search:focus-within { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink); }
     #search input, #search select { border: 0; border-radius: 6px; background-color: transparent; }
     #search input { flex: 1; min-width: 0; outline: 0; }
-    #search select { flex: none; border-left: 1px solid var(--rule); border-radius: 0; padding-left: .875rem; }
+    #search select { flex: 0 1 auto; min-width: 0; max-width: 30%; border-left: 1px solid var(--rule); border-radius: 0; padding-left: .875rem; }
     #search select:focus-visible, #search button:focus-visible { outline-offset: -2px; }
     #search button {
       flex: none;
@@ -232,7 +232,11 @@
     @media (max-width: 63.99rem) {
       body { padding: 1.25rem 1rem 3rem; }
       #reader, #reader:has(#viewer.open) { display: block; }
-      #viewer.open { position: fixed; inset: 0; z-index: 1; max-height: none; border: 0; border-radius: 0; padding: 1rem; }
+      body:has(#viewer.open) { overflow: hidden; }
+      #viewer.open { position: fixed; inset: 0; overscroll-behavior: contain; z-index: 1; max-height: none; border: 0; border-radius: 0; padding: 1rem; }
+      #viewer > header { flex-wrap: wrap; gap: .5rem; }
+      #viewer > header > div { flex: 1 0 100%; }
+      #viewer > header button { margin-left: auto; }
       .compare iframe { height: 70vh; }
     }
     @media (max-width: 40rem) {
