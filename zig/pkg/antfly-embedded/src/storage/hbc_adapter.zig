@@ -2717,6 +2717,7 @@ const ExperimentalPostingReadState = struct {
     stage_visits: u6 = 0,
     stage_classic_proof: bool = false,
     consolidated_source_sequence: ?u64 = null,
+    checkpoint_generation: ?u64 = null,
     // The Linux cold fixture must validate the pinned chain against the
     // writer before evicting any mapping. Production has no peer reader.
     fixture_checkpoint: if (builtin.is_test) ?vectorindex_posting_wal.Checkpoint else void = if (builtin.is_test) null else {},
@@ -12791,6 +12792,8 @@ pub const HBCIndex = struct {
         applied: u64,
         searchable: ?u64,
         consolidated: ?u64,
+        checkpoint_generation: ?u64,
+        scan_verified: bool,
         segments: u64,
         overlay_depth: u64,
         debt: RowDebtTotals,
@@ -12813,6 +12816,12 @@ pub const HBCIndex = struct {
             .applied = sequence,
             .searchable = if (self.experimentalPostingReadsEnabled() and !self.generationRepairPending()) sequence else null,
             .consolidated = checkpoint,
+            // A physical publication can replace the scans without moving
+            // any sequence or changing the number of segments. Read the
+            // immutable identity and the policy-specific positive proof.
+            // Never walk cold leaves or start maintenance for diagnostics.
+            .checkpoint_generation = root.checkpoint_generation,
+            .scan_verified = generation.acceleration_clean[@intFromBool(self.external_vector_projection_build_required)].load(.acquire),
             .segments = root.segments.len,
             .overlay_depth = generation.overlay_depth,
             .debt = generation.row_debt_totals,
@@ -17670,6 +17679,7 @@ pub const HBCIndex = struct {
             .alloc = alloc,
             .posting_policy = posting_policy,
             .consolidated_source_sequence = opened.store.checkpoint.?.covered_source_sequence,
+            .checkpoint_generation = opened.store.checkpoint.?.latestSegmentGeneration(),
             .fixture_checkpoint = if (builtin.is_test) opened.store.checkpoint else {},
             .covered_source_sequence = if (replay_wal) opened.store.covered_source_sequence else opened.store.checkpoint.?.covered_source_sequence,
             .wal_generation = opened.store.wal_generation,
@@ -36152,6 +36162,9 @@ test "native posting initial acceleration is distinct from later consolidation" 
         defer clean.release();
         try std.testing.expect(clean.acceleration_clean[0].load(.acquire));
         try std.testing.expect(!clean.acceleration_clean[1].load(.acquire));
+        const physical = idx.postingFrontier().?;
+        try std.testing.expect(physical.scan_verified);
+        try std.testing.expectEqual(idx.experimental_posting_write_store.?.latestSegmentGeneration(), physical.checkpoint_generation);
         try std.testing.expect(!idx.nativePostingAccelerationPending());
     }
 
@@ -36165,7 +36178,9 @@ test "native posting initial acceleration is distinct from later consolidation" 
             return value.*;
         }
     }.revision);
+    try std.testing.expect(!idx.postingFrontier().?.scan_verified);
     try std.testing.expect(idx.nativePostingAccelerationPending());
+    try std.testing.expect(!idx.postingFrontier().?.scan_verified);
     const current_path = try posting_segment_store_mod.checkpointCurrentPathAlloc(alloc, idx.experimental_posting_write_store.?.root_dir);
     defer alloc.free(current_path);
     const current_before = try idx.experimental_posting_write_store.?.storage.readFileAlloc(alloc, current_path, 4096);

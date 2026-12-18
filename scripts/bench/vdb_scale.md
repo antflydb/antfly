@@ -2871,6 +2871,12 @@ updates above the checkpoint. The `consolidated` watermark tracks the
 source sequence covered by the checkpoint. It can reach the target
 while that checkpoint still contains fragmented leaves.
 
+`checkpoint_generation` identifies the latest physical segment even when a
+rewrite leaves the sequence and segment count unchanged. `scan_verified`
+reports a cached successful check for the pinned reader and its projection
+policy. A false value can mean that no check has run yet. Status requests
+never scan cold leaves to establish readiness.
+
 The sampled maxima in `progress.peak_layout` are independent lower bounds
 on the peaks. The candidate must exhibit row debt during the run.
 Both warm waves on both arms require matching layout observations with
@@ -3690,8 +3696,12 @@ Within each worker group, `frontier` subdivides scheduled searches on the
 serving table by the replacement's observed state. `searchable_ahead`
 requires the earlier searchable sequence to exceed even the later
 consolidated sequence. When both sequences match and remain unchanged,
-`stable_consolidated` requires equal layouts and zero row debt at both
-observations. Stable layouts with debt count as `checkpointed_with_debt`.
+`stable_consolidated` requires equal layouts, zero row debt and verified
+scans at both observations. Unverified scans count as `scan_unverified`.
+Older receipts without either scan field can establish `stable_layout_only`.
+The final candidate gate with `--require-vector-audit` requires positive
+scan evidence before and after restart. Stable layouts with debt count as
+`checkpointed_with_debt`.
 Changed layouts count as `layout_transition` even at the same source
 sequence. Missing layout telemetry counts as `checkpoint_only`. Other
 sequence changes are transitions. Missing or regressing cuts and arrivals outside the dense
@@ -3780,6 +3790,18 @@ The injected delay is outside the server and cannot predict large-scale
 throughput.
 
 ### Deferring scan directories during broad WAL checkpoints
+
+For a single checkpoint writer, `retired_delta_scans` reports how many
+delta bytes were obsolete scan payload at the next full rewrite. It uses
+complete chains between two observed full publications, checks retained
+bytes and generation continuity, and excludes the partial seed chain and
+open tail. A missing share means no complete chain qualified.
+
+On the 1M + 250K asynchronous runs at `37e6297d2a`, 3.81 of 7.21 GB
+(52.85%) across two shipping chains and 5.37 of 10.22 GB (52.54%) across
+three planned-read chains were obsolete by rewrite time. These directories
+may have served queries before being superseded. Measure actual writes,
+search cost and recovery with deferral before claiming any savings.
 
 The opt-in `logical_wal` arm sets `ANTFLY_EXPERIMENT_LOGICAL_WAL_DELTAS=1`.
 The ordinary WAL delta persists node, membership, posting state, centroid

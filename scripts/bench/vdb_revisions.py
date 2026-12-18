@@ -238,6 +238,9 @@ def warm_evidence(base, candidate):
         if repeats == 4:
             for label, wave in (("base", before), ("candidate", after)):
                 record[label + "_consolidated"] = consolidated_wave(wave)
+                record[label + "_verified_scans"] = consolidated_wave(
+                    wave, require_scan_proof=True
+                )
         out[name] = record
     return out
 
@@ -306,6 +309,10 @@ def compare(base_path, base_sha, pr_path, pr_sha):
         "warm_p95_pairs": paired,
         "warm_latency_evidence": budget,
         "consolidation_proven_on_both": consolidated,
+        "candidate_scans_verified": all(
+            paired[name].get("candidate_verified_scans", False)
+            for name in ("replacement", "reopened")
+        ),
         "steady_state_within_budget": budget == "pass" and consolidated,
         "faster_searchable_convergence": b["searchable_rows_s"]
         > a["searchable_rows_s"],
@@ -398,6 +405,10 @@ def compare_bases(
                 else missing
             )
             bucket.append(f"{name}:completed_segment_amplification")
+        # Require generation evidence from the release candidate. Sealed
+        # legacy controls can only support a layout-level comparison.
+        if require_vector_audit and not report.get("candidate_scans_verified"):
+            missing.append(f"{name}:scan_coverage")
         if not report["consolidation_proven_on_both"]:
             missing.append(f"{name}:consolidation")
         else:

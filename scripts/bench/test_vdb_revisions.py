@@ -206,6 +206,23 @@ class Revisions(unittest.TestCase):
         evidence = rev.warm_evidence(base, candidate)
         self.assertFalse(evidence["replacement"]["base_consolidated"])
         self.assertTrue(evidence["replacement"]["candidate_consolidated"])
+        self.assertFalse(evidence["replacement"]["candidate_verified_scans"])
+        wave = candidate["replacement_warm"]
+        for boundary in ("start", "end"):
+            wave[boundary]["layout"] = dict(
+                wave[boundary]["layout"], checkpoint_generation=12, scan_verified=True
+            )
+        self.assertTrue(rev.consolidated_wave(wave, require_scan_proof=True))
+        # Same source, same number of segments, different publication.
+        wave["end"]["layout"]["checkpoint_generation"] = 13
+        self.assertFalse(rev.consolidated_wave(wave))
+        for boundary in ("start", "end"):
+            wave[boundary]["layout"].update(
+                checkpoint_generation=13, scan_verified=False
+            )
+        self.assertFalse(rev.consolidated_wave(wave))
+        wave["start"]["layout"]["scan_verified"] = True
+        self.assertFalse(rev.consolidated_wave(wave))
         self.assertEqual(evidence["replacement"]["decision"], "inconclusive")
         self.assertEqual(evidence["reopened"]["decision"], "unmeasured")
         candidate["replacement_warm"]["end"].pop("layout")
@@ -226,6 +243,7 @@ class Revisions(unittest.TestCase):
             "ingestion_within_budget": True,
             "lower_checkpoint_bytes_per_row": True,
             "consolidation_proven_on_both": True,
+            "candidate_scans_verified": True,
             "warm_latency_evidence": "pass",
             "base": {"checkpoint_bytes_per_row": 5, "progress_review": []},
             "pr": {
@@ -319,6 +337,13 @@ class Revisions(unittest.TestCase):
                 "a", "1", "b", "2", "p", "3", require_vector_audit=True
             )
             self.assertIn("main:segment_output", result["inconclusive"])
+        with patch.object(
+            rev, "compare", return_value={**success, "candidate_scans_verified": False}
+        ):
+            final = rev.compare_bases(
+                "a", "1", "b", "2", "p", "3", require_vector_audit=True
+            )
+            self.assertIn("main:scan_coverage", final["inconclusive"])
         for vectors in (0, 1249999, 1250000):
             audit = {"documents": 1250000, "vectors": vectors}
             report = {**success, "pr": {**success["pr"], "recovery_audit": audit}}

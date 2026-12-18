@@ -888,6 +888,24 @@ class ScaleTests(unittest.TestCase):
 
         self.assertEqual(read()["peak_layout"], layout)
         self.assertEqual(read()["layout_samples"], 1)
+        old = dict(layout)
+        layout.update(checkpoint_generation=43, scan_verified=False)
+        self.assertEqual(read()["peak_layout"], old)
+        for bad in (
+            dict(checkpoint_generation=True),
+            dict(checkpoint_generation=-1),
+            dict(checkpoint_generation=2**64),
+            dict(scan_verified=0),
+            dict(scan_verified=None),
+        ):
+            layout.update(bad)
+            with self.assertRaisesRegex(ValueError, "invalid posting generation proof"):
+                read()
+            layout.update(checkpoint_generation=43, scan_verified=True)
+        del layout["scan_verified"]
+        with self.assertRaisesRegex(ValueError, "invalid posting generation proof"):
+            read()
+        del layout["checkpoint_generation"]
         layout["debt_leaves"] = 0
         with self.assertRaisesRegex(ValueError, "inconsistent posting layout"):
             read()
