@@ -6207,6 +6207,28 @@ compare shutdown only between like audit modes. Sample mode retains the
 historical witness checks and cannot prove complete recovery. These are
 clean-restart checks. Crash recovery requires separate fault injection.
 
+### Isolating source-vector open costs
+
+Build `install-source-vector-checkpoint-bench` on Linux. Set
+`ANTFLY_BENCH_DENSE_IO_DEVICE` to the scratch device's major:minor and
+`ANTFLY_BENCH_COLD_SOURCE=1`. Select the suite filter
+`source checkpoint foreground write latency benchmark cold source admission`.
+The fixture checkpoints four groups of 4,096 1,536-dimensional vectors once
+with metadata. It evicts the synced block and metadata files before each
+ordinary, compact, compact, ordinary reopen. Compare physical reads and
+elapsed time at open and through 32 byte-checked lookups. Setup reports
+metadata bytes but cannot estimate the incremental write cost.
+
+For sustained measurements use `--policy source_metadata` with fresh
+`shipping` and `source_metadata` trials from the same seed and binary.
+The metadata flag affects native vector stores across the process. Existing
+seed blocks may lack metadata. Inspect the largest source store's measured
+coverage and the device counters through the first lexical and dense
+witnesses. Compare checkpoint bytes, ingestion and convergence as well.
+Missing coverage or counters cannot establish a restart benefit.
+
+### Final qualification
+
 For final VectorDBBench comparisons pass `--require-vector-audit` to
 `vdb_revisions.py compare-bases` and use `--recovery-audit vectors` on
 all matched arms. The final comparison marks document-only evidence

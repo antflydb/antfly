@@ -1524,16 +1524,18 @@ pub const Store = struct {
         if (restart_trace) |*trace| trace.mark("source_directory");
         if (profile_open) {
             const directory_end = time.monotonicNs();
+            var metadata_blocks: usize = 0;
             var compact_blocks: usize = 0;
             var compact_bytes: u64 = 0;
             for (result.opened.readers) |reader| {
+                if (reader.compact.len != 0) metadata_blocks += 1;
                 const bytes = reader.compact.len + reader.residentDigestBytes();
                 if (bytes == 0) continue;
                 compact_blocks += 1;
                 compact_bytes += bytes;
             }
-            std.log.info("source_vector_open_profile blocks={} receipt={} block_open_ns={} inventory_ns={} reclaim_ns={} directory_ns={} compact_blocks={} compact_bytes={}", .{
-                result.opened.readers.len, has_receipt, blocks_end -| start, inventory_end -| blocks_end, reclaim_end -| inventory_end, directory_end -| reclaim_end, compact_blocks, compact_bytes,
+            std.log.info("source_vector_open_profile blocks={} receipt={} block_open_ns={} inventory_ns={} reclaim_ns={} directory_ns={} compact_blocks={} compact_bytes={} metadata_blocks={}", .{
+                result.opened.readers.len, has_receipt, blocks_end -| start, inventory_end -| blocks_end, reclaim_end -| inventory_end, directory_end -| reclaim_end, compact_blocks, compact_bytes, metadata_blocks,
             });
         }
         return result;
@@ -8823,5 +8825,97 @@ test "source checkpoint foreground write latency benchmark incremental payload s
     if (@import("builtin").os.tag != .linux or !@import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_INCREMENTAL_SHARING")) return error.SkipZigTest;
     for ([_]SharingDistribution{ .unique, .repeated, .mixed }) |distribution| {
         for ([_]bool{ false, true, true, false }) |sharing| try measureSharingCheckpoint(std.heap.smp_allocator, if (distribution == .mixed) 65536 else 8192, distribution, sharing, true);
+    }
+}
+
+test "source checkpoint foreground write latency benchmark cold source admission" {
+    if (@import("builtin").os.tag != .linux or !@import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_COLD_SOURCE")) return error.SkipZigTest;
+    const alloc = std.heap.smp_allocator;
+    const io = std.testing.io;
+    const device = @import("benchmark_device_io.zig");
+    var directory = try @import("../common/test_directory.zig").TestDirectory.init("source-admission");
+    defer directory.cleanup();
+    var disk = try lsm.NativeStorage.init(alloc, .threaded);
+    defer disk.deinit();
+    const storage = disk.storage();
+    defer native.test_use_metadata = false;
+    if (native.metadataEnabled()) return error.InvalidBenchmarkCombination;
+    const rows = 16384;
+    const batch = try alloc.alloc(payload.Prepared, rows);
+    defer alloc.free(batch);
+    var count: usize = 0;
+    defer for (batch[0..count]) |item| alloc.free(item.artifact);
+    var coords: [1536]f32 = @splat(0.5);
+    for (batch, 0..) |*item, i| {
+        coords[0] = @floatFromInt(i);
+        const artifact = try codec.encodeDenseEmbeddingAlloc(alloc, i + 1, &coords);
+        item.* = .{ .artifact = artifact, .reference = try payload.Reference.forArtifact("checkpoint", artifact) };
+        count += 1;
+    }
+    var paths: std.ArrayList([]u8) = .empty;
+    defer {
+        for (paths.items) |path| alloc.free(path);
+        paths.deinit(alloc);
+    }
+    native.test_use_metadata = true;
+    const start = time.monotonicNs();
+    var image_bytes: u64 = 0;
+    {
+        var source = try Store.open(alloc, storage, directory.path(), false);
+        defer source.deinit();
+        source.append_only = true;
+        source.background_checkpoint = false;
+        var pos: usize = 0;
+        while (pos < rows) : (pos += 128) {
+            try Store.prepare(&source, batch[pos..][0..128]);
+            if ((pos + 128) % 4096 == 0) {
+                try source.checkpointOnline();
+                const path = try std.fmt.allocPrint(alloc, "{s}/metadata-{d}.afvmeta", .{ directory.path(), source.opened.store.manifest.?.latest_generation });
+                errdefer alloc.free(path);
+                image_bytes += try storage.fileSize(path);
+                try paths.append(alloc, path);
+            }
+        }
+        for (source.opened.store.manifest_segments) |s| {
+            const path = try native.checkpointBlockPathAlloc(alloc, directory.path(), s.generation, s.shard_id);
+            errdefer alloc.free(path);
+            try paths.append(alloc, path);
+        }
+    }
+    std.debug.print("source_fixture rows={} dims={} files={} image_bytes={} setup_ns={}\n", .{ rows, coords.len, paths.items.len, image_bytes, time.monotonicNs() - start });
+    for ([_]bool{ false, true, true, false }) |compact| {
+        native.test_use_metadata = compact;
+        var pages: usize = 0;
+        for (paths.items) |path| {
+            var mapping = try storage.mapDirectImmutableArtifact(alloc, path);
+            defer mapping.deinit();
+            const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+            defer file.close(io);
+            try file.sync(io);
+            pages += try device.evictSyncedFixture(alloc, file, mapping.bytes);
+        }
+        const before = try device.Device.baseline() orelse return error.MissingBenchmarkDevice;
+        const began = time.monotonicNs();
+        var reopened = try Store.open(alloc, storage, directory.path(), false);
+        defer reopened.deinit();
+        const elapsed = time.monotonicNs() - began;
+        const after = try device.Device.sample() orelse return error.MissingBenchmarkDevice;
+        var admitted: usize = 0;
+        var covered: usize = 0;
+        for (reopened.opened.readers) |reader| {
+            admitted += reader.count;
+            if (reader.compact.len != 0) covered += reader.count;
+        }
+        try std.testing.expectEqual(rows, admitted);
+        try std.testing.expectEqual(if (compact) @as(usize, rows) else 0, covered);
+        for (0..32) |i| {
+            const item = batch[i * (rows / 32)];
+            const actual = try Store.resolveFrom(&reopened.opened, alloc, "checkpoint", item.reference);
+            defer alloc.free(actual);
+            try std.testing.expectEqualSlices(u8, item.artifact, actual);
+        }
+        const wave_ns = time.monotonicNs() - began;
+        const end = try device.Device.sample() orelse return error.MissingBenchmarkDevice;
+        std.debug.print("source_admission compact={} blocks={} pages={} covered={} open_ns={} reads={} bytes={} through_queries_ns={} through_reads={} through_bytes={}\n", .{ compact, reopened.opened.readers.len, pages, covered, elapsed, after.reads - before.reads, after.bytes - before.bytes, wave_ns, end.reads - before.reads, end.bytes - before.bytes });
     }
 }

@@ -844,6 +844,7 @@ POLICY_FLAGS = {
     "delta_patch_reads": ("PATCH_WINDOW", "DELTA_PATCH_READS"),
     "group_delta_reads": ("PATCH_WINDOW", "DELTA_PATCH_READS", "GROUP_DELTA_READS"),
     "node_budget": ("NODE_PATCH_BUDGET",),
+    "source_metadata": ("VECTOR_METADATA",),
     "checkpoint_plan": ("CHECKPOINT_PAGE_PLAN",),
     "delta_members": ("DELTA_MEMBER_HINT",),
     "flatten_nodes": ("FLATTEN_NODES",),
@@ -1119,7 +1120,7 @@ def effort_summary(samples, count):
     return results
 
 
-def restart_profiles(lines, started, plans=None):
+def restart_profiles(lines, started, plans=None, sources=None):
     """Keep only numeric DB-open stages from the last container invocation."""
     from datetime import datetime
 
@@ -1141,11 +1142,46 @@ def restart_profiles(lines, started, plans=None):
     profiles = []
     for line in lines:
         is_plan = plans is not None and "dense posting admission plan " in line
-        if not is_plan and "db_open_profile " not in line:
+        is_source = sources is not None and "source_vector_open_profile " in line
+        if not is_plan and not is_source and "db_open_profile " not in line:
             continue
         stamp, _, message = line.partition(" ")
         elapsed = (datetime.fromisoformat(stamp) - origin).total_seconds()
         if elapsed < 0:
+            continue
+        if is_source:
+            fields = {
+                k: int(v)
+                for k, v in re.findall(r"\b(\w+)=(\d+)(?=\s|$)", message)
+                if k
+                in {
+                    "metadata_blocks",
+                    "blocks",
+                    "compact_blocks",
+                    "compact_bytes",
+                    "block_open_ns",
+                    "inventory_ns",
+                    "reclaim_ns",
+                    "directory_ns",
+                }
+            }
+            if (
+                not {
+                    "blocks",
+                    "compact_blocks",
+                    "compact_bytes",
+                    "block_open_ns",
+                    "inventory_ns",
+                    "reclaim_ns",
+                    "directory_ns",
+                }.issubset(fields)
+                or not fields.get("metadata_blocks", 0)
+                <= fields["compact_blocks"]
+                <= fields["blocks"]
+                or bool(fields["compact_blocks"]) != bool(fields["compact_bytes"])
+            ):
+                raise ValueError("invalid source open profile")
+            sources.append({"logged_s": elapsed, **fields})
             continue
         if is_plan:
             match = re.search(
@@ -1172,7 +1208,7 @@ def restart_profiles(lines, started, plans=None):
     return profiles
 
 
-def collect_restart_profiles(name, plans):
+def collect_restart_profiles(name, plans, sources):
     # Read only after the measured shutdown. Do not buffer the entire log
     # in Python or persist a second copy of the server's paths.
     import tempfile
@@ -1189,7 +1225,7 @@ def collect_restart_profiles(name, plans):
             timeout=180,
         )
         stream.seek(0)
-        return restart_profiles(stream, started, plans)
+        return restart_profiles(stream, started, plans, sources)
 
 
 def scan_memory(first, last):
@@ -2038,6 +2074,7 @@ def run(a):
         t = clock()
         start()
         restart = receipt["restart_observations"] = {
+            "source_opens": [],
             "node_plans": [],
             "client_ready_s": clock() - t,
             "document": {},
@@ -2053,9 +2090,10 @@ def run(a):
         receipt["document_s"] = clock() - t
         wait(lambda: ready("replacement", a.rows), 1800, observations=restart["index"])
         receipt["recovered_ready_s"] = clock() - t
-        if not lexical("replacement", last) or last not in search(
-            "replacement", packed
-        ):
+        if not lexical("replacement", last):
+            raise ValueError("lost lexical replacement")
+        restart["lexical_witness_s"] = clock() - t
+        if last not in search("replacement", packed):
             raise ValueError("lost replacement")
         receipt["recovered_query_s"] = clock() - t
         # A fresh cgroup starts at zero. Sample after timing the first
@@ -2125,7 +2163,7 @@ def run(a):
             receipt["read_cap"]["reopened"] = read_cap(name, disk)
         stop()
         restart["database_opens"] = collect_restart_profiles(
-            name, restart["node_plans"]
+            name, restart["node_plans"], restart["source_opens"]
         )
         receipt["verified"] = (
             not receipt["errors"]

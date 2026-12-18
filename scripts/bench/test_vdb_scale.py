@@ -429,6 +429,39 @@ class ScaleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 restart_profiles([origin + event.replace("16384", invalid)], origin, [])
 
+    def test_restart_source_costs(self):
+        from vdb_scale import restart_profiles
+
+        start = "2026-12-01T02:00:00Z"
+        line = " source_vector_open_profile path=/example blocks=128 receipt=false block_open_ns=100 inventory_ns=10 reclaim_ns=1 directory_ns=2 compact_blocks=64 compact_bytes=512"
+        sources = []
+        self.assertEqual(
+            [],
+            restart_profiles(
+                ["2026-12-01T01:00:00Z" + line, start + line], start, [], sources
+            ),
+        )
+        self.assertEqual(
+            [
+                {
+                    "logged_s": 0,
+                    "blocks": 128,
+                    "block_open_ns": 100,
+                    "inventory_ns": 10,
+                    "reclaim_ns": 1,
+                    "directory_ns": 2,
+                    "compact_blocks": 64,
+                    "compact_bytes": 512,
+                }
+            ],
+            sources,
+        )
+        for invalid in ("129", "0", "-1"):
+            with self.assertRaises(ValueError):
+                restart_profiles(
+                    [start + line.replace("=64", "=" + invalid)], start, [], []
+                )
+
     def test_limit_requires_kernel_confirmation_on_backing_disk(self):
         from unittest.mock import patch
 
