@@ -15260,7 +15260,11 @@ pub const NativeFile = struct {
     /// Called by the serialized owner before starting the caller's transaction.
     pub fn reclaimRetirementPressure(self: *NativeFile) !void {
         if (!self.header.indexed_reclamation or self.read_only) return;
-        try self.refreshIfWriterBaseStale(false);
+        // Admission already owns the writer lease. Reconcile a rotated log
+        // before inspecting its ledger, as beginTransaction does. A reader
+        // can only follow the last published seal and can remain stuck on
+        // the old extent while the writer has a newer append or fold.
+        try self.refreshIfWriterBaseStale(true);
         var stalled: usize = 0;
         for (0..16) |round| {
             const state = try self.loadLedger(self.activeCheckpoint());
@@ -40791,6 +40795,53 @@ pub var test_page_bound_raises: u32 = 0;
 var test_dead_cut_crash: ?NativeFile.SealCrashPoint = null;
 var test_redo_resync_start: u64 = 0;
 var test_redo_recovery_start: u64 = 0;
+
+test "lite encrypted writer retirement admission follows the shared redo rotation" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "pressure-rotation.aflite");
+    defer a.free(path);
+    const key_path = try testPath(a, tmp, "keyring");
+    defer a.free(key_path);
+    var ring = try handoffTestKeyring(key_path, true);
+    const provider = ring.provider();
+    {
+        var first = try NativeFile.createWithRedoLog(a, io, path, .{
+            .indexed_reclamation = true,
+            .file_key_provider = provider,
+        }, 64 * 1024);
+        defer first.close();
+        try first.beginTransaction();
+        try first.putDocument("seed", "original");
+        try first.commitTransaction();
+        var next = try NativeFile.openWithIo(a, io, path, .{ .externally_locked = true, .file_key_provider = provider });
+        defer next.close();
+
+        const previous = first.header.redoOffset();
+        try first.checkpointRedoLog();
+        try std.testing.expect(previous != first.header.redoOffset());
+        try first.beginTransaction();
+        try first.putDocument("other", "rotated");
+        try first.commitTransaction();
+
+        // The store runs this preflight under writer admission, before
+        // beginTransaction can refresh the previously active extent.
+        try next.reclaimRetirementPressure();
+        try std.testing.expectEqual(first.header.redoOffset(), next.header.redoOffset());
+        try std.testing.expect(next.redo.?.tail_source == .own);
+        try std.testing.expectEqual(first.redo.?.writer.tail, next.redo.?.writer.tail);
+        try next.beginTransaction();
+        try next.putDocument("new", "successor");
+        try next.commitTransaction();
+    }
+    var cold = try NativeFile.openWithIo(a, io, path, .{ .read_only = true, .file_key_provider = provider });
+    defer cold.close();
+    try expectRedoDocument(&cold, "seed", "original");
+    try expectRedoDocument(&cold, "other", "rotated");
+    try expectRedoDocument(&cold, "new", "successor");
+}
 
 // A stale handle resumes at the tail another handle in this process left,
 // rather than rereading the whole retained log, and still appends where the
