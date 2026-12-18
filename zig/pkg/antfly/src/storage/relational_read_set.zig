@@ -57,6 +57,9 @@ pub const Set = struct {
     fn countRows(ptr: *anyopaque) !?u64 {
         const self: *Set = @ptrCast(@alignCast(ptr));
         if (self.failed or self.initialized) return null;
+        // Ordered merges validate that owners do not overlap as keys are
+        // pulled. Counts alone cannot establish this routing invariant.
+        if (self.primary_order and self.owners.len > 1) return null;
         var total: u64 = 0;
         for (self.owners) |owner| {
             const count = try owner.view.countRows() orelse return null;
@@ -301,10 +304,12 @@ test "relational index system coordinated read set merges bounded exact typed pa
 
 test "relational index system coordinated read set rejects overlapping or unordered owners" {
     const alloc = std.testing.allocator;
-    var left: Fixture = .{ .ids = &.{ "a", "c" } };
-    var right: Fixture = .{ .ids = &.{ "b", "c" } };
+    var left: Fixture = .{ .exact_count = 2, .ids = &.{ "a", "c" } };
+    var right: Fixture = .{ .exact_count = 2, .ids = &.{ "b", "c" } };
     const overlap = try Set.create(alloc, &.{ left.view(), right.view() }, true);
     defer overlap.deinit();
+    try std.testing.expectEqual(@as(?u64, null), try overlap.countRows());
+    try std.testing.expectEqual(@as(usize, 0), left.fetches + right.fetches);
     try std.testing.expectError(error.InvalidSqlBackendResponse, overlap.next(alloc, 10));
     try std.testing.expectError(error.InvalidSqlCursor, overlap.next(alloc, 10));
     var descending: Fixture = .{ .ids = &.{ "b", "a" } };
