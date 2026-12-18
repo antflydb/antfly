@@ -490,7 +490,7 @@ fn verifyGroupedPredecessorVote(windowed: bool) !void {
     }
 }
 
-test "QuePaxa full or torn WAL rejects a grouped vote and preserves the acknowledged prefix" {
+test "QuePaxa failed sync, full or torn WAL rejects a grouped vote and preserves the acknowledged prefix" {
     try verifyGroupedVoteWithStorageFault(false);
     try verifyGroupedVoteWithStorageFault(true);
 }
@@ -522,8 +522,8 @@ fn verifyGroupedVoteWithStorageFault(windowed: bool) !void {
     const second_vote = Command.vote(config, 2, second);
     const third_vote = Command.vote(config, 3, third);
 
-    const Fault = enum { device_full, torn_write };
-    for ([_]Fault{ .device_full, .torn_write }) |fault| {
+    const Fault = enum { device_full, torn_write, sync_failure };
+    for (std.enums.values(Fault)) |fault| {
         for ([_]bool{ false, true }) |no_sync| {
             var device = @import("wal").storage_sim.ModeledDevice.init(a);
             defer device.deinit();
@@ -543,6 +543,10 @@ fn verifyGroupedVoteWithStorageFault(windowed: bool) !void {
                 _ = try log.recordWithPredecessor(1, second_vote, second, first.value);
                 const last_lsn = wal.lastLsn();
                 const expected = switch (fault) {
+                    .sync_failure => failed: {
+                        device.injectSyncFailure();
+                        break :failed error.InjectedSyncFault;
+                    },
                     .device_full => full: {
                         device.setCapacityBytes(device.usedBytes());
                         break :full error.InjectedDeviceFull;
@@ -553,11 +557,11 @@ fn verifyGroupedVoteWithStorageFault(windowed: bool) !void {
                     },
                 };
                 try std.testing.expectError(expected, log.recordWithPredecessor(1, third_vote, third, second.value));
-                const consumed = switch (fault) {
-                    .device_full => device.deviceFullFaultsConsumed(),
-                    .torn_write => device.partialWriteFaultsConsumed(),
-                };
-                try std.testing.expectEqual(@as(u64, 1), consumed);
+                switch (fault) {
+                    .device_full => try std.testing.expectEqual(@as(u64, 1), device.deviceFullFaultsConsumed()),
+                    .torn_write => try std.testing.expectEqual(@as(u64, 1), device.partialWriteFaultsConsumed()),
+                    .sync_failure => try std.testing.expect(!device.fail_next_sync),
+                }
                 try std.testing.expectEqual(@as(u64, 1), log.committed);
                 try std.testing.expectError(error.RecoveryRequired, log.readUpperBound());
                 try std.testing.expectError(error.RecoveryRequired, log.record(second_vote));

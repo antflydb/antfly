@@ -1279,8 +1279,10 @@ document in every shard.
 
 The [WAL fault test](../../bench/consensus/wal_recovery_test.zig) runs the native
 LSM WAL against a modeled device in synchronous and explicitly synced
-asynchronous modes. A full device or a torn write during a grouped predecessor
-decision, payload, and vote suppresses the reply and fences the local replica.
+asynchronous modes. It injects a failed sync, a full device and a torn
+write separately during a grouped predecessor decision, payload and vote.
+Each fault suppresses the reply and fences the local replica for both
+ordinary and windowed requests.
 Cold recovery preserves the acknowledged prefix. After the fault clears, the
 same request succeeds and a second crash preserves the new decision, vote,
 and payload. A data voter fenced by a full WAL filesystem can reopen in
