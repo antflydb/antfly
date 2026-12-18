@@ -8926,6 +8926,7 @@ pub fn insertWithMetadataTxnOptions(
     now_fn_u64: fn () u64,
     elapsed_fn_u64: fn (u64) u64,
 ) !void {
+    self.write_profile.insert_calls += 1;
     return insertWithMetadataTxnOptionsRouted(self, txn, vector_id, vector_data, pretransformed_vector, metadata_value, transformed_vector, options, now_fn_u64, elapsed_fn_u64, null);
 }
 
@@ -8967,7 +8968,6 @@ fn insertWithMetadataTxnOptionsRouted(
     route: ?MutationRoute,
 ) !void {
     try self.bindTxnLike(txn);
-    self.write_profile.insert_calls += 1;
     const Options = @TypeOf(options);
     const assume_absent_ids = if (@hasField(Options, "assume_absent_ids")) options.assume_absent_ids else false;
     const centroid_only_routing = if (@hasField(Options, "centroid_only_routing")) options.centroid_only_routing else false;
@@ -8998,14 +8998,14 @@ fn insertWithMetadataTxnOptionsRouted(
         .batch_vectors = batch_vectors,
     };
 
-    const transform_start = now_fn_u64();
     const effective_transformed = if (pretransformed_vector) |existing|
         existing
     else blk: {
+        const transform_start = now_fn_u64();
         _ = self.transformVector(vector_data, transformed_vector);
+        self.write_profile.insert_transform_ns += elapsed_fn_u64(transform_start);
         break :blk transformed_vector;
     };
-    self.write_profile.insert_transform_ns += elapsed_fn_u64(transform_start);
     var compare_vector_storage: ?[]f32 = null;
     defer if (compare_vector_storage) |buf| self.alloc.free(buf);
     var previous_vector_storage: ?[]f32 = null;
@@ -10840,7 +10840,7 @@ pub fn batchApplyOptions(
         try batchInsertAssumeAbsentGroupedTxnOptions(self, &batch, writes, insert_options, now_fn, elapsed_fn)
     else
         false;
-    if (!grouped) try batchInsertWithMetadataTxnOptions(self, &batch, writes, insert_options);
+    if (!grouped) try batchInsertWithMetadataTxnTimed(self, &batch, writes, insert_options, now_fn, elapsed_fn);
     try finalizeWriteTxnOptions(self, &batch, insert_options, now_fn, elapsed_fn);
     const commit_start = now_fn();
     try markPublishSearchStateCommittingIfSupported(self, publishing);
@@ -10873,7 +10873,7 @@ pub fn batchInsertWithMetadataOptions(
             try batchInsertAssumeAbsentGroupedTxnOptions(self, &batch, items, options, now_fn, elapsed_fn)
         else
             false;
-        if (!grouped) try batchInsertWithMetadataTxnOptions(self, &batch, items, options);
+        if (!grouped) try batchInsertWithMetadataTxnTimed(self, &batch, items, options, now_fn, elapsed_fn);
         try finalizeWriteTxnOptions(self, &batch, options, now_fn, elapsed_fn);
         const commit_start = now_fn();
         try markPublishSearchStateCommittingIfSupported(self, publishing);
@@ -10887,7 +10887,7 @@ pub fn batchInsertWithMetadataOptions(
         var txn = try self.beginRuntimeWriteTxn();
         errdefer txn.abort();
         errdefer abortVectorCacheMutationsIfSupported(self);
-        try batchInsertWithMetadataTxnOptions(self, &txn, items, options);
+        try batchInsertWithMetadataTxnTimed(self, &txn, items, options, now_fn, elapsed_fn);
         try finalizeWriteTxnOptions(self, &txn, options, now_fn, elapsed_fn);
         const commit_start = now_fn();
         try markPublishSearchStateCommittingIfSupported(self, publishing);
@@ -13253,6 +13253,19 @@ pub fn batchInsertWithMetadataTxnOptions(
     items: []const hbc_runtime.BatchInsertItem,
     options: hbc_runtime.BatchInsertOptions,
 ) !void {
+    return batchInsertWithMetadataTxnTimed(self, txn, items, options, nowNsU64Fixed, elapsedSinceU64Fixed);
+}
+
+// Preserve the caller's clock on the ungrouped streaming path. The batch
+// loop owns the insert count even when an item bypasses the routed helper.
+fn batchInsertWithMetadataTxnTimed(
+    self: anytype,
+    txn: anytype,
+    items: []const hbc_runtime.BatchInsertItem,
+    options: hbc_runtime.BatchInsertOptions,
+    now_fn: fn () u64,
+    elapsed_fn: fn (u64) u64,
+) !void {
     try self.bindTxnLike(txn);
     var transformed_vector_storage = try self.alloc.alloc(f32, self.config.dims);
     const transformed_vector = transformed_vector_storage[0..];
@@ -13280,16 +13293,13 @@ pub fn batchInsertWithMetadataTxnOptions(
         if (comptime @hasDecl(childType(@TypeOf(self)), "checkConstruction")) try self.checkConstruction();
         var route: ?MutationRoute = null;
         self.write_profile.insert_calls += 1;
-        const effective_transformed = blk: {
-            const transform_start = nowNsU64Fixed();
-            const transformed = if (item.transformed) |existing|
-                existing
-            else blk_transformed: {
-                _ = self.transformVector(item.vector, transformed_vector);
-                break :blk_transformed transformed_vector;
-            };
-            self.write_profile.insert_transform_ns += elapsedSinceU64Fixed(transform_start);
-            break :blk transformed;
+        const effective_transformed = if (item.transformed) |existing|
+            existing
+        else blk: {
+            const transform_start = now_fn();
+            _ = self.transformVector(item.vector, transformed_vector);
+            self.write_profile.insert_transform_ns += elapsed_fn(transform_start);
+            break :blk transformed_vector;
         };
 
         if (!options.assume_absent_ids) {
@@ -13302,13 +13312,13 @@ pub fn batchInsertWithMetadataTxnOptions(
                     self.write_profile.noop_existing_skips += 1;
                     continue;
                 }
-                const find_leaf_start = nowNsU64Fixed();
+                const find_leaf_start = now_fn();
                 const allow_quantized_routing = if (@hasField(@TypeOf(options), "allow_quantized_routing"))
                     options.allow_quantized_routing
                 else
                     !options.centroid_only_routing;
                 const leaf_id = try posting.CentroidDirectory.findPosting(self, txn, self.metadata.root_node, effective_transformed, allow_quantized_routing);
-                self.write_profile.insert_find_leaf_ns += elapsedSinceU64Fixed(find_leaf_start);
+                self.write_profile.insert_find_leaf_ns += elapsed_fn(find_leaf_start);
                 self.write_profile.insert_find_leaf_calls += 1;
                 route = .{ .existing_leaf = existing_leaf_id, .target_leaf = leaf_id, .centroid_cache = if (options.skip_vector_store and options.defer_quantized_rebuild) &centroid_cache[@intCast(existing_leaf_id % centroid_cache.len)] else null };
                 if (existing_leaf_id == leaf_id) {
@@ -13349,7 +13359,7 @@ pub fn batchInsertWithMetadataTxnOptions(
         }
 
         membership_changed = true;
-        try insertWithMetadataTxnOptionsRouted(self, txn, item.vector_id, item.vector, effective_transformed, item.metadata, transformed_vector, options, nowNsU64Fixed, elapsedSinceU64Fixed, route);
+        try insertWithMetadataTxnOptionsRouted(self, txn, item.vector_id, item.vector, effective_transformed, item.metadata, transformed_vector, options, now_fn, elapsed_fn, route);
     }
 
     for (deferred_leaf_centroid_deltas.items) |entry| {
@@ -13363,7 +13373,7 @@ pub fn batchInsertWithMetadataTxnOptions(
         };
         defer leaf.deinit(self.alloc);
         if (!leaf.is_leaf) continue;
-        const mutate_start = nowNsU64Fixed();
+        const mutate_start = now_fn();
         posting.PostingStore.noteVectorsChanged(&leaf);
         if (shouldDeferPostingCentroidRefresh(self, &leaf)) {
             self.write_profile.posting_lazy_centroid_deferrals += 1;
@@ -13373,7 +13383,7 @@ pub fn batchInsertWithMetadataTxnOptions(
             try posting.PostingStore.recomputeCentroid(self, txn, &leaf);
         };
         try self.saveNodeWithOptionsMode(txn, &leaf, options, false);
-        self.write_profile.insert_mutate_leaf_ns += elapsedSinceU64Fixed(mutate_start);
+        self.write_profile.insert_mutate_leaf_ns += elapsed_fn(mutate_start);
     }
 
     for (deferred_recompute_leaf_ids.items) |leaf_id| {
@@ -13384,7 +13394,7 @@ pub fn batchInsertWithMetadataTxnOptions(
         };
         defer leaf.deinit(self.alloc);
         if (!leaf.is_leaf) continue;
-        const mutate_start = nowNsU64Fixed();
+        const mutate_start = now_fn();
         posting.PostingStore.noteVectorsChanged(&leaf);
         if (shouldDeferPostingCentroidRefresh(self, &leaf)) {
             self.write_profile.posting_lazy_centroid_deferrals += 1;
@@ -13392,7 +13402,7 @@ pub fn batchInsertWithMetadataTxnOptions(
             try posting.PostingStore.recomputeCentroid(self, txn, &leaf);
         }
         try self.saveNodeWithOptionsMode(txn, &leaf, options, false);
-        self.write_profile.insert_mutate_leaf_ns += elapsedSinceU64Fixed(mutate_start);
+        self.write_profile.insert_mutate_leaf_ns += elapsed_fn(mutate_start);
     }
 
     var refreshed_parents = std.ArrayListUnmanaged(u64).empty;
@@ -13411,9 +13421,9 @@ pub fn batchInsertWithMetadataTxnOptions(
             if (parent_id != 0) self.write_profile.posting_lazy_ancestor_deferrals += 1;
             continue;
         }
-        const mutate_start = nowNsU64Fixed();
+        const mutate_start = now_fn();
         try recomputeAncestorCentroidsWithOptions(self, txn, parent_id, options);
-        self.write_profile.insert_mutate_leaf_ns += elapsedSinceU64Fixed(mutate_start);
+        self.write_profile.insert_mutate_leaf_ns += elapsed_fn(mutate_start);
     }
 }
 

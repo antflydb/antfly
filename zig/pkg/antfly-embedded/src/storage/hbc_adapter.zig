@@ -41775,6 +41775,41 @@ test "posting maintenance merge error releases transferred node slices once" {
     }));
 }
 
+test "checkpoint patch window streaming writes count each item once and retain the supplied clock" {
+    var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
+    defer allocator_state.deinit();
+    var tp: TestPath = .{};
+    const path = tp.init();
+    defer tp.cleanup();
+    var idx = try HBCIndex.open(allocator_state.allocator(), path, .{
+        .dims = 2,
+        .leaf_size = 8,
+        .branching_factor = 2,
+        .use_quantization = false,
+    });
+    defer idx.close();
+    const Clock = struct {
+        fn start() u64 {
+            return 123;
+        }
+        fn elapsed(start_ns: u64) u64 {
+            return 130 - start_ns;
+        }
+    };
+    const items = [_]BatchInsertItem{
+        .{ .vector_id = 1, .vector = &.{ 1, 0 }, .metadata = "one" },
+        .{ .vector_id = 2, .vector = &.{ 0, 1 }, .metadata = "two" },
+    };
+    idx.resetWriteProfile();
+    try vectorindex_hbc_index.batchApplyOptions(&idx, &items, &.{}, .{ .assume_absent_ids = true }, Clock.start, Clock.elapsed);
+    const profile = idx.getWriteProfile();
+    try std.testing.expectEqual(@as(u64, 2), profile.insert_calls);
+    try std.testing.expectEqual(@as(u64, 2), profile.insert_find_leaf_calls);
+    try std.testing.expectEqual(@as(u64, 14), profile.insert_transform_ns);
+    try std.testing.expectEqual(@as(u64, 14), profile.insert_find_leaf_ns);
+    try std.testing.expectEqual(@as(u64, 14), profile.insert_mutate_leaf_ns);
+}
+
 test "bulk replay recomputes same-leaf existing members once per leaf" {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
