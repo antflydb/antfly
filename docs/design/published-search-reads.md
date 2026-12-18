@@ -4,6 +4,15 @@
 
 **Current cutover gates**
 
+- [x] Mount two independent database roots under one store signing key.
+  Reject swapped owners, sign only the durable baseline and reproduce
+  the ACK on retry. Both branches passed 46 focused tests each.
+- [ ] Repeat the unchanged 400-batch hourly workload after admission
+  changes. Serving build feeb1b7545 passed with 464 reads. Main
+  6ac0baeba0 had 376 materialized reads and one HTTP 504 on admission
+  after 5,006 ms with two busy captures and 3,202 queue polls. Keep
+  this separate from mixed-version failures and activated-path tests.
+
 - [x] Replay prepare and activation on both branches. Restore a pending
   intent on another metadata owner, reject stale signers, malformed
   coverage, incomplete receipts and a changed baseline. Rebind only by
