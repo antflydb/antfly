@@ -15237,7 +15237,7 @@ pub const HBCIndex = struct {
                 .segment_len = staged.bytes,
                 .posting_count = posting_count,
                 .repacked_leaves = idle.repacked,
-                .patch_stats = .{ .edge_hint_bytes = hint_bytes, .compact_hint_bytes = output.compact_hints, .directory_hint_bytes = directory_sink.advised },
+                .patch_stats = .{ .edge_hint_bytes = hint_bytes, .compact_hint_bytes = output.compact_hints, .directory_hint_bytes = directory_sink.advised, .page_plan_calls = pages.calls, .page_plan_bytes = pages.bytes },
             },
             .staged = staged,
         };

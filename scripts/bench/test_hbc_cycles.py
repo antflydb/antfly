@@ -101,6 +101,23 @@ class TestCycles(unittest.TestCase):
             with self.assertRaises(ValueError):
                 batch_trace(bad)
 
+    def test_full_rewrite_hint_accounting(self):
+        from summarize_hbc_nodes import flatten_hints
+
+        line = "info: dense_flatten_plan sequence=26624 calls=2 hint_bytes=16384"
+        self.assertEqual(flatten_hints([line], 26624, 240)["flatten_calls"], 2)
+        for bad in (
+            [],
+            [line, line],
+            [line.replace("26624", "25600")],
+            [line.replace("calls=2", "calls=0")],
+            [line.replace("16384", "8192")],
+            [line.replace("16384", "16385")],
+            [line.replace("16384", "3145728")],
+        ):
+            with self.assertRaises(ValueError):
+                flatten_hints(bad, 26624, 240)
+
     def test_matrix_loader_requires_observed_matching_work(self):
         from summarize_hbc_nodes import attach_matrix
 

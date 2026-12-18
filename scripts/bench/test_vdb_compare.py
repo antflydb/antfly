@@ -1601,6 +1601,52 @@ class CompareTests(unittest.TestCase):
                 },
             )
 
+    def test_flatten_requires_plan_in_the_published_broad_rewrite(self):
+        trials = {a: fixture(a) for a in ("shipping", "broad", "broad_flatten")}
+        self.assertEqual(
+            arm_args("broad_flatten"),
+            [*arm_args("broad"), "-e", "ANTFLY_EXPERIMENT_FLATTEN_PAGE_PLAN=1"],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+
+            def evidence(arm, hints):
+                full = arm != "shipping"
+                key = f"generation=3 sequence=9 kind={'full' if full else 'delta'} attempt=20_1"
+                path.write_text(
+                    f"dense posting checkpoint build started {key} wal_prefix_bytes=134217728 broad_rewrite={str(full).lower()} broad_eligible=true trigger=wal node_count=9 changed_scan_keys=7\n"
+                    f"dense checkpoint worker {key} success=true build_wall_ns=123\n"
+                    f"dense posting checkpoint published {key} bytes=400 wal_prefix_bytes=134217728 {hints}\n"
+                    f"dense checkpoint handoff {key} completed_wait_ns=7 written_bytes=400\n"
+                )
+                trials[arm][1]["checkpoint_work"] = checkpoint_work(path)
+
+            def issues():
+                return compare(trials, policy="broad_flatten")["arms"]["broad_flatten"][
+                    "review"
+                ]
+
+            for arm, reads in zip(trials, (3, 2, 1), strict=True):
+                trials[arm][1].update(
+                    guest_reads_per_row=reads, reads_per_row_through_validation=reads
+                )
+                evidence(arm, "page_plan_calls=0 page_plan_bytes=0")
+            self.assertIn("checkpoint_policy_not_exercised", issues())
+            evidence("broad_flatten", "page_plan_calls=3 page_plan_bytes=8192")
+            self.assertIn("checkpoint_policy_not_exercised", issues())
+            self.assertIn("invalid_page_plan", issues())
+            evidence("broad_flatten", "page_plan_calls=1 page_plan_bytes=8192")
+            self.assertEqual([], issues())
+            trials["broad"][1]["checkpoint_work"] = {}
+            self.assertIn("missing_broad_full_control", issues())
+            evidence("broad", "page_plan_calls=0 page_plan_bytes=0")
+            trials["broad_flatten"][1]["guest_reads_per_row"] = 2
+            self.assertIn("no_flatten_saving_guest_reads_per_row", issues())
+            evidence("broad", "page_plan_calls=1 page_plan_bytes=8192")
+            self.assertIn("contaminated_flatten_broad", issues())
+            trials["broad"][0].pop("_ranking_proof")
+            self.assertIn("missing_or_different_order_vs_broad", issues())
+
     def test_broad_policy_requires_eligible_publications_in_both_arms(self):
         inputs = {arm: fixture(arm) for arm in ("shipping", "broad")}
 
