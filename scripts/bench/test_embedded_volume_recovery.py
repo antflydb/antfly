@@ -53,6 +53,64 @@ def check_encrypted_bytes(path):
             tail = window[1 - len(marker) :]
 
 
+def recovery_peak(restore, remounted):
+    """Validate the independent process counters before applying a per-trial cap."""
+    peaks = []
+    for report, phases in (
+        (
+            restore,
+            (
+                "peak_through_import_bytes",
+                "peak_rss_bytes",
+                "peak_through_search_bytes",
+                "peak_through_verification_bytes",
+            ),
+        ),
+        (
+            remounted,
+            (
+                "peak_through_search_bytes",
+                "peak_through_verification_bytes",
+                "peak_rss_bytes",
+            ),
+        ),
+    ):
+        previous = 0
+        for phase in phases:
+            value = report.get(phase)
+            if type(value) is not int or value <= 0 or value < previous:
+                raise ValueError(f"invalid recovery memory counter {phase}")
+            previous = value
+        peaks.append(previous)
+    return max(peaks)
+
+
+@pytest.mark.parametrize("cold_peak", [8, 12])
+def test_recovery_peak_includes_verification_in_each_process(cold_peak):
+    restore = {
+        "peak_through_import_bytes": 4,
+        "peak_rss_bytes": 5,
+        "peak_through_search_bytes": 6,
+        "peak_through_verification_bytes": 10,
+    }
+    reader = {
+        "peak_through_search_bytes": 7,
+        "peak_through_verification_bytes": cold_peak,
+        "peak_rss_bytes": cold_peak,
+    }
+    assert recovery_peak(restore, reader) == max(10, cold_peak)
+    for report in (restore, reader):
+        for phase, value in report.items():
+            for invalid in (None, True, 0, -1):
+                report[phase] = invalid
+                with pytest.raises(ValueError, match=phase):
+                    recovery_peak(restore, reader)
+            report[phase] = value
+    reader["peak_rss_bytes"] -= 1
+    with pytest.raises(ValueError, match="peak_rss_bytes"):
+        recovery_peak(restore, reader)
+
+
 def test_indexed_archive_across_volume_remounts(monkeypatch):
     monkeypatch.syspath_prepend(str(HERE.parents[1] / "zig/e2e/antfly"))
     from encrypted_volumes import encrypted_disk, volume_skip_reason
@@ -66,6 +124,9 @@ def test_indexed_archive_across_volume_remounts(monkeypatch):
     rows = int(os.environ.get("ANTFLY_RESTORE_ROWS", "4096"))
     searches = min(rows, 512)
     trials = int(os.environ.get("ANTFLY_RESTORE_TRIALS", "1"))
+    limit = os.environ.get("ANTFLY_RECOVERY_MAX_PEAK_RSS_BYTES")
+    limit = int(limit) if limit is not None else None
+    assert limit is None or limit > 0
     assert rows >= 2 and trials >= 1
 
     def run(tmp, *args):
@@ -154,11 +215,7 @@ def test_indexed_archive_across_volume_remounts(monkeypatch):
                     )
                     assert reopened["segments"] == report["segments"]
                     assert reopened["search"]["queries_per_batch"] == searches
-                    assert (
-                        0
-                        < reopened["peak_through_search_bytes"]
-                        <= reopened["peak_rss_bytes"]
-                    )
+                    peak = recovery_peak(report, reopened)
                     check_encrypted_bytes(target)
                 assert archive_sha256(archive) == digest
                 assert archive_sha256(library) == library_digest
@@ -166,6 +223,8 @@ def test_indexed_archive_across_volume_remounts(monkeypatch):
                     json.dumps(
                         {
                             "trial": trial,
+                            "recovery_peak_rss_bytes": peak,
+                            "recovery_limit_bytes": limit,
                             "library_sha256": library_digest,
                             "archive_sha256": digest,
                             "export": exported,
@@ -174,3 +233,5 @@ def test_indexed_archive_across_volume_remounts(monkeypatch):
                         }
                     )
                 )
+                if limit is not None:
+                    assert peak <= limit, f"trial {trial} exceeded recovery RSS limit"

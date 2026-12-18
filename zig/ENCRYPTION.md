@@ -1382,6 +1382,39 @@ Repeat under controlled load to assess the longer elapsed time. The
 2 GiB check applies only to this trial. The build predates the resolver
 projection scratch change.
 
+### Index merge memory during restore
+
+[Persistent text indexes](pkg/antfly-embedded/src/storage/persistent.zig)
+release each owned merge buffer as soon as the inline catalog or file
+store owns the replacement. A single borrowed segment can be staged
+directly. The prepared snapshot supplies the new segment readers for
+version reconciliation. The resolver decodes each version column in place
+in one output allocation, releases it before the next segment and drops
+the output version set after identifying retired versions. Input
+snapshots remain valid until readers release them. Failure before commit
+leaves the old index visible. Merge construction and the live index
+still require memory proportional to the work and retained segments.
+
+Two alternating pairs used stripped ReleaseFast macOS arm64 libraries
+with the baseline CPU target and the same 409,863,420-byte encrypted
+archive (SHA-256 prefix `7852cc4e2291`). Each process restored 131,072
+rows, completed 60 merges and reopened 17 segments. All row checks and
+both 1,024-query passes succeeded without native errors or worker retries.
+The rows below follow execution order.
+
+| Library | Restore peak | Peak through verification | CPU seconds | Elapsed seconds |
+|---|---:|---:|---:|---:|
+| Previous `b7e1270cb636` | 1,472 MiB | 1,472 MiB | 63.94 | 128.26 |
+| Earlier buffer release `dce67635359d` | 1,439 MiB | 1,439 MiB | 64.93 | 284.02 |
+| Earlier buffer release `dce67635359d` | 1,303 MiB | 1,320 MiB | 67.57 | 294.22 |
+| Previous `b7e1270cb636` | 1,445 MiB | 1,445 MiB | 64.12 | 238.73 |
+
+Both new runs passed the 2 GiB restore check. Their median peak through
+close was 6% lower. Both also took longer. Activation took 92–104 seconds
+versus 32–58 seconds previously. Even primary staging varied from 43 to
+83 seconds on the same archive. Repeat on an isolated host before
+attributing the elapsed time difference to a particular implementation.
+
 ### Index queries after an encrypted volume remount
 
 The [two-volume trial](../scripts/bench/test_embedded_volume_recovery.py)
@@ -1404,6 +1437,20 @@ PYTHONPATH=py/packages/embedded/src ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 \
   ANTFLY_RESTORE_ROWS=32768 ANTFLY_RESTORE_TRIALS=3 \
   python3 -m pytest -s -q scripts/bench/test_embedded_volume_recovery.py
 ```
+
+Set `ANTFLY_RECOVERY_MAX_PEAK_RSS_BYTES` to a positive integer to
+enforce a per-trial peak across recovery and cold verification. The
+reported `recovery_peak_rss_bytes` is the larger of two independent
+process peaks, including every row and search check. It excludes export,
+the test harness and the operating system's filesystem cache. A failed
+limit check reports the trial measurements before failing the test.
+
+Two encrypted APFS trials of library `dce67635359d` used the same
+51,165,660-byte archive (`d12dca8769a8`) and independent destination
+keys. Each passed the 1 GiB recovery check, verified 16,384 rows and
+10 text segments and completed two 512-query passes after remount.
+Restore peaks through verification were 410 and 408 MiB. The independent
+cold readers peaked at 234 and 239 MiB with the backup volume offline.
 
 The `restore` report measures create, import and close through publication.
 The `remounted` report measures a separate reader. Its

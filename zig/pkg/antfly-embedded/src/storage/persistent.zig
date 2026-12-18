@@ -4278,11 +4278,12 @@ pub const PersistentIndex = struct {
 
     /// Like replaceSegments(), but takes ownership of segment_bytes.
     pub fn replaceSegmentsOwned(self: *PersistentIndex, old_seg_ids: []const u64, segment_bytes: []u8) !void {
+        defer self.alloc.free(segment_bytes);
         self.lockStorage();
         defer self.unlockStorage();
 
         const new_seg_id = try self.reserveSegmentId();
-        _ = try self.replaceSegmentsWithReservedIdOwned(old_seg_ids, new_seg_id, segment_bytes, false);
+        _ = try self.replaceSegmentsWithReservedId(old_seg_ids, new_seg_id, segment_bytes, false);
     }
 
     /// Like replaceSegments, but skips the merge if the planned source segment
@@ -4300,15 +4301,13 @@ pub const PersistentIndex = struct {
     /// Like replaceSegmentsIfActive(), but consumes segment_bytes regardless of
     /// whether the merge is applied.
     pub fn replaceSegmentsIfActiveOwned(self: *PersistentIndex, old_seg_ids: []const u64, segment_bytes: []u8) !bool {
-        if (old_seg_ids.len == 0) {
-            self.alloc.free(segment_bytes);
-            return false;
-        }
+        defer self.alloc.free(segment_bytes);
+        if (old_seg_ids.len == 0) return false;
         self.lockStorage();
         defer self.unlockStorage();
 
         const new_seg_id = try self.reserveSegmentId();
-        return try self.replaceSegmentsWithReservedIdOwned(old_seg_ids, new_seg_id, segment_bytes, true);
+        return try self.replaceSegmentsWithReservedId(old_seg_ids, new_seg_id, segment_bytes, true);
     }
 
     /// Atomically replace old segments with zero or more newly merged segments.
@@ -4674,7 +4673,7 @@ pub const PersistentIndex = struct {
         if (profile) |t| t.mark(&t.materialize_ns);
         var txn = try self.beginWriteMainTxn();
         errdefer txn.abort();
-        // Same as `replaceSegmentsWithReservedIdOwned`: the pre-merge
+        // Same as `replaceSegmentsWithReservedId`: the pre-merge
         // segments stay active until this commits, so a lost merge is
         // redone after a crash and never needs its own durable sync.
         txn.setDurable(false);
@@ -4712,13 +4711,11 @@ pub const PersistentIndex = struct {
             try self.deleteSegmentRange(&txn, old_id);
         }
 
+        if (resolution) |*r| try r.addPublication(&writer_publication);
         for (prepared_segments, 0..) |*segment, i| {
             try self.saveSegmentRangeWithAllocator(scratch_alloc, &txn, segment.id, segment.key_range);
             try self.updateActiveSegments(&txn, segment.id, .add);
-            if (resolution) |*r| {
-                try r.addData(segment.id, segment.data);
-                continue;
-            }
+            if (resolution != null) continue;
             if (replacement_deleted) |deleted| {
                 if (deleted[i]) |*bitmap| {
                     if (!bitmap.isEmpty()) {
@@ -4864,7 +4861,7 @@ pub const PersistentIndex = struct {
         // a synchronous client ack: safe to redo from the same discovery on
         // the next open or read, so this rides along on the next real
         // durable boundary instead of its own sync. See MainTxn.setDurable
-        // and replaceSegmentsWithReservedIdOwned's identical comment.
+        // and replaceSegmentsWithReservedId's identical comment.
         txn.setDurable(false);
 
         for (stale_seg_ids) |seg_id| {
@@ -4885,18 +4882,10 @@ pub const PersistentIndex = struct {
     }
 
     fn replaceSegmentsWithReservedId(self: *PersistentIndex, old_seg_ids: []const u64, new_seg_id: u64, segment_bytes: []const u8, require_active: bool) !bool {
-        const owned = try self.alloc.dupe(u8, segment_bytes);
-        return try self.replaceSegmentsWithReservedIdOwned(old_seg_ids, new_seg_id, owned, require_active);
-    }
-
-    fn replaceSegmentsWithReservedIdOwned(self: *PersistentIndex, old_seg_ids: []const u64, new_seg_id: u64, segment_bytes: []u8, require_active: bool) !bool {
-        const owned = segment_bytes;
-        defer self.alloc.free(owned);
-
-        var key_range = try extractSegmentKeyRange(self.alloc, owned);
+        var key_range = try extractSegmentKeyRange(self.alloc, segment_bytes);
         defer key_range.deinit(self.alloc);
 
-        var segment_data: ?index_mod.SegmentData = if (self.segment_files != null) try self.materializeSegmentData(new_seg_id, owned) else null;
+        var segment_data: ?index_mod.SegmentData = if (self.segment_files != null) try self.materializeSegmentData(new_seg_id, segment_bytes) else null;
         errdefer {
             if (segment_data) |*data| data.deinit(self.alloc);
             self.deleteSegmentFile(new_seg_id);
@@ -4928,7 +4917,7 @@ pub const PersistentIndex = struct {
         if (resolution) |*r| try r.stage(&txn);
 
         if (self.segment_files == null) {
-            segment_data = try txn.putInlineSegment(new_seg_id, owned) orelse try self.materializeSegmentData(new_seg_id, owned);
+            segment_data = try txn.putInlineSegment(new_seg_id, segment_bytes) orelse try self.materializeSegmentData(new_seg_id, segment_bytes);
         }
         var replacement = [_]index_mod.ReplacementSegmentData{.{
             .id = new_seg_id,
@@ -4954,7 +4943,7 @@ pub const PersistentIndex = struct {
         try self.saveSegmentRange(&txn, new_seg_id, key_range);
         try self.updateActiveSegments(&txn, new_seg_id, .add);
         // After the inputs' tombstone records are removed above.
-        if (resolution) |*r| try r.addBytes(new_seg_id, owned);
+        if (resolution) |*r| try r.addPublication(&writer_publication);
         try txn.commit();
 
         writer_publication.publish();
@@ -5059,6 +5048,8 @@ pub const PersistentIndex = struct {
             if (self.segment_files == null) continue;
             replacements[i].data = try self.materializeSegmentData(new_seg_ids[i], segment_bytes);
             replacements_initialized += 1;
+            scratch_alloc.free(segment_bytes);
+            segment_bytes_list[i] = &.{};
         }
 
         if (profile) |t| t.mark(&t.materialize_ns);
@@ -5066,7 +5057,7 @@ pub const PersistentIndex = struct {
         errdefer txn.abort();
         // Multi-segment merge/compaction publication: the same "safe to
         // redo after a crash" reasoning as the single-segment
-        // replaceSegmentsWithReservedIdOwned above (the pre-merge segments
+        // replaceSegmentsWithReservedId above (the pre-merge segments
         // stay active until this commits), so this never needs its own
         // durable sync either. See MainTxn.setDurable.
         txn.setDurable(false);
@@ -5087,21 +5078,24 @@ pub const PersistentIndex = struct {
             }
         }
 
-        if (self.segment_files == null) for (replacements, segment_bytes_list) |*replacement, bytes| {
-            replacement.data = try txn.putInlineSegment(replacement.id, bytes) orelse try self.materializeSegmentData(replacement.id, bytes);
+        // Each replacement owns its bytes once staged. Release the scratch
+        // copy before staging the next output or preparing the writer. Empty
+        // slots keep cleanup safe on partial staging and commit failures.
+        if (self.segment_files == null) for (replacements, segment_bytes_list) |*replacement, *bytes| {
+            replacement.data = try txn.putInlineSegment(replacement.id, bytes.*) orelse try self.materializeSegmentData(replacement.id, bytes.*);
             replacements_initialized += 1;
+            scratch_alloc.free(bytes.*);
+            bytes.* = &.{};
         };
         if (profile) |t| t.mark(&t.txn_open_validate_ns);
         var writer_publication = try self.writer.prepareSegmentsManyDataWithScratch(scratch_alloc, old_seg_ids, replacements);
         if (profile) |t| t.mark(&t.prepare_writer_ns);
         defer writer_publication.abort();
 
-        for (segment_bytes_list, 0..) |segment_bytes, i| {
-            const new_seg_key = std.mem.toBytes(std.mem.nativeToBig(u64, new_seg_ids[i]));
-            if (resolution) |*r| {
-                try r.addBytes(new_seg_ids[i], segment_bytes);
-                continue;
-            }
+        if (resolution) |*r| {
+            try r.addPublication(&writer_publication);
+        } else for (replacements, 0..) |replacement, i| {
+            const new_seg_key = std.mem.toBytes(std.mem.nativeToBig(u64, replacement.id));
             if (replacement_deleted) |deleted| {
                 if (deleted[i]) |*bitmap| {
                     if (!bitmap.isEmpty()) {
@@ -5157,7 +5151,7 @@ pub const PersistentIndex = struct {
         errdefer txn.abort();
         // Background structural removal (a merge that produced no surviving
         // segment, or a split with no remainder) -- the same "safe to redo
-        // after a crash" ride-along as replaceSegmentsWithReservedIdOwned's
+        // after a crash" ride-along as replaceSegmentsWithReservedId's
         // merge publication: the old segments simply stay active until this
         // commits, so a lost attempt just means removal is retried on the
         // next pass. See MainTxn.setDurable.
@@ -5469,7 +5463,6 @@ pub const PersistentIndex = struct {
     const MergeResolution = struct {
         index: *PersistentIndex,
         old_seg_ids: []const u64,
-        arena: std.heap.ArenaAllocator,
         output_ids: std.ArrayListUnmanaged(u64) = .empty,
         output_versions: std.AutoHashMapUnmanaged(u64, void) = .empty,
         dropped: std.ArrayListUnmanaged(u64) = .empty,
@@ -5477,12 +5470,14 @@ pub const PersistentIndex = struct {
         resolver: ?native_catalog_backend.Resolver = null,
 
         fn init(index: *PersistentIndex, old_seg_ids: []const u64) MergeResolution {
-            return .{ .index = index, .old_seg_ids = old_seg_ids, .arena = .init(index.alloc) };
+            return .{ .index = index, .old_seg_ids = old_seg_ids };
         }
 
         fn deinit(self: *MergeResolution) void {
             if (self.resolver) |*resolver| resolver.deinit();
-            self.arena.deinit();
+            self.output_ids.deinit(self.index.alloc);
+            self.output_versions.deinit(self.index.alloc);
+            self.dropped.deinit(self.index.alloc);
         }
 
         /// Stages the resolver; it must be the commit's first mutation, so
@@ -5494,33 +5489,27 @@ pub const PersistentIndex = struct {
             try txn.stageResolver(&self.resolver.?);
         }
 
-        fn addBytes(self: *MergeResolution, seg_id: u64, segment_bytes: []const u8) !void {
-            var reader = try segment_mod.SegmentReader.init(self.arena.allocator(), segment_bytes);
-            defer reader.deinit();
-            try self.addReader(seg_id, &reader);
-        }
-
-        fn addData(self: *MergeResolution, seg_id: u64, data: index_mod.SegmentData) !void {
-            var reader = try data.initReader(self.arena.allocator());
-            defer reader.deinit();
-            try self.addReader(seg_id, &reader);
-        }
-
-        fn addReader(self: *MergeResolution, seg_id: u64, reader: *const segment_mod.SegmentReader) !void {
-            const a = self.arena.allocator();
-            try self.output_ids.append(a, seg_id);
-            const versions = (try reader.docVersionsAlloc(a)) orelse return;
-            for (versions) |version| if (version != 0) try self.output_versions.put(a, version, {});
+        // The prepared snapshot already owns validated readers. Decode
+        // each version column once and release it before the next segment.
+        fn addPublication(self: *MergeResolution, publication: *const index_mod.IndexWriter.PreparedSegmentReplacement) !void {
+            const a = self.index.alloc;
+            for (publication.addedSegments()) |*segment| {
+                try self.output_ids.append(a, segment.id);
+                const versions = (try segment.reader.docVersionsAlloc(a)) orelse continue;
+                defer a.free(versions);
+                for (versions) |version| if (version != 0) try self.output_versions.put(a, version, {});
+            }
         }
 
         /// The inputs' versions the outputs do not carry.
         fn collectDropped(self: *MergeResolution) !void {
-            const a = self.arena.allocator();
+            const a = self.index.alloc;
             const snap = self.index.writer.acquireSnapshot();
             defer snap.release();
             for (snap.segments) |*segment| {
                 if (std.mem.indexOfScalar(u64, self.old_seg_ids, segment.id) == null) continue;
                 const versions = (try segment.reader.docVersionsAlloc(a)) orelse continue;
+                defer a.free(versions);
                 for (versions) |version| {
                     if (version == 0 or self.output_versions.contains(version)) continue;
                     try self.dropped.append(a, version);
@@ -5532,6 +5521,8 @@ pub const PersistentIndex = struct {
             const self: *MergeResolution = @ptrCast(@alignCast(ptr));
             if (!self.dropped_collected) {
                 try self.collectDropped();
+                self.output_versions.deinit(self.index.alloc);
+                self.output_versions = .empty;
                 self.dropped_collected = true;
             }
             const a = resolver.arena.allocator();
@@ -7632,6 +7623,7 @@ pub const InlinePublicationTestSink = struct {
     allocator: Allocator,
 
     require_merge_resolution_first: bool = false,
+    merge_inputs: ?[]const []u8 = null,
     full_loads: usize = 0,
     /// A change history, like Lite's redo log: each record a commit
     /// changed, with its sequence and the handle that wrote it (0: another
@@ -7793,6 +7785,9 @@ pub const InlinePublicationTestSink = struct {
 
     fn resolvingSubmit(ptr: *anyopaque, scope: []const u8, mutations: []const native_catalog_backend.Mutation, durable: bool) anyerror!void {
         const receiver: *@This() = @ptrCast(@alignCast(ptr));
+        if (receiver.merge_inputs) |inputs| {
+            for (inputs) |bytes| if (bytes.len != 0) return error.MergeScratchStillHeld;
+        }
         if (receiver.require_merge_resolution_first) {
             for (mutations, 0..) |mutation, ordinal| {
                 if (native_catalog_backend.isResolution(mutation.namespace) and ordinal != 0)
@@ -7903,6 +7898,11 @@ test "persistent index pins a single inline payload across merge and reopen" {
             const seg = snap.segments[0];
             try std.testing.expect(seg.data == .owned_view);
             try std.testing.expect(!seg.data.isFileBacked());
+            var one = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+            const column = (try seg.reader.docVersionsAlloc(one.allocator())) orelse return error.MissingDocVersion;
+            defer one.allocator().free(column);
+            try std.testing.expectEqual(@as(usize, 512), column.len);
+            try std.testing.expectEqual(try seg.reader.encoded().docVersion(0), @as(?u64, column[0]));
             const key = std.mem.toBytes(std.mem.nativeToBig(u64, seg.id));
             var read = try pi.beginReadMainTxn();
             defer read.abort();
@@ -7921,8 +7921,20 @@ test "persistent index pins a single inline payload across merge and reopen" {
         try pi.replaceSegments(&.{before.segments[0].id}, bytes);
         try Check.shared(&pi);
         const replacement_id = pi.writer.snapshot().segments[0].id;
+        {
+            var pause = PersistentIndex.TestMergeCommit{ .fail = true };
+            PersistentIndex.test_merge_commit = &pause;
+            defer PersistentIndex.test_merge_commit = null;
+            const abandoned = try a.alloc([]u8, 1);
+            abandoned[0] = try a.dupe(u8, bytes);
+            try std.testing.expectError(error.PersistentDescriptorAdmissionExhausted, pi.replaceSegmentsIfActiveManyOwned(&.{replacement_id}, abandoned));
+            try std.testing.expectEqual(replacement_id, pi.writer.snapshot().segments[0].id);
+            try Check.shared(&pi);
+        }
         const merged = try a.alloc([]u8, 1);
         merged[0] = try a.dupe(u8, bytes);
+        sink.merge_inputs = merged;
+        defer sink.merge_inputs = null;
         try std.testing.expect(try pi.replaceSegmentsIfActiveManyOwned(&.{replacement_id}, merged));
         try Check.shared(&pi);
         try std.testing.expectEqualSlices(u8, bytes, before.segments[0].data.bytes());

@@ -4201,6 +4201,13 @@ pub const IndexWriter = struct {
         /// carried segments, with the cell it replaced (restored on abort).
         pub const Fork = struct { position: u32, previous: *SegmentShared };
 
+        /// Borrow the newly prepared readers in replacement order until
+        /// publish or abort. Carried entries belong to the previous snapshot.
+        pub fn addedSegments(self: *const PreparedSegmentReplacement) []const SegmentEntry {
+            std.debug.assert(self.active);
+            return self.snapshot.segments[self.carried_count..];
+        }
+
         /// Publishes an unlocked preparation if the writer still serves the
         /// snapshot it was built from; otherwise discards it. The lock is
         /// held only for the check and the swap.

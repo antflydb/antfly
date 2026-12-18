@@ -2570,11 +2570,10 @@ pub const SegmentReader = struct {
         const reader = try VersionReader.init(self);
         const view = reader.view orelse return null;
         if (reader.count != self.doc_count) return error.InvalidSegment;
-        const bytes = try alloc.alloc(u8, @as(usize, reader.count) * 8);
-        defer alloc.free(bytes);
-        try view.readInto(5, bytes);
         const out = try alloc.alloc(u64, reader.count);
-        for (out, 0..) |*version, i| version.* = std.mem.readInt(u64, bytes[i * 8 ..][0..8], .big);
+        errdefer alloc.free(out);
+        try view.readInto(5, std.mem.sliceAsBytes(out));
+        for (out) |*version| version.* = std.mem.bigToNative(u64, version.*);
         return out;
     }
 

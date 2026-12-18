@@ -19749,8 +19749,8 @@ pub const IndexManager = struct {
                         }
 
                         if (rebuilt.segment_bytes) |segment_bytes| {
-                            try entry.persistent.replaceSegmentsOwned(&.{plan_entry.seg_id}, segment_bytes);
                             rebuilt.segment_bytes = null;
+                            try entry.persistent.replaceSegmentsOwned(&.{plan_entry.seg_id}, segment_bytes);
                         } else {
                             try remove_ids.append(self.alloc, plan_entry.seg_id);
                         }
