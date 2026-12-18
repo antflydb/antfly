@@ -8833,14 +8833,13 @@ test "source checkpoint foreground write latency benchmark cold source admission
     const alloc = std.heap.smp_allocator;
     const io = std.testing.io;
     const device = @import("benchmark_device_io.zig");
-    var directory = try @import("../common/test_directory.zig").TestDirectory.init("source-admission");
-    defer directory.cleanup();
     var disk = try lsm.NativeStorage.init(alloc, .threaded);
     defer disk.deinit();
     const storage = disk.storage();
     defer native.test_use_metadata = false;
     if (native.metadataEnabled()) return error.InvalidBenchmarkCombination;
-    const rows = 16384;
+    const interval = 4096;
+    const rows = 5 * interval;
     const batch = try alloc.alloc(payload.Prepared, rows);
     defer alloc.free(batch);
     var count: usize = 0;
@@ -8852,39 +8851,67 @@ test "source checkpoint foreground write latency benchmark cold source admission
         item.* = .{ .artifact = artifact, .reference = try payload.Reference.forArtifact("checkpoint", artifact) };
         count += 1;
     }
-    var paths: std.ArrayList([]u8) = .empty;
-    defer {
-        for (paths.items) |path| alloc.free(path);
-        paths.deinit(alloc);
-    }
-    native.test_use_metadata = true;
-    const start = time.monotonicNs();
-    var image_bytes: u64 = 0;
-    {
-        var source = try Store.open(alloc, storage, directory.path(), false);
-        defer source.deinit();
-        source.append_only = true;
-        source.background_checkpoint = false;
-        var pos: usize = 0;
-        while (pos < rows) : (pos += 128) {
-            try Store.prepare(&source, batch[pos..][0..128]);
-            if ((pos + 128) % 4096 == 0) {
-                try source.checkpointOnline();
-                const path = try std.fmt.allocPrint(alloc, "{s}/metadata-{d}.afvmeta", .{ directory.path(), source.opened.store.manifest.?.latest_generation });
+    // Build each arm from an empty directory. Switching only at reopen
+    // would not charge the compact reader for constructing its metadata.
+    var reference_digest: ?[32]u8 = null;
+    // The last arm models the retained 1M + 250K boundary. The old 80%
+    // has no sidecars and must still be admitted through native validation.
+    for ([_]usize{ rows, 0, 0, rows, 4 * interval }) |legacy_rows| {
+        const compact = legacy_rows < rows;
+        native.test_use_metadata = legacy_rows == 0;
+        var directory = try @import("../common/test_directory.zig").TestDirectory.init("source-admission");
+        defer directory.cleanup();
+        var paths: std.ArrayList([]u8) = .empty;
+        defer {
+            for (paths.items) |path| alloc.free(path);
+            paths.deinit(alloc);
+        }
+        var checkpoint_ns: u64 = 0;
+        var prepare_ns: u64 = 0;
+        var block_bytes: u64 = 0;
+        var digest = std.crypto.hash.sha2.Sha256.init(.{});
+        var image_bytes: u64 = 0;
+        {
+            var source = try Store.open(alloc, storage, directory.path(), false);
+            defer source.deinit();
+            source.append_only = true;
+            source.background_checkpoint = false;
+            const initial = try device.Device.sample() orelse return error.MissingBenchmarkDevice;
+            const start = time.monotonicNs();
+            var pos: usize = 0;
+            while (pos < rows) : (pos += 128) {
+                native.test_use_metadata = pos >= legacy_rows;
+                const began = time.monotonicNs();
+                try Store.prepare(&source, batch[pos..][0..128]);
+                prepare_ns += time.monotonicNs() - began;
+                if ((pos + 128) % interval == 0) {
+                    const started = time.monotonicNs();
+                    try source.checkpointOnline();
+                    checkpoint_ns += time.monotonicNs() - started;
+                    if (!native.test_use_metadata) continue;
+                    const path = try std.fmt.allocPrint(alloc, "{s}/metadata-{d}.afvmeta", .{ directory.path(), source.opened.store.manifest.?.latest_generation });
+                    errdefer alloc.free(path);
+                    image_bytes += try storage.fileSize(path);
+                    try paths.append(alloc, path);
+                }
+            }
+            const build_ns = time.monotonicNs() - start;
+            const usage = try (try device.Device.sample() orelse return error.MissingBenchmarkDevice).difference(initial);
+            std.debug.print("source_build compact={} legacy_rows={} rows={} dims={} checkpoints={} build_ns={} prepare_ns={} checkpoint_ns={} reads={} read_bytes={} writes={} written={} image_bytes={}\n", .{ compact, legacy_rows, rows, coords.len, rows / interval, build_ns, prepare_ns, checkpoint_ns, usage.reads, usage.bytes, usage.writes.?, usage.written.?, image_bytes });
+            for (source.opened.store.manifest_segments) |s| {
+                const path = try native.checkpointBlockPathAlloc(alloc, directory.path(), s.generation, s.shard_id);
                 errdefer alloc.free(path);
-                image_bytes += try storage.fileSize(path);
+                var block = try storage.mapDirectImmutableArtifact(alloc, path);
+                defer block.deinit();
+                block_bytes += block.bytes.len;
+                digest.update(block.bytes);
                 try paths.append(alloc, path);
             }
         }
-        for (source.opened.store.manifest_segments) |s| {
-            const path = try native.checkpointBlockPathAlloc(alloc, directory.path(), s.generation, s.shard_id);
-            errdefer alloc.free(path);
-            try paths.append(alloc, path);
-        }
-    }
-    std.debug.print("source_fixture rows={} dims={} files={} image_bytes={} setup_ns={}\n", .{ rows, coords.len, paths.items.len, image_bytes, time.monotonicNs() - start });
-    for ([_]bool{ false, true, true, false }) |compact| {
-        native.test_use_metadata = compact;
+        const actual_digest = digest.finalResult();
+        if (reference_digest) |expected| try std.testing.expectEqualSlices(u8, &expected, &actual_digest);
+        reference_digest = actual_digest;
+        std.debug.print("source_fixture compact={} files={} block_bytes={} image_bytes={}\n", .{ compact, paths.items.len, block_bytes, image_bytes });
         var pages: usize = 0;
         for (paths.items) |path| {
             var mapping = try storage.mapDirectImmutableArtifact(alloc, path);
@@ -8907,7 +8934,7 @@ test "source checkpoint foreground write latency benchmark cold source admission
             if (reader.compact.len != 0) covered += reader.count;
         }
         try std.testing.expectEqual(rows, admitted);
-        try std.testing.expectEqual(if (compact) @as(usize, rows) else 0, covered);
+        try std.testing.expectEqual(rows - legacy_rows, covered);
         for (0..32) |i| {
             const item = batch[i * (rows / 32)];
             const actual = try Store.resolveFrom(&reopened.opened, alloc, "checkpoint", item.reference);

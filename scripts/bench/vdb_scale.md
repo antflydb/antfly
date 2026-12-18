@@ -6213,11 +6213,21 @@ Build `install-source-vector-checkpoint-bench` on Linux. Set
 `ANTFLY_BENCH_DENSE_IO_DEVICE` to the scratch device's major:minor and
 `ANTFLY_BENCH_COLD_SOURCE=1`. Select the suite filter
 `source checkpoint foreground write latency benchmark cold source admission`.
-The fixture checkpoints four groups of 4,096 1,536-dimensional vectors once
-with metadata. It evicts the synced block and metadata files before each
-ordinary, compact, compact, ordinary reopen. Compare physical reads and
-elapsed time at open and through 32 byte-checked lookups. Setup reports
-metadata bytes but cannot estimate the incremental write cost.
+Each arm starts from an empty source store, ingests 20,480 vectors of
+1,536 dimensions and checkpoints every 4,096 rows. The first four arms
+alternate ordinary, compact, compact and ordinary writers. The fifth
+enables metadata only for the last checkpoint, modeling the 80% legacy
+share in the retained snapshot. It does not model the full snapshot size.
+The fixture requires identical native block digests, the expected number
+of covered rows and 32 byte-exact lookups after reopening each arm.
+
+Compare preparation and checkpoint time, cgroup writes and written bytes
+before the digest pass. The open phase evicts synced block and metadata
+files, then reports device reads and elapsed time at open and through the
+lookups. Set `ANTFLY_SOURCE_VECTOR_TARGET_SEGMENT_BYTES=16777216` in
+a separate invocation to compare 16 initial shards against 128. This
+append-only fixture keeps the initial count. Changing that parameter
+does not reshard an existing append-only seed.
 
 For sustained measurements use `--policy source_metadata` with fresh
 `shipping` and `source_metadata` trials from the same seed and binary.

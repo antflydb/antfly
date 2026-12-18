@@ -29,6 +29,7 @@ from vdb_compare import (
     diagnose,
     ingestion_windows,
     paired_effort,
+    paired_warm_p95,
     publication_windows,
     read,
     review_reopen_plan,
@@ -3205,6 +3206,23 @@ class CompareTests(unittest.TestCase):
             self.assertIn("contaminated_membership_control", issues(existing=3))
             self.assertIn("no_saving_guest_reads_per_row", issues(reads=2))
 
+    def test_slow_first_pass_stays_in_paired_gate(self):
+        from vdb_scale import summary
+
+        def wave(times):
+            return {"ordered_ms": times, "ms": summary(times)}
+
+        ref = wave([20] * 128)
+        observed = wave([100] * 32 + [50] * 11 + [20] * 85)
+        result = paired_warm_p95(ref, observed, 4)
+        self.assertEqual("regression", result["decision"])
+        desc = result["candidate_passes"]
+        self.assertEqual(
+            [32, 11, 0, 0], [row["at_or_above_50ms"] for row in desc["passes"]]
+        )
+        self.assertEqual(11, desc["positions_slow_multiple_passes"])
+        self.assertEqual(20, desc["passes"][-1]["ms"]["p95"])
+
     def test_source_metadata_needs_coverage_and_first_query_io(self):
         trials = {}
         for label, n in (("shipping", 0), ("source_metadata", 16)):
@@ -3228,7 +3246,16 @@ class CompareTests(unittest.TestCase):
         report = {"review": []}
         self.assertTrue(review_source_metadata(trials, report))
         self.assertEqual([], report["review"])
+        self.assertEqual(
+            report["source_restart"]["source_metadata"]["metadata_block_fraction"], 0.25
+        )
         restart = trials["source_metadata"][1]["restart_observations"]
+        restart["through_query_devices"]["254:0"]["rbytes"] = 8192
+        self.assertTrue(review_source_metadata(trials, report))
+        self.assertIn("source_reopen_byte_amplification", report["review"])
+        restart["source_opens"][0]["metadata_blocks"] = 65
+        self.assertFalse(review_source_metadata(trials, report))
+        restart["source_opens"][0]["metadata_blocks"] = 16
         restart["through_query_devices"]["254:0"]["rios"] = 65
         self.assertTrue(review_source_metadata(trials, report))
         self.assertIn("no_source_saving_reads", report["review"])
