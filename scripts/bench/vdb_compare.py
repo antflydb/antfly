@@ -414,6 +414,7 @@ def source_progress(
         out["final_text_target"] = text.get("replay_target_sequence")
         out["final_dense_ready"] = dense_ready(last["dense"], expected_rows)
         out["final_text_count"] = text.get("total_indexed")
+        out["final_probe_busy"] = bool(last.get("witness_busy"))
         out["final_probe_row"] = probe.get("row")
         out["final_probe_rank"] = probe.get("rank")
         out["final_probe_lexical"] = probe.get("term") is True
@@ -1569,9 +1570,9 @@ def _schedule(root, r, *, partial=False):
     check(
         progress_summary(root / "progress.jsonl") == r["progress"], "progress mismatch"
     )
+    last_end = 0
     if r.get("async_witness"):
         busy = 0
-        last_end = 0
         with (root / "progress.jsonl").open() as stream:
             for rec in map(json.loads, stream):
                 if rec.get("table") != "replacement":
@@ -1589,6 +1590,7 @@ def _schedule(root, r, *, partial=False):
             r.get("witness_busy_samples") == busy and r.get("witness_join_s", -1) >= 0,
             "witness accounting mismatch",
         )
+    post_drain_evidence(r, last_end)
     checkpoints = checkpoint_summary(root / "server.log")
     check(checkpoints == r["checkpoints"], "checkpoint counters mismatch")
     return samples, writes, checkpoints, intervals
@@ -2124,6 +2126,24 @@ def scan_comparison(receipts, device):
     return {"diagnostic_only": True, "arms": reports, "common_slots": paired}
 
 
+def post_drain_evidence(r, last_end):
+    witness = r.get("post_drain_witness")
+    if witness is None:
+        return
+    check(
+        witness.get("row") == r["rows"]
+        and witness.get("term") is True
+        and witness.get("limit") == 100
+        and type(witness.get("rank")) is int
+        and 1 <= witness["rank"] <= 100
+        and max(last_end, r["scheduled_seconds"])
+        <= witness["begin_s"]
+        <= witness["end_s"]
+        < math.inf,
+        "invalid post-drain witness",
+    )
+
+
 def recovery_evidence(receipt):
     mode = receipt.get("audit_mode", "sample")
     data = receipt.get("recovery_audit")
@@ -2234,6 +2254,7 @@ def read(root, device):
     if "restart_observations" in r:
         metrics["restart_observations"] = r["restart_observations"]
     metrics["recovery_audit"] = recovery_evidence(r)
+    metrics["post_drain_witness"] = r.get("post_drain_witness")
     metrics["replacement_warm"] = r.get("replacement_warm")
     metrics["reopened_warm"] = r.get("reopened_warm")
     if "query_ms" in r:
@@ -3286,10 +3307,21 @@ def review(r, m, control):
         or progress["final_text_count"] != r["rows"]
     ):
         flags.append("incomplete_final_index")
+    post = m.get("post_drain_witness")
+    # Never replace a failed in-flight measurement with later success.
+    # A busy lane did not dispatch that measurement in the first place.
+    busy = r.get("async_witness") and progress.get("final_probe_busy")
     if (
-        progress["final_probe_row"] != r["rows"]
-        or progress["final_probe_rank"] != 1
-        or not progress["final_probe_lexical"]
+        (post is not None and post["rank"] != 1)
+        or (busy and post is None)
+        or (
+            not busy
+            and (
+                progress["final_probe_row"] != r["rows"]
+                or progress["final_probe_rank"] != 1
+                or not progress["final_probe_lexical"]
+            )
+        )
     ):
         flags.append("missing_final_rank_one_or_text")
     text_target = progress["final_text_target"]

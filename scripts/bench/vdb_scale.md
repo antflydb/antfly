@@ -5577,3 +5577,10 @@ for the active and replacement indexes. A base without an exposed
 consolidation watermark can provide measured warm latencies, while
 `consolidation_proven_on_both` remains false. An inconclusive confidence
 interval does not establish a regression or a release pass.
+
+A single asynchronous probe may still be active at the last readiness
+sample. In this case `final_probe_busy` means there was no new dispatch.
+Keep the scheduled probes intact. After the lane joins, record the rank
+and lexical match from the existing 100-hit replacement check separately
+as `post_drain_witness`. Require rank one there. This check cannot
+overwrite a failed probe or count toward visibility before consolidation.
