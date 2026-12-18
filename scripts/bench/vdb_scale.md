@@ -2660,6 +2660,48 @@ done
 python vdb_compare.py --device "$DEVICE" --policy broad trial-shipping trial-broad
 ```
 
+### Short replay diagnostic
+
+For quick feedback on the same seed, use 16,384 inserts. If the worker
+doesn't build a checkpoint during the observed load and drain window,
+try 32,768 inserts (`rows=1032768`) with a new oracle and a fresh control.
+`$DISK` is the guest data disk path and `$DEVICE` is its major:minor pair.
+Run the two arms serially with identical flags apart from the policy.
+Allow space for separate direct copies or preserve each trial's receipts
+and release its stopped disposable volume before starting the next.
+
+```sh
+rows=1016384
+python vdb_prefix.py "$DATA" "$rows" "probe-$rows.json" --replay-probe
+for arm in shipping storage_io
+do
+  python vdb_scale.py --dataset "$DATA" --binary "$BIN" --snapshot seed \
+    --arm "$arm" --output "probe-$rows-$arm" --rows "$rows" \
+    --prefix-oracle "probe-$rows.json" --replay-probe --async-witness \
+    --read-iops-device "$DISK"
+done
+python vdb_compare.py --device "$DEVICE" --replay-probe \
+  "probe-$rows-shipping" "probe-$rows-storage_io"
+```
+
+The diagnostic keeps the normal 128-row writes and two scheduled searches
+per second through catch-up. The readiness polling budget is 600 seconds.
+Outstanding requests can extend wall time. If readiness times out, inspect
+the last sampled frontiers and outstanding work with `--diagnostic`.
+Use `--partial-ingestion` if writes stopped before the final acknowledgement.
+
+The exact cosine oracle covers only the first 32 fixed questions against
+all rows of this prefix. Search effort stays at its default. The driver
+repeats those questions after restart and retains the warm passes and the
+sampled recovery checks. Review skipped arrivals, checkpoint overlap,
+bytes per insert, ordered results, recall, and recovery independently.
+Checkpoint bytes include the full server log. The overlap counter uses the
+guest load baseline through the post-drain witness and excludes restart.
+These runs always set `complete=false`. They cannot replace a sustained
+control or a full recovery audit.
+
+### Sustained control and treatment
+
 After the final seed acknowledgement the driver samples both index
 backlogs every 30 seconds and at readiness. Check `progress.jsonl` for
 drain records and `summary.json` for the drain outcome and elapsed

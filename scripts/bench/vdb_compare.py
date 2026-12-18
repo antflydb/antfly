@@ -31,6 +31,9 @@ from vdb_scale import (
     MATCHED_LIMITS,
     POLICY_FLAGS,
     PROTECTED_ARMS,
+    REPLAY_DRAIN_S,
+    REPLAY_QUERIES,
+    REPLAY_ROWS,
     REFILL_ARMS,
     SCAN_ARMS,
     SCAN_FIELDS,
@@ -1485,6 +1488,21 @@ def paired_effort(raw):
 def inserted(r):
     check(type(r["rows"]) is int and r["rows"] > 0, "invalid rows")
     prefix = r.get("initial_rows", 0)
+    if r.get("replay_probe"):
+        check(
+            r.get("diagnostic_only") is True
+            and r.get("complete") is False
+            and prefix == 1_000_000
+            and r["rows"] in REPLAY_ROWS
+            and r.get("probe_queries") == REPLAY_QUERIES
+            and r.get("batch") == 128
+            and r.get("seed_sha256")
+            and r.get("oracle_sha256")
+            and r.get("async_witness") is True
+            and not r.get("trace_inserts"),
+            "invalid replay probe boundary",
+        )
+        return r["rows"] - prefix
     if prefix:
         check(
             prefix == 1_000_000
@@ -3093,12 +3111,29 @@ def recovery_evidence(receipt):
     return data
 
 
-def read(root, device):
+def read(root, device, *, replay_probe=False):
     def load(name):
         return json.loads((root / name).read_text())
 
     r = load("summary.json")
     rows = inserted(r)
+    check(bool(r.get("replay_probe")) == replay_probe, "replay probe cannot qualify")
+    if replay_probe:
+        check(
+            r.get("probe_finished") is True
+            and r.get("drain_outcome") == "ready"
+            and r.get("drain_budget_s") == REPLAY_DRAIN_S
+            and r.get("replacement_rankings")
+            and r.get("post_drain_witness")
+            and r.get("replacement_warm")
+            and r.get("reopened_warm")
+            and r.get("timed_write_intervals")
+            and r.get("audit_mode") == "sample"
+            and "after_validation" in r
+            and "through_search_devices" in r.get("restart_observations", {})
+            and "effort_sweep" not in r,
+            "incomplete replay probe",
+        )
     check(
         r["acknowledged"] == rows
         and r.get("drain_outcome", "ready") == "ready"
@@ -3185,9 +3220,12 @@ def read(root, device):
     }
     metrics.update(validation_metrics(r, device, rows))
     if "after_validation" in r:
-        metrics["validation_windows"] = validation_diagnostics(
-            r, device, checkpoint_intervals(root)
-        )
+        intervals = checkpoint_intervals(root)
+        metrics["validation_windows"] = validation_diagnostics(r, device, intervals)
+        if replay_probe:
+            metrics["load_drain_window"] = validation_window(
+                r["baseline"], r["before_restart"], device, intervals
+            )
     if "restart_observations" in r:
         metrics["restart_observations"] = r["restart_observations"]
     metrics["recovery_audit"] = recovery_evidence(r)
@@ -3206,12 +3244,79 @@ def read(root, device):
         metrics["paired_effort"] = paired_effort(raw)
     if "replacement_rankings" in r:
         per_query = load("restart-rankings.json")
-        ranking = restart_rankings(**per_query, count=1000)
+        ranking = restart_rankings(
+            **per_query, count=REPLAY_QUERIES if replay_probe else 1000
+        )
         check(ranking == r["replacement_rankings"], "replacement rankings mismatch")
         metrics["replacement_rankings"] = ranking
         # Keep ordered digests local to the comparison. Only emit counts.
         r["_ranking_proof"] = per_query
     return r, metrics
+
+
+def replay_probe_comparison(trials, device):
+    """Keep short trials out of qualification and compare the complete search schedule."""
+    [(base, control), (candidate, trial)] = trials
+    check(
+        base["arm"] == "shipping" and candidate["arm"] != "shipping",
+        "expected shipping then treatment",
+    )
+    for receipt in (base, candidate):
+        cap = verified_cap(receipt, device)
+        check(cap and MATCHED_LIMITS.items() <= cap.items(), "missing probe limits")
+        check(
+            receipt.get("replay_probe")
+            and inserted(receipt) > 0
+            and receipt["flags"] == arm_args(receipt["arm"]),
+            "wrong probe policy",
+        )
+    for key in (*MATCH, "seed_sha256", "read_cap", "profile_scans", "ordered_sha256"):
+        check(
+            key in base
+            and key in candidate
+            and base[key] == candidate[key]
+            and (base[key] or key == "profile_scans"),
+            "unmatched replay probe " + key,
+        )
+    changes = {
+        phase: sum(
+            x != y
+            for x, y in zip(
+                base["_ranking_proof"][phase],
+                candidate["_ranking_proof"][phase],
+                strict=True,
+            )
+        )
+        for phase in ("before", "after")
+    }
+    issues = []
+    if any(changes.values()):
+        issues.append("changed_replacement_rankings")
+    for r, m in trials:
+        issues.extend(r["arm"] + "_" + issue for issue in serving_progress_review(r, m))
+        if r["arm"] == "storage_io" and not any(
+            r["baseline"]["monotonic_ns"] <= t <= r["before_restart"]["monotonic_ns"]
+            for t in m["checkpoint_work"].get("replay_pressure_ns", ())
+        ):
+            issues.append("storage_io_no_observed_replay_pressure")
+        if m["skips"] or m["errors"]:
+            issues.append(r["arm"] + "_serving")
+        if m["replacement_rankings"]["changed"]:
+            issues.append(r["arm"] + "_restart_rankings")
+        if m["checkpoint_work"].get("watchdog_exits"):
+            issues.append(r["arm"] + "_watchdog")
+        if not m["checkpoints"]["written_bytes"]:
+            issues.append(r["arm"] + "_no_checkpoint")
+        if not m["load_drain_window"]["checkpoint_overlap"].get("build_ns"):
+            issues.append(r["arm"] + "_checkpoint_overlap_unproven")
+    return {
+        "diagnostic_only": True,
+        "inserted": inserted(base),
+        "queries": REPLAY_QUERIES,
+        "changed_queries": changes,
+        "review": issues,
+        "arms": {base["arm"]: control, candidate["arm"]: trial},
+    }
 
 
 def review_refill_bytes(m, reference, findings):
@@ -5159,7 +5264,31 @@ if __name__ == "__main__":
         action="store_true",
         help="Report an interrupted load without a qualification verdict",
     )
+    mode.add_argument(
+        "--replay-probe",
+        action="store_true",
+        help="Compare two short replay diagnostics, shipping first",
+    )
     args = parser.parse_args()
+    if args.replay_probe:
+        if len(args.trials) != 2 or args.require_matched:
+            parser.error(
+                "replay probes require two diagnostic trials without a release verdict"
+            )
+        print(
+            json.dumps(
+                replay_probe_comparison(
+                    [
+                        read(path, args.device, replay_probe=True)
+                        for path in args.trials
+                    ],
+                    args.device,
+                ),
+                indent=2,
+                allow_nan=False,
+            )
+        )
+        parser.exit()
     if args.require_matched and (
         args.scan_interference or args.diagnostic or args.partial_ingestion
     ):

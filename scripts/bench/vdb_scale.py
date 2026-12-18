@@ -38,6 +38,9 @@ from passage_lifecycle import _wait_until
 from passage_write_stall import summary
 
 N = 5_000_000
+REPLAY_ROWS = (1_016_384, 1_032_768)
+REPLAY_QUERIES = 32
+REPLAY_DRAIN_S = 600
 D = 1536
 FLAGS = (
     "HOT_ROW_CHUNKS",
@@ -1415,6 +1418,25 @@ def write_phase_report(path, token, interval):
     }
 
 
+def prefix_questions(questions, data, rows, manifest, *, replay_probe=False):
+    if (
+        data["rows"] != rows
+        or data["manifest"] != manifest
+        or data.get("replay_probe", False) is not replay_probe
+    ):
+        raise ValueError("wrong prefix oracle")
+    if replay_probe:
+        questions = questions[:REPLAY_QUERIES]
+    if any(
+        len(ids) != 100
+        or len(set(ids)) != 100
+        or any(type(i) is not int or not 0 <= i < N for i in ids)
+        for ids in data["neighbors"]
+    ):
+        raise ValueError("invalid neighbors")
+    return [(v, ids) for (v, _), ids in zip(questions, data["neighbors"], strict=True)]
+
+
 def run(a):
     import httpx
 
@@ -1438,13 +1460,15 @@ def run(a):
     elif oracle or a.seed_only:
         stage(a.dataset, max(a.preload, a.rows))
     q = queries(a.dataset)
+    replay_probe = getattr(a, "replay_probe", False)
     if oracle:
-        data = json.loads(oracle.read_text())
-        if data["rows"] != a.rows or data["manifest"] != digest(MANIFEST):
-            raise ValueError("wrong prefix oracle")
-        if any(len(ids) != 100 or len(set(ids)) != 100 for ids in data["neighbors"]):
-            raise ValueError("invalid neighbors")
-        q = [(v, ids) for (v, _), ids in zip(q, data["neighbors"], strict=True)]
+        q = prefix_questions(
+            q,
+            json.loads(oracle.read_text()),
+            a.rows,
+            digest(MANIFEST),
+            replay_probe=replay_probe,
+        )
     args = arm_args(a.arm)
     trace_inserts = getattr(a, "trace_inserts", None)
     tokens = []
@@ -1477,6 +1501,8 @@ def run(a):
 
     if trace_inserts:
         receipt.update(diagnostic_only=True, trace_inserts=trace_inserts)
+    if replay_probe:
+        receipt.update(diagnostic_only=True, replay_probe=True, probe_queries=len(q))
 
     def save():
         tmp = root / "next.json"
@@ -2054,7 +2080,7 @@ def run(a):
                     time.sleep(0.9)
                 return done
 
-            wait_for_drain(receipt, caught_up)
+            wait_for_drain(receipt, caught_up, REPLAY_DRAIN_S if replay_probe else 7200)
         finally:
             ended = clock()
             stop_read.set()
@@ -2193,13 +2219,21 @@ def run(a):
             # Only start after the original restart and ranking measurements.
             save()
             recovered = []
-            receipt["effort_sweep"] = effort_sweep(
-                q,
-                search,
-                output=root / "effort.json",
-                recovered=recovered,
-                progress=root / "validation.jsonl",
-            )
+            if replay_probe:
+                recovered = [
+                    ranking_digest(search("replacement", vec))
+                    for vec, _ in validation_pass(
+                        q, "restart_probe", root / "validation.jsonl"
+                    )
+                ]
+            else:
+                receipt["effort_sweep"] = effort_sweep(
+                    q,
+                    search,
+                    output=root / "effort.json",
+                    recovered=recovered,
+                    progress=root / "validation.jsonl",
+                )
             (root / "restart-rankings.json").write_text(
                 json.dumps({"before": before, "after": recovered})
             )
@@ -2250,8 +2284,11 @@ def run(a):
         restart["database_opens"] = collect_restart_profiles(
             name, restart["node_plans"], restart["source_opens"]
         )
+        if replay_probe:
+            receipt["probe_finished"] = True
         receipt["verified"] = (
-            not receipt["errors"]
+            not replay_probe
+            and not receipt["errors"]
             and not receipt["skips"]
             and receipt["arrivals"] > 0
             and not receipt.get("replacement_rankings", {}).get("changed")
@@ -2311,6 +2348,11 @@ def parse_args(argv=None):
     p.add_argument("--batch", type=int, default=128)
     p.add_argument("--skip-effort-sweep", action="store_true")
     p.add_argument(
+        "--replay-probe",
+        action="store_true",
+        help="Diagnostic only. Measure 16K or 32K inserts through drain and restart on the 1M seed.",
+    )
+    p.add_argument(
         "--recovery-audit",
         choices=("sample", "documents", "vectors"),
         default="sample",
@@ -2351,6 +2393,7 @@ def parse_args(argv=None):
     if a.scan_interference:
         if (
             not a.snapshot
+            or a.replay_probe
             or a.rows != 1_000_000
             or a.prefix_oracle
             or a.arm not in (*SCAN_ARMS, *PROTECTED_ARMS, *REFILL_ARMS, *EXACT_ARMS)
@@ -2361,6 +2404,21 @@ def parse_args(argv=None):
         a.profile_scans = True
     elif a.arm in (*PROTECTED_ARMS, *REFILL_ARMS, *EXACT_ARMS):
         p.error("storage controls require --scan-interference")
+    elif a.replay_probe:
+        if (
+            not a.snapshot
+            or a.rows not in REPLAY_ROWS
+            or not a.prefix_oracle
+            or not a.read_iops_device
+            or not a.async_witness
+            or a.trace_inserts is not None
+            or a.skip_effort_sweep
+            or a.recovery_audit != "sample"
+            or a.batch != 128
+        ):
+            p.error(
+                "replay probes require a capped async snapshot, 128-row batches, --rows 1016384 or 1032768 and the corresponding prefix oracle"
+            )
     elif a.snapshot and (a.rows != 1_250_000 or not a.prefix_oracle):
         p.error("snapshot trials require --rows 1250000 and a prefix oracle")
     if not (100 <= a.rows <= N and 100 <= a.preload <= N and a.batch > 0):

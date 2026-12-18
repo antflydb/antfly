@@ -73,6 +73,11 @@ class ControlTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "diagnostic only"):
             c.key(self.r)
 
+    def test_replay_probe_cannot_be_a_control(self):
+        self.r.update(diagnostic_only=True, replay_probe=True)
+        with self.assertRaisesRegex(ValueError, "diagnostic cannot"):
+            c.key(self.r)
+
     def test_preflight_failure_cannot_be_a_control(self):
         del self.r["read_cap"]
         with self.assertRaisesRegex(ValueError, "preflight incomplete"):
