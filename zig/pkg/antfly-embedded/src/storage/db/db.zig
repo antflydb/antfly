@@ -39055,9 +39055,12 @@ pub const DB = struct {
             try self.flushDurableReplicationOutboxes();
             try self.preflightReplicationBatchSyncCommit();
         }
+        const intents = @import("artifact_reconcile_intent.zig");
+        var retirement: ?inventory.GraphRetirement = null;
+        var context: ?intents.Context = null;
         var payload: ?[]u8 = null;
         defer if (payload) |bytes| self.alloc.free(bytes);
-        {
+        apply: {
             var admission = self.core.snapshot_admission.acquireMutation();
             defer admission.release();
             try self.tryLockApplyForPortableRuntime();
@@ -39068,9 +39071,22 @@ pub const DB = struct {
             if (!std.mem.eql(u8, &namespace, &command.namespace)) return error.IdentityNamespaceMismatch;
             var txn = try self.core.store.beginWriteTxn();
             errdefer txn.abort();
-            // The active source cut pins the existing catalog until release.
+            // Only the exact committed entry may resume this reconciliation.
+            // Clearing the intent is speculative until the receipt commits.
+            if (try intents.validateCompletion(self.alloc, &txn, command, entry.index)) {
+                _ = try intents.stage(self.alloc, &txn, req, entry);
+                try intents.clear(self.alloc, &txn, command, entry.index);
+            }
             try self.requireOnlineArtifactCatalogMutableLocked(&txn);
             try @import("relational/integrity/topology.zig").requireUnfenced(&txn);
+            retirement = try inventory.pendingGraphRetirement(self.alloc, &txn, command);
+            if (retirement != null) {
+                const prepared = try inventory.prepareOrdered(self.alloc, &txn, command, entry.index);
+                defer if (prepared) |bytes| self.alloc.free(bytes);
+                context = try intents.stage(self.alloc, &txn, req, entry);
+                try txn.commit();
+                break :apply;
+            }
             try inventory.stageOrdered(self.alloc, &txn, command, entry.index);
             for (opts.extra_store_writes) |write| try txn.put(write.key, write.value);
             if (opts.outcome_marker_write) |write| try txn.put(write.key, write.value);
@@ -39087,6 +39103,15 @@ pub const DB = struct {
             try self.stageRestoreStagingReplicationOutbox(&txn, payload);
             try txn.commit();
             self.local_execution.producer_catalog_generation.store(0, .release);
+        }
+        if (retirement) |pending| {
+            // The metadata reconciler can lag the ordered withdrawal. Retire
+            // the exact obsolete generation outside the storage writer. Its
+            // durable name reservation protects every subsequent cleanup page.
+            if (pending.local_generation) |generation|
+                _ = try self.deleteIndexForReconciliation(pending.name, context, false, generation);
+            self.scheduleGeneratedArtifactCleanup();
+            return error.ArtifactCatalogDrift;
         }
         // A retirement page may have exhausted its retries while this
         // catalog still admitted the old graph producer.
@@ -167729,6 +167754,69 @@ test "db ordered artifact inventory row reconciliation publishes envelopes and p
     var reopened = try DB.open(alloc, tmp.path(), .{ .open_mode = .query_readonly });
     defer reopened.close();
     try Check.ready(&reopened, committed.?);
+}
+
+test "db ordered graph reuse retains the exact intent until local retirement completes" {
+    const a = std.testing.allocator;
+    const inventory = @import("artifact_inventory.zig");
+    const intents = @import("artifact_reconcile_intent.zig");
+    var tmp = try TestDirectory.init("ordered-graph-reuse");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    });
+    defer db.close();
+    try db.addIndex(.{ .name = "network", .kind = .graph, .config_json = "{}", .coverage_generation = 42 });
+    const ns = @import("online_source_contract.zig").namespaceBytes(db.core.identity_namespace);
+    var original = blk: {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        break :blk try inventory.copyCatalogs(a, &read);
+    };
+    defer original.deinit(a);
+    const first: inventory.Command = .{
+        .namespace = ns,
+        .binding = .{ .epoch = 1, .digest = original.digest(), .semantic_digest = try original.semanticDigest(a), .effect_protocol = 16 },
+        .catalogs = original,
+    };
+    try db.applyOrderedCommittedMutation(.{ .artifact_catalog = first }, .{ .term = 1, .index = 1 }, true);
+    var replacement = original;
+    replacement.indexes = try index_manager_mod.catalogWithGraphDeclaration(a, original.indexes, .{
+        .name = "network",
+        .kind = .graph,
+        .config_json = "{ }",
+        .coverage_generation = 43,
+    });
+    defer a.free(replacement.indexes);
+    const second: inventory.Command = .{
+        .namespace = ns,
+        .previous = first.binding,
+        .binding = .{ .epoch = 2, .digest = replacement.digest(), .semantic_digest = try replacement.semanticDigest(a), .effect_protocol = 16 },
+        .catalogs = replacement,
+    };
+    const req: types.BatchRequest = .{ .artifact_catalog = second };
+    const receipt: OrderedApplyReceipt = .{ .term = 1, .index = 2 };
+    try std.testing.expectError(error.ArtifactCatalogDrift, db.applyOrderedCommittedMutation(req, receipt, true));
+    try std.testing.expectEqual(@as(u64, 1), (try db.orderedApplyReceipt()).?.index);
+    try std.testing.expectError(error.ArtifactCatalogEpochChanged, db.applyOrderedCommittedMutation(req, .{ .term = 2, .index = 2 }, true));
+    for (0..5000) |_| {
+        switch (try db.advanceGeneratedArtifactCleanupPage("network")) {
+            .idle => break,
+            .progressed => continue,
+            .busy => try std.testing.io.sleep(.fromMilliseconds(1), .awake),
+        }
+    } else return error.GraphRetirementTimeout;
+    try db.applyOrderedCommittedMutation(req, receipt, true);
+    try db.applyOrderedCommittedMutation(req, receipt, true);
+    try std.testing.expectEqual(receipt, (try db.orderedApplyReceipt()).?);
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    try intents.requireAbsent(&read);
+    try std.testing.expectEqual(second.binding, (try inventory.status(a, &read, ns)).ordered.?);
 }
 
 test "db ordered artifact inventory graph publication reconciles an existing replica catalog" {

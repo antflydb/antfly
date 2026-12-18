@@ -1039,13 +1039,16 @@ def test_retired_resolver_requires_explicit_namespace_migration(stateful_api):
 
 
 @both_replication_backends
+@pytest.mark.parametrize("scoped", [False, True])
 def test_distributed_retired_resolver_requires_explicit_namespace_migration(
-    three_by_three_backup_cluster, replicated_api
+    three_by_three_backup_cluster, replicated_api, scoped
 ):
-    _assert_retired_resolver(replicated_api, cluster=three_by_three_backup_cluster)
+    _assert_retired_resolver(
+        replicated_api, cluster=three_by_three_backup_cluster, scoped=scoped
+    )
 
 
-def _assert_retired_resolver(api, *, cluster=None):
+def _assert_retired_resolver(api, *, cluster=None, scoped=False):
     suffix = uuid4().hex[:8]
     destination = f"namespace_entities_{suffix}"
     source = f"namespace_docs_{suffix}"
@@ -1169,8 +1172,9 @@ def _assert_retired_resolver(api, *, cluster=None):
     assert conflict.json()["error"] == "resolver_namespace_conflict"
     assert {"name": "entities"} in conflict.json()["resolvers"]
     assert ":namespace" in conflict.json()["message"]
+    scope = "/databases/default/namespaces/public" if scoped else ""
     migration = api.post(
-        f"/tables/{source}/resolvers/entities:namespace",
+        f"{scope}/tables/{source}/resolvers/entities:namespace",
         {
             "table": destination,
             "key_template": resolver["key_template"],

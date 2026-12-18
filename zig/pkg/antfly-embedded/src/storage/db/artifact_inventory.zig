@@ -748,6 +748,41 @@ pub fn load(alloc: std.mem.Allocator, txn: anytype) !?std.json.Parsed(Ordered) {
     if (parsed.value.applied_index == 0) return error.ArtifactCatalogCorrupt;
     return parsed;
 }
+
+/// Graph artifacts include keys scoped only by index name. A follower may
+/// still be draining a withdrawal when the next catalog reuses that name.
+/// Keep the withdrawal authoritative until the last cleanup page commits.
+/// Check in the catalog writer so deletion cannot race the admission check.
+pub const GraphRetirement = struct { name: []const u8, local_generation: ?u64 = null };
+
+pub fn pendingGraphRetirement(alloc: std.mem.Allocator, txn: anytype, command: Command) !?GraphRetirement {
+    if (command.catalogs.indexes.len == 0) return null;
+    var entries = try @import("artifact_catalog_view.zig").Iterator.init(command.catalogs.indexes);
+    while (try entries.next()) |entry| {
+        if (entry.kind != 3) continue;
+        const local_index = try findIndex(try get(txn, index_key), entry.name);
+        if (local_index) |installed| {
+            if (installed.kind != 3 or installed.generation == entry.generation or
+                std.mem.eql(u8, installed.config, entry.config)) continue;
+        } else {
+            const prefix = try @import("../internal_keys.zig").indexArtifactCleanupIndexPrefixAlloc(alloc, entry.name);
+            defer alloc.free(prefix);
+            if (!try txn.hasPrefix(prefix)) continue;
+        }
+        const old = try load(alloc, txn);
+        defer if (old) |value| value.deinit();
+        if (old) |value| {
+            if (try findIndex(value.value.command.catalogs.indexes, entry.name)) |prior| {
+                // Retaining the same producer cannot authorize reclamation.
+                if (prior.kind != 3 or prior.generation == entry.generation) continue;
+                if (local_index) |installed| if (prior.generation != installed.generation) continue;
+            }
+        } else if (local_index != null) continue;
+        return .{ .name = entry.name, .local_generation = if (local_index) |installed| installed.generation else null };
+    }
+    return null;
+}
+
 pub fn stageOrdered(alloc: std.mem.Allocator, txn: anytype, command: Command, applied_index: u64) !void {
     const raw = try prepareOrdered(alloc, txn, command, applied_index);
     defer if (raw) |value| alloc.free(value);

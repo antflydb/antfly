@@ -49883,7 +49883,26 @@ test "graph retirement waits for ordered withdrawal before reclaiming artifacts 
     try std.testing.expectError(error.IndexArtifactCleanupPending, manager.addManaged(&store, cfg, null));
     try std.testing.expectError(error.IndexArtifactCleanupPending, manager.drainGeneratedArtifactCleanupOutboxPage(&store));
     try std.testing.expectError(error.RetainedEffectsFenceMismatch, store.delete(edge_key));
-    _ = try ordered.install(alloc, &store, active);
+    const withdrawn = try ordered.install(alloc, &store, active);
+    // A follower can receive the successor immediately after withdrawal,
+    // before its first retirement page. Reusing the name at that point
+    // would strand the tombstone under the new publication authority.
+    var successor = cfg;
+    successor.coverage_generation = removed_generation + 1;
+    const encoded = try catalogWithGraphDeclaration(alloc, "", successor);
+    defer alloc.free(encoded);
+    const next = next: {
+        var txn = try store.beginWriteTxn();
+        defer txn.abort();
+        const command = try inventory.desiredCommand(alloc, &txn, @splat(1), .{ .indexes = encoded }, .{
+            .ordered = withdrawn,
+            .applied_index = withdrawn.epoch,
+            .local = try inventory.local(&txn),
+            .ready = false,
+        }, 16);
+        try std.testing.expect((try inventory.pendingGraphRetirement(alloc, &txn, command)) != null);
+        break :next command;
+    };
     const retained = @import("../../retained_effects.zig");
     const pin: [32]u8 = @splat(2);
     try store.put(&internal_keys.identity_namespace_key, &@as(retained.Namespace, @splat(1)));
@@ -49924,6 +49943,11 @@ test "graph retirement waits for ordered withdrawal before reclaiming artifacts 
     const unrelated_global_contender = try store.get(alloc, unrelated_global_contender_key);
     defer alloc.free(unrelated_global_contender);
     try std.testing.expectEqualStrings("other-global-contender", unrelated_global_contender);
+    {
+        var txn = try store.beginWriteTxn();
+        defer txn.abort();
+        try std.testing.expect((try inventory.pendingGraphRetirement(alloc, &txn, next)) == null);
+    }
     try manager.addManaged(&store, cfg, null);
 }
 
