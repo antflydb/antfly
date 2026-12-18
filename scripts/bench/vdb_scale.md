@@ -702,6 +702,33 @@ Measure migration from a classic base and a native base separately. Compare
 the initial checkpoint WAL and segment cost as well as the incremental
 window. A native base can shift conversion work into initial construction.
 
+### Compare the packed configuration at server scale
+
+The short lifecycle diagnostic corresponds to the `row_packed_idle` arm.
+Use the same driver, binary, seed, async witness setting and recovery
+audit mode for shipping and candidate. Compare sealed or completed
+runs with the same read cap.
+
+```sh
+python3 scripts/bench/vdb_compare.py --device "$DEVICE" --require-matched \
+  --policy row_packed_idle "$shipping" "$row_packed_idle"
+```
+
+This compares the whole bundle. Read `adaptive_idle.published` to see
+whether early consolidation actually ran. A large base can exclude
+that optimization. Zero publications leave the effect of the idle
+policy unmeasured. The comparison checks for WAL folding, published
+row manifests, concurrent searches before and during repacking, and
+clean warm snapshots after consolidation and restart. Review faster
+searchable convergence and lower checkpoint bytes per insert separately
+from warm latency.
+
+For an older driver with `row_pack` and no isolated adaptive option, use
+`--policy packed_lifecycle "$shipping" "$row_pack"` instead. This keeps
+the existing flags and driver hashes and compares the packing bundle
+without adaptive idle scheduling. Avoid comparing across driver hashes
+or crediting either bundle comparison to one component.
+
 At server scale compare `--policy row_pack` with shipping, row_batch and
 row_pack receipts. Require folded runs in a durable commit, matching
 ordered results and fewer guest device write bytes per inserted row
