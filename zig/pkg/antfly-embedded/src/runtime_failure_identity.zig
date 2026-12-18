@@ -341,6 +341,7 @@ const mappings = [_]Mapping{
     .{ .status = .not_found, .err = error.NotFound },
     .{ .status = .file_not_found, .err = error.FileNotFound },
     .{ .status = .busy, .err = error.StorageBusy },
+    .{ .status = .invalid_manifest, .err = error.InvalidManifest },
     .{ .status = .lite_retirement_backlog_exceeded, .err = error.LiteRetirementBacklogExceeded },
     .{ .status = .file_busy, .err = error.FileBusy },
     .{ .status = .version_conflict, .err = error.VersionConflict },
@@ -1284,4 +1285,10 @@ test "descriptor pressure preserves actionable identities across storage owners"
         try validateFailureEnvelope(value, &failure, abi.abi_version);
         try std.testing.expectEqualStrings(@errorName(err), failure.errorName());
     }
+}
+
+test "invalid manifest survives the storage owner boundary" {
+    const failure = failureFromError(error.InvalidManifest, .storage_owner, abi.abi_version, 0);
+    try std.testing.expectEqual(@as(u32, 1157), @backingInt(failure.status));
+    try std.testing.expectError(error.InvalidManifest, statusToError(failure.status));
 }
