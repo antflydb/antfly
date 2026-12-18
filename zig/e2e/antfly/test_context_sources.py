@@ -441,6 +441,7 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
             response.raise_for_status()
             return response.json()
 
+        fingerprints = set()
         for voter in survivors:
             current = wait_until(
                 lambda voter=voter: current_dependencies(voter), timeout_s=60
@@ -451,11 +452,22 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
                 cluster.debug_logs(),
             )
             assert current["current"] is True
-            assert current["freshness"]["state"] == "current"
-            assert current["versions"]
+            freshness = current["freshness"]
+            assert freshness["state"] == "current"
+            # Both generations were served. A voter that skipped the first
+            # promotion must not pass by publishing Beta as its first version.
+            assert freshness["version"] >= 2, (voter, freshness)
+            fingerprint = freshness["input_fingerprint"]
+            assert any(
+                version["version"] == freshness["version"]
+                and version["input_fingerprint"] == fingerprint
+                for version in current["versions"]
+            ), (voter, current)
+            fingerprints.add(fingerprint)
             assert [
                 (item["name"], item["tracking"]) for item in current["sources"]
             ] == [("orgs", "live")]
+        assert len(fingerprints) == 1, fingerprints
         impact = session.post(
             f"{base}/tables/{source}/dependencies/impact",
             json={"key": "org", "limit": 50},
