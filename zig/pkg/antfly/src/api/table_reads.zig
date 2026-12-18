@@ -3602,7 +3602,11 @@ pub const ProvisionedTableReadSource = struct {
             attempts += 1;
             var candidate = (if (local) self.acquireLocalRankedCohort(a, table, prepared, req) else self.acquireOwnerRankedCohort(a, table, prepared, req, consistency)) catch |err| {
                 if (err == error.CatalogRoutingSnapshotTimeout) return error.Timeout;
-                if (err != error.Backpressured and err != error.IndexRebuilding and err != error.StatementFloorPending) return err;
+                // A frozen Raft proof can be displaced by an idle close
+                // before pinning completes. Only reacquire a whole cohort,
+                // before execution. Leadership and authority failures escape.
+                const displaced = err == error.ReadUnavailable and prepared.statement_timeline != null;
+                if (!displaced and err != error.Backpressured and err != error.IndexRebuilding and err != error.StatementFloorPending) return err;
                 // Failed capture has unwound every owner. Drop structural
                 // admission before waiting so the next attempt can align
                 // replay and revalidate the pinned topology independently.
@@ -3611,7 +3615,7 @@ pub const ProvisionedTableReadSource = struct {
                 const remaining = deadline -| platform_time.monotonicNs();
                 // Backpressure describes one unsuccessful try-lock. Only
                 // the elapsed admission timeout is a terminal result.
-                const exhausted = if (err == error.IndexRebuilding) err else error.Timeout;
+                const exhausted = if (displaced or err == error.IndexRebuilding) err else error.Timeout;
                 admission_error = exhausted;
                 if (err == error.Backpressured) {
                     turn.conflict();

@@ -51,6 +51,39 @@ cannot qualify this gate.
 
 ## Release evidence and remaining cases
 
+- December 18, isolated four-shard qualification before commit-time
+  close. Both branches admitted a seed write, with intermittent failures.
+  Main passed two of three fresh restart runs with 960 rows, 8 batches,
+  4 readers, 10 and 9 successful reads and p99 3581 and 4953 ms. The
+  other run returned 409 with an uncertain transaction outcome. No
+  batch was resubmitted. A v0.3.x read expired after 94 acquisitions
+  without a common visibility interval. Recheck both after publishing
+  the decision floor in the resolving apply. Keep sparse ranges,
+  uncertainty recovery, replacement and latency open. Tagged reads
+  must have strictly ordered, disjoint logical times across batches,
+  independent of request completion order.
+
+- December 18, isolated activation checkpoint after `f7c54da535` and
+  `cb0d9e5a7a`. Both builds returned a logical read time in the empty
+  four-shard restart fixture. This requires resolving the public table
+  to its physical ID, authenticating the disposable metadata admin and
+  enrolling the fixture store root. Production activation remains off.
+  The first seeded write failed on both branches. Main rejected the
+  completion probe's route. On v0.3.x the installed fence rejected a
+  subsequent batch protocol barrier. Raising the decoder floor before
+  drain cleared that rejection, but three further v0.3.x runs failed
+  with `ReadUnavailable` in BEGIN or PREPARE. Keep the full workload,
+  restart and sustained writer progress gates open.
+- Both branches passed eight `antfly-statement-frontier-test` checks
+  and 52 `antfly-api-ranked-cohort-test` checks with the local grouped
+  acknowledgement and raw fanout guards. A direct remount failed on
+  repetition nine at writer admission. After bounding writer admission
+  to two seconds in the direct fixture, both compiled owner tests passed
+  once plus 25 repeats each. The persisted rejection must still return
+  `IntentConflict` twice. Both stripped binaries passed the two native
+  rerank failure cases. These results precede the admission resampling
+  change.
+
 - December 18, main `429192a140` completed 86 build steps and both
   failed-reranking cases. The isolated Raft restart case failed the
   90-second admission check before seeding. A 200 response lacked

@@ -155,6 +155,25 @@ def test_hourly_latency_bins():
     assert percentile_99_ms({13: 1}) == 13
 
 
+def record_tag_time(windows, batch, instant):
+    # Readers can finish out of order. Different full-table versions must
+    # still have strictly disjoint, ordered logical visibility intervals.
+    low, high = windows.get(batch, (instant, instant))
+    windows[batch] = min(low, instant), max(high, instant)
+    tags = sorted(windows)
+    for earlier, later in zip(tags, tags[1:]):
+        assert windows[earlier][1] < windows[later][0], windows
+
+
+def test_tag_time_rejects_reused_or_reversed_instants():
+    windows = {}
+    for batch, instant in ((2, 17), (0, 10), (1, 12), (1, 16), (2, 17)):
+        record_tag_time(windows, batch, instant)
+    for batch, instant in ((0, 12), (2, 15), (1, 9), (1, 17)):
+        with pytest.raises(AssertionError):
+            record_tag_time(windows.copy(), batch, instant)
+
+
 def test_torn_rotation_preserves_mass_but_changes_hours():
     # Prove the oracle detects every proper nonempty prefix subset,
     # for both write sizes. A shard may own several prefixes.
@@ -214,6 +233,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
     tagged = mode == "tagged"
     # Track only extrema per tag, independent of reader throughput.
     tagged_versions = {}
+    tagged_times = {}
     versions_lock = Lock()
     if (tagged or mode == "restart_indexed") and not api.supports_restart:
         pytest.skip("requires an isolated, restartable fixture")
@@ -467,6 +487,8 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                 return ("mixed_batch",)
             batch = hours.index(bins[0]["key"]) // 2
             with versions_lock:
+                if qualified and "missing_logical_read_time" not in errors:
+                    record_tag_time(tagged_times, batch, int(instant))
                 ranges = tagged_versions.setdefault(batch, {})
                 for item in observations:
                     group = item["group_id"]
@@ -739,6 +761,8 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         # tagged batch. Even a coherent-looking set of bins is wrong if a
         # changed batch reuses an earlier populated range's row version.
         tags = sorted(tagged_versions)
+        if qualified:
+            assert sorted(tagged_times) == tags
         assert tags[0] == 0 and tags[-1] == rounds
         groups = set(accelerated) - {"token"}
         assert all(set(ranges) == groups for ranges in tagged_versions.values())

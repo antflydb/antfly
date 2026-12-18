@@ -385,6 +385,24 @@ must authenticate the active coordinator and send the original decision
 to each participant. Without this adapter, keep the debt outstanding.
 The version-only resolver cannot represent this decision.
 
+### Closing a distributed decision
+
+When a participant applies a commit at T, persist the row changes,
+decision, receipt and a floor of at least T together. Future proposals
+must exceed the local assignment and closed floor. Previously reserved
+votes still cap the exclusive upper bound at the oldest unresolved vote.
+A follower that has already closed past T keeps that stronger floor.
+Until all necessary participants resolve, the coordinator must reject
+an empty intersection. Once they resolve, a fully covered batch can
+be read without waiting for another heartbeat. Untouched ranges still
+advance through ordered idle closes.
+
+A displaced observation before proposal can be sampled again after
+releasing all admission state. A receipt that might have reached Raft
+requires decision recovery. A displaced reader releases every acquired
+pin before waiting. A retained reader verifies the same mount, term,
+authority and completed prefix under its original deadline.
+
 ### Binding an idle close to cached readers
 
 An unchanged replay sequence does not prove row equality. A participant
@@ -628,9 +646,14 @@ even if every replacement owner omits its window.
 
 Data Raft probes return a separate `statement_v1` codec profile. Zero
 or absence means unsupported. Profiles 1 and 2 predate the drain
-command. The drain-aware layouts are profile 3 for main and profile 4
-for v0.3.x. Require exact equality because descriptor and history clock
-formats differ. Ordinary release builds still advertise zero.
+command. Experimental profiles 3 and 4 could drain with only the
+native snapshot decoder. Profiles 5 (main) and 6 (v0.3.x) require
+batch versions 82 and 31 respectively before drain. A raw protocol
+barrier cannot follow installation, so the floor covers PREPARE,
+resolution and retirement before the first transaction. Enforce it at
+proposal, ordered apply and snapshot import. Require an exact profile
+match because descriptor and history clock formats differ. Ordinary
+release builds still advertise zero.
 
 Fresh groups may lack a numeric native snapshot floor. Keep inspection
 read-only. After verifying the durable preparation, placement and replica

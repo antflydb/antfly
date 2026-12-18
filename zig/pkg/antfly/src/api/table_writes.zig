@@ -28164,6 +28164,29 @@ fn ensureGroupBatch(
     return &grouped.items[grouped.items.len - 1];
 }
 
+test "retained read client search cohort raw fanout requires a timeline decision before submission" {
+    const alloc = std.testing.allocator;
+    var grouped = std.ArrayListUnmanaged(GroupBatch).empty;
+    defer {
+        for (grouped.items) |*group| group.deinit(alloc);
+        grouped.deinit(alloc);
+    }
+    var fence: metadata_api.CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = @splat('1'),
+        .catalog_revision = 2,
+        .table_id = 7,
+        .topology_epoch = 3,
+        .statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(@splat('1'), 7, 1),
+        .route = .{ .group_id = 9, .range_id = 10, .identity_namespace = .{ .table_id = 7, .shard_id = 9, .range_id = 10 } },
+    };
+    _ = try ensureRoutedGroupBatch(alloc, &grouped, fence);
+    _ = try ensureRoutedGroupBatch(alloc, &grouped, fence);
+    fence.route = .{ .group_id = 11, .range_id = 12, .identity_namespace = .{ .table_id = 7, .shard_id = 11, .range_id = 12 } };
+    try std.testing.expectError(error.TimelineDecisionRequired, ensureRoutedGroupBatch(alloc, &grouped, fence));
+    try std.testing.expectEqual(@as(usize, 1), grouped.items.len);
+}
+
 fn ensureRoutedGroupBatch(
     alloc: std.mem.Allocator,
     grouped: *std.ArrayListUnmanaged(GroupBatch),
@@ -28182,6 +28205,9 @@ fn ensureRoutedGroupBatch(
         }
         return group;
     }
+    // Hosted and provisioned raw batches submit groups independently. An
+    // activated multi-group write must first go through the decision owner.
+    if (grouped.items.len != 0 and fence.statement_timeline != null) return error.TimelineDecisionRequired;
     try grouped.append(alloc, .{
         .group_id = route.group_id,
         .identity_namespace = identity_namespace,

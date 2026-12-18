@@ -519,7 +519,10 @@ test "retained read client search cohort intersects native primary pins after co
         try std.testing.expectError(error.InvalidTimelineVote, ordered.apply(a, database, destination, position, mismatch, false));
         try std.testing.expect(!try manager.hasIntents(id));
         for (0..2) |_| try ordered.apply(a, database, destination, position, prepare, false);
-        try database.applyOrderedTimelineClose(.{ .term = 5, .index = index + 1 }, owner, T.tick(40 + i));
+        // The coordinator closes behind the eventual decision, the
+        // follower ahead. Resolution must make 31 readable on both without
+        // a subsequent close, and must preserve the follower's later floor.
+        try database.applyOrderedTimelineClose(.{ .term = 5, .index = index + 1 }, owner, T.tick(if (i == 0) 28 else 41));
         var other_owner = owner;
         other_owner.incarnation = domains[1 - i];
         try std.testing.expectError(error.InvalidTimelineOwner, manager.readTimelineVote(id, other_owner, &roster, roster[i]));
@@ -629,7 +632,9 @@ test "retained read client search cohort intersects native primary pins after co
     }
     var final = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts);
     defer final.deinit();
-    try std.testing.expectEqual(T.tick(40), final.read_time orelse return error.MissingVisibility);
+    try std.testing.expectEqual(T.tick(31), final.read_time orelse return error.MissingVisibility);
+    try std.testing.expectEqual(T.tick(31), (try left.probeTimeline(timeline.lineage)).?.progress.closed);
+    try std.testing.expectEqual(T.tick(41), (try right.probeTimeline(timeline.lineage)).?.progress.closed);
     var meta = query_api.QueryResponseMeta{};
     defer meta.deinit(a);
     var reduced = try @import("table_reads.zig").executeRankedCohort(a, &ids, request, &final, &meta);

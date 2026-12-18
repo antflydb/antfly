@@ -1204,7 +1204,7 @@ fn validateGroupStateSnapshotEntryBounds(
         previous_control_order = control_order;
         switch (kind) {
             .statement_drain => {
-                if (protocol_version < data_raft_protocol.batch_native_snapshot_protocol_version)
+                if (protocol_version < data_raft_protocol.statement_v1_batch_floor)
                     return error.InvalidGroupStateSnapshot;
                 statement_drain = try decodeStatementDrain(control.value);
             },
@@ -1395,7 +1395,7 @@ pub fn statementDrainTxn(txn: *docstore.DocStore.Txn, group: u64) !?[32]u8 {
 // of signer replacement. Keep it even after the native baseline is live.
 pub fn stageStatementDrain(store: *docstore.DocStore, alloc: std.mem.Allocator, group: u64, digest: [32]u8, writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair)) !void {
     if (group == 0 or std.mem.allEqual(u8, &digest, 0)) return error.InvalidTimelineOwner;
-    if (try currentRaftBatchProtocolVersion(store, alloc, group) < data_raft_protocol.batch_native_snapshot_protocol_version)
+    if (try currentRaftBatchProtocolVersion(store, alloc, group) < data_raft_protocol.statement_v1_batch_floor)
         return error.NativeSnapshotRequired;
     return stageOrderedStatementDrain(store, alloc, group, digest, writes);
 }
@@ -1454,7 +1454,7 @@ pub fn requireRetainedStatementDrain(store: *docstore.DocStore, group: u64, inco
 /// A repeat must describe the identical binding. Topology changes require
 /// their own ordered transfer, never a blind overwrite.
 pub fn stageStatementRoute(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64, route: *const statement_route.Record, writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair)) !void {
-    if (try currentRaftBatchProtocolVersion(store, alloc, group_id) < data_raft_protocol.batch_native_snapshot_protocol_version)
+    if (try currentRaftBatchProtocolVersion(store, alloc, group_id) < data_raft_protocol.statement_v1_batch_floor)
         return error.NativeSnapshotRequired;
     return stageOrderedStatementRoute(store, alloc, group_id, route, writes);
 }
@@ -4868,6 +4868,12 @@ test "shard state snapshot recovers the installed statement route after owner re
         defer a.free(protocol_key);
         var protocol: [2]u8 = undefined;
         std.mem.writeInt(u16, &protocol, data_raft_protocol.batch_native_snapshot_protocol_version, .little);
+        try source.put(protocol_key, &protocol);
+        // Native snapshots alone cannot support transaction control after
+        // the drain fences later unwrapped protocol barriers.
+        try std.testing.expectError(error.NativeSnapshotRequired, stageStatementDrain(&source, a, 91, route.logical_digest, &writes));
+        try std.testing.expectEqual(0, writes.items.len);
+        std.mem.writeInt(u16, &protocol, data_raft_protocol.statement_v1_batch_floor, .little);
         try source.put(protocol_key, &protocol);
         try std.testing.expectError(error.InvalidTimelineOwner, stageStatementRoute(&source, a, 91, &route, &writes));
         try stageStatementDrain(&source, a, 91, route.logical_digest, &writes);
