@@ -6264,3 +6264,10 @@ Capture overlap and rebase intervals describe the wait. They may overlap
 each other. Missing or ambiguous blocker records leave the corresponding
 fields absent. Never treat a missing overlap field as zero. Unmatched
 handoffs remain in the overall published byte count.
+
+For the slowest acknowledged batch, `slowest_acknowledged_write` counts
+scheduled arrivals from dispatch up to, but excluding, acknowledgement.
+It reports vector witness overlap in driver time and bounds worker overlap
+using guest clock samples on each side. Missing brackets leave worker
+attribution unavailable. These intervals can overlap and cannot establish
+which operation delayed the write. An unconfirmed request is separate.

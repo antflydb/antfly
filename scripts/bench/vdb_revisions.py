@@ -112,6 +112,7 @@ def performance(r, m):
         "peak_cgroup_bytes": m["peak_cgroup_bytes"],
         "guest_io": m["guest_io"],
         "worker_windows": m["worker_windows"],
+        "slowest_acknowledged_write": m.get("slowest_acknowledged_write"),
         "publication_windows": m["publication_windows"],
         "publication_costs": m["checkpoint_work"].get("publication_costs"),
         "serving_phases": m["serving_phases"],
