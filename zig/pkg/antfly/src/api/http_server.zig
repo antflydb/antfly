@@ -2244,6 +2244,9 @@ pub const AuthenticatedIdentity = struct {
     /// intersect the request's admitted permission snapshot with this live
     /// policy source so revocation can take effect within a long request.
     live_user_manager: ?*usermgr.UserManager = null,
+    /// Capture before local authentication. An ACL or credential change
+    /// during a restricted statement invalidates its entire response.
+    admitted_authorization_revision: ?u64 = null,
     bound_policy_roles: ?[32]u8 = null,
     catalog_aliases: []CatalogAlias = &.{},
     /// Stable identity of the credential that authenticated this request.
@@ -4426,6 +4429,9 @@ pub const ApiHttpServer = struct {
     scope_retirement_cursor: std.atomic.Value(u64) = .init(0),
     temporary_cleanup_cursor: std.atomic.Value(u64) = .init(0),
     temporary_cleanup_poll_after_ns: std.atomic.Value(u64) = .init(0),
+    /// Mounted tests can stop a completed statement just before its last
+    /// ReadIndex. 0 = disabled, 1 = armed, 2 = waiting for a grant update.
+    tenant_release_test: if (builtin.is_test) std.atomic.Value(u8) else void = if (builtin.is_test) .init(0) else {},
     fk_publication_test_control: if (builtin.is_test) struct {
         paused: std.atomic.Value(bool) = .init(false),
         in_flight: std.atomic.Value(u32) = .init(0),
@@ -10051,6 +10057,7 @@ pub const ApiHttpServer = struct {
 
         const value = request.authorization orelse return error.Unauthorized;
         const manager = self.cfg.user_manager orelse return error.Unauthorized;
+        const admitted_revision = manager.authorization_revision.load(.acquire);
 
         if (std.mem.startsWith(u8, value, "Basic ")) {
             const encoded = value["Basic ".len..];
@@ -10071,6 +10078,7 @@ pub const ApiHttpServer = struct {
             defer self.alloc.free(credential_principal);
             var identity = try cloneAuthenticatedIdentity(self.alloc, user.username, credential_principal, manager_permissions, manager_row_filters, user.metadata_json, manager_roles);
             identity.live_user_manager = manager;
+            identity.admitted_authorization_revision = admitted_revision;
             identity.user_instance_id = user.instance_id;
             return identity;
         }
@@ -10088,6 +10096,7 @@ pub const ApiHttpServer = struct {
             defer self.alloc.free(credential_principal);
             var identity = try cloneAuthenticatedIdentity(self.alloc, validated.username, credential_principal, validated.permissions, validated.row_filter, validated.metadata_json, validated.roles);
             identity.live_user_manager = manager;
+            identity.admitted_authorization_revision = admitted_revision;
             identity.user_instance_id = validated.user_instance_id;
             return identity;
         }

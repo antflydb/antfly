@@ -34,6 +34,10 @@ const trusted_secret = "pk-rewrite-e2e-trusted-principal-secret-v1";
 const issuer = "pk-rewrite-e2e";
 
 pub fn tenantToken(a: std.mem.Allocator, selected: []const u8, members: []const []const u8) ![]u8 {
+    return tenantTokenAt(a, selected, members, 1);
+}
+
+pub fn tenantTokenAt(a: std.mem.Allocator, selected: []const u8, members: []const []const u8, revision: u64) ![]u8 {
     const now: i64 = @intCast(@divFloor(platform.time.realtimeNs(), std.time.ns_per_s));
     const claims = try std.json.Stringify.valueAlloc(a, .{
         .iss = issuer,
@@ -41,7 +45,7 @@ pub fn tenantToken(a: std.mem.Allocator, selected: []const u8, members: []const 
         .principal_kind = "user",
         .aud = "antfly:tenant",
         .metadata = .{ .tenant_id = selected, .tenant_ids = members },
-        .auth_revision = 1,
+        .auth_revision = revision,
         .iat = now,
         .exp = now + 300,
         .operations = [_][]const u8{"read"},
@@ -109,7 +113,7 @@ pub fn waitRelationPublication(alloc: std.mem.Allocator, io: std.Io, metadata: *
     return error.CatalogPublicationNotReady;
 }
 
-fn basicAuthorization(alloc: std.mem.Allocator, username: []const u8, password: []const u8) ![]u8 {
+pub fn basicAuthorization(alloc: std.mem.Allocator, username: []const u8, password: []const u8) ![]u8 {
     const raw = try std.fmt.allocPrint(alloc, "{s}:{s}", .{ username, password });
     defer alloc.free(raw);
     const encoded = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));

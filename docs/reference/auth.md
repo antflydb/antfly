@@ -350,6 +350,115 @@ available. Use a separate local account with global admin permission and
 no tenant for operator routes. Operators remain subject to ordinary
 authorization and installed row policies.
 
+### Revoking a tenant grant
+
+For a shared revocation point, provision a private document table named
+`default.public.tenant_grants`. Allow only trusted operators to change it.
+Pin its numeric ID on every public node and leave it out of the tenant
+table list. For example, the following profile allows ordinary SQL on
+table 17 and only scoped retrieval on table 19.
+
+```json
+{
+  "tenant_isolation": {
+    "grants_table_id": 23,
+    "tables": [
+      {"table_id": 17, "policy_generation": 2, "catalog_epoch": 9, "tenant_keys": true},
+      {"table_id": 19, "policy_generation": 3, "catalog_epoch": 10, "audience_scoped": true}
+    ]
+  }
+}
+```
+
+Keep the authentication and internal RPC settings described above. This
+option requires a grant on **every** tenant statement, including ordinary
+SELECTs. Use `sdk.TenantGrantKey(tenantID, credentialPrincipal)` for the
+primary key. The encoding is `v1/<tenant>/<principal>` with each variable
+component encoded separately as unpadded base64url. The principal is
+`basic:<username>`, `api-key:<key-id>` or `trusted:<issuer>:<subject>`.
+Create a document with the following fields. The last field is optional.
+
+```json
+{"enabled":true,"revision":7,"audience_id":"legal","withdrawn":["memo-12"]}
+```
+
+Use a positive `revision` matching the gateway token's `auth_revision` or
+the local account's `metadata.auth_revision`. The audience ID must be a
+nonempty UTF-8 string up to 256 bytes without NULs. Keep the document
+within 2,048 bytes. Use at most 128 withdrawn evidence IDs. These IDs
+apply to all scoped tables for this grant, so use unique IDs across them.
+Change the revision when changing audience or restoring access. Never
+reuse revisions or recycle a principal while its old grant is active.
+
+The API reads the primary grant with ReadIndex before execution and
+again before releasing a successful result. It rejects missing, disabled,
+malformed, stale or changed grants. An unavailable read fails the statement.
+To revoke access, delete the grant or set `enabled` to false and wait for
+the write to commit. A revocation visible to the final read blocks the
+entire result, even for an earlier data snapshot. A response that already
+passed this check can still arrive. The check covers the one-shot HTTP
+profile. It cannot recall issued owner proofs or previously returned data.
+A local authorization change during the request can also invalidate a
+local user's result. Without `grants_table_id`, gateway assertions remain
+valid until expiry and audience-scoped tables are unavailable.
+
+### Searching mixed-audience evidence
+
+Use a tenant-protected document table with `audience_scoped: true`. Give
+the caller ordinary read permission and install the restrictive boundary.
+Only the fixed search command can read it through the tenant profile.
+Direct SQL, including projections that appear to filter the audience,
+is denied. The client cannot choose its audience.
+
+Ingest one record per independent contribution with
+`sdk.NewTenantPartition(tenantID)` and `EvidenceDocument(audience, evidence)`.
+Derive both IDs from trusted source ownership. Declare seven string
+columns named `tenant_id`, `audience_id`, `evidence_id`, `entity_id`,
+`label`, `embedding` and `neighbors`. The last two contain JSON arrays of
+numbers and entity IDs respectively. An evidence ID is unique within its
+tenant and audience. Contributions may share an entity ID only if their
+sources refer to the same entity in that audience. Stable document keys
+allow replay of the same contribution. Rebuild from primary evidence
+before activation. A label or embedding previously computed from sources
+with different permissions can leak information even after row filtering.
+
+Call `AntflyClient.SearchTenant` in Go or send this one-shot HTTP SQL body.
+
+```json
+{
+  "statement": "SEARCH TENANT $1 ON $2",
+  "parameters": [
+    {"vector":[1,0],"text":"contract","k":5,"anchor":"account-7","max_depth":2},
+    "evidence"
+  ]
+}
+```
+
+The server checks the tenant policy and binds the audience before
+building the search index. Withdrawn records contribute no labels,
+vectors or edges. Remove an ID from the grant's withdrawal list only
+after the source is safe to expose again. To revoke a source globally,
+update all affected grants and retire or rebuild the source. A single
+grant's withdrawals affect only that credential.
+
+An optional anchor limits results to reachable entities, excluding the
+anchor. Hidden and absent nodes both stop traversal. The search constructs
+four angular hash tables from eligible evidence for this request. It
+combines vector candidates with every matching label when `text` is
+present. Scores add cosine similarity and the fraction of distinct query
+terms found in the label. Use `exact: true` to score every eligible
+contribution. Search falls back to exact scoring if it finds too few
+entities. One `retrieval` column contains JSON with `hits`, `eligible`,
+`candidates` and `exact`. Each hit has an entity ID, score, depth, the
+best matching label and all its visible evidence IDs.
+
+The body limit is 64 KiB. Use at most 4,095 matching rows before
+withdrawals, 1,024 vector dimensions, 32 distinct query terms, 100 hits,
+eight hops, 128 neighbors per contribution and 32,768 edges in total.
+SQL and memory budgets also apply. The search reads the authorized input
+on each call. This bounds the feature to small audiences. Persistent
+ANN, full-text and graph indexes remain closed on these tables.
+
 ### Exact ranking over visible rows
 
 For small authorized result sets, SQL can score text and vectors after
@@ -368,8 +477,7 @@ finite components in the supported float32 range. Text coverage measures
 the fraction of up to 32 distinct query terms present, with ASCII case
 folding. Scores use only the row and query. This scans the authorized
 input and can be expensive. Use SQL grouping for counts over visible rows.
-Indexed ANN recall, shared index statistics and timing isolation remain
-unqualified.
+Shared index statistics and timing isolation remain unqualified.
 
 ### Coverage and limits
 
@@ -378,7 +486,7 @@ unqualified.
 | Native SQL over HTTP | Local Basic and API-key proofs use the owner evaluator. Each base relation needs its own grant. The join regression covers independent credential filters, outer join NULLs and restart. |
 | Document owners | Primary lookup, bounded scan and SQL document sessions check the complete stored document before projecting fields. The document evaluator supports top-level string columns. Missing or non-string required values deny the row. Batch and transaction gates check existing and proposed images. Distributed mutation recovery still needs qualification. |
 | Verified gateway | Ordinary read proofs require the configured issuer and secret, `aud=antfly:tenant`, `principal_kind=user`, positive integer `auth_revision`, `iat`, `exp`, a lifetime of at most 300 seconds and `metadata.tenant_id`. An optional `tenant` must agree. The proof expires with the token or earlier. The policy principal is `trusted:<issuer>:<subject>` with no local roles. Gateway writes and delegated view proofs remain denied. Strip untrusted principal and internal headers at ingress. |
-| Search and graph | Document policy publication rejects unsupported indexes, graph artifacts and external sources. Use SQL exact scoring for authorized rows. Indexed retrieval and graph traversal remain unavailable for protected documents. |
+| Search and graph | Document policy publication rejects unsupported indexes, graph artifacts and external sources. Use exact SQL scoring or grant-bound search with a per-request vector index and bounded traversal. Existing graph and search APIs stay closed in the profile. |
 | Remote and forwarded requests | Participating owners need the signed proof and current generation. Rolling upgrades, remote fallbacks, restore and failover are unqualified. Upgrade every participant before creating these policies. Older readers can reject the new proof, policy program or protected document catalog. |
 | pgwire, MCP, agents and serverless | No end-to-end tenant qualification. Keep these paths inaccessible to untrusted tenants until the applicable credential, query and mutation cases are tested. |
 | Embedded and Lite | The host owns the files, configuration and signing material. Only trusted application code may access that boundary. |
@@ -395,10 +503,16 @@ layout. The server narrows SQL document scans to the authenticated prefix
 and rejects foreign point keys and continuations. Rows with older keys may
 become unreachable. The owner still evaluates RLS. Changing layouts
 requires rekeying existing documents and dependent references.
-On relational tables, consider a composite primary key starting with
-`tenant_id`. No automatic shard placement or capacity figure is implied.
+For automatic splits of a table marked `tenant_keys`, metadata prefers
+the beginning of the median tenant's key range. If that prefix falls
+outside the open split interval, the planner uses the original median.
+Large tenants can still span shards. Existing transitions retain their
+recorded keys. This preference gives no guarantee of a dedicated node or
+balanced storage. On relational tables, consider a composite primary key
+starting with `tenant_id`.
 
-Set `KnowledgePreset.ScopeByAudience` for new single-audience deployments
+For the separate source extraction and resolver pipeline, set
+`KnowledgePreset.ScopeByAudience` on new single-audience deployments
 to qualify canonical keys, candidate prefixes, recipe identities and edge
 provenance with the deployment audience. Native resolver validation
 checks audience prefixes on candidates, redirects, aliases, curation
@@ -406,6 +520,46 @@ targets and rewrites. Rebuild derived data before
 switching discovery. Quarantine older mixed evidence. Keep a separate
 instance per audience. The `instance_one_audience` requirement remains in
 force pending [mixed-audience enforcement](https://github.com/antflydb/antfly/issues/1710).
+
+### Validating and rekeying a document export
+
+Run the offline `tenant-backfill` command from `go/pkg/sdk`. Prepare a
+trusted `owners.json` from the source of record, independently of document
+contents. Each key identifies one original document. A tenant-local ID
+may repeat under a different tenant. For evidence add `audience_id` to
+the assignment and use the evidence ID as `local_id`.
+
+```json
+{"legacy-1":{"tenant_id":"alpha","local_id":"42"},"legacy-2":{"tenant_id":"beta","local_id":"42"}}
+```
+
+Supply one JSON object per line on standard input, for example
+`{"key":"legacy-1","document":{"label":"invoice"}}`. Include every key
+in the manifest exactly once. Keep each line below 16 MiB. The command
+holds the ownership map and destination keys in memory.
+
+```sh
+go run ./cmd/tenant-backfill -owners owners.json < export.ndjson
+go run ./cmd/tenant-backfill -owners owners.json -out batches.ndjson < export.ndjson
+```
+
+The first run validates the snapshot and reports per-tenant row counts
+and encoded key and document bytes. Storage overhead, replicas and
+indexes are excluded. The second writes a new file of batch request
+bodies, one per line, only after checking the whole export. Existing
+ownership conflicts, repeated source IDs and target collisions fail the
+run. Treat exports, reports and plans as private operator data.
+
+Apply the batches to a fresh offline table using trusted ingestion.
+Rebuild dependent references and derived data separately, compare
+counts and contents with the source, then publish and verify the policies
+before switching traffic. Preserve the old isolated copy for rollback.
+For a single tenant, use `-only alpha` with a complete current export.
+For offboarding revoke all grants first. Adding `-deletes` to `-only`
+writes a deletion plan for the **rekeyed** rows. Verify the destination
+and current ownership before applying it. Follow retention rules for
+derived data, backups and any older copies. The tool never contacts a
+server or changes a live table.
 
 ### Reproducing the isolation checks
 
@@ -417,10 +571,18 @@ sample, using uniform and skewed access patterns over four tenant ID
 ranges. Each query must return exactly one row for its selected tenant.
 The test fails on a different identity, missing row or extra result.
 
-The benchmark uses a single client, one metadata server and one data
-server on the same host. It reports latency including verification and
-read retries. It does not measure concurrent saturation, distributed
-recovery, ANN recall or a supported tenant count.
+The benchmark runs one client and then four concurrent clients against
+one metadata server and one data server on the same host. The concurrent
+test sends requests to both nodes and reports HTTP 429 retries and the
+fourth client's p95. During skewed samples the other three clients select
+the same tenant. Latency includes verification and read retries.
+These measurements do not establish multi-host recovery behavior or a
+supported tenant count.
+
+Run `zig test pkg/antfly-embedded/src/sql/tenant_retrieval_recall_test.zig`
+from `zig/` to compare 100 approximate searches with exhaustive scoring
+over 512 synthetic 16-dimensional vectors. This separate test measures
+recall, candidate counts and search arena capacity.
 
 ## Goals
 

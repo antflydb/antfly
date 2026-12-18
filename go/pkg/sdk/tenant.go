@@ -30,7 +30,7 @@ import (
 // TenantPartition provides a tenant-leading key layout for document tables.
 // It is independent of authorization. The caller still needs a table policy.
 // Use the same partition for reads, deletes, updates and inserts.
-type TenantPartition struct{ prefix string }
+type TenantPartition struct{ prefix, tenantID string }
 
 func NewTenantPartition(tenantID string) (TenantPartition, error) {
 	if len(tenantID) == 0 || len(tenantID) > 256 || !utf8.ValidString(tenantID) || strings.ContainsRune(tenantID, 0) {
@@ -38,7 +38,7 @@ func NewTenantPartition(tenantID string) (TenantPartition, error) {
 	}
 	// Raw URL encoding never emits the '/' delimiter. In particular "a"
 	// and "a/b" cannot have overlapping key ranges.
-	return TenantPartition{prefix: "t/" + base64.RawURLEncoding.EncodeToString([]byte(tenantID)) + "/"}, nil
+	return TenantPartition{tenantID: tenantID, prefix: "t/" + base64.RawURLEncoding.EncodeToString([]byte(tenantID)) + "/"}, nil
 }
 
 // Key returns a stable physical key, including for arbitrary binary local IDs.

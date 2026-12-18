@@ -664,6 +664,8 @@ pub const Adapter = struct {
             a.destroy(self);
         }
     };
+    /// Set exclusively by the fixed retrieval projection in the HTTP worker.
+    tenant_retrieval: bool = false,
     sql_authority: ?@import("antfly_local_sources").system_catalog_privileges.Authority = null,
     /// Once a native read is retained, statistics attachment is cache-only.
     statistics_reads_started: bool = false,
@@ -2080,6 +2082,7 @@ pub const Adapter = struct {
         var binding = try self.server.sql_schema_cache.resolve(self.server.sqlPlanCacheIo(), alloc, definition.schema_json, table.table_id, table.name);
         if (self.server.tenantTraffic(self.identity.*)) {
             const classification = try self.server.tenantProfile().?.lookup(table.table_id);
+            if (classification.audience_scoped != self.tenant_retrieval) return error.Forbidden;
             if (action != .read or self.copy_input or binding.is_partition_parent or binding.external_base_source != null or
                 (classification.tenant_keys and binding.storage_mode != .document)) return error.Forbidden;
             try self.requireTenantBoundary(alloc, target.database, binding);
@@ -2146,7 +2149,7 @@ pub const Adapter = struct {
             if (table.partition_route != null or table.partition_family != null or table.materialized_view_id != null or
                 table.graph != null or table.external_base_source != null or table.private_generation != null)
                 return error.Forbidden;
-            _ = try self.server.tenantProfile().?.lookup(table.id);
+            if ((try self.server.tenantProfile().?.lookup(table.id)).audience_scoped != self.tenant_retrieval) return error.Forbidden;
         }
         if (table.private_generation != null) return @import("private_relation.zig").verifyRead(self, alloc, table);
         if (table.partition_route != null)

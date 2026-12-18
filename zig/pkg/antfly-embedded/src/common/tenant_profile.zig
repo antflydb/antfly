@@ -20,6 +20,9 @@ const Allocator = std.mem.Allocator;
 
 pub const Profile = struct {
     max_concurrent_requests: u16 = 8,
+    /// A private, replicated default.public.tenant_grants table. Its ID is
+    /// pinned independently of classifications and cannot be tenant-readable.
+    grants_table_id: ?u64 = null,
     tables: []const Table,
 
     pub const Table = struct {
@@ -30,6 +33,9 @@ pub const Profile = struct {
         policy_generation: ?u64 = null,
         catalog_epoch: ?u64 = null,
         tenant_keys: bool = false,
+        /// Only the fixed, grant-bound retrieval projection can read this
+        /// relation. Ordinary SQL must never expose another audience's rows.
+        audience_scoped: bool = false,
 
         pub fn requireServing(self: Table, generation: ?u64, epoch: ?u64) !void {
             if (self.policy_generation != generation or self.catalog_epoch != epoch)
@@ -38,14 +44,37 @@ pub const Profile = struct {
     };
 
     pub fn validate(self: Profile) !void {
-        if (self.max_concurrent_requests == 0 or self.tables.len > 4096) return error.InvalidConfig;
+        if (self.max_concurrent_requests == 0 or self.tables.len > 4096 or self.grants_table_id == 0) return error.InvalidConfig;
         for (self.tables, 0..) |entry, i| {
-            if (entry.table_id == 0) return error.InvalidConfig;
+            if (entry.table_id == 0 or entry.table_id == self.grants_table_id) return error.InvalidConfig;
+            if (entry.audience_scoped and (entry.shared_reference or self.grants_table_id == null)) return error.InvalidConfig;
             for (self.tables[0..i]) |other| if (other.table_id == entry.table_id) return error.InvalidConfig;
             if (entry.shared_reference) {
                 if (entry.tenant_keys or entry.policy_generation != null or entry.catalog_epoch != null) return error.InvalidConfig;
             } else if ((entry.policy_generation orelse 0) == 0 or (entry.catalog_epoch orelse 0) == 0) return error.InvalidConfig;
         }
+    }
+
+    /// Keep an entire tenant together when an automatic range split can
+    /// move the cut to the first byte of its prefix. A range already inside
+    /// a large tenant still has to split at the storage-selected median.
+    pub fn splitKey(self: Profile, id: u64, lower: []const u8, median: []const u8) []const u8 {
+        const entry = self.lookup(id) catch return median;
+        if (!entry.tenant_keys or !std.mem.startsWith(u8, median, "t/")) return median;
+        const end = std.mem.indexOfScalarPos(u8, median, 2, '/') orelse return median;
+        if (end + 1 >= median.len or end == 2) return median;
+        const prefix = median[0 .. end + 1];
+        if (!std.mem.lessThan(u8, lower, prefix)) return median;
+        const encoded = median[2..end];
+        const codec = std.base64.url_safe_no_pad;
+        var raw: [256]u8 = undefined;
+        const n = codec.Decoder.calcSizeForSlice(encoded) catch return median;
+        if (n == 0 or n > raw.len) return median;
+        codec.Decoder.decode(raw[0..n], encoded) catch return median;
+        if (!std.unicode.utf8ValidateSlice(raw[0..n]) or std.mem.indexOfScalar(u8, raw[0..n], 0) != null) return median;
+        var check: [344]u8 = undefined;
+        if (!std.mem.eql(u8, codec.Encoder.encode(&check, raw[0..n]), encoded)) return median;
+        return prefix;
     }
 
     pub fn lookup(self: Profile, id: u64) !Table {
@@ -118,4 +147,15 @@ test "a saturated tenant cannot consume another tenant's concurrency budget" {
     first.release();
     const retry = try admission.acquire(a, "busy", 1);
     defer retry.release();
+}
+
+test "automatic splits prefer whole tenant boundaries and preserve hot-tenant progress" {
+    const profile: Profile = .{ .tables = &.{.{ .table_id = 17, .tenant_keys = true, .policy_generation = 2, .catalog_epoch = 10 }} };
+    const mid = "t/YmV0YQ/eA";
+    try std.testing.expectEqualStrings("t/YmV0YQ/", profile.splitKey(17, "t/YWxwaGE/", mid));
+    try std.testing.expectEqualStrings(mid, profile.splitKey(17, "t/YmV0YQ/", mid));
+    try std.testing.expectEqualStrings(mid, profile.splitKey(18, "", mid));
+    for ([_][]const u8{ "t//a", "t/!!/a", "t/YQ", "t/YQ/", "t/AA/d", "legacy" }) |bad| try std.testing.expectEqualStrings(bad, profile.splitKey(17, "", bad));
+    try std.testing.expectError(error.InvalidConfig, (Profile{ .tables = profile.tables, .grants_table_id = 17 }).validate());
+    try std.testing.expectError(error.InvalidConfig, (Profile{ .tables = &.{.{ .table_id = 17, .audience_scoped = true, .policy_generation = 2, .catalog_epoch = 10 }} }).validate());
 }

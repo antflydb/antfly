@@ -1,0 +1,159 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sdk
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"math"
+	"strings"
+	"unicode/utf8"
+)
+
+// TenantGrant is an operator-owned record in default.public.tenant_grants.
+// Bump Revision whenever the audience changes. Withdrawn removes individual
+// evidence IDs from this principal's index before resolution or traversal.
+type TenantGrant struct {
+	Enabled    bool     `json:"enabled"`
+	Revision   uint64   `json:"revision"`
+	AudienceID string   `json:"audience_id"`
+	Withdrawn  []string `json:"withdrawn,omitempty"`
+}
+
+// TenantGrantKey uses the authenticated credential principal, e.g.
+// trusted:<issuer>:<subject>, basic:<username> or api-key:<key-id>.
+func TenantGrantKey(tenantID, principal string) (string, error) {
+	if !tenantKeyValid(tenantID) || principal == "" || !utf8.ValidString(principal) || strings.ContainsRune(principal, 0) {
+		return "", errors.New("invalid tenant grant identity")
+	}
+	enc := base64.RawURLEncoding
+	return "v1/" + enc.EncodeToString([]byte(tenantID)) + "/" + enc.EncodeToString([]byte(principal)), nil
+}
+
+func tenantKeyValid(key string) bool {
+	return len(key) > 0 && len(key) <= 256 && utf8.ValidString(key) && !strings.ContainsRune(key, 0)
+}
+
+func tenantVectorValid(v []float32) bool {
+	if len(v) == 0 || len(v) > 1024 {
+		return false
+	}
+	nonzero := false
+	for _, x := range v {
+		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+			return false
+		}
+		nonzero = nonzero || x != 0
+	}
+	return nonzero
+}
+
+// TenantEvidence is one independently retractable contribution. EntityID
+// groups contributions inside an audience, never across audiences.
+type TenantEvidence struct {
+	ID, EntityID, Label string
+	Embedding           []float32
+	Neighbors           []string
+}
+
+// EvidenceDocument returns a stable tenant-leading key and a document for
+// trusted ingestion. Both identities must come from the source owner.
+func (p TenantPartition) EvidenceDocument(audience string, e TenantEvidence) (string, map[string]any, error) {
+	var invalid = errors.New("invalid tenant evidence")
+	if p.prefix == "" || !tenantKeyValid(audience) || !tenantKeyValid(e.ID) || !tenantKeyValid(e.EntityID) || !utf8.ValidString(e.Label) || len(e.Label) > 4096 || !tenantVectorValid(e.Embedding) || len(e.Neighbors) > 128 {
+		return "", nil, invalid
+	}
+	for _, target := range e.Neighbors {
+		if !tenantKeyValid(target) {
+			return "", nil, invalid
+		}
+	}
+	if e.Neighbors == nil {
+		e.Neighbors = []string{}
+	}
+	neighbors, err := json.Marshal(e.Neighbors)
+	if err != nil || len(neighbors) > 32768 {
+		return "", nil, invalid
+	}
+	embedding, err := json.Marshal(e.Embedding)
+	if err != nil || len(embedding) > 32768 {
+		return "", nil, invalid
+	}
+	key, err := p.Key(audience + "\x00" + e.ID)
+	if err != nil {
+		return "", nil, err
+	}
+	return key, map[string]any{"tenant_id": p.tenantID, "audience_id": audience, "evidence_id": e.ID, "entity_id": e.EntityID, "label": e.Label, "embedding": string(embedding), "neighbors": string(neighbors)}, nil
+}
+
+// TenantSearch has no caller-settable tenant or audience. With an anchor,
+// results contain reachable entities only, excluding the anchor itself.
+type TenantSearch struct {
+	Vector   []float32 `json:"vector"`
+	Text     string    `json:"text,omitempty"`
+	K        int       `json:"k,omitempty"`
+	Exact    bool      `json:"exact,omitempty"`
+	Anchor   string    `json:"anchor,omitempty"`
+	MaxDepth int       `json:"max_depth,omitempty"`
+}
+type TenantHit struct {
+	EntityID string   `json:"entity_id"`
+	Label    string   `json:"label"`
+	Score    float64  `json:"score"`
+	Depth    int      `json:"depth"`
+	Evidence []string `json:"evidence"`
+}
+type TenantResults struct {
+	Hits       []TenantHit `json:"hits"`
+	Eligible   int         `json:"eligible"`
+	Candidates int         `json:"candidates"`
+	Exact      bool        `json:"exact"`
+}
+
+func (c *AntflyClient) SearchTenant(ctx context.Context, table string, search TenantSearch) (*TenantResults, error) {
+	if !tenantIdentifier.MatchString(table) || !tenantVectorValid(search.Vector) || !utf8.ValidString(search.Text) || len(search.Text) > 4096 || search.K < 0 || search.K > 100 || search.MaxDepth < 0 || search.MaxDepth > 8 || (search.Anchor == "") != (search.MaxDepth == 0) || (search.Anchor != "" && !tenantKeyValid(search.Anchor)) {
+		return nil, errors.New("invalid scoped retrieval request")
+	}
+	opts, err := json.Marshal(search)
+	if err != nil {
+		return nil, err
+	}
+	name, err := json.Marshal(table)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.ExecuteSQL(ctx, SQLRequest{Statement: "SEARCH TENANT $1 ON $2", Parameters: []json.RawMessage{opts, name}})
+	if err != nil {
+		return nil, err
+	}
+	if len(resp.Rows) != 1 || len(resp.Rows[0]) != 1 || len(resp.Columns) != 1 || resp.Columns[0].Name != "retrieval" {
+		return nil, errors.New("unexpected scoped retrieval response")
+	}
+	var payload string
+	if err := json.Unmarshal(resp.Rows[0][0], &payload); err != nil {
+		return nil, err
+	}
+	var result TenantResults
+	if err := json.Unmarshal([]byte(payload), &result); err != nil {
+		return nil, err
+	}
+	if result.Hits == nil || len(result.Hits) > result.Candidates || result.Candidates > result.Eligible {
+		return nil, errors.New("inconsistent scoped retrieval response")
+	}
+	return &result, nil
+}

@@ -8770,7 +8770,9 @@ pub const AntflyApiHandler = struct {
     }
 
     const SQLPreparedMode = enum { statement, prepare, execute, close };
+    const tenant_retrieval = sql_runtime.tenant_retrieval;
     const SQLJob = struct {
+        retrieval: ?tenant_retrieval.Request = null,
         adapter: sql_execution.Adapter,
         statement: []const u8,
         principal: []const u8,
@@ -9274,7 +9276,21 @@ pub const AntflyApiHandler = struct {
             }
             self.preparation.release();
             self.execution_entered = true;
-            self.adapter.read_delivery = .{ .ptr = self, .deliver = deliverRead };
+            var grant_arena = std.heap.ArenaAllocator.init(self.prepared_response_budget.allocator());
+            defer grant_arena.deinit();
+            const grants = @import("sql/execution/tenant_grant.zig");
+            const grant = if (self.adapter.server.tenantTraffic(self.adapter.identity.*))
+                try grants.capture(grant_arena.allocator(), self.adapter.server, self.adapter.identity.* orelse return error.Forbidden, self.adapter.context)
+            else
+                null;
+            var audience_parameter: [1]std.json.Value = undefined;
+            if (self.retrieval != null) {
+                const admitted = grant orelse return error.Forbidden;
+                if (admitted.audience_id.len == 0) return error.Forbidden;
+                audience_parameter[0] = .{ .string = admitted.audience_id };
+                self.parameters = &audience_parameter;
+                self.adapter.tenant_retrieval = true;
+            } else self.adapter.read_delivery = .{ .ptr = self, .deliver = deliverRead };
             var execution_backend = self.adapter.backend();
             var parameter_region = std.heap.ArenaAllocator.init(self.prepared_response_budget.allocator());
             defer parameter_region.deinit();
@@ -9291,6 +9307,33 @@ pub const AntflyApiHandler = struct {
                 self.failure = err;
                 return;
             };
+            if (self.retrieval) |request| {
+                const a = grant_arena.allocator();
+                const caller = self.adapter.identity.* orelse return error.Forbidden;
+                const tenant = try usermgr.row_policy_authority.tenantFromMetadata(a, caller.metadata_json) orelse return error.Forbidden;
+                if (self.result.?.output.native_rows != null) return error.InvalidSqlBackendResponse;
+                const response = try tenant_retrieval.searchActive(a, request, tenant, grant.?.audience_id, grant.?.withdrawn, self.result.?.output.rows, self.adapter.context);
+                const encoded = try std.json.Stringify.valueAlloc(a, response, .{});
+                const processed = try sql_runtime.Result.singleText(std.heap.page_allocator, "SELECT", "retrieval", encoded);
+                self.result.?.deinit();
+                self.result = processed;
+            }
+            if (grant) |before| {
+                if (@import("builtin").is_test) {
+                    const gate = &self.adapter.server.tenant_release_test;
+                    if (gate.cmpxchgStrong(1, 2, .acq_rel, .acquire) == null) {
+                        const io = self.adapter.server.sharedApiIo() orelse return error.MissingTestIo;
+                        const start = platform_time.monotonicNs();
+                        while (gate.load(.acquire) == 2) {
+                            try self.adapter.context.ensureActive();
+                            if (platform_time.monotonicNs() - start > 15 * std.time.ns_per_s) return error.TestReleaseTimeout;
+                            try io.sleep(.fromMilliseconds(2), .awake);
+                        }
+                    }
+                }
+                const after = try grants.capture(grant_arena.allocator(), self.adapter.server, self.adapter.identity.* orelse return error.Forbidden, self.adapter.context);
+                try before.recheck(after);
+            }
         }
     };
 
@@ -10004,6 +10047,23 @@ pub const AntflyApiHandler = struct {
         if (tenant_lease != null and (request.connection_id != null or request.session_id != null))
             return jsonErrorResponse(ctx, 403, "tenant profile requires one-shot statements");
         const tenant_policy = @import("sql/catalog/tenant_policy.zig");
+        var retrieval: ?tenant_retrieval.Request = null;
+        if (std.mem.eql(u8, request.statement orelse "", tenant_retrieval.statement)) {
+            if (tenant_lease == null or self.api_server.tenantProfile().?.grants_table_id == null)
+                return ctx.status(403).json(sql_wire.SQLDiagnostic{ .code = "42501", .message = "audience grant required" });
+            const invalid = sql_wire.SQLDiagnostic{ .code = "22023", .message = "invalid scoped retrieval request" };
+            const params = request.parameters orelse return ctx.status(400).json(invalid);
+            if (params.len != 2 or body.len > 65536 or request.limit != null) return ctx.status(400).json(invalid);
+            const table = tenant_policy.identifier(params[1]) catch return ctx.status(400).json(invalid);
+            const a = parsed.arena.allocator();
+            retrieval = std.json.parseFromValueLeaky(tenant_retrieval.Request, a, params[0], .{}) catch return ctx.status(400).json(invalid);
+            retrieval.?.validate() catch return ctx.status(400).json(invalid);
+            // Only this projection can set Adapter.tenant_retrieval. The
+            // audience parameter comes from ReadIndex inside the SQL worker.
+            request.statement = try std.fmt.allocPrint(a, "SELECT tenant_id, audience_id, evidence_id, entity_id, label, embedding, neighbors FROM \"{s}\" WHERE audience_id = $1", .{table});
+            request.parameters = null;
+            request.limit = tenant_retrieval.row_limit;
+        }
         // Canonicalize before routing or plan lookup. Every receiving node
         // repeats the same strict validation on the original request body.
         if (std.mem.eql(u8, request.statement orelse "", tenant_policy.statement)) {
@@ -10136,6 +10196,7 @@ pub const AntflyApiHandler = struct {
             };
         };
         var job = SQLJob{
+            .retrieval = retrieval,
             .statement_start_ns = platform_time.monotonicNs(),
             .adapter = .{ .durable_http_session = true, .read_requirements = read_requirements, .lake_visibility = if (read_requirements.visibility == .accepted) .accepted else .committed, .server = self.api_server, .identity = &identity, .context = tableMutationContext(ctx, &identity), .database = request.database orelse "default", .namespace = request.namespace orelse "public", .session_id = request.session_id, .connection_id = connection_id, .inherit_session_database = request.database == null, .inherit_session_namespace = request.namespace == null },
             .statement = statement,

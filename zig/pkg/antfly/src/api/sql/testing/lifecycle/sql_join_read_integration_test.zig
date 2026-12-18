@@ -56,7 +56,7 @@ const Campaign = struct {
         defer write.deinit(manager.alloc);
         var writer = try manager.createUserWithMetadata("tenant-writer", "test-only-password", &.{ read, write }, "{\"tenant_id\":\"alpha\"}");
         defer writer.deinit(manager.alloc);
-        var tenant = try manager.createUserWithMetadata("tenant-reader", "test-only-password", &.{read}, "{\"tenant_id\":\"alpha\",\"tenant_ids\":[\"alpha\",\"beta\"]}");
+        var tenant = try manager.createUserWithMetadata("tenant-reader", "test-only-password", &.{read}, "{\"tenant_id\":\"alpha\",\"tenant_ids\":[\"alpha\",\"beta\"],\"auth_revision\":1}");
         defer tenant.deinit(manager.alloc);
         for ([_][]const u8{ "pk-rewriter", "pk-reader" }) |username| {
             inline for (.{ users.ResourceType.database, users.ResourceType.namespace }) |kind| {
@@ -218,6 +218,10 @@ const Campaign = struct {
         }
         try seed(ctx, "tenant_docs", schema, rows);
         if (self.tenant_keys and runBenchmark()) try seedBenchmark(ctx);
+        try self.activatePolicy(ctx, a);
+    }
+
+    fn activatePolicy(self: *@This(), ctx: *fixture.Context, a: std.mem.Allocator) !void {
         const owner = try fixture.waitServingSchema(ctx, "tenant_docs", 0);
         try fixture.waitForDonorRoute(ctx.alloc, ctx.io, ctx.metadata, ctx.data, owner.table_id);
         const lifecycle = @import("sql_policy_lifecycle_integration_test.zig");
@@ -356,7 +360,7 @@ const ProfileCampaign = struct {
         const approval = self.base.approved.?;
         const input = try std.json.Stringify.valueAlloc(std.testing.allocator, .{
             .enable_auth = true,
-            .tenant_isolation = .{ .tables = .{approval} },
+            .tenant_isolation = .{ .max_concurrent_requests = 1, .tables = .{approval} },
         }, .{});
         defer std.testing.allocator.free(input);
         const config = try local.common_config.Config.parseFromSlice(std.testing.allocator, input);
@@ -394,7 +398,10 @@ const ProfileCampaign = struct {
         var revoked = try query(&tenant, "SELECT tenant_id, label FROM tenant_docs", false, &.{});
         defer revoked.deinit(ctx.alloc);
         try std.testing.expect(revoked.status >= 400 and revoked.status < 500);
-        if (runBenchmark()) try measureHttp(ctx);
+        if (runBenchmark()) {
+            try measureHttp(ctx);
+            try measureConcurrent(ctx);
+        }
     }
 };
 
@@ -473,6 +480,274 @@ fn measureHttp(ctx: *fixture.Context) !void {
             const total = time.monotonicNs() - start;
             std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
             std.debug.print("tenant_http range={d} hot90={} samples={d} ops_s={d} p50_ns={d} p95_ns={d} p99_ns={d}\n", .{ count, hot, samples.len, samples.len * std.time.ns_per_s / @max(total, 1), samples[49], samples[94], samples[98] });
+        }
+    }
+}
+
+const GrantCampaign = struct {
+    pub const native_auth = true;
+    pub const cold_catalog = true;
+    config: *local.common_config.Config,
+    base: Campaign = .{},
+    grants_id: u64 = 0,
+    const grants = @import("../../execution/tenant_grant.zig");
+    const search = local.sql_runtime.tenant_retrieval;
+
+    pub fn configureAuth(manager: *@import("../../../../usermgr/mod.zig").UserManager) !void {
+        try Campaign.configureAuth(manager);
+        var permission = try @import("../../../../usermgr/mod.zig").Permission.initOwned(manager.alloc, .@"*", "*", .admin);
+        defer permission.deinit(manager.alloc);
+        try manager.addPermissionToUser("pk-rewriter", permission);
+    }
+    pub fn nodeConfig(self: *@This()) *const local.common_config.Config {
+        return self.config;
+    }
+    fn key(a: std.mem.Allocator) ![]u8 {
+        return grants.keyAlloc(a, "alpha", "trusted:pk-rewrite-e2e:customer");
+    }
+    pub fn beforeRestart(self: *@This(), ctx: *fixture.Context) !void {
+        var region = std.heap.ArenaAllocator.init(ctx.alloc);
+        defer region.deinit();
+        const a = region.allocator();
+        const grant_schema = try std.json.parseFromSliceLeaky(Json, a,
+            \\{"storage_mode":"document","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"enabled":{"type":"boolean"},"audience_id":{"type":"string"},"revision":{"type":"integer"}}}}}}
+        , .{});
+        const grant = try std.json.parseFromSliceLeaky(Json, a,
+            \\{"enabled":true,"revision":1,"audience_id":"red"}
+        , .{});
+        try Campaign.seed(ctx, "tenant_grants", grant_schema, &.{
+            .{ .key = try key(a), .value = grant },
+            .{ .key = try grants.keyAlloc(a, "alpha", "basic:tenant-reader"), .value = grant },
+        });
+        self.grants_id = (try fixture.waitServingSchema(ctx, "tenant_grants", 0)).table_id;
+        const schema = try std.json.parseFromSliceLeaky(Json, a,
+            \\{"storage_mode":"document","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"tenant_id":{"type":"string"},"audience_id":{"type":"string"},"evidence_id":{"type":"string"},"entity_id":{"type":"string"},"label":{"type":"string"},"embedding":{"type":"string"},"neighbors":{"type":"string"}}}}}}
+        , .{});
+        const rows = try std.json.parseFromSliceLeaky([]const Row, a,
+            \\[{"key":"r","value":{"tenant_id":"alpha","audience_id":"red","evidence_id":"r","entity_id":"root","label":"root","embedding":"[1,0]","neighbors":"[\"hidden\",\"john\"]"}},
+            \\ {"key":"x","value":{"tenant_id":"alpha","audience_id":"red","evidence_id":"a","entity_id":"john","label":"red name","embedding":"[0,1]","neighbors":"[]"}},
+            \\ {"key":"y","value":{"tenant_id":"alpha","audience_id":"red","evidence_id":"b","entity_id":"john","label":"red source","embedding":"[1,0]","neighbors":"[]"}},
+            \\ {"key":"z","value":{"tenant_id":"alpha","audience_id":"red","evidence_id":"z","entity_id":"far","label":"unreachable","embedding":"[1,0]","neighbors":"[]"}},
+            \\ {"key":"h","value":{"tenant_id":"alpha","audience_id":"blue","evidence_id":"h","entity_id":"hidden","label":"hidden","embedding":"[0,1]","neighbors":"[\"far\"]"}},
+            \\ {"key":"p","value":{"tenant_id":"alpha","audience_id":"blue","evidence_id":"c","entity_id":"john","label":"blue name","embedding":"[1,0]","neighbors":"[]"}},
+            \\ {"key":"q","value":{"tenant_id":"beta","audience_id":"red","evidence_id":"b","entity_id":"john","label":"other tenant","embedding":"[1,0]","neighbors":"[]"}}]
+        , .{});
+        try Campaign.seed(ctx, "tenant_docs", schema, rows);
+        try self.base.activatePolicy(ctx, a);
+    }
+    pub fn afterCatalogDrain(self: *@This()) !void {
+        var approval = self.base.approved.?;
+        approval.audience_scoped = true;
+        const a = std.testing.allocator;
+        const input = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .grants_table_id = self.grants_id, .tables = .{approval} } }, .{});
+        defer a.free(input);
+        const config = try local.common_config.Config.parseFromSlice(a, input);
+        self.config.deinit();
+        self.config.* = config;
+    }
+    fn write(ctx: *fixture.Context, table: []const u8, body: []const u8) !void {
+        var response = try fixture.batch(ctx.alloc, ctx.transport, ctx.admin_headers, ctx.base, table, body);
+        defer response.deinit(ctx.alloc);
+        errdefer std.debug.print("control batch {s} {d} {s}\n", .{ table, response.status, response.body });
+        try std.testing.expectEqual(@as(u16, 201), response.status);
+    }
+    const PendingProbe = struct {
+        ctx: *fixture.Context,
+        params: []const Json,
+        failure: ?anyerror = null,
+        fn run(self: *@This()) std.Io.Cancelable!void {
+            probe(self.ctx, self.params, null) catch |err| {
+                self.failure = err;
+            };
+        }
+    };
+    fn probe(ctx: *fixture.Context, params: []const Json, expected: ?[]const u8) !void {
+        var response = try query(ctx, search.statement, false, params);
+        defer response.deinit(ctx.alloc);
+        errdefer std.debug.print("grant probe expected={?s} status={d} {s}\n", .{ expected, response.status, response.body });
+        if (expected == null) {
+            try std.testing.expectEqual(@as(u16, 403), response.status);
+            for ([_][]const u8{ "red source", "red name", "blue name", "retrieval" }) |secret|
+                try std.testing.expect(std.mem.indexOf(u8, response.body, secret) == null);
+            return;
+        }
+        try std.testing.expectEqual(@as(u16, 200), response.status);
+        var result = try std.json.parseFromSlice(wire.SQLResponse, ctx.alloc, response.body, .{});
+        defer result.deinit();
+        try std.testing.expectEqual(@as(usize, 1), result.value.rows.len);
+        var found = try std.json.parseFromSlice(search.Response, ctx.alloc, result.value.rows[0][0].string, .{});
+        defer found.deinit();
+        try std.testing.expectEqual(@as(usize, 1), found.value.hits.len);
+        const hit = found.value.hits[0];
+        try std.testing.expectEqualStrings(expected.?, hit.label);
+        try std.testing.expectEqualStrings("john", hit.entity_id);
+        try std.testing.expectEqual(@as(usize, if (std.mem.eql(u8, expected.?, "red source")) 2 else 1), hit.evidence.len);
+    }
+    pub fn afterRestart(_: *@This(), ctx: *fixture.Context) !void {
+        _ = try fixture.waitServingSchema(ctx, "tenant_grants", 0);
+        _ = try fixture.waitServingSchema(ctx, "tenant_docs", 0);
+        var region = std.heap.ArenaAllocator.init(ctx.alloc);
+        defer region.deinit();
+        const a = region.allocator();
+        const params = try std.json.parseFromSliceLeaky([]const Json, a,
+            \\[{"vector":[1,0],"text":"source","k":2,"anchor":"root","max_depth":4},"tenant_docs"]
+        , .{});
+        const token = try fixture.tenantToken(a, "alpha", &.{"alpha"});
+        const header = @import("../../../http_server.zig").trusted_principal_header;
+        var tenant = ctx.*;
+        tenant.reader_headers = &.{.{ .name = header, .value = token }};
+        try probe(&tenant, params, "red source");
+        var basic = ctx.*;
+        basic.reader_headers = &.{.{ .name = "authorization", .value = try fixture.basicAuthorization(a, "tenant-reader", "test-only-password") }};
+        try probe(&basic, params, "red source");
+        const manager = ctx.metadata.server.owned_public_http_server.?.cfg.user_manager.?;
+        var read = try @import("../../../../usermgr/mod.zig").Permission.initOwned(ctx.alloc, .table, "*", .read);
+        defer read.deinit(ctx.alloc);
+        var credential = try manager.createApiKey("tenant-reader", "grant-key", &.{read}, &.{}, null);
+        defer credential.deinit(manager.alloc);
+        var api_key = ctx.*;
+        api_key.reader_headers = &.{.{ .name = "authorization", .value = try std.fmt.allocPrint(a, "ApiKey {s}", .{credential.encoded}) }};
+        // The owner's Basic grant cannot authorize this key.
+        try probe(&api_key, params, null);
+        const principal = try std.fmt.allocPrint(a, "api-key:{s}", .{credential.key.key_id});
+        try write(ctx, "tenant_grants", try std.fmt.allocPrint(a,
+            \\{{"inserts":{{"{s}":{{"enabled":true,"revision":1,"audience_id":"red"}}}},"sync_level":"write"}}
+        , .{try grants.keyAlloc(a, "alpha", principal)}));
+        try probe(&api_key, params, "red source");
+        var raw = try query(&tenant, "SELECT * FROM tenant_docs", false, &.{});
+        defer raw.deinit(ctx.alloc);
+        try std.testing.expect(raw.status >= 400 and raw.status < 500);
+        const forged = try std.json.parseFromSliceLeaky([]const Json, a,
+            \\[{"vector":[1,0],"audience_id":"blue"},"tenant_docs"]
+        , .{});
+        var rejected = try query(&tenant, search.statement, false, forged);
+        defer rejected.deinit(ctx.alloc);
+        try std.testing.expectEqual(@as(u16, 400), rejected.status);
+
+        // The result with both sources is ready. Retract one contribution
+        // at the data node while the receiving API holds the response.
+        const metadata = ctx.metadata.server.owned_public_http_server orelse return error.MissingMetadataApi;
+        const gate = &metadata.tenant_release_test;
+        var pending = PendingProbe{ .ctx = &tenant, .params = params };
+        var group: std.Io.Group = .init;
+        defer group.cancel(ctx.io);
+        gate.store(1, .release);
+        defer gate.store(0, .release);
+        try group.concurrent(ctx.io, PendingProbe.run, .{&pending});
+        const time = @import("antfly_platform").time;
+        const started = time.monotonicNs();
+        while (gate.load(.acquire) != 2) {
+            if (time.monotonicNs() - started > 12 * std.time.ns_per_s) return error.TestReleaseTimeout;
+            try ctx.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        try write(ctx, "tenant_grants", try std.fmt.allocPrint(a,
+            \\{{"inserts":{{"{s}":{{"enabled":true,"revision":1,"audience_id":"red","withdrawn":["b"]}}}},"sync_level":"write"}}
+        , .{try key(a)}));
+        gate.store(0, .release);
+        try group.await(ctx.io);
+        if (pending.failure) |err| return err;
+        try probe(&tenant, params, "red name");
+        try probe(&basic, params, "red source");
+        const update = try std.fmt.allocPrint(a,
+            \\{{"inserts":{{"{s}":{{"enabled":true,"revision":2,"audience_id":"blue"}}}},"sync_level":"write"}}
+        , .{try key(a)});
+        try write(ctx, "tenant_grants", update);
+        try probe(&tenant, params, null);
+        const blue = try fixture.tenantTokenAt(a, "alpha", &.{"alpha"}, 2);
+        tenant.reader_headers = &.{.{ .name = header, .value = blue }};
+        const next = try std.json.parseFromSliceLeaky([]const Json, a,
+            \\[{"vector":[1,0],"k":1,"exact":true},"tenant_docs"]
+        , .{});
+        try probe(&tenant, next, "blue name");
+        try write(ctx, "tenant_grants", try std.fmt.allocPrint(a,
+            \\{{"deletes":["{s}"],"sync_level":"write"}}
+        , .{try key(a)}));
+        try probe(&tenant, next, null);
+    }
+};
+
+test "mounted SQL original joins revoke signed grants and partition graph evidence before retrieval" {
+    var config = try local.common_config.Config.parseFromSlice(std.testing.allocator, "{\"enable_auth\":true}");
+    defer config.deinit();
+    try fixture.runWithState(GrantCampaign, .{ .config = &config });
+}
+
+const ConcurrentProbe = struct {
+    ctx: *fixture.Context,
+    worker: usize,
+    range: usize,
+    skew: bool,
+    latencies: [25]u64 = undefined,
+    throttles: usize = 0,
+    failure: ?anyerror = null,
+
+    fn run(self: *@This()) std.Io.Cancelable!void {
+        self.measure() catch |err| {
+            self.failure = err;
+        };
+    }
+
+    fn measure(self: *@This()) !void {
+        const time = @import("antfly_platform").time;
+        const header = @import("../../../http_server.zig").trusted_principal_header;
+        var ctx = self.ctx.*;
+        // Exercise both the metadata coordinator and the data-node API.
+        // Two hot clients and one quiet client share the same coordinator.
+        if (self.worker != 2) ctx.base = ctx.metadata_uri;
+        for (&self.latencies, 0..) |*latency, i| {
+            const index = if (self.skew and self.worker < 3) 0 else if (self.skew) 1 + ((i * 7919) % (self.range - 1)) else ((i * 4 + self.worker) * 7919 + 17) % self.range;
+            const tenant = try std.fmt.allocPrint(ctx.alloc, "t{d}", .{index});
+            defer ctx.alloc.free(tenant);
+            const token = try fixture.tenantToken(ctx.alloc, tenant, &.{tenant});
+            defer ctx.alloc.free(token);
+            ctx.headers = &.{.{ .name = header, .value = token }};
+            const before = time.monotonicNs();
+            while (true) {
+                var response = try client.executeParameters(&ctx, "SELECT tenant_id, label FROM tenant_docs ORDER BY cosine_similarity(embedding::jsonb, '[1,0]') DESC LIMIT 2", &.{}, .read);
+                defer response.deinit(ctx.alloc);
+                if (response.status == 429) {
+                    self.throttles += 1;
+                    if (time.monotonicNs() - before > 15 * std.time.ns_per_s) return error.TenantStarvation;
+                    try ctx.io.sleep(.fromMilliseconds(10), .awake);
+                    continue;
+                }
+                errdefer std.debug.print("concurrent worker {d} status {d}: {s}\n", .{ self.worker, response.status, response.body });
+                try std.testing.expectEqual(@as(u16, 200), response.status);
+                var result = try std.json.parseFromSlice(wire.SQLResponse, ctx.alloc, response.body, .{});
+                defer result.deinit();
+                const rows = result.value.rows;
+                if (rows.len != 1 or rows[0].len != 2) return error.InvalidTenantResult;
+                for (rows[0]) |cell| if (cell != .string or !std.mem.eql(u8, cell.string, tenant)) return error.InvalidTenantResult;
+                latency.* = time.monotonicNs() - before;
+                break;
+            }
+        }
+    }
+};
+fn measureConcurrent(ctx: *fixture.Context) !void {
+    const time = @import("antfly_platform").time;
+    for ([_]usize{ 10, 100, 1000, 10000 }) |count| {
+        for ([_]bool{ false, true }) |hot| {
+            var group: std.Io.Group = .init;
+            defer group.cancel(ctx.io);
+            var workers: [4]ConcurrentProbe = undefined;
+            const start = time.monotonicNs();
+            for (&workers, 0..) |*worker, i| {
+                worker.* = .{ .ctx = ctx, .worker = i, .range = count, .skew = hot };
+                try group.concurrent(ctx.io, ConcurrentProbe.run, .{worker});
+            }
+            try group.await(ctx.io);
+            const elapsed = time.monotonicNs() - start;
+            var samples: [100]u64 = undefined;
+            var throttled: usize = 0;
+            for (&workers, 0..) |*worker, i| {
+                if (worker.failure) |err| return err;
+                throttled += worker.throttles;
+                @memcpy(samples[25 * i ..][0..25], &worker.latencies);
+            }
+            std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
+            std.mem.sort(u64, &workers[3].latencies, {}, std.sort.asc(u64));
+            std.debug.print("tenant_concurrent range={d} hot75={} clients=4 samples=100 ops_s={d} p50_ns={d} p95_ns={d} p99_ns={d} quiet_p95_ns={d} throttled={d}\n", .{ count, hot, samples.len * std.time.ns_per_s / @max(1, elapsed), samples[49], samples[94], samples[98], workers[3].latencies[23], throttled });
         }
     }
 }

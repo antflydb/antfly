@@ -20,7 +20,7 @@ const Value = std.json.Value;
 
 pub const statement = "CREATE TENANT POLICY $1 ON $2";
 
-fn identifier(value: Value) ![]const u8 {
+pub fn identifier(value: Value) ![]const u8 {
     if (value != .string or value.string.len == 0 or value.string.len > 63) return error.InvalidTenantPolicy;
     for (value.string, 0..) |c, i| {
         if (c != '_' and !std.ascii.isLower(c) and !(i != 0 and std.ascii.isDigit(c))) return error.InvalidTenantPolicy;

@@ -1,0 +1,297 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! A bounded, snapshot-local index over *authorized* primary evidence.
+//! No index, edge, label or document survives a request. There is no
+//! catch-up window for deleted evidence or an audience change.
+const std = @import("std");
+const coverage = @import("exact_search.zig").coverage;
+const A = std.mem.Allocator;
+const Json = std.json.Value;
+const String = []const u8;
+pub const statement = "SEARCH TENANT $1 ON $2";
+pub const row_limit = 4096; // A full extra row is a refusal, never a partial index.
+pub const Request = struct {
+    vector: []const f64,
+    k: u8 = 10,
+    text: ?String = null,
+    anchor: ?String = null,
+    max_depth: u8 = 0,
+    exact: bool = false,
+
+    pub fn validate(self: Request) !void {
+        if (self.k == 0 or self.k > 100 or self.max_depth > 8 or
+            (self.anchor == null) != (self.max_depth == 0)) return error.InvalidSqlParameters;
+        if (self.anchor) |key| try validKey(key);
+        if (self.text) |text| {
+            if (text.len > 4096) return error.InvalidSqlParameters;
+            _ = try coverage("", text);
+        }
+        _ = try norm(self.vector);
+    }
+};
+pub const Hit = struct {
+    entity_id: String,
+    label: String,
+    score: f64,
+    depth: u8,
+    evidence: []const String,
+    fn before(_: void, x: Hit, y: Hit) bool {
+        if (x.score != y.score) return x.score > y.score;
+        return std.mem.lessThan(u8, x.entity_id, y.entity_id);
+    }
+};
+pub const Response = struct { hits: []const Hit, candidates: usize, eligible: usize, exact: bool };
+const Evidence = struct {
+    entity: usize,
+    id: String,
+    label: String,
+    vector: []const f64,
+    length: f64,
+    lexical: f64 = 0,
+};
+const Entity = struct {
+    evidence: std.ArrayList(String) = .empty,
+    edges: std.ArrayList(String) = .empty,
+    depth: ?u8 = null,
+    best: ?usize = null,
+    score: f64 = -2,
+};
+fn validKey(key: String) !void {
+    if (key.len == 0 or key.len > 256 or std.mem.indexOfScalar(u8, key, 0) != null) return error.InvalidSqlParameters;
+}
+fn norm(vector: []const f64) !f64 {
+    if (vector.len == 0 or vector.len > 1024) return error.InvalidSqlParameters;
+    var sum: f64 = 0;
+    for (vector) |x| {
+        if (!std.math.isFinite(x) or @abs(x) > std.math.floatMax(f32) or (x != 0 and @abs(x) < 1e-45)) return error.InvalidSqlParameters;
+        sum += x * x;
+    }
+    if (sum == 0) return error.InvalidSqlParameters;
+    return @sqrt(sum);
+}
+
+// Four independent 8-bit angular LSH tables. Random signed projections
+// are deterministic across executions and never depend on hidden rows.
+const Index = struct {
+    planes: []const u32,
+    lists: [4][256]std.ArrayList(usize) = @splat(@splat(.empty)),
+    fn init(a: A, dimensions: usize) !Index {
+        const planes = try a.alloc(u32, dimensions);
+        var rng = std.Random.DefaultPrng.init(0xc32adf2883cb012a);
+        for (planes) |*bits| bits.* = rng.random().int(u32);
+        return .{ .planes = planes };
+    }
+    fn hash(self: *const Index, vector: []const f64) [4]u8 {
+        var projection: [32]f64 = @splat(0);
+        for (vector, self.planes) |x, bits| {
+            for (&projection, 0..) |*sum, i| sum.* += if ((bits >> @intCast(i)) & 1 == 1) x else -x;
+        }
+        var result: [4]u8 = @splat(0);
+        for (projection, 0..) |sum, i| {
+            if (sum >= 0) result[i / 8] |= @as(u8, 1) << @intCast(i % 8);
+        }
+        return result;
+    }
+    fn insert(self: *Index, a: A, vector: []const f64, id: usize) !void {
+        for (self.hash(vector), 0..) |bucket, i| try self.lists[i][bucket].append(a, id);
+    }
+    fn probe(self: *const Index, vector: []const f64, selected: []bool) void {
+        for (self.hash(vector), 0..) |bucket, i| {
+            // Multi-probe within Hamming radius two. Each posting list
+            // is visited at most once per table, regardless of collisions.
+            for (0..256) |mask| {
+                if (@popCount(@as(u8, @intCast(mask))) > 2) continue;
+                for (self.lists[i][bucket ^ mask].items) |id| selected[id] = true;
+            }
+        }
+    }
+};
+
+fn less(_: void, x: String, y: String) bool {
+    return std.mem.lessThan(u8, x, y);
+}
+
+pub fn search(a: A, req: Request, tenant: String, audience: String, rows: []const []const Json, context: anytype) !Response {
+    return searchActive(a, req, tenant, audience, &.{}, rows, context);
+}
+
+pub fn searchActive(a: A, req: Request, tenant: String, audience: String, withdrawn: []const String, rows: []const []const Json, context: anytype) !Response {
+    try req.validate();
+    if (rows.len >= row_limit) return error.SqlProgramLimitExceeded;
+    if (tenant.len == 0 or audience.len == 0) return error.Forbidden;
+    var names: std.StringHashMapUnmanaged(usize) = .empty;
+    var evidence_ids: std.StringHashMapUnmanaged(void) = .empty;
+    const nodes = try a.alloc(Entity, rows.len);
+    @memset(nodes, .{});
+    const keys = try a.alloc(String, rows.len);
+    const storage = try a.alloc(Evidence, rows.len);
+    var n: usize = 0;
+    var revoked: std.StringHashMapUnmanaged(void) = .empty;
+    for (withdrawn) |id| try revoked.put(a, id, {});
+    var edge_count: usize = 0;
+    for (rows) |row| {
+        try context.ensureActive();
+        if (row.len != 7) return error.InvalidSqlBackendResponse;
+        for (row) |v| if (v != .string) return error.InvalidSqlParameters;
+        if (!std.mem.eql(u8, row[0].string, tenant) or !std.mem.eql(u8, row[1].string, audience)) return error.Forbidden;
+        const id = row[2].string;
+        if (revoked.contains(id)) continue;
+        const doc = &storage[n];
+        n += 1;
+        const key = row[3].string;
+        try validKey(id);
+        try validKey(key);
+        if ((try evidence_ids.getOrPut(a, id)).found_existing) return error.InvalidSqlParameters;
+        const entry = try names.getOrPut(a, key);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = names.count() - 1;
+            keys[entry.value_ptr.*] = key;
+        }
+        const entity = entry.value_ptr.*;
+        if (row[4].string.len > 4096 or row[5].string.len > 32768 or row[6].string.len > 32768) return error.SqlProgramLimitExceeded;
+        const vector = std.json.parseFromSliceLeaky([]const f64, a, row[5].string, .{}) catch return error.InvalidSqlParameters;
+        if (vector.len != req.vector.len) return error.InvalidSqlParameters;
+        const neighbors = std.json.parseFromSliceLeaky([]const String, a, row[6].string, .{}) catch return error.InvalidSqlParameters;
+        edge_count += neighbors.len;
+        if (neighbors.len > 128 or edge_count > 32768) return error.SqlProgramLimitExceeded;
+        for (neighbors) |target| try validKey(target);
+        try nodes[entity].evidence.append(a, id);
+        try nodes[entity].edges.appendSlice(a, neighbors);
+        doc.* = .{ .entity = entity, .id = id, .label = row[4].string, .vector = vector, .length = try norm(vector) };
+    }
+    const documents = storage[0..n];
+    const count = names.count();
+    if (req.anchor) |anchor| {
+        const queue = try a.alloc(usize, count);
+        var end: usize = 0;
+        if (names.get(anchor)) |root| {
+            nodes[root].depth = 0;
+            queue[0] = root;
+            end = 1;
+        }
+        var i: usize = 0;
+        while (i < end) : (i += 1) {
+            try context.ensureActive();
+            const node = nodes[queue[i]];
+            if (node.depth.? == req.max_depth) continue;
+            for (node.edges.items) |target| {
+                // A hidden node is indistinguishable from an absent one.
+                const next = names.get(target) orelse continue;
+                if (nodes[next].depth != null) continue;
+                nodes[next].depth = node.depth.? + 1;
+                queue[end] = next;
+                end += 1;
+            }
+        }
+    } else {
+        for (nodes[0..count]) |*node| node.depth = 0;
+    }
+    var eligible: usize = 0;
+    for (nodes[0..count]) |node| {
+        if (node.depth != null and (req.anchor == null or node.depth.? != 0)) eligible += 1;
+    }
+    const selected = try a.alloc(bool, documents.len);
+    @memset(selected, req.exact);
+    var index = if (!req.exact) try Index.init(a, req.vector.len) else null;
+    for (documents, 0..) |*doc, i| {
+        try context.ensureActive();
+        const depth = nodes[doc.entity].depth orelse continue;
+        if (req.anchor != null and depth == 0) continue;
+        if (req.text) |text| {
+            // Union every lexical match with the angular candidates. As in
+            // SQL term_coverage, no hidden document affects these weights.
+            doc.lexical = try coverage(doc.label, text);
+            if (doc.lexical > 0) selected[i] = true;
+        }
+        if (index) |*postings| try postings.insert(a, doc.vector, i);
+    }
+    if (index) |*postings| postings.probe(req.vector, selected);
+    const length = try norm(req.vector);
+    var exact = req.exact;
+    var candidates: usize = 0;
+    while (true) {
+        candidates = 0;
+        for (documents, 0..) |doc, i| {
+            if (!exact and !selected[i]) continue;
+            try context.ensureActive();
+            const node = &nodes[doc.entity];
+            const depth = node.depth orelse continue;
+            if (req.anchor != null and depth == 0) continue;
+            var dot: f64 = 0;
+            for (req.vector, doc.vector) |x, y| dot += x * y;
+            const score = std.math.clamp(dot / (length * doc.length), -1, 1) + doc.lexical;
+            if (node.best == null) candidates += 1;
+            if (node.best == null or score > node.score or (score == node.score and less({}, doc.id, documents[node.best.?].id))) {
+                node.score = score;
+                node.best = i;
+            }
+        }
+        if (exact or candidates >= @min(eligible, req.k)) break;
+        exact = true;
+        for (nodes[0..count]) |*node| node.best = null;
+    }
+    var hits: std.ArrayList(Hit) = .empty;
+    for (nodes[0..count], keys[0..count]) |node, key| {
+        const best = node.best orelse continue;
+        std.mem.sort(String, node.evidence.items, {}, less);
+        try hits.append(a, .{ .entity_id = key, .label = documents[best].label, .score = node.score, .depth = node.depth.?, .evidence = node.evidence.items });
+    }
+    std.mem.sort(Hit, hits.items, {}, Hit.before);
+    return .{ .hits = hits.items[0..@min(hits.items.len, req.k)], .eligible = eligible, .candidates = candidates, .exact = exact };
+}
+
+const TestContext = struct {
+    fn ensureActive(_: @This()) !void {}
+};
+test "search builds angular postings only for visible reachable entities and retracts evidence independently" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = try std.json.parseFromSliceLeaky([]const []const Json, a,
+        \\[["a","red","r","root","Root","[1,0]","[\"hidden\",\"x\"]"],
+        \\ ["a","red","x2","x","Support","[0,1]","[\"root\"]"],
+        \\ ["a","red","x1","x","John Smith","[1,0]","[]"],
+        \\ ["a","red","y1","y","Unreachable","[1,0]","[]"]]
+    , .{});
+    const req: Request = .{ .vector = &.{ 1, 0 }, .k = 1, .anchor = "root", .max_depth = 4 };
+    const ctx = TestContext{};
+    const found = try search(a, req, "a", "red", rows, ctx);
+    try std.testing.expect(!found.exact);
+    try std.testing.expectEqual(@as(usize, 1), found.eligible);
+    try std.testing.expectEqualStrings("John Smith", found.hits[0].label);
+    try std.testing.expectEqual(@as(usize, 2), found.hits[0].evidence.len);
+    try std.testing.expectEqualStrings("x1", found.hits[0].evidence[0]);
+    var hybrid = req;
+    hybrid.text = "smith";
+    const ranked = try search(a, hybrid, "a", "red", rows, ctx);
+    try std.testing.expectEqual(@as(f64, 2), ranked.hits[0].score);
+    hybrid.text = " ";
+    try std.testing.expectError(error.InvalidSqlParameters, hybrid.validate());
+    const after = try searchActive(a, req, "a", "red", &.{"x1"}, rows, ctx);
+    const detached = try searchActive(a, req, "a", "red", &.{"r"}, rows, ctx);
+    try std.testing.expectEqual(@as(usize, 0), detached.eligible);
+    try std.testing.expectEqual(@as(usize, 0), detached.hits.len);
+    try std.testing.expectEqualStrings("Support", after.hits[0].label);
+    try std.testing.expectEqual(@as(usize, 1), after.hits[0].evidence.len);
+    try std.testing.expectError(error.Forbidden, search(a, req, "b", "red", rows, ctx));
+    try std.testing.expectError(error.Forbidden, search(a, req, "a", "blue", rows, ctx));
+    var missing = req;
+    missing.anchor = "hidden";
+    try std.testing.expectEqual(@as(usize, 0), (try search(a, missing, "a", "red", rows, ctx)).hits.len);
+    var invalid = req;
+    invalid.vector = &.{ 0, 0 };
+    try std.testing.expectError(error.InvalidSqlParameters, invalid.validate());
+}
