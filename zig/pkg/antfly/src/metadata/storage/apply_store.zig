@@ -56942,6 +56942,15 @@ pub const ApplyStore = struct {
         return parsed.value.scope.plan_digest;
     }
 
+    /// Match split admission, including retired genesis records with no
+    /// live placement intents. A canceled identity must never be reused.
+    pub fn quepaxaPlacementReserved(self: *ApplyStore, metadata_group: u64, group: u64) !bool {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var key: [256]u8 = undefined;
+        return try stagingGet(&txn, try placementGenesisKeyForGroup(&key, metadata_group, group)) != null;
+    }
+
     pub fn quepaxaPlacementGenesis(self: *ApplyStore, a: std.mem.Allocator, metadata_group: u64, group: u64) !?std.json.Parsed(initial_placement.Genesis) {
         var txn = try self.store.beginReadTxn();
         defer txn.abort();

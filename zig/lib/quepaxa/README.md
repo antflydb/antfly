@@ -1027,6 +1027,19 @@ For a compacted generation it also verifies the authenticated snapshot.
 The test verifies strong reads and new writes through the live voter,
 then checks exact receipt and catalog recovery after a cold restart.
 
+When a split rolls back, the catalog revokes the hidden destination and
+keeps its genesis as a permanent reservation. The source can clear its
+relational write fence without reaching that destination. Its durable abort
+record rejects delayed starts for the canceled attempt. A delayed abort
+cannot release a newer attempt's fence.
+[Storage tests](../../pkg/antfly-embedded/src/storage/db/relational/integrity/integration_test.zig)
+
+For a requested split, QuePaxa derives the default destination from the table,
+source, split key, and attempt. Retrying an active request reuses its assignment.
+After rollback the next attempt gets a new group. A request that explicitly
+names a reserved group fails before proposal. The [catalog test](../../bench/consensus/metadata_replication_test.zig)
+checks these outcomes after reopening a surviving majority.
+
 The bounded [split placement model](../../specs/tla/QuePaxaSplitPlacement.tla)
 checks the race between split admission and replacement reservation. It also
 checks that a replacement shard's source can finalize only after the catalog,

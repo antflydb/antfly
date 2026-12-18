@@ -5816,14 +5816,44 @@ fn findActiveSplitForSource(
 }
 
 pub fn prepareSplitIntent(snapshot: *const metadata_api.AdminSnapshot, table_name: []const u8, req: SplitRequest) !?metadata_table_manager.SplitIntent {
+    return prepareSplitIntentWithPolicy(snapshot, table_name, req, .stable);
+}
+
+fn splitDestinationSeed(snapshot: *const metadata_api.AdminSnapshot, table_id: u64, source: u64, active: ?metadata_transition_state.SplitTransitionRecord) !u64 {
+    // Admission increments the source epoch. A retry during an active
+    // attempt must derive the same destination even after that increment.
+    const attempt = if (active) |record| record.attempt_epoch else for (snapshot.ranges) |range| {
+        if (range.group_id == source and range.table_id == table_id)
+            break std.math.add(u64, range.split_attempt_epoch, 1) catch return error.SplitAttemptEpochExhausted;
+    } else return error.RangeNotFound;
+    // A revoked genesis permanently reserves its group ID. Bind the
+    // allocation to the table and source as well as the attempt so that
+    // dropping and recreating a table cannot resurrect its destination.
+    var identity: [24]u8 = undefined;
+    std.mem.writeInt(u64, identity[0..8], table_id, .little);
+    std.mem.writeInt(u64, identity[8..16], source, .little);
+    std.mem.writeInt(u64, identity[16..24], attempt, .little);
+    return std.hash.Wyhash.hash(0x53504c47, &identity);
+}
+
+pub fn prepareSplitIntentWithPolicy(
+    snapshot: *const metadata_api.AdminSnapshot,
+    table_name: []const u8,
+    req: SplitRequest,
+    policy: enum { stable, per_attempt },
+) !?metadata_table_manager.SplitIntent {
     const table = findTableByName(snapshot, table_name) orelse return error.TableNotFound;
     const source_group_id = req.source_group_id orelse findRangeForKey(snapshot.ranges, table.table_id, req.split_key) orelse return error.RangeNotFound;
     try group_ids.requireDataGroupId(source_group_id);
     try validateSplitDocIdentityCompatibility(snapshot, source_group_id);
-    const destination_group_id = req.destination_group_id orelse deriveGroupId(table_name, req.split_key, 0x53504c47, source_group_id);
+    const active_split = findActiveSplitForSource(snapshot.split_transitions, source_group_id);
+    const destination_group_id = req.destination_group_id orelse deriveGroupId(table_name, req.split_key, switch (policy) {
+        .stable => 0x53504c47,
+        .per_attempt => try splitDestinationSeed(snapshot, table.table_id, source_group_id, active_split),
+    }, source_group_id);
     try group_ids.requireDataGroupId(destination_group_id);
     const transition_id = req.transition_id orelse deriveTransitionId(table_name, req.split_key, 0x53504c54);
-    if (findActiveSplitForSource(snapshot.split_transitions, source_group_id)) |active| {
+    if (active_split) |active| {
         if (splitRequestMatches(active, transition_id, source_group_id, destination_group_id, req.split_key)) return null;
         return error.SplitInProgress;
     }

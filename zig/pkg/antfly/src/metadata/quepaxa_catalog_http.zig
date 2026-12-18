@@ -1702,8 +1702,10 @@ fn AdapterFor(comptime Group: type) type {
         fn queueSplit(session: *CatalogMutation, a: std.mem.Allocator, name: []const u8, req: http.SplitRequest) !void {
             var admin_view = try session.adminSnapshot();
             defer session.freeAdminSnapshot(&admin_view);
-            const intent = (try http.prepareSplitIntent(&admin_view, name, req)) orelse return;
+            const intent = (try http.prepareSplitIntentWithPolicy(&admin_view, name, req, .per_attempt)) orelse return;
             const store = session.group.store;
+            if (try store.quepaxaPlacementReserved(session.metadata_group_id, intent.destination_group_id))
+                return error.DestinationRangeAlreadyExists;
             if (try store.tableHasPendingQuePaxaSuccessor(session.metadata_group_id, intent.table_id)) return error.TableTransitionActive;
             const split_reconciliation = @import("quepaxa_split_reconciliation.zig");
             var arena = std.heap.ArenaAllocator.init(a);

@@ -1024,7 +1024,7 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
     const Catalog = catalog.Group(fixture.Group);
     const group = 41;
     const source = 701;
-    const destination = 702;
+    const request: metadata.http_server.SplitRequest = .{ .split_key = "doc:m" };
     const table_id = 8;
     const incarnation: metadata.MetadataClusterIncarnation = "11111111111111111111111111111111".*;
     const data_voters = [_]u64{ 11, 12, 13 };
@@ -1051,35 +1051,8 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
     const temp = arena.allocator();
     const first_path = try std.fmt.allocPrint(temp, ".zig-cache/tmp/{s}/split-catalog", .{cluster.dir.sub_path});
     const second_path = try std.fmt.allocPrint(temp, ".zig-cache/tmp/{s}/split-catalog-recovered", .{cluster.dir.sub_path});
-    var record: metadata.SplitTransitionRecord = .{
-        .transition_id = 442,
-        .attempt_epoch = 1,
-        .source_group_id = source,
-        .destination_group_id = destination,
-        .split_key = "doc:m",
-        .table_contract = .{
-            .table_id = table_id,
-            .table_name = "docs",
-            .schema_json = "{}",
-            .indexes_json = "{}",
-            .source_identity = .{ .shard_id = source, .range_id = source },
-            .target_identity = .{ .shard_id = source, .range_id = source },
-        },
-    };
-    const proof = .{ .transition_id = record.transition_id, .attempt_epoch = record.attempt_epoch, .source_group_id = record.source_group_id };
-    var destination_intents: [3]antfly.raft.reconciler.PlacementIntent = undefined;
-    for (data_voters, &destination_intents, 1..) |node, *intent, replica| intent.* = .{
-        .record = .{ .group_id = destination, .replica_id = @intCast(replica), .local_node_id = node, .bootstrap_mode = .quepaxa_genesis },
-        .store_id = node + 100,
-        .peer_node_ids = &data_voters,
-    };
-    const bytes = try std.json.Stringify.valueAlloc(temp, .{
-        .table_id = @as(u64, table_id),
-        .group_id = @as(u64, destination),
-        .placements = destination_intents,
-        .split_reservation = proof,
-    }, .{});
-
+    var record: metadata.SplitTransitionRecord = undefined;
+    var destination: u64 = undefined;
     {
         var store = try MetadataStore.init(a, .{ .root_dir = first_path });
         defer store.deinit();
@@ -1087,6 +1060,7 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
         try mounted.activate();
         try Fixture.apply(&mounted, .{ .upsert_table = .{ .table_id = table_id, .name = "docs", .schema_json = "{}", .desired_replica_count = 3 } });
         try Fixture.apply(&mounted, .{ .upsert_range = .{ .group_id = source, .table_id = table_id, .start_key = "" } });
+        var reports = [_]metadata.table_manager.GroupStatusReport{.{ .group_id = source, .raft_term = 1 }};
         for (data_voters) |node| {
             try Fixture.apply(&mounted, .{ .register_node = .{ .node_id = node, .role = "data" } });
             try Fixture.apply(&mounted, .{ .register_store = .{
@@ -1097,13 +1071,31 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
                 .replica_root_public_key = @splat(@intCast(node)),
                 .api_url = "http://data.local:10001",
                 .raft_url = "http://data.local:10000",
+                .group_statuses = &reports,
                 .role = "data",
                 .live = true,
             } });
         }
         try std.testing.expectEqual(null, try mounted.reconcileInitialPlacements(null, .quepaxa));
         try std.testing.expect((try store.quepaxaPlacementGenesis(temp, group, source)) != null);
-        try Fixture.apply(&mounted, .{ .admit_split_transition = .{ .expected_source_epoch = 0, .record = record } });
+        for (&cluster.peers) |*peer| Fixture.advertise(peer, metadata.topology_protocol.quepaxa_split_cutover_version);
+        try metadata.quepaxa_catalog_http.adminSource(&mounted).requestSplit(a, "docs", request);
+        record = (try store.nextActiveSplitTransition(temp, group, 0)).?;
+        try std.testing.expectEqual(@as(u64, 1), record.attempt_epoch);
+        destination = record.destination_group_id;
+        const proof = .{ .transition_id = record.transition_id, .attempt_epoch = record.attempt_epoch, .source_group_id = record.source_group_id };
+        var destination_intents: [3]antfly.raft.reconciler.PlacementIntent = undefined;
+        for (data_voters, &destination_intents, 1..) |node, *intent, replica| intent.* = .{
+            .record = .{ .group_id = destination, .replica_id = @intCast(replica), .local_node_id = node, .bootstrap_mode = .quepaxa_genesis },
+            .store_id = node + 100,
+            .peer_node_ids = &data_voters,
+        };
+        const bytes = try std.json.Stringify.valueAlloc(temp, .{
+            .table_id = @as(u64, table_id),
+            .group_id = @as(u64, destination),
+            .placements = destination_intents,
+            .split_reservation = proof,
+        }, .{});
         record.phase = .bootstrap_peer;
         try Fixture.apply(&mounted, .{ .upsert_split_transition = record });
         for (cluster.peers[0..2]) |*peer| Fixture.advertise(peer, decoder);
@@ -1133,10 +1125,12 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
         try std.testing.expectEqual(@as(u64, source), ranges[0].group_id);
     }
 
+    for (&cluster.peers) |*peer| Fixture.advertise(peer, metadata.topology_protocol.quepaxa_split_cutover_version);
     cluster.stop(0);
     var recovered = try MetadataStore.init(a, .{ .root_dir = second_path });
     defer recovered.deinit();
     var survivor = try Catalog.open(&cluster.peers[1], &recovered, .enroll);
+    const proof = .{ .transition_id = record.transition_id, .attempt_epoch = record.attempt_epoch, .source_group_id = record.source_group_id };
     _ = try survivor.readCut();
     const ordinary = try recovered.quepaxaReplicaAdmissionJson(temp, group, .{ .group_id = destination, .node_id = 11, .store_id = 111 });
     try std.testing.expectEqualStrings("null", ordinary);
@@ -1175,6 +1169,20 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
     try std.testing.expectEqual(@as(usize, 1), retained_splits.len);
     try std.testing.expectEqual(metadata.TransitionPhase.rolled_back, retained_splits[0].phase);
     try std.testing.expect((try recovered.nextActiveSplitTransition(temp, group, 0)) == null);
+
+    const admin = metadata.quepaxa_catalog_http.adminSource(&survivor);
+    var explicit = request;
+    explicit.destination_group_id = destination;
+    try std.testing.expectError(error.DestinationRangeAlreadyExists, admin.requestSplit(a, "docs", explicit));
+    try admin.requestSplit(a, "docs", request);
+    const replacement = (try recovered.nextActiveSplitTransition(temp, group, 0)).?;
+    try std.testing.expectEqual(@as(u64, 2), replacement.attempt_epoch);
+    try std.testing.expectEqual(proof.transition_id, replacement.transition_id);
+    try std.testing.expect(replacement.destination_group_id != destination);
+    const admitted = try survivor.readCut();
+    try admin.requestSplit(a, "docs", request);
+    try std.testing.expectEqualDeep(admitted, try survivor.readCut());
+    try std.testing.expectError(error.SplitInProgress, admin.requestSplit(a, "docs", explicit));
 }
 
 test "QuePaxa HTTP split certificate binds the source epoch and retains the original wire format" {

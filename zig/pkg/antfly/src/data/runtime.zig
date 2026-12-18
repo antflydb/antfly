@@ -26611,6 +26611,20 @@ pub const DataServer = struct {
         const fence = try captureQuePaxaWriteFence(self.alloc, source, group, record.table_contract.table_name, budget);
         if (fence.metadata_group_id != snapshot.status.metadata_group_id or !std.meta.eql(fence.metadata_incarnation, snapshot.status.metadata_incarnation))
             return error.TopologyChanged;
+        if (rollback) {
+            // Rolling back revokes the hidden destination's admission. Its
+            // genesis remains an identity tombstone, so no later attempt can
+            // reuse it. Unfreezing the source must survive losing that quorum.
+            var identity = try self.readQuePaxaSplitTopology(IntegrityTopology.Identity, self.alloc, group, current, .identity, &.{}, context);
+            defer identity.deinit();
+            return mount.batchOwned(self.alloc, fence, current.table_contract.table_name, .{
+                .sync_level = .write,
+                .relational_topology = .{
+                    .action = .abort_transition,
+                    .fence = splitIntegrityFence(current, identity.value, .split_source),
+                },
+            }, context.cancellation, token);
+        }
         const endpoints = try quepaxaSplitDestinationEndpoints(self.alloc, snapshot, current.destination_group_id, token.node);
         defer self.alloc.free(endpoints);
         const transfer: QuePaxaSplitTransfer = .{
@@ -26624,7 +26638,6 @@ pub const DataServer = struct {
             .context = context,
             .endpoints = endpoints,
         };
-        if (rollback) return transfer.abortIntegrity();
         return transfer.finalizeIntegrity();
     }
 
@@ -26859,32 +26872,6 @@ pub const DataServer = struct {
                 .sync_level = .write,
                 .relational_topology = command,
             }, self.context.cancellation, self.token);
-        }
-
-        fn abortIntegrity(self: *const @This()) !void {
-            const source = self.record.source_group_id;
-            const destination = self.record.destination_group_id;
-            var identity = try self.server.readQuePaxaSplitTopology(IntegrityTopology.Identity, self.alloc, source, self.record, .identity, &.{}, self.context);
-            defer identity.deinit();
-            // The reserved destination is discarded with the attempt on
-            // rollback. Its binding is never reused for a later attempt.
-            if (self.endpoints.len != 0 or self.server.quepaxa_shards.?.mountedPlacementVersion(destination) != null) {
-                var target = self.server.readQuePaxaSplitTopology(IntegrityTopology.Identity, self.alloc, destination, self.record, .identity, self.endpoints, self.context) catch |err| switch (err) {
-                    error.GroupLeaderUnavailable, error.TableNotMounted => null,
-                    else => return err,
-                };
-                if (target) |*value| {
-                    defer value.deinit();
-                    try self.sendIntegrity(try self.replication(null), .{
-                        .action = .abort_transition,
-                        .fence = splitIntegrityFence(self.record, value.value, .split_destination),
-                    });
-                }
-            }
-            try self.sendSourceIntegrity(.{
-                .action = .abort_transition,
-                .fence = splitIntegrityFence(self.record, identity.value, .split_source),
-            });
         }
 
         fn replay(self: *const @This()) !void {

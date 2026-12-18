@@ -3150,6 +3150,11 @@ pub fn metadataApplyStoreProjection(
                         break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionBytes(alloc, out_json, bytes);
                 },
+                .quepaxa_placement_reserved => |shard| {
+                    const value = handle.store.quepaxaPlacementReserved(group_id, shard) catch |err|
+                        break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
                 .quepaxa_table_has_pending_successor => |table_id| {
                     const value = handle.store.tableHasPendingQuePaxaSuccessor(group_id, table_id) catch |err|
                         break :blk storageOwnerStatusFromError(err);

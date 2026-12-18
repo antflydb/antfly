@@ -1339,6 +1339,9 @@ pub const RaftApplyStore = struct {
         const successor = @import("../metadata/quepaxa_successor_plan.zig");
         return self.rawCatalogProjection(a, metadata_group, .{ .quepaxa_pending_successor = after }, successor.max_bytes + successor.PlanPage.max_cursor_bytes + 128);
     }
+    pub fn quepaxaPlacementReserved(self: *RaftApplyStore, metadata_group: u64, group: u64) !bool {
+        return self.catalogProjection(bool, self.alloc, metadata_group, .{ .quepaxa_placement_reserved = group });
+    }
     pub fn tableHasPendingQuePaxaSuccessor(self: *RaftApplyStore, metadata_group: u64, table_id: u64) !bool {
         return self.catalogProjection(bool, self.alloc, metadata_group, .{ .quepaxa_table_has_pending_successor = table_id });
     }
