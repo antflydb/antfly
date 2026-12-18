@@ -2346,6 +2346,7 @@ def grouped_reads(work):
 POLICY_PARENT = {
     "reserve_scan_edges": "scan_edges",
     "delta_reserved": "delta_scan_edges",
+    "planned_reserved": "checkpoint_plan",
     "row_reserved": "row_lifecycle",
     "row_paired": "row_reserved",
     "delta_patch_reads": "patch_window",
@@ -2489,7 +2490,11 @@ def review_scan_edges(arm, parent, receipts, report):
         if arm != "metadata_pages":
             if hinted:
                 report["review"].append("unexpected_read_advice")
-            if arm in ("delta_scan_edges", "delta_reserved") and any(
+            if arm in (
+                "delta_scan_edges",
+                "delta_reserved",
+                "planned_reserved",
+            ) and any(
                 stats.get("work", {})
                 .get(f"published.{kind}.edge_hint_bytes", {})
                 .get("total", 0)
@@ -2519,6 +2524,17 @@ def review_scan_edges(arm, parent, receipts, report):
                     report["scan_edge_share"] = [selected["total"] / hinted]
                     if selected["total"] == 0:
                         report["review"].append("no_directory_edges_retained")
+            if arm == "planned_reserved":
+                work = stats.get("work", {})
+                if stats.get("events", {}).get("invalid_page_plan"):
+                    report["review"].append("invalid_page_plan")
+                plans = work.get("published.delta.page_plan_calls", {})
+                if not plans.get("total") or plans.get("samples") != edges.get(
+                    "samples"
+                ):
+                    report["review"].append("missing_planned_publications")
+                if trial is reference and hinted:
+                    report["review"].append("metadata_hints_in_planner_control")
             if parent:
                 selected = stats.get("work", {}).get(
                     "published.delta.scan_edge_bytes", {}
@@ -2526,12 +2542,15 @@ def review_scan_edges(arm, parent, receipts, report):
                 if (
                     selected.get("samples") != edges["samples"]
                     or not 0 <= selected["total"] <= hinted
-                    or not hinted
+                    or (
+                        not hinted
+                        and not (arm == "planned_reserved" and trial is reference)
+                    )
                 ):
                     report["review"].append("missing_scan_edge_counts")
                     break
                 report.setdefault("scan_edge_share", []).append(
-                    selected["total"] / hinted
+                    selected["total"] / hinted if hinted else 0
                 )
                 hinted = selected["total"]
             report.setdefault("latest_ms_per_directory", []).append(
@@ -2569,7 +2588,7 @@ def review_scan_edges(arm, parent, receipts, report):
                 "_ranking_proof"
             ) != r.get("_ranking_proof"):
                 report["review"].append("missing_or_different_parent_order")
-            if arm in ("reserve_scan_edges", "delta_reserved"):
+            if arm in ("reserve_scan_edges", "delta_reserved", "planned_reserved"):
                 for key in ("guest_reads_per_row", "reads_per_row_through_validation"):
                     if not 0 < m.get(key, 0) < control.get(key, 0):
                         report["review"].append("no_saving_" + key + "_vs_shipping")
@@ -3095,8 +3114,23 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 "reserve_scan_edges",
                 "delta_scan_edges",
                 "delta_reserved",
+                "planned_reserved",
             ):
                 triggered = review_scan_edges(arm, parent, receipts, report)
+                if arm == "planned_reserved":
+                    for baseline in ("shipping", parent):
+                        for field in (
+                            "guest_write_bytes_per_row",
+                            "write_bytes_per_row_through_validation",
+                        ):
+                            if (
+                                not 0
+                                < m.get(field, 0)
+                                < receipts[baseline][1].get(field, 0) * 1.05
+                            ):
+                                report["review"].append(
+                                    f"write_amplification_{field}_vs_{baseline}"
+                                )
             elif arm == "defer_wide":
                 resumed = counters.get("resumed_layouts", {})
                 report["resumed_layouts"] = resumed

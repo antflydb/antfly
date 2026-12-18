@@ -932,6 +932,42 @@ class CompareTests(unittest.TestCase):
             work["published.full.edge_hint_bytes"] = {"total": 4096}
             self.assertIn("retention_outside_delta", delta_review())
             del work["published.full.edge_hint_bytes"]
+            planned = {
+                "shipping": trials["shipping"],
+                "checkpoint_plan": fixture("checkpoint_plan"),
+                "planned_reserved": fixture("planned_reserved"),
+            }
+            planned["checkpoint_plan"][1].update(deepcopy(trials["shipping"][1]))
+            planned["planned_reserved"][1].update(deepcopy(trials["delta_reserved"][1]))
+
+            for _, metrics in planned.values():
+                metrics.update(
+                    guest_write_bytes_per_row=100,
+                    write_bytes_per_row_through_validation=100,
+                )
+
+            def combined():
+                return compare(planned, policy="planned_reserved")["arms"][
+                    "planned_reserved"
+                ]
+
+            self.assertIn("missing_planned_publications", combined()["review"])
+            for arm in ("checkpoint_plan", "planned_reserved"):
+                planned[arm][1]["checkpoint_work"]["work"][
+                    "published.delta.page_plan_calls"
+                ] = {"total": 8, "samples": 1}
+            self.assertEqual([0, 0.5], combined()["scan_edge_share"])
+            self.assertEqual([], combined()["review"])
+            planned["planned_reserved"][1]["guest_write_bytes_per_row"] = 105
+            self.assertIn(
+                "write_amplification_guest_write_bytes_per_row_vs_checkpoint_plan",
+                combined()["review"],
+            )
+            planned["planned_reserved"][1]["guest_write_bytes_per_row"] = 100
+            planned["checkpoint_plan"][1]["checkpoint_work"]["work"][
+                "published.delta.edge_hint_bytes"
+            ]["total"] = 128
+            self.assertIn("metadata_hints_in_planner_control", combined()["review"])
             del trials["delta_reserved"]
             trials["reserve_scan_edges"] = fixture("reserve_scan_edges")
 

@@ -823,6 +823,11 @@ POLICY_FLAGS = {
     "group_delta_reads": ("PATCH_WINDOW", "DELTA_PATCH_READS", "GROUP_DELTA_READS"),
     "node_budget": ("NODE_PATCH_BUDGET",),
     "checkpoint_plan": ("CHECKPOINT_PAGE_PLAN",),
+    "planned_reserved": (
+        "CHECKPOINT_PAGE_PLAN",
+        "DELTA_SCAN_EDGES",
+        "RESERVE_SCAN_EDGES",
+    ),
     "defer_wide": ("DEFER_WIDE_MAINTENANCE",),
     "rows": ROW_STORAGE,
     "row_wal": (*ROW_STORAGE, "TRIM_ROW_WAL"),

@@ -163,6 +163,25 @@ def parse(text, arm, *, small_delta=False, full=False):
             total[f"{i} checkpoint queries"] = m["checkpoint queries"]
             total[f"{i} consolidating max us"] = m["consolidating max us"]
     total["reopen ms"] = int(reopen[1]) / 1000
+    markers = ("quick_io stage=reopen_and_search ", "quick_reopen ")
+    if any(line.startswith(markers) for line in lines):
+        restart = one(
+            lines,
+            r"quick_io stage=reopen_and_search elapsed_ns=([1-9]\d*) loads=(\d+) reads=(\d+) read_bytes=(\d+) writes=(\d+) written_bytes=(\d+)",
+        )
+        phase = one(lines, r"quick_reopen open_ns=([1-9]\d*) probes_ns=([1-9]\d*)")
+        one(lines, r"quick phase=reopened queries=64 .*")
+        elapsed, loads, reads, size, writes, written = map(int, restart.groups())
+        opened, probes = map(int, phase.groups())
+        if opened + probes != elapsed or elapsed // 1000 != int(reopen[1]):
+            raise ValueError("inconsistent reopen duration")
+        total["reopen open ms"] = opened / 1e6
+        total["reopen probes ms"] = probes / 1e6
+        total["reopen loads"] = loads
+        total["reopen reads"] = reads
+        total["reopen bytes"] = size
+        total["reopen writes"] = writes
+        total["reopen written"] = written
     total["peak MiB"] = int(one(lines, r"peak_bytes=(\d+)")[1]) / 2**20
     for i, m in enumerate(metrics, 1):
         for key in (
@@ -214,6 +233,8 @@ def summarize(folder):
     if len({"delta_policy=" in text for text in receipts}) != 1:
         raise ValueError("mixed driver and engine policy")
     series = [parse(text, arm) for text, arm in zip(receipts, order)]
+    if len({"reopen reads" in row for _, row in series}) != 1:
+        raise ValueError("mixed reopen counters")
     if len({"reader drain ms" in row for _, row in series}) != 1:
         raise ValueError("mixed publication readers")
     if len({row["output bytes"] for _, row in series}) != 1:

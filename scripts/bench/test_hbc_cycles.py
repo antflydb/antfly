@@ -67,6 +67,20 @@ def receipt():
 
 
 class TestCycles(unittest.TestCase):
+    def test_reopen_reports_require_consistent_phases(self):
+        original = receipt()
+        self.assertNotIn("reopen reads", parse(original, 1)[1])
+        extra = "\nquick phase=reopened queries=64 p95_us=10\nquick_reopen open_ns=12000000 probes_ns=345099\nquick_io stage=reopen_and_search elapsed_ns=12345099 loads=10 reads=8 read_bytes=32768 writes=0 written_bytes=0"
+        self.assertEqual(8, parse(original + extra, 1)[1]["reopen reads"])
+        for bad in (
+            extra.replace("345099", "345000", 1),
+            extra.replace("queries=64", "queries=8"),
+            extra + extra,
+            extra.split("\nquick_io")[0],
+        ):
+            with self.assertRaises(ValueError):
+                parse(original + bad, 1)
+
     def test_wal_recovery_uses_post_eviction_counters_and_requires_active_arm(self):
         from summarize_hbc_nodes import wal_trial
 
@@ -402,6 +416,40 @@ class TestCycles(unittest.TestCase):
         self.assertEqual(
             [c["plan_calls"] for c in parse_plan(source)["cycles"]], [2] * 3
         )
+
+        def scaled(text):
+            return node_trial(
+                text, "delta", True, small_delta=True, prefetch=True, reserve=True
+            )[2]["cycles"]
+
+        budget = source.replace(
+            "delta_policy=0", "delta_policy=1\nreserve_scan_edges=1"
+        ).replace(
+            "edge_hint_bytes=0 direct_node_bytes=0",
+            "edge_hint_bytes=1048576 direct_node_bytes=0 scan_edge_bytes=65536 scan_padding_bytes=0",
+        )
+        for i, end in enumerate((26624, 27648, 28672), 1):
+            marker = f"info: dense_checkpoint_page_plan sequence={end}"
+            budget = budget.replace(
+                marker,
+                "quick_edge_limit bytes=1048576\n"
+                + f"info: dense checkpoint worker generation=3 sequence={end} kind=delta admission_ns=100 success=true readers_staged=true delta_open_ns=0 attempt=10_{i} reader_open_ns=10 reader_blocks_ns=12000 reader_scan_ns=1000 reader_pause_ns=0 reader_latest_rows=20 reader_prior_rows=2 reader_hint_bytes=0\n"
+                + marker,
+            )
+        self.assertEqual([c["directory_bytes"] for c in scaled(budget)], [65536] * 3)
+        for invalid in (
+            "reserve_scan_edges=1",
+            "quick_edge_limit bytes=1048576",
+            "reader_blocks_ns=12000",
+            "scan_padding_bytes=0",
+        ):
+            with self.assertRaises(ValueError):
+                scaled(budget.replace(invalid, "missing", 1))
+        for n in (0, 1048577):
+            with self.assertRaises(ValueError):
+                scaled(
+                    budget.replace("scan_edge_bytes=65536", f"scan_edge_bytes={n}", 1)
+                )
 
         def interrupted(text, arm="resume"):
             return node_trial(

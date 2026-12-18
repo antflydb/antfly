@@ -77,6 +77,7 @@ def node_trial(
     start_profile=False,
     direct=False,
     interruption=None,
+    reserve=None,
 ):
     # Early standalone builds escaped the line ending on this marker.
     text = re.sub(r"(quick_evicted segment=\d+ pages=\d+ bytes=\d+)\\n", r"\1\n", text)
@@ -84,10 +85,18 @@ def node_trial(
         raise ValueError("direct planner requires a delta checkpoint plan")
     expect_budget = direct or policy == "budget"
     full = policy == "full"
-    stamps, metrics = parse(text, 0, small_delta=small_delta, full=full)
+    stamps, metrics = parse(
+        text, int(reserve is not None), small_delta=small_delta, full=full
+    )
     if (localized or refill) and "reader drain ms" not in metrics:
         raise ValueError("localized trials require a pinned publication reader")
     lines = text.splitlines()
+    if reserve is not None:
+        one(lines, f"reserve_scan_edges={int(reserve)}")
+    elif any(
+        line.startswith(("quick_edge_limit ", "reserve_scan_edges=")) for line in lines
+    ):
+        raise ValueError("unexpected scaled edge budget")
     if not prefetch and any("dense_checkpoint_page_plan " in line for line in lines):
         raise ValueError("unexpected checkpoint page plan")
     if sampled:
@@ -208,6 +217,28 @@ def node_trial(
             primed += pc
             grouped += gc
         wal, attempt, spent = output.groups()
+        if reserve is not None:
+            one(rows, "quick_edge_limit bytes=1048576")
+            edge = one(
+                [output[0]],
+                r".* edge_hint_bytes=(\d+) .* scan_edge_bytes=(\d+) scan_padding_bytes=0 .*",
+            )
+            total, scan = map(int, edge.groups())
+            if not 0 <= scan <= total <= 2**20 or not total or (reserve and not scan):
+                raise ValueError("invalid scaled edge coverage")
+            worker = one(
+                rows,
+                rf"info: dense checkpoint worker generation={start[1]} sequence={end} kind=delta .* success=true readers_staged=true .* attempt={attempt} .* reader_blocks_ns=(\d+) reader_scan_ns=(\d+) .* reader_latest_rows=([1-9]\d*) reader_prior_rows=(\d+) .*",
+            )
+            blocks_ns, admission_ns, latest, prior = map(int, worker.groups())
+            cycles[-1].update(
+                edge_bytes=total,
+                directory_bytes=scan,
+                blocks_ms=blocks_ns / 1e6,
+                admission_ms=admission_ns / 1e6,
+                latest_rows=latest,
+                prior_rows=prior,
+            )
         if prefetch and bool(int(spent)) != expect_budget:
             raise ValueError("unexpected planner node charge")
         if int(spent) > min(int(wal) // 16, 64 * 1024 * 1024):
@@ -432,6 +463,7 @@ def compare_sampling(
     direct=False,
     start_profile=False,
     interrupted=False,
+    reservation=False,
 ):
     read = verified_reader(folder)
     order = (
@@ -447,6 +479,10 @@ def compare_sampling(
         if direct or prefetch or coupled is not None:
             raise ValueError("dispatch profiling requires isolated trials")
         order = ["coupled", "coupled"]
+    if reservation:
+        if direct or prefetch or coupled is not None or start_profile or interrupted:
+            raise ValueError("scaled edge budget needs its own control")
+        order = ["first", "reserved", "reserved", "first"]
     if interrupted:
         if direct or prefetch or coupled is not None or start_profile:
             raise ValueError("interruption requires its own matched control")
@@ -475,7 +511,10 @@ def compare_sampling(
             small_delta=True,
             localized=localized,
             interruption=arm if interrupted else None,
-            prefetch=interrupted or arm in ("prefetch", "coupled", "direct"),
+            reserve=(arm == "reserved") if reservation else None,
+            prefetch=reservation
+            or interrupted
+            or arm in ("prefetch", "coupled", "direct"),
             refill=interrupted or arm in ("refill", "sampled", "coupled", "direct"),
             sampled=interrupted or arm in ("sampled", "coupled", "direct"),
             direct=arm == "direct",
@@ -488,7 +527,30 @@ def compare_sampling(
         )
         metrics["policy"] = arm
         metrics["publication_io"] = publication_io(text)
+        if reservation and "reopen reads" in metrics:
+            metrics["capture_publication_reopen_reads"] = (
+                metrics["capture reads"]
+                + metrics["publication_io"]["reads"]
+                + metrics["reopen reads"]
+            )
         trials.append(metrics)
+    if reservation:
+        if len({"reopen reads" in trial for trial in trials}) != 1:
+            raise ValueError("mixed reopen coverage")
+        if (
+            len(
+                {
+                    tuple((c["latest_rows"], c["prior_rows"]) for c in t["cycles"])
+                    for t in trials
+                }
+            )
+            != 1
+        ):
+            raise ValueError("changed directory populations")
+        if min(
+            sum(c["directory_bytes"] for c in t["cycles"]) for t in trials[1:3]
+        ) <= max(sum(c["directory_bytes"] for c in t["cycles"]) for t in trials[::3]):
+            raise ValueError("reservation did not improve coverage")
     if len(signatures) != 1:
         raise ValueError("changed input, ranking or checkpoint boundaries")
     return {
@@ -677,6 +739,7 @@ if __name__ == "__main__":
             ["layouts-direct"],
             ["layouts-start"],
             ["layouts-interrupt"],
+            ["layouts-reserve"],
         ):
             sys.exit("expected a layout profile with --localized")
     if len(sys.argv) == 4 and sys.argv[1] == "layouts-plan-refill":
@@ -698,6 +761,7 @@ if __name__ == "__main__":
         "layouts-direct",
         "layouts-start",
         "layouts-interrupt",
+        "layouts-reserve",
     ):
         print(
             json.dumps(
@@ -708,6 +772,7 @@ if __name__ == "__main__":
                     direct=sys.argv[1] == "layouts-direct",
                     start_profile=sys.argv[1] == "layouts-start",
                     interrupted=sys.argv[1] == "layouts-interrupt",
+                    reservation=sys.argv[1] == "layouts-reserve",
                 ),
                 indent=2,
             )

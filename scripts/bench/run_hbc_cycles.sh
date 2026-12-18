@@ -23,7 +23,7 @@ id=${4:?expected major:minor}
 profile=${5:-screen}
 [[ -x "$bin" && "$bin" = /* && "$dev" = /dev/* && "$id" =~ ^[0-9]+:[0-9]+$ ]] || exit 2
 case "$profile" in
-  nodes|cold-nodes|small-delta-nodes|layouts|layouts-refill|layouts-quality|layouts-quality-refill|layouts-quality-cold|layouts-quality-direct|layouts-direct|layouts-start|layouts-interrupt|layouts-charges|layouts-window|layouts-combined|layouts-sampling|layouts-plan-refill|layouts-plan|layouts-wal|layouts-wal-plan|layouts-wal-short)
+  nodes|cold-nodes|small-delta-nodes|layouts|layouts-refill|layouts-quality|layouts-quality-refill|layouts-quality-cold|layouts-quality-direct|layouts-direct|layouts-start|layouts-interrupt|layouts-charges|layouts-reserve|layouts-window|layouts-combined|layouts-sampling|layouts-plan-refill|layouts-plan|layouts-wal|layouts-wal-plan|layouts-wal-short)
     sample=${6:?expected absolute public 1536-dimensional sample path}
     [[ "$sample" = /* && -f "$sample" ]] || exit 2
     [[ $(wc -c < "$sample") -eq 177733632 ]] || exit 2
@@ -38,6 +38,8 @@ if [[ "$profile" == *nodes || "$profile" == layouts* ]]; then
   shasum -a 256 "$sample" >"$out/sample.sha256"
   if [[ "$profile" == layouts-interrupt ]]; then
     printf '%s\n' drop resume resume drop >"$out/order"
+  elif [[ "$profile" == layouts-reserve ]]; then
+    printf '%s\n' first reserved reserved first >"$out/order"
   elif [[ "$profile" == layouts-charges ]]; then
     printf '%s\n' prefetch >"$out/order"
   elif [[ "$profile" == layouts-plan-refill || "$profile" == layouts-start ]]; then
@@ -86,6 +88,7 @@ for arm in $(cat "$out/order"); do
   if [[ "$profile" == *nodes || "$profile" == layouts* ]]; then
     case "$arm" in
       control|delta|full) ;;
+      first|reserved) [[ "$profile" == layouts-reserve ]] || exit 2 ;;
       drop|resume) [[ "$profile" == layouts-interrupt ]] || exit 2 ;;
       sampled|refill) [[ "$profile" == layouts-sampling ]] || exit 2 ;;
       direct) [[ "$profile" == layouts-quality-direct || "$profile" == layouts-direct ]] || exit 2; budget=1 ;;
@@ -119,6 +122,13 @@ for arm in $(cat "$out/order"); do
       if [[ "$arm" == resume ]]; then interrupt=2; fi
       extra+=(-e ANTFLY_BENCH_HBC_INTERRUPT="$interrupt" -e ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN=1
         -e ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY=1 -e ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=1)
+    fi
+    if [[ "$profile" == layouts-reserve ]]; then
+      edge=1
+      reserve=0
+      if [[ "$arm" == reserved ]]; then reserve=1; fi
+      extra+=(-e ANTFLY_BENCH_HBC_SCALED_EDGES=1 -e ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN=1
+        -e ANTFLY_EXPERIMENT_RESERVE_SCAN_EDGES="$reserve")
     fi
     if [[ "$profile" == layouts-charges ]]; then
       extra+=(-e ANTFLY_BENCH_HBC_SCAN_CHARGES=1)
@@ -166,6 +176,9 @@ for arm in $(cat "$out/order"); do
       echo quota="$quota" period="$period"
       echo memory_limit=$(cat memory.max)
       echo delta_policy=$ANTFLY_EXPERIMENT_DELTA_SCAN_EDGES
+      if test "${ANTFLY_BENCH_HBC_SCALED_EDGES:-}" = 1; then
+        echo reserve_scan_edges=$ANTFLY_EXPERIMENT_RESERVE_SCAN_EDGES
+      fi
       if test -n "${ANTFLY_BENCH_HBC_F32:-}"; then
         echo node_budget=$ANTFLY_EXPERIMENT_NODE_PATCH_BUDGET node_cache=$ANTFLY_EXPERIMENT_CACHE_WAL_NODES
       fi
