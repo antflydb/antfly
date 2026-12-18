@@ -13929,6 +13929,44 @@ test "relational index publication native reporter retirement bounds every commi
         try std.testing.expect((try store.nativeIndexSigningViewTxn(&signing_read, group, request.identity.metadata_incarnation)) == null);
     } // Enrollment remains separate.
     try store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_restart = .{ .request = request, .progress = last.?.digest } });
+
+    // A released cursor can finish at its original floor. After enrolling
+    // the same physical owner, version 354 requires both signatures even
+    // for exact lost-reply retries of the previous registration.
+    var upgrade: topology_protocol.Activation = .{ .version = ProofPolicy.native_reporter.version() - 1, .incarnation = request.identity.metadata_incarnation, .member_count = 1, .membership_fingerprint = @splat(7) };
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(scratch, upgrade, .{}) });
+    const legacy = try store_root_enrollment.Request.sign(request.identity, root.seed);
+    try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, legacy, .{}) });
+    const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(81))).public_key.toBytes();
+    const pq: StoreRootSigning.PqIdentity = .{ .root_incarnation = root.root_incarnation, .seed = @splat(81), .key_id = StoreRootSigning.pqKeyId(&public) };
+    const http = @import("../../api/store_root_enrollment_http.zig");
+    const envelope = try std.json.parseFromSliceLeaky(http.Request, scratch, try http.encodePqEnrollmentAlloc(scratch, request.identity, root, pq), .{});
+    try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, try envelope.toDomain(), .{}) });
+    try std.testing.expect((try store.nativeReporterPqKeyId(group, request.identity)) == null);
+    try std.testing.expect((try store.observeStandaloneNativeReporter(group, request)).reporter_matches);
+    const hybrid = try request.signHybrid(root, &pq);
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, store.observeStandaloneNativeReporter(group, hybrid));
+    upgrade.version = ProofPolicy.native_reporter.version();
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(scratch, upgrade, .{}) });
+    try std.testing.expectEqualDeep(pq.key_id, (try store.nativeReporterPqKeyId(group, request.identity)).?);
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, store.observeStandaloneNativeReporter(group, request));
+    try std.testing.expect((try store.observeStandaloneNativeReporter(group, hybrid)).reporter_matches);
+    var next = request;
+    next.expected_reporter_incarnation = request.reporter_incarnation;
+    next.reporter_incarnation += 1;
+    next = try next.signHybrid(root, &pq);
+    const plan = try store.observeStandaloneNativeReporter(group, next);
+    try store.updateStandaloneCatalog(group, plan.revision, .{ .native_restart = .{ .request = next, .expected = plan } });
+    const progress = (try store.nativeReporterRestartProgress(group, 3)).?;
+    try std.testing.expectEqualDeep(next, progress.request);
+    var altered_request = next;
+    altered_request.reporter_mldsa87.?[0] ^= 1;
+    try std.testing.expectError(error.GenerationPublicationChanged, store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_restart = .{ .request = altered_request, .progress = progress.digest } }));
+    const snapshot = try store.snapshotBuilder().buildSnapshot(scratch, group);
+    var restored = try ApplyStore.init(a, .{ .root_dir = try std.fmt.allocPrint(scratch, ".zig-cache/tmp/{s}/hybrid-restart", .{directory.sub_path}) });
+    defer restored.deinit();
+    try ApplyStore.installSnapshotFromRaft(&restored, a, group, 1, snapshot);
+    try std.testing.expectEqualDeep(progress, (try restored.nativeReporterRestartProgress(group, 3)).?);
 }
 
 test "relational index publication native reporter CAS is durable atomic and cannot enroll its key" {

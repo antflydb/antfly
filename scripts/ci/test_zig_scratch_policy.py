@@ -681,6 +681,7 @@ class HybridProofPolicy(unittest.TestCase):
                 "logical_collection_pq_version",
                 "schema_validation_pq_version",
                 "logical_capture_pq_version",
+                "native_reporter_pq_version",
             }
             <= versions
         )
