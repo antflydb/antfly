@@ -504,7 +504,7 @@ function restore() {
   const n = Number(params.get("page"));
   return search({
     q, collection: params.get("collection") || "all", mode: params.get("mode") || "text",
-    page: platform && Number.isSafeInteger(n) && n >= 1 && n <= 50 ? n : 1,
+    page: params.get("mode") !== "graph" && Number.isSafeInteger(n) && n >= 1 && n <= 50 ? n : 1,
   }, false);
 }
 globalThis.addEventListener?.("popstate", restore);
@@ -541,7 +541,7 @@ async function search(submitted, push) {
       api("search") + "?" +
         new URLSearchParams({
           q,
-          ...(platform ? {page: String(page)} : {}),
+          ...(mode !== "graph" ? {page: String(page)} : {}),
           mode,
           collection,
         }),
@@ -572,11 +572,13 @@ async function search(submitted, push) {
     }
     const filter = resultQualityFilter(pdfRows);
     if (filter) nodes.unshift(filter);
-    if (platform && (total || page > 1)) nodes.push(pager(submitted, data.has_more ?? total > 0));
+    if (mode !== "graph" && (page > 1 || data.has_more || (platform && total))) {
+      nodes.push(pager(submitted, data.has_more ?? (platform && total > 0)));
+    }
     leave();
     results.replaceChildren(...nodes);
     const count = total + (total === 1 ? " result." : " results.");
-    status.textContent = platform ? (!total && page > 1 ? "No more results." : page > 1 ? "Page " + page + " · " + count : count) :
+    status.textContent = platform || page > 1 ? (!total && page > 1 ? "No more results." : page > 1 ? "Page " + page + " · " + count : count) :
       count + (!total && mode !== "text" ? " Semantic and graph modes require their enrichment stages to finish." : "");
   } catch (error) {
     if (request !== current || error.name === "AbortError") return;

@@ -26906,7 +26906,10 @@ const PassageEvidence = struct {
                 for (b.should) |child| {
                     if (try self.evaluate(child)) matched += 1;
                 }
-                if (b.should.len != 0 and matched < b.min_should_match) {
+                // As in BoolFilter.executeWithScope, only an explicit
+                // match-all anchor admits a purely negative/empty filter.
+                const minimum = if (b.must.len == 0) @max(1, b.min_should_match) else b.min_should_match;
+                if ((b.must.len == 0 or b.should.len != 0) and matched < minimum) {
                     self.spans.shrinkRetainingCapacity(start);
                     return false;
                 }
@@ -44535,12 +44538,14 @@ test "highlight grouped passage rolls back failed Boolean branches and trims par
     const term = query_mod.Filter{ .term = .{ .field = "text", .term = "red" } };
     const prefix = query_mod.Filter{ .prefix = .{ .field = "text", .prefix = "bir" } };
     const rejected = query_mod.Filter{ .bool_filter = .{ .must = &.{term}, .should = &.{}, .must_not = &.{prefix} } };
+    const empty = query_mod.Filter{ .bool_filter = .{ .must = &.{}, .should = &.{}, .must_not = &.{} } };
+    const stopped = query_mod.Filter{ .bool_filter = .{ .must = &.{ term, empty }, .should = &.{}, .must_not = &.{} } };
     const input = "incomplete red bird tomorrow";
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
     var proof: PassageEvidence = .{ .arena = scratch, .tokens = try analysis_mod.default_analyzer.analyzeWithSourceOffsets(scratch, input), .control = .none };
-    try std.testing.expect(try proof.evaluate(.{ .bool_filter = .{ .must = &.{}, .should = &.{ rejected, prefix }, .must_not = &.{} } }));
+    try std.testing.expect(try proof.evaluate(.{ .bool_filter = .{ .must = &.{}, .should = &.{ rejected, stopped, prefix }, .must_not = &.{} } }));
     try std.testing.expectEqual(@as(usize, 1), proof.spans.items.len);
     try std.testing.expectEqualStrings("bird", input[proof.spans.items[0].start..proof.spans.items[0].end]);
     var chunks = [_]types.ChunkHit{.{ .id = @constCast("c"), .stored_data = @constCast("{\"text\":\"incomplete red bird tomorrow\"}") }};

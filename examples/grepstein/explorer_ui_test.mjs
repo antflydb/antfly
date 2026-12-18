@@ -521,3 +521,18 @@ test("switching passages stops audio and invalidates delayed metadata callbacks"
   assert.equal(player.playCount, 0);
   assert.equal(player.paused, true);
 });
+
+test("local and admin paging honors submitted search and latest continuation", async () => {
+  for (const grepsteinAdmin of [false, true]) {
+    const f = fixture(async url => reply({has_more: url.includes("page=1"), hits: [hit("doc", [])]}), {grepsteinAdmin});
+    await flush();
+    await f.submit();
+    f.ids.get("#query").value = "draft";
+    await named(f.results, "Next").onclick();
+    const sent = new URL(f.calls.at(-1).url, "https://local.test").searchParams;
+    assert.equal(sent.get("page"), "2");
+    assert.equal(sent.get("q"), "records");
+    assert.equal(named(f.results, "Next"), undefined);
+    assert.ok(named(f.results, "Previous"));
+  }
+});
