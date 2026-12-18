@@ -220,7 +220,7 @@ def test_hosted_enrichment_rejects_late_result_after_worker_handoff(
     with requests.Session() as session:
         _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
         topology = wait_until(
-            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            lambda table=table: cluster.fully_replicated_topology(table, shard_count=1),
             timeout_s=90,
         )
         assert topology, cluster.debug_logs()
@@ -297,13 +297,13 @@ def test_hosted_enrichment_rejects_late_result_after_worker_handoff(
             # The input revision never changes. Only ownership can invalidate
             # the old result. Observe the row before allowing a fresh result.
             for voter in range(len(cluster.data_procs)):
-                assert wait_until(lambda: matches(voter, None), timeout_s=10), (
-                    cluster.debug_logs()
-                )
+                assert wait_until(
+                    lambda voter=voter: matches(voter, None), timeout_s=10
+                ), cluster.debug_logs()
             release_next.set()
             for voter in range(len(cluster.data_procs)):
                 assert wait_until(
-                    lambda: matches(voter, "current worker"), timeout_s=60
+                    lambda voter=voter: matches(voter, "current worker"), timeout_s=60
                 ), (echo_generator.errors, cluster.debug_logs())
         finally:
             release_first.set()
@@ -326,7 +326,9 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
                 cluster, session, table, {"num_shards": 1}
             )
             assert wait_until(
-                lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                lambda table=table: cluster.fully_replicated_topology(
+                    table, shard_count=1
+                ),
                 timeout_s=90,
             ), cluster.debug_logs()
         registered = session.put(
@@ -413,20 +415,24 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
             f"{base}/tables/{dependent}/documents/person/artifacts/brief/dependencies"
         )
 
+        last_pending = None
+
         def current_dependencies():
+            nonlocal last_pending
             response = session.get(
                 path,
                 params={"freshness": "require_current", "wait_timeout_ms": 5000},
                 timeout=10,
             )
             if response.status_code == 409:
-                assert response.json()["error"] == "artifact_not_current"
+                last_pending = response.json()
+                assert last_pending["error"] == "artifact_not_current"
                 return None
             response.raise_for_status()
             return response.json()
 
         current = wait_until(current_dependencies, timeout_s=60)
-        assert current is not None, cluster.debug_logs()
+        assert current is not None, (last_pending, cluster.debug_logs())
         assert current["current"] is True
         assert current["freshness"]["state"] == "current"
         assert current["versions"]

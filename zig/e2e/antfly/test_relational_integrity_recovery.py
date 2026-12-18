@@ -32,12 +32,33 @@ from conftest import internal_service_headers, setting_authority_header
 from helpers import (
     PhaseTimings,
     execute_distributed_sql,
+    retryable_precommit_read,
     wait_for_ddl_restore,
     wait_until,
 )
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 owner_link_fault = merge_faults.owner_link_fault
+
+
+def test_precommit_read_retry_requires_idle_statement_without_receipt():
+    message = "A consistent SQL statement read is temporarily unavailable."
+    diagnostic = {
+        "code": "53300",
+        "message": message,
+        "transaction_status": "idle",
+        "retryable": True,
+    }
+    assert retryable_precommit_read(diagnostic)
+    for change in (
+        {"transaction_id": "recorded"},
+        {"transaction_status": "active"},
+        {"transaction_status": None},
+        {"message": message + " Inspect transaction outcome."},
+        {"retryable": False},
+        {"code": "40001"},
+    ):
+        assert not retryable_precommit_read(diagnostic | change)
 
 
 @pytest.fixture
@@ -1106,6 +1127,7 @@ def test_initial_fk_publishes_sql_identity_counter(
                 base,
                 statement,
                 restart_read_snapshot=statement.startswith("SELECT "),
+                retry_precommit_read=statement.startswith("INSERT INTO "),
                 timeout_s=60,
             )
 
@@ -1179,6 +1201,9 @@ def test_initial_fk_publishes_sql_identity_counter(
             assert rows == [["1", "7"], ["2", "7"]]
             generated, reference = sql(insert)["rows"][0]
             assert int(generated) > 2 and reference == "7"
+            assert sql(
+                f"SELECT generated_id, parent_id FROM {child} ORDER BY generated_id"
+            )["rows"] == [*rows, [generated, reference]]
 
 
 def _submit_ddl_when_admitted(session, base, statement):
@@ -1450,15 +1475,10 @@ def test_initial_fk_is_enforced_through_a_new_partition(
         def sql_after_reopen(statement):
             def execute():
                 response = sql(statement)
-                if response.status_code == 503:
-                    error = response.json()
-                    if (
-                        error.get("code") == "53300"
-                        and error.get("retryable") is True
-                        and "A consistent SQL statement read is temporarily unavailable."
-                        in error.get("message", "")
-                    ):
-                        return None
+                if response.status_code == 503 and retryable_precommit_read(
+                    response.json()
+                ):
+                    return None
                 return response
 
             result = wait_until(

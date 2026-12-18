@@ -274,6 +274,19 @@ def wait_for_ddl_restore(cluster, session, statement, receipt):
     )
 
 
+def retryable_precommit_read(diagnostic):
+    """Match the hosted SQL precommit diagnostic, excluding transaction receipts."""
+    message = "A consistent SQL statement read is temporarily unavailable."
+    return (
+        diagnostic.get("code") == "53300"
+        and diagnostic.get("retryable") is True
+        and diagnostic.get("transaction_status") == "idle"
+        and diagnostic.get("transaction_id") is None
+        and diagnostic.get("message")
+        in (message, message + " Retry the complete statement after a bounded delay.")
+    )
+
+
 def execute_distributed_sql(
     cluster,
     session,
@@ -281,11 +294,12 @@ def execute_distributed_sql(
     statement,
     *,
     restart_read_snapshot=False,
+    retry_precommit_read=False,
     diagnostic_label=None,
     allowed_error_code=None,
     timeout_s=30,
 ):
-    """Retry only explicit read restarts or a definite refusal before DDL admission."""
+    """Retry read restarts, refused DDL and opt-in precommit read failures."""
     label = diagnostic_label or statement
 
     def submit_once():
@@ -309,6 +323,8 @@ def execute_distributed_sql(
         if response.status_code == 503:
             diagnostic = response.json()
             message = diagnostic.get("message", "")
+            if retry_precommit_read and retryable_precommit_read(diagnostic):
+                return None
             unavailable_read = statement.startswith("SELECT ") and message.startswith(
                 "A consistent SQL statement read is temporarily unavailable."
             )
