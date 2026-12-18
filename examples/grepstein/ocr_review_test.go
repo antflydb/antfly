@@ -117,3 +117,29 @@ func TestReviewJournal(t *testing.T) {
 		t.Fatal(head)
 	}
 }
+
+func TestReviewRedirect(t *testing.T) {
+	token := strings.Repeat("t", 32)
+	t.Setenv("GREPSTEIN_REVIEWERS", `{"alice":"`+reviewHash([]byte(token))+`"}`)
+	t.Setenv("GREPSTEIN_REVIEW_TABLE", "decisions")
+	t.Setenv("GREPSTEIN_REVIEW_API_KEY", "writer")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirected" {
+			t.Error("forwarded reviewer request")
+			return
+		}
+		http.Redirect(w, r, "/redirected", 307)
+	}))
+	defer server.Close()
+	c := explorerCollection{Profile: "pdf", tableURL: server.URL + "/tables/docs"}
+	if c.public()["reviews"] != "enabled" {
+		t.Fatal("missing review controls")
+	}
+	req := httptest.NewRequest("GET", "/?queue=1", nil)
+	req.Header.Set("X-Grepstein-Reviewer", token)
+	w := httptest.NewRecorder()
+	reviewHandler(c.tableURL, server.Client())(w, req)
+	if w.Code != 502 {
+		t.Fatal(w.Code)
+	}
+}

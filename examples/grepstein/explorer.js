@@ -50,6 +50,7 @@ function pageEvidence(match) {
     reasons: known && Array.isArray(q.reasons) ? q.reasons.filter(v => typeof v === "string") : [],
     verified: known && q.human_verified === true,
     warning: field("extraction_warning"),
+    artifact: match.hierarchy?.ancestors?.unit?.artifact_name,
     box: field("page_bbox"), regions: field("text_regions"),
     page: field("page_number"), model: field("reader_model"), revision: field("reader_revision"),
   };
@@ -241,8 +242,9 @@ function pageReview(card, info, url, offset, transcript, version) {
       lookup = new AbortController();
       const signal = lookup.signal;
       const endpoint = url.replace("/original?", "/api/page-regions?") +
-        "&page=" + page + "&version=" + encodeURIComponent(version);
-      fetch(endpoint, {signal: request ? AbortSignal.any([signal, request.signal]) : signal, redirect:"error"})
+        "&page=" + page + "&version=" + encodeURIComponent(version) +
+        (info.artifact ? "&artifact=" + encodeURIComponent(info.artifact) : "");
+      fetch(endpoint, {signal: request && typeof AbortSignal !== "undefined" && AbortSignal.any ? AbortSignal.any([signal, request.signal]) : signal, redirect:"error"})
         .then(response => {
           if (!response.ok) throw new Error("Unavailable");
           return response.json();
