@@ -1774,8 +1774,8 @@ pub const ProvisionedKernelOwnerSource = struct {
     replica_root_dir: []const u8,
     catalog: table_catalog.CatalogSource,
     read_safety_barrier: read_gate.ReadSafetyBarrier,
-    /// A hosted voter may learn a new schema before replaying older rows.
-    fence_schema_open: bool = false,
+    /// Catalog and coordinator progress can precede local voter replay.
+    require_local_replay: bool = false,
     /// True only when ordinary tables are served by a single local owner.
     standalone_snapshot_owner: bool = false,
     /// Selected once by the hosting runtime before any owner is opened.
@@ -5227,6 +5227,27 @@ pub const ProvisionedKernelOwnerSource = struct {
             var response = try self.context.reclaimBackupPinJson(.{ .control = native_control, .replica_root = .fromSlice(self.replica_root_dir), .group_id = group_id });
             defer response.deinit();
             return try alloc.dupe(u8, response.bytes());
+        }
+        // The coordinator can observe a drained fence through a different
+        // voter. Catch up the actual capture node before taking its lease.
+        // Only retry the read proof, never an attempted native seal.
+        if (self.require_local_replay) {
+            var delay_ms: u32 = 1;
+            while (true) {
+                self.read_safety_barrier.waitReadSafeControlled(group_id, "backup-seal", .{
+                    .timeout_ms = try control.remainingTimeoutMs(),
+                    .cancellation = control.cancellation,
+                }) catch |err| switch (err) {
+                    error.StorageReadTemporarilyUnavailable => {
+                        platform_time.sleepNs(@as(u64, @min(delay_ms, try control.remainingTimeoutMs())) * std.time.ns_per_ms);
+                        delay_ms = @min(delay_ms * 2, 25);
+                        continue;
+                    },
+                    else => return err,
+                };
+                break;
+            }
+            try control.ensureActive();
         }
         var lease = try self.acquireWithControls(group_id, table_name, .{ .execution_deadline_ns = control.deadline_ns, .cancellation = control.cancellation });
         defer lease.deinit();
@@ -11486,7 +11507,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
         // Only cold catalog-driven opens install a new schema. An ordered
         // apply uses its own logged descriptor and must never wait on itself.
-        if (self.fence_schema_open and !replay_proven and !controls.historical_raft_apply and
+        if (self.require_local_replay and !replay_proven and !controls.historical_raft_apply and
             !controls.durable_catalog and controls.catalog_observation != null and
             OpeningLookup.ordinary(raw_descriptor) and (schemaVersionFromJson(raw_descriptor.schema_json) orelse 0) != 0)
             return error.SchemaReplayRequired;
@@ -17101,6 +17122,39 @@ test "owner descriptor admission refreshes stale point captures once before exec
     }
 }
 
+test "backup seal retries local replay admission and refuses a changed topology before capture" {
+    const Barrier = struct {
+        calls: usize = 0,
+
+        fn wait(ptr: *anyopaque, group: u64, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(u64, 7), group);
+            self.calls += 1;
+            if (self.calls == 1) return error.StorageReadTemporarilyUnavailable;
+            return error.TopologyChanged;
+        }
+    };
+    var barrier: Barrier = .{};
+    const Source = ProvisionedKernelOwnerSource;
+    var source = Source.init(std.testing.allocator, "/unused", table_catalog.emptyCatalogSource(), .{ .ptr = &barrier, .vtable = &.{ .wait_read_safe = Barrier.wait } });
+    defer source.deinit();
+    source.require_local_replay = true;
+    try std.testing.expectError(error.TopologyChanged, Source.backupPinControl(&source, std.testing.allocator, "docs", 7, .{ .seal = .{
+        .id = "capture",
+        .fence = .{
+            .transition_id = 1,
+            .attempt = 1,
+            .owner_group_id = 7,
+            .peer_group_id = 7,
+            .role = .backup_snapshot,
+            .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+            .catalog_digest = @splat(1),
+        },
+    } }, .{ .deadline_ns = platform_time.monotonicNs() + std.time.ns_per_s }));
+    try std.testing.expectEqual(@as(usize, 2), barrier.calls);
+    try std.testing.expectEqual(@as(usize, 0), source.entries.items.len);
+}
+
 test "cold schema open waits outside admission and rechecks catalog after replay" {
     const Source = ProvisionedKernelOwnerSource;
     const Barrier = struct {
@@ -17115,7 +17169,7 @@ test "cold schema open waits outside admission and rechecks catalog after replay
     };
     var source = Source.init(std.testing.allocator, "/unused", table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
     defer source.deinit();
-    source.fence_schema_open = true;
+    source.require_local_replay = true;
     source.read_safety_barrier = .{ .ptr = &source, .vtable = &.{ .wait_read_safe = Barrier.wait } };
     try std.testing.expectError(error.StorageKernelOwnerStaleDescriptor, source.acquireDescriptorOnce(1, "docs", "/unused", .{
         .lsm_root_generation = 7,
