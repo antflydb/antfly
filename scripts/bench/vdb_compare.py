@@ -439,8 +439,16 @@ def source_progress(
             ):
                 out["samples_with_serving_and_searchable_progress"] += 1
             previous_searchable = searchable
-            for name, value in dict(frontier, target=target).items():
+            # Only sequence watermarks are monotonic. A physical layout
+            # can shrink at a checkpoint with no change to any sequence.
+            posting_layout(frontier)
+            for name in ("durable", "applied", "searchable", "consolidated", "target"):
+                value = target if name == "target" else frontier.get(name)
                 if value is not None:
+                    check(
+                        type(value) is int and value >= 0,
+                        "invalid " + name + " sequence",
+                    )
                     if name in previous and previous[name] > value:
                         out["frontier_regressions"] += 1
                     previous[name] = value
@@ -4578,6 +4586,25 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
     return {"matched": matched, "arms": result}
 
 
+def consolidated_wave(wave):
+    """A covered WAL can still point to fragmented posting runs."""
+    start, end = wave["start"], wave["end"]
+    before, after = posting_layout(start), posting_layout(end)
+    target = start.get("target")
+    return (
+        type(target) is int
+        and target > 0
+        and all(
+            type(mark.get(key)) is int and mark[key] == target
+            for mark in (start, end)
+            for key in ("target", "searchable", "consolidated")
+        )
+        and before is not None
+        and before == after
+        and not before["debt_leaves"]
+    )
+
+
 def paired_warm_p95(reference, candidate, repetitions):
     """Resample 32 fixed query positions, keeping repeats and arms together."""
     import numpy as np
@@ -4742,13 +4769,7 @@ def review(r, m, control):
         else:
             for wave in (observed, baseline):
                 check(wave["n"] == 128, "incomplete replacement warm wave")
-                target = wave["start"]["target"]
-                if not target or any(
-                    cut["target"] != target
-                    or cut["searchable"] != target
-                    or cut["consolidated"] != target
-                    for cut in (wave["start"], wave["end"])
-                ):
+                if not consolidated_wave(wave):
                     flags.append(phase + "_unconsolidated")
                     break
             else:

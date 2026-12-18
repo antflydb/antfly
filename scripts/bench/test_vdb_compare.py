@@ -447,6 +447,17 @@ class DiagnosticTests(unittest.TestCase):
             diagnose(self.root, "253:16")
 
 
+def consolidated_cut(target):
+    return {
+        "target": target,
+        "searchable": target,
+        "consolidated": target,
+        "layout": dict(
+            segments=2, overlay_depth=0, debt_leaves=0, debt_chunks=0, debt_runs=0
+        ),
+    }
+
+
 def fixture(arm):
     r = dict.fromkeys(MATCH, "matched")
     r.update(rows=2000000, batch=128, arm=arm, complete=True)
@@ -485,7 +496,7 @@ def fixture(arm):
         "checkpoint_bytes_per_row": 512,
     }
     for phase in ("replacement_warm", "reopened_warm"):
-        cut = {"target": 129, "searchable": 129, "consolidated": 129}
+        cut = consolidated_cut(129)
         m[phase] = {"start": cut, "end": cut.copy(), "n": 128, "ms": {"p95": 20}}
     return r, m
 
@@ -2511,7 +2522,7 @@ class CompareTests(unittest.TestCase):
 
     def test_replacement_warm_gate(self):
         for _, m in self.inputs.values():
-            cut = {"target": 129, "searchable": 129, "consolidated": 129}
+            cut = consolidated_cut(129)
             m["replacement_warm"] = {
                 "start": cut,
                 "end": cut.copy(),
@@ -2535,9 +2546,23 @@ class CompareTests(unittest.TestCase):
             compare(self.inputs)["arms"]["incremental"]["review"],
         )
 
+    def test_covered_sequence_does_not_prove_physical_consolidation(self):
+        wave = self.inputs["incremental"][1]["replacement_warm"]
+        for layout in (
+            None,
+            dict(consolidated_cut(129)["layout"], segments=3),
+            dict(consolidated_cut(129)["layout"], debt_leaves=1),
+        ):
+            wave["end"]["layout"] = layout
+            if layout and layout["debt_leaves"]:
+                wave["start"]["layout"] = layout.copy()
+            result = compare(self.inputs)["arms"]["incremental"]
+            self.assertIn("replacement_warm_unconsolidated", result["review"])
+            self.assertNotIn("replacement_warm_p95", result["percent_vs_shipping"])
+
     def test_reopen_does_not_mask_unconsolidated_search(self):
         for _, m in self.inputs.values():
-            cut = {"target": 129, "searchable": 129, "consolidated": 129}
+            cut = consolidated_cut(129)
             m["replacement_warm"] = {
                 "start": dict(cut, consolidated=100),
                 "end": cut,
@@ -2608,7 +2633,7 @@ class CompareTests(unittest.TestCase):
             arm_args("row_io"),
             arm_args("row_edges") + ["-e", "ANTFLY_EXPERIMENT_PATCH_WINDOW=1"],
         )
-        cut = {"target": 100, "searchable": 100, "consolidated": 100}
+        cut = consolidated_cut(100)
         self.assertEqual(
             arm_args("row_cache"),
             arm_args("row_edges") + ["-e", "ANTFLY_EXPERIMENT_REPACK_CACHE=1"],
@@ -4073,6 +4098,49 @@ class CompareTests(unittest.TestCase):
                 info = result()["indexing"]["ingestion"]["dense"]
                 self.assertEqual(info["invalid_intervals"], 2 if value is None else 1)
                 self.assertFalse(info["longest_flat_with_backlog_s"])
+
+    def test_layout_shrinks_independently_of_sequence_watermarks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "progress.jsonl"
+            records = []
+            for n in (3, 2, 1):
+                frontier = dict.fromkeys(
+                    ("durable", "applied", "searchable", "consolidated"), 12
+                )
+                frontier["layout"] = dict(
+                    segments=n,
+                    overlay_depth=n - 1,
+                    debt_leaves=n - 1,
+                    debt_chunks=n - 1,
+                    debt_runs=n - 1,
+                )
+                records.append(
+                    dict(
+                        table="replacement",
+                        phase="drain",
+                        text={},
+                        serving={},
+                        serving_completed=dict(slots=1, errors=0, skips=0),
+                        dense=dict(
+                            dense_replay_target_sequence=12,
+                            dense_posting_frontier=frontier,
+                        ),
+                    )
+                )
+
+            def regressions():
+                path.write_text("".join(json.dumps(r) + "\n" for r in records))
+                return source_progress(path, 4096)["frontier_regressions"]
+
+            self.assertEqual(regressions(), 0)
+            last = records[-1]["dense"]
+            last["dense_replay_target_sequence"] -= 1
+            for key in ("durable", "applied", "searchable", "consolidated"):
+                last["dense_posting_frontier"][key] -= 1
+            self.assertEqual(regressions(), 5)
+            last["dense_posting_frontier"]["layout"]["segments"] = 0
+            with self.assertRaisesRegex(ValueError, "inconsistent posting layout"):
+                regressions()
 
     def test_primary_target_can_lead_synced_postings(self):
         with tempfile.TemporaryDirectory() as tmp:

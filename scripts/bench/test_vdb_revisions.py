@@ -165,7 +165,18 @@ class Revisions(unittest.TestCase):
 
         def fixture(ms):
             timing = [ms] * 128
-            cut = {"target": 7, "consolidated": 7, "searchable": 7}
+            cut = {
+                "target": 7,
+                "consolidated": 7,
+                "searchable": 7,
+                "layout": dict(
+                    segments=2,
+                    overlay_depth=0,
+                    debt_leaves=0,
+                    debt_chunks=0,
+                    debt_runs=0,
+                ),
+            }
             return {
                 "start": cut,
                 "end": dict(cut),
@@ -181,6 +192,10 @@ class Revisions(unittest.TestCase):
         self.assertTrue(evidence["replacement"]["candidate_consolidated"])
         self.assertEqual(evidence["replacement"]["decision"], "inconclusive")
         self.assertEqual(evidence["reopened"]["decision"], "unmeasured")
+        candidate["replacement_warm"]["end"].pop("layout")
+        self.assertFalse(
+            rev.warm_evidence(base, candidate)["replacement"]["candidate_consolidated"]
+        )
         candidate["replacement_warm"] = fixture(22)
         self.assertEqual(
             rev.warm_evidence(base, candidate)["replacement"]["decision"], "regression"

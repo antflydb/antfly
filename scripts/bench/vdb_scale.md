@@ -5066,6 +5066,19 @@ For a single candidate against both archived shipping branches, run
 python vdb_revisions.py compare-bases "$main_archive" "$main_sha" "$release_archive" "$release_sha" "$pr_archive" "$pr_sha"
 ```
 
+The progress report checks monotonicity for the replay target and the
+durable, applied, searchable and consolidated sequences. Layout fields
+are separate observations. Consolidation can reduce segment counts or
+clear debt while all five sequence values remain unchanged.
+
+Both comparisons require a stable target matched by searchable and
+consolidated sequences at each end of the replacement warm passes, both
+before shutdown and after restart. The two boundary layouts for each
+pass must agree and have zero leaves awaiting consolidation. Historical
+receipts lacking layout evidence cannot establish a consolidated
+steady state. These endpoint checks cannot detect a transient change
+that returns to the same layout counters within a pass.
+
 The cross-branch comparison exits 0 on success, 1 on a failed check and
 2 for inconclusive evidence. Missing consolidation, sampled recovery alone,
 or a latency interval spanning the 5% boundary cannot establish a win.
