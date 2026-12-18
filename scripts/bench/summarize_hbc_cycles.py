@@ -33,6 +33,7 @@ def one(lines, pattern):
 
 def parse(text, arm, *, small_delta=False, full=False):
     kind = "full" if full else "delta"
+    pinned = "quick_publication " in text
     parts = text.split("quick_cycle start=")
     if len(parts) != 4:
         raise ValueError("expected three cycles")
@@ -103,6 +104,21 @@ def parse(text, arm, *, small_delta=False, full=False):
             row[stage + " ns"] = int(io[1])
             row[stage + " reads"] = int(io[2])
             row[stage + " written"] = int(io[3])
+        if pinned:
+            publication = one(
+                lines,
+                r"quick_publication pinned=true installed_ns=([1-9]\d*) drain_ns=(\d+) queries=([1-9]\d*)",
+            )
+            row["installed ns"], row["drain ns"], row["checkpoint queries"] = map(
+                int, publication.groups()
+            )
+            if row["installed ns"] + row["drain ns"] > row["checkpoint ns"]:
+                raise ValueError("reader lifetime exceeds checkpoint measurement")
+            sample = one(
+                lines,
+                rf"quick phase=consolidating queries={publication[3]} p95_us=\d+ max_us=(\d+) .*",
+            )
+            row["consolidating max us"] = int(sample[1])
         row["insert ns"] = int(
             one(lines, rf"quick_ingest rows={increment} ns=(\d+) rows_s=\d+")[1]
         )
@@ -134,6 +150,18 @@ def parse(text, arm, *, small_delta=False, full=False):
         2 * increment * 1e9 / sum(m["insert ns"] for m in metrics[1:])
     )
     total["incl checkpoint/s"] = 3 * increment * 1e9 / (capture_ns + checkpoint_ns)
+    if pinned:
+        installed_ns = sum(m["installed ns"] for m in metrics)
+        total["to publication ms"] = installed_ns / 1e6
+        total["reader drain ms"] = sum(m["drain ns"] for m in metrics) / 1e6
+        total["through publication/s"] = (
+            3 * increment * 1e9 / (capture_ns + installed_ns)
+        )
+        for i, m in enumerate(metrics, 1):
+            total[f"{i} installed ms"] = m["installed ns"] / 1e6
+            total[f"{i} reader drain ms"] = m["drain ns"] / 1e6
+            total[f"{i} checkpoint queries"] = m["checkpoint queries"]
+            total[f"{i} consolidating max us"] = m["consolidating max us"]
     total["reopen ms"] = int(reopen[1]) / 1000
     total["peak MiB"] = int(one(lines, r"peak_bytes=(\d+)")[1]) / 2**20
     for i, m in enumerate(metrics, 1):
@@ -186,6 +214,8 @@ def summarize(folder):
     if len({"delta_policy=" in text for text in receipts}) != 1:
         raise ValueError("mixed driver and engine policy")
     series = [parse(text, arm) for text, arm in zip(receipts, order)]
+    if len({"reader drain ms" in row for _, row in series}) != 1:
+        raise ValueError("mixed publication readers")
     if len({row["output bytes"] for _, row in series}) != 1:
         raise ValueError("different checkpoint sizes")
     if len({tuple(stamps) for stamps, _ in series}) != 1:

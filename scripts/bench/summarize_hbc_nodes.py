@@ -25,12 +25,18 @@ from summarize_hbc_cycles import one, parse, verified_reader
 ORDER = ["control", "budget", "cache", "cache", "budget", "control"]
 
 
-def node_trial(text, policy, cold, *, small_delta=False):
+def node_trial(text, policy, cold, *, small_delta=False, localized=False, refill=False):
     # Early standalone builds escaped the line ending on this marker.
     text = re.sub(r"(quick_evicted segment=\d+ pages=\d+ bytes=\d+)\\n", r"\1\n", text)
     full = policy == "full"
     stamps, metrics = parse(text, 0, small_delta=small_delta, full=full)
+    if (localized or refill) and "reader drain ms" not in metrics:
+        raise ValueError("localized trials require a pinned publication reader")
     lines = text.splitlines()
+    if refill:
+        one(lines, "refill_evicted=1")
+    elif any(line.startswith("refill_evicted=") for line in lines):
+        raise ValueError("unexpected eviction refill")
     if policy in ("delta", "full", "window"):
         one(lines, f"quick_layout full={str(full).lower()}")
     elif any(line.startswith("quick_layout ") for line in lines):
@@ -71,7 +77,10 @@ def node_trial(text, policy, cold, *, small_delta=False):
             )
             one([publication[0]], rf".*generation={start[1]} .*attempt={start[4]} .*")
             changed, nodes = int(start[2]), int(start[3])
-            if changed < nodes - nodes // 4:
+            if localized:
+                if not 0 < changed < nodes - nodes // 4:
+                    raise ValueError("not a localized checkpoint")
+            elif changed < nodes - nodes // 4:
                 raise ValueError("not a broad checkpoint")
         else:
             changed = nodes = None
@@ -176,7 +185,9 @@ def cycle_signature(metrics, *, include_output=False):
     return tuple(tuple(c[field] for field in fields) for c in metrics["cycles"])
 
 
-def screen(folder, cold, *, small_delta=False, layouts=False):
+def screen(
+    folder, cold, *, small_delta=False, layouts=False, localized=False, refill=False
+):
     read = verified_reader(folder)
     order = ["delta", "full", "full", "delta"] if layouts else ORDER
     if read("order").split() != order:
@@ -185,12 +196,21 @@ def screen(folder, cold, *, small_delta=False, layouts=False):
     if not re.fullmatch(r"[0-9a-f]{64}  .+", sample):
         raise ValueError("missing sample identity")
     trials = [
-        node_trial(read(f"{i}-{arm}.log"), arm, cold, small_delta=small_delta)
+        node_trial(
+            read(f"{i}-{arm}.log"),
+            arm,
+            cold,
+            small_delta=small_delta,
+            localized=localized,
+            refill=refill,
+        )
         for i, arm in enumerate(order, 1)
     ]
     if len({(h, tuple(ids)) for h, ids, _ in trials}) != 1:
         raise ValueError("input or ordered results changed")
     rows = [m for _, _, m in trials]
+    if len({"reader drain ms" in row for row in rows}) != 1:
+        raise ValueError("mixed publication readers")
     if layouts and len({cycle_signature(m) for m in rows}) != 1:
         raise ValueError("different sealed WAL sizes or mutation breadth")
     if layouts and any(
@@ -212,6 +232,8 @@ def screen(folder, cold, *, small_delta=False, layouts=False):
         raise ValueError("node caching changed output size")
     return {
         "cold": cold,
+        "refill": refill,
+        "localized": localized if layouts else None,
         "small_delta": small_delta,
         "binary_sha256": read("binary.sha256")[:64],
         "sample_sha256": sample[:64],
@@ -240,7 +262,15 @@ def append_windows(result, folder, reference, *, comparison_build=False):
         log = read(f"{i}-window.log")
         if one(log.splitlines(), r"quick_input .*")[0] != source:
             raise ValueError("changed input")
-        _, stamps, metrics = node_trial(log, "window", True, small_delta=True)
+        _, stamps, metrics = node_trial(
+            log,
+            "window",
+            True,
+            small_delta=True,
+            localized=result.get("localized", False),
+        )
+        if ("reader drain ms" in metrics) != ("reader drain ms" in result["trials"][0]):
+            raise ValueError("mixed publication readers")
         if stamps != result["ordered"] or cycle_signature(
             metrics, include_output=True
         ) != cycle_signature(result["trials"][0], include_output=True):
@@ -251,17 +281,58 @@ def append_windows(result, folder, reference, *, comparison_build=False):
         result["trials"].append(metrics)
 
 
-def compare_windows(folder, reference, candidate=None):
-    result = screen(reference, True, small_delta=True, layouts=True)
+def compare_windows(folder, reference, candidate=None, *, localized=False):
+    result = screen(
+        reference, True, small_delta=True, layouts=True, localized=localized
+    )
     append_windows(result, folder, reference)
     if candidate is not None:
         append_windows(result, candidate, reference, comparison_build=True)
     return result
 
 
+def compare_refill(folder, reference, *, localized=False):
+    control = screen(
+        reference, True, small_delta=True, layouts=True, localized=localized
+    )
+    candidate = screen(
+        folder, True, small_delta=True, layouts=True, localized=localized, refill=True
+    )
+    for field in ("binary_sha256", "sample_sha256", "ordered"):
+        if control[field] != candidate[field]:
+            raise ValueError("unmatched refill " + field)
+    for old, new in zip(control["trials"], candidate["trials"]):
+        if "reader drain ms" not in old or cycle_signature(
+            old, include_output=True
+        ) != cycle_signature(new, include_output=True):
+            raise ValueError("unmatched refill checkpoint boundaries")
+    return {"control": control, "candidate": candidate, "diagnostic_only": True}
+
+
 if __name__ == "__main__":
+    localized = "--localized" in sys.argv[1:]
+    if localized:
+        sys.argv.remove("--localized")
+        if sys.argv[1:2] not in (["layouts"], ["layouts-window"], ["layouts-refill"]):
+            sys.exit(
+                "expected layouts, layouts-refill or layouts-window with --localized"
+            )
+    if len(sys.argv) == 4 and sys.argv[1] == "layouts-refill":
+        print(
+            json.dumps(
+                compare_refill(
+                    Path(sys.argv[2]), Path(sys.argv[3]), localized=localized
+                ),
+                indent=2,
+            )
+        )
+        sys.exit(0)
     if len(sys.argv) in (4, 5) and sys.argv[1] == "layouts-window":
-        print(json.dumps(compare_windows(*map(Path, sys.argv[2:])), indent=2))
+        print(
+            json.dumps(
+                compare_windows(*map(Path, sys.argv[2:]), localized=localized), indent=2
+            )
+        )
         sys.exit(0)
     profiles = ("nodes", "cold-nodes", "small-delta-nodes", "layouts")
     if len(sys.argv) != 3 or sys.argv[1] not in profiles:
@@ -272,5 +343,6 @@ if __name__ == "__main__":
         profile != "nodes",
         small_delta=profile in ("small-delta-nodes", "layouts"),
         layouts=profile == "layouts",
+        localized=localized,
     )
     print(json.dumps(result, indent=2))
