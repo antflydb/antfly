@@ -252,27 +252,10 @@ fn UnitSessionImpl(comptime Txn: type, comptime capture_enabled: bool) type {
         authority: publication.Authority,
         source: if (capture_enabled) publication.Source else void,
 
-        const Directory = extraction.View(@typeInfo(Txn).pointer.child);
-        const Acceptance = struct {
-            view: Directory,
-            proof: @import("artifact_producer_provenance.zig").Owned,
-            position: ?publication.Position,
-        };
+        const Acceptance = @import("artifact_producer_provenance.zig").AcceptedDirectory(Txn);
 
         fn acceptedDirectory(self: @This(), alloc: std.mem.Allocator) !Acceptance {
-            const scope = try @import("artifact_generation_scope.zig").extractionKeyAlloc(alloc, self.request.doc_key, self.request.upstream_artifact_name);
-            defer alloc.free(scope);
-            var view = (try Directory.open(alloc, self.txn, scope)) orelse return error.ArtifactPublicationPending;
-            errdefer view.deinit();
-            if (!std.meta.eql(view.plan.core.spec.authority, self.authority)) return error.ArtifactCatalogDrift;
-            var proof = (try @import("artifact_producer_provenance.zig").readCurrentForArtifact(alloc, self.txn, view.plan.core.head_key, &view.plan.core.spec.encode())) orelse return error.ArtifactPublicationPending;
-            errdefer proof.deinit();
-            if (proof.proof.producer_kind != .enrichment or proof.proof.producer_scope_key.len != 0 or
-                proof.proof.producer_generation != self.authority.epoch or
-                !std.mem.eql(u8, proof.proof.producer_name, self.request.upstream_artifact_name) or
-                !std.mem.eql(u8, proof.proof.producer_artifact_name, self.request.upstream_artifact_name) or
-                !std.mem.eql(u8, &proof.proof.input_digest, &view.plan.core.spec.input_digest)) return error.ArtifactCatalogCorrupt;
-            return .{ .view = view, .proof = proof, .position = try publication.artifactRevision(self.txn, self.authority.namespace, view.plan.core.head_key) };
+            return Acceptance.open(alloc, self.txn, self.authority, self.request.doc_key, self.request.upstream_artifact_name);
         }
 
         /// A bounded worker page shares parent authorization and verification.
@@ -285,8 +268,7 @@ fn UnitSessionImpl(comptime Txn: type, comptime capture_enabled: bool) type {
             encoded_head: @TypeOf(@as(@import("artifact_chunk_generation.zig").Spec, undefined).encode()),
 
             pub fn deinit(self: *@This()) void {
-                self.accepted.proof.deinit();
-                self.accepted.view.deinit();
+                self.accepted.deinit();
                 self.* = undefined;
             }
 
@@ -324,8 +306,7 @@ fn UnitSessionImpl(comptime Txn: type, comptime capture_enabled: bool) type {
 
         pub fn jobResolver(self: Session, alloc: std.mem.Allocator) !JobResolver {
             var accepted = try self.acceptedDirectory(alloc);
-            errdefer accepted.view.deinit();
-            errdefer accepted.proof.deinit();
+            errdefer accepted.deinit();
             const encoded = accepted.view.plan.core.spec.encode();
             const evidence: ParentEvidence = .{ .proof = &accepted.proof.proof, .key = accepted.view.plan.core.head_key, .value = &encoded, .position = accepted.position };
             const verified = try evidence.verify(alloc, self.txn, self.request.doc_key, self.request.artifact_name);

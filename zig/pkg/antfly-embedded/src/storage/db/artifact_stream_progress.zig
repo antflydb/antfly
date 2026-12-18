@@ -229,27 +229,12 @@ pub fn prepareExtractionClosure(alloc: std.mem.Allocator, txn: anytype, root: u1
     if (request.doc_key.len > checkpoints.max_cursor_bytes or request.artifact_name.len == 0 or request.kind != .asset) return error.InvalidBatchRequest;
     const authorized = (try @import("artifact_producer_input.zig").authorizeTemplate(alloc, txn, request, plan)) orelse return error.ArtifactCatalogDrift;
     if (authorized.requirement.scope != .producer_defined) return error.ArtifactCatalogDrift;
-    const extraction = @import("artifact_extraction_generation.zig");
-    const selected_scope = try @import("artifact_generation_scope.zig").extractionKeyAlloc(alloc, request.doc_key, request.artifact_name);
-    defer alloc.free(selected_scope);
-    var view = (try extraction.View(@typeInfo(@TypeOf(txn)).pointer.child).open(alloc, txn, selected_scope)) orelse return error.ArtifactPublicationPending;
-    defer view.deinit();
-    if (!std.meta.eql(view.plan.core.spec.authority, authorized.authority)) return error.ArtifactCatalogDrift;
-    const encoded_head = view.plan.core.spec.encode();
     const provenance = @import("artifact_producer_provenance.zig");
-    var accepted = (try provenance.readCurrentForArtifact(alloc, txn, view.plan.core.head_key, &encoded_head)) orelse return error.ArtifactPublicationPending;
+    var accepted = try provenance.AcceptedDirectory(@TypeOf(txn)).open(alloc, txn, authorized.authority, request.doc_key, request.artifact_name);
     defer accepted.deinit();
-    const proof = accepted.proof;
-    if (proof.producer_kind != .enrichment or proof.producer_scope_key.len != 0 or
-        proof.producer_generation != authorized.authority.epoch or
-        !std.mem.eql(u8, proof.producer_name, request.artifact_name) or
-        !std.mem.eql(u8, proof.producer_artifact_name, request.artifact_name) or
-        !std.mem.eql(u8, &proof.input_digest, &view.plan.core.spec.input_digest)) return error.ArtifactCatalogCorrupt;
-    const head_effect = for (proof.effects) |effect| {
-        if (std.mem.eql(u8, effect.key, view.plan.core.head_key)) break effect;
-    } else return error.ArtifactCatalogCorrupt;
-    if (head_effect.source_index >= proof.sources.len or
-        !std.mem.eql(u8, proof.sources[head_effect.source_index].document_key, request.doc_key)) return error.ArtifactCatalogCorrupt;
+    const view = &accepted.view;
+    const encoded_head = view.plan.core.spec.encode();
+    const proof = accepted.proof.proof;
     const certificate = try provenance.captureCurrentArtifactCertificate(txn, authorized.authority, view.plan.core.head_key, proof);
     const state_value = try txn.get(view.plan.core.state_key);
     const directory_value = try txn.get(view.plan.progress);

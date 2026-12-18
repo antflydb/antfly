@@ -82,6 +82,64 @@ fn requireUpstream(a: Allocator, command: publication.Command, config: catalog.E
     try text.requireUpstream(a, command, config, .{ .family = .document_artifact, .key = scope, .value = if (count != 0) "present" else null, .source_index = 0 }, false);
 }
 
+fn extractionConfig(scratch: Allocator, command: publication.Command, catalogs: inventory.Catalogs) !catalog.EnrichmentConfig {
+    const configs = try catalog.deserializeCatalog(scratch, catalogs.enrichments);
+    const config = for (configs) |value| {
+        if (value.kind == .asset and std.mem.eql(u8, value.name, command.producer_name)) break value;
+    } else return error.EnrichmentSourceChanged;
+    const producer = try @import("enrichment/asset_producer.zig").parseProducerConfig(scratch, config.producer_json);
+    if (producer.type != .document_extraction or config.neighbor_context_json.len != 0 or
+        config.context_sources_json.len != 0 or config.source_artifact_name.len != 0) return error.OnlineMergeArtifactTailsUnsupported;
+    return config;
+}
+
+// Prune has no mutation keys to identify the family. Match the digest of
+// the canonical scope so a chunk producer with the same name stays isolated.
+const NamedRetirement = struct {
+    plan: extraction.Plan,
+    page: ?extraction.PreparedRetirement = null,
+
+    fn deinit(self: *NamedRetirement) void {
+        if (self.page) |*page| page.deinit();
+        self.plan.deinit();
+    }
+
+    fn prepare(a: Allocator, txn: anytype, command: publication.Command, catalogs: inventory.Catalogs) !?NamedRetirement {
+        if (command.sources.len != 1) return error.InvalidBatchRequest;
+        const spec = generations.Spec.decode(&command.chunk_generation.?.spec) catch return error.InvalidBatchRequest;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const scope = try @import("artifact_generation_scope.zig").extractionKeyAlloc(scratch, command.sources[0].document_key, command.producer_name);
+        var digest: publication.Digest = undefined;
+        std.crypto.hash.sha2.Sha256.hash(scope, &digest, .{});
+        if (!std.mem.eql(u8, &digest, &spec.scope_digest)) return null;
+        _ = try extractionConfig(scratch, command, catalogs);
+        var result: NamedRetirement = .{ .plan = try extraction.Plan.init(a, scope, spec) };
+        errdefer result.deinit();
+        var state = result.plan.core.load(txn) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
+        const claimed = command.chunk_generation.?.retired_through.?;
+        if (claimed > state.progress.count) return error.InvalidBatchRequest;
+        if (claimed > state.retired_through) return error.ArtifactPublicationPending;
+        state.retiring = true;
+        if (claimed == state.retired_through)
+            result.page = try extraction.PreparedRetirement.init(a, txn, &result.plan, .{ .namespace = command.namespace, .epoch = command.authority_epoch, .catalog_digest = command.catalog_digest }, state, 128);
+        return result;
+    }
+
+    fn stage(self: *NamedRetirement, a: Allocator, txn: anytype, command: publication.Command, authority: publication.Authority) !void {
+        // Recheck the replacement's accepted proof inside the write transaction.
+        // The core also refuses to collect the currently selected generation.
+        var accepted = try @import("artifact_producer_provenance.zig").AcceptedDirectory(@TypeOf(txn)).open(a, txn, authority, command.sources[0].document_key, command.producer_name);
+        defer accepted.deinit();
+        const Guard = struct {
+            pub fn validate(_: @This(), _: @TypeOf(txn)) !void {}
+        };
+        _ = try self.plan.core.retire(txn, authority, Guard{});
+        if (self.page) |*page| _ = try page.stage(&self.plan, txn);
+    }
+};
+
 // Named generations share the source, catalog and sealing checks with
 // chunks. An append writes only private rows. It cannot install a head.
 const NamedPage = struct {
@@ -109,13 +167,7 @@ const NamedPage = struct {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const scratch = arena.allocator();
-        const configs = try catalog.deserializeCatalog(scratch, catalogs.enrichments);
-        const config = for (configs) |value| {
-            if (value.kind == .asset and std.mem.eql(u8, value.name, command.producer_name)) break value;
-        } else return error.EnrichmentSourceChanged;
-        const producer = try @import("enrichment/asset_producer.zig").parseProducerConfig(scratch, config.producer_json);
-        if (producer.type != .document_extraction or config.neighbor_context_json.len != 0 or
-            config.context_sources_json.len != 0 or config.source_artifact_name.len != 0) return error.OnlineMergeArtifactTailsUnsupported;
+        const config = try extractionConfig(scratch, command, catalogs);
         const scope = try @import("artifact_generation_scope.zig").extractionKeyAlloc(scratch, source.document_key, config.name);
         var plan = try extraction.Plan.init(a, scope, spec);
         errdefer plan.deinit();
@@ -143,7 +195,7 @@ const NamedPage = struct {
 
 pub const Control = struct {
     command: publication.Command,
-    page: union(enum) { chunks: ChunkPage, named: NamedPage },
+    page: union(enum) { chunks: ChunkPage, named: NamedPage, named_retirement: NamedRetirement },
 
     pub fn deinit(self: *Control) void {
         switch (self.page) {
@@ -156,6 +208,7 @@ pub const Control = struct {
         switch (self.page) {
             .chunks => |*page| try page.stage(a, txn, self.command, authority),
             .named => |*page| try page.stage(txn),
+            .named_retirement => |*page| try page.stage(a, txn, self.command, authority),
         }
     }
 };
@@ -209,6 +262,10 @@ fn validateStage(a: Allocator, txn: anytype, command: publication.Command) !publ
 pub fn prepareControl(a: Allocator, txn: anytype, command: publication.Command, catalogs: inventory.Catalogs) !Control {
     try command.validate(a);
     if (command.mode != .append_chunks and command.mode != .prune_chunks) return error.InvalidBatchRequest;
+    if (command.mode == .prune_chunks) {
+        if (try NamedRetirement.prepare(a, txn, command, catalogs)) |retirement|
+            return .{ .command = command, .page = .{ .named_retirement = retirement } };
+    }
     if (command.mode == .append_chunks and command.mutations.len != 0 and
         (keys.isAssetArtifactKey(command.mutations[0].key) or keys.isDocumentUnitArtifactRecordKey(command.mutations[0].key)))
         return .{ .command = command, .page = .{ .named = try NamedPage.prepare(a, command, catalogs) } };
@@ -489,6 +546,18 @@ test "ordered artifact inventory staged extraction binds page order, producer an
     try std.testing.expectError(error.NotFound, txn.get(prepared.page.named.plan.core.head_key));
     try std.testing.expectError(error.NotFound, txn.get(root));
     try std.testing.expectError(error.NotFound, txn.get(unit));
+    var prune = command;
+    prune.mode = .prune_chunks;
+    prune.mutations = &.{};
+    prune.chunk_generation = .{ .spec = spec.encode(), .retired_through = 0 };
+    prune.publication_digest = prune.digest();
+    var retirement = try prepareControl(a, &txn, prune, catalogs);
+    defer retirement.deinit();
+    try std.testing.expectError(error.ArtifactPublicationPending, retirement.stage(a, &txn));
+    try std.testing.expect(!(try prepared.page.named.plan.core.load(&txn)).retiring);
+    prune.chunk_generation.?.retired_through = 1;
+    prune.publication_digest = prune.digest();
+    try std.testing.expectError(error.ArtifactPublicationPending, prepareControl(a, &txn, prune, catalogs));
     try txn.put(primary, "changed");
     try std.testing.expectError(error.EnrichmentSourceChanged, prepared.stage(a, &txn));
     try Check.run(a, command, catalogs);

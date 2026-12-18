@@ -2063,3 +2063,43 @@ test "ordered artifact proofs bind enrichment assets to their rendered context" 
     scoped.input_digest = scoped.inputCommand().inputDigest();
     try std.testing.expectError(error.ArtifactCatalogCorrupt, scoped.validate());
 }
+
+/// Child jobs and root completion must authenticate the same selected
+/// directory, including the document named by the actual head effect.
+pub fn AcceptedDirectory(comptime Txn: type) type {
+    const Directory = @import("artifact_extraction_generation.zig").View(@typeInfo(Txn).pointer.child);
+    return struct {
+        view: Directory,
+        proof: Owned,
+        position: ?publication.Position,
+
+        pub fn open(alloc: std.mem.Allocator, txn: Txn, authority: publication.Authority, document: []const u8, producer: []const u8) !@This() {
+            const scope = try @import("artifact_generation_scope.zig").extractionKeyAlloc(alloc, document, producer);
+            defer alloc.free(scope);
+            var view = (try Directory.open(alloc, txn, scope)) orelse return error.ArtifactPublicationPending;
+            errdefer view.deinit();
+            if (!std.meta.eql(view.plan.core.spec.authority, authority)) return error.ArtifactCatalogDrift;
+            const head_key = view.plan.core.head_key;
+            var accepted = (try readCurrentForArtifact(alloc, txn, head_key, &view.plan.core.spec.encode())) orelse return error.ArtifactPublicationPending;
+            errdefer accepted.deinit();
+            const proof = accepted.proof;
+            if (proof.producer_kind != .enrichment or proof.producer_scope_key.len != 0 or
+                proof.producer_generation != authority.epoch or
+                !std.mem.eql(u8, proof.producer_name, producer) or
+                !std.mem.eql(u8, proof.producer_artifact_name, producer) or
+                !std.mem.eql(u8, &proof.input_digest, &view.plan.core.spec.input_digest)) return error.ArtifactCatalogCorrupt;
+            const head = for (proof.effects) |effect| {
+                if (std.mem.eql(u8, effect.key, head_key)) break effect;
+            } else return error.ArtifactCatalogCorrupt;
+            if (head.source_index >= proof.sources.len or
+                !std.mem.eql(u8, proof.sources[head.source_index].document_key, document)) return error.ArtifactCatalogCorrupt;
+            return .{ .view = view, .proof = accepted, .position = try publication.artifactRevision(txn, authority.namespace, head_key) };
+        }
+
+        pub fn deinit(self: *@This()) void {
+            self.proof.deinit();
+            self.view.deinit();
+            self.* = undefined;
+        }
+    };
+}
