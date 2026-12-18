@@ -937,6 +937,7 @@ POLICY_FLAGS["record_shared_plan"] = (
     "CHECKPOINT_PAGE_PLAN",
 )
 POLICY_FLAGS["broad_defer"] = (*POLICY_FLAGS["broad"], *POLICY_FLAGS["defer_wide"])
+POLICY_FLAGS["broad_plan"] = (*POLICY_FLAGS["broad"], *POLICY_FLAGS["checkpoint_plan"])
 POLICY_FLAGS["flatten_stages"] = (
     *POLICY_FLAGS["flatten_scans"],
     "FLATTEN_PAGE_PLAN",
