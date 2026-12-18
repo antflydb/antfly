@@ -4308,7 +4308,7 @@ pub const Opened = struct {
         if (loc.vector_offset > size or loc.vector_len > size - loc.vector_offset or loc.residual_offset > size)
             return error.CorruptedVectorBlock;
         const out = request.scratch[0..loc.vector_len];
-        switch (cache.copy(file.shared.identity, loc.vector_offset, 0, out)) {
+        switch (cache.copyExact(file.shared.identity, loc.vector_offset, out)) {
             .hit => {
                 const value = try loc.valueFromPayload(out, &.{});
                 request.cached = true;

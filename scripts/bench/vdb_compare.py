@@ -26,6 +26,8 @@ from pathlib import Path
 
 from vdb_scale import (
     BASE_SCAN_FIELDS,
+    EXACT_ARMS,
+    EXACT_FIELDS,
     MATCHED_LIMITS,
     POLICY_FLAGS,
     PROTECTED_ARMS,
@@ -78,7 +80,12 @@ def scan_costs(rows):
     fields = next(
         (
             schema
-            for schema in (BASE_SCAN_FIELDS, TIMED_SCAN_FIELDS, SCAN_FIELDS)
+            for schema in (
+                BASE_SCAN_FIELDS,
+                TIMED_SCAN_FIELDS,
+                SCAN_FIELDS,
+                EXACT_FIELDS,
+            )
             if isinstance(scans[0], dict) and set(scans[0]) == set(schema)
         ),
         SCAN_FIELDS,
@@ -89,7 +96,7 @@ def scan_costs(rows):
             and set(s) == set(fields)
             and all(type(v) is int and v >= 0 for v in s.values())
             and (
-                fields is not SCAN_FIELDS
+                fields not in (SCAN_FIELDS, EXACT_FIELDS)
                 or s["hbc_native_directory_reuses"] <= s["hbc_native_leaf_scan_hits"]
             )
             for s in scans
@@ -2828,7 +2835,7 @@ def scan_comparison(receipts, device):
     shipping_slots = []
     policies = tuple(r["arm"] for r in receipts)
     check(
-        policies == SCAN_ARMS
+        policies in (SCAN_ARMS, EXACT_ARMS)
         or (
             len(policies) == 2
             and (PROTECTED_ARMS | REFILL_ARMS).get(policies[1]) == policies[0]
@@ -2985,9 +2992,7 @@ def scan_comparison(receipts, device):
     # Compare the same slots across all arms, including queries that finish
     # after a faster probe. Report lost coverage even for a flanking miss.
     paired = {}
-    exposure = (
-        "shipping_exposure" if policies[0] == "shipping" else "timed_rotation_exposure"
-    )
+    exposure = policies[0] + "_exposure"
     for name, slots in (("all", range(32)), (exposure, shipping_slots)):
         shared = sorted(common.intersection(slots))
         paired[name] = {
@@ -2998,7 +3003,43 @@ def scan_comparison(receipts, device):
                 r["arm"]: paired_scan_costs(r["scan_waves"], shared) for r in receipts
             },
         }
-    return {"diagnostic_only": True, "arms": reports, "common_slots": paired}
+    result = {"diagnostic_only": True, "arms": reports, "common_slots": paired}
+    if policies == EXACT_ARMS:
+        result["exact_payloads"] = exact_payload_comparison(receipts, sorted(common))
+    return result
+
+
+def exact_payload_comparison(receipts, slots):
+    """Compare mapped work on identical completed positions, never infer device reads."""
+    result = {"matched": len(slots), "complete": len(slots) == 32}
+    for phase in ("before", "overlap", "after"):
+        sides = []
+        for receipt in receipts:
+            rows = receipt["scan_waves"][phase]["requests"]
+            by_index = {r["i"]: r["scan"] for r in rows if "ms" in r}
+            check(
+                all(set(scan) == set(EXACT_FIELDS) for scan in by_index.values()),
+                "missing exact payload profile",
+            )
+            sides.append([by_index[i] for i in slots])
+        block, requests, size = EXACT_FIELDS[-3:]
+        same_work = all(a[block] == b[block] for a, b in zip(*sides, strict=True))
+        totals = [
+            {key: sum(scan[key] for scan in side) for key in (block, requests, size)}
+            for side in sides
+        ]
+        control, cached = totals
+        result[phase] = {
+            "arms": dict(zip(EXACT_ARMS, totals, strict=True)),
+            "comparable": result["complete"]
+            and same_work
+            and control[block] > 0
+            and control[requests] > 0
+            and control[size] > 0,
+            "mapped_request_difference": cached[requests] - control[requests],
+            "mapped_byte_difference": cached[size] - control[size],
+        }
+    return result
 
 
 def post_drain_evidence(r, last_end):
@@ -5085,7 +5126,7 @@ if __name__ == "__main__":
     mode.add_argument(
         "--scan-interference",
         action="store_true",
-        help="Compare three ordered scan policies or a matched protection or refill pair",
+        help="Compare three ordered scan policies or a matched protection, refill or exact-cache pair",
     )
     mode.add_argument(
         "--partial-ingestion",
@@ -5100,7 +5141,7 @@ if __name__ == "__main__":
     if args.scan_interference:
         if len(args.trials) not in (2, 3):
             parser.error(
-                "expected three scan policies or a matched protection or refill pair"
+                "expected three scan policies or a matched protection, refill or exact-cache pair"
             )
         print(
             json.dumps(
