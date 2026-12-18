@@ -402,6 +402,32 @@ class TestCycles(unittest.TestCase):
         self.assertEqual(
             [c["plan_calls"] for c in parse_plan(source)["cycles"]], [2] * 3
         )
+
+        def interrupted(text, arm="resume"):
+            return node_trial(
+                text, "delta", True, small_delta=True, prefetch=True, interruption=arm
+            )[2]["cycles"]
+
+        trace = source
+        for end in (26624, 27648, 28672):
+            plan = f"info: dense_checkpoint_page_plan sequence={end}"
+            trace = trace.replace(
+                plan,
+                f"info: dense_checkpoint_hints sequence={end} interrupted=1 resumed_calls=1\n"
+                + plan,
+            )
+        self.assertEqual([c["resumed_calls"] for c in interrupted(trace)], [1] * 3)
+        drop = trace.replace("resumed_calls=1", "resumed_calls=0")
+        self.assertEqual([c["interrupted"] for c in interrupted(drop, "drop")], [1] * 3)
+        with self.assertRaises(ValueError):
+            interrupted(trace, "drop")
+        for invalid in (
+            source,
+            drop,
+            trace.replace("interrupted=1", "interrupted=2", 1),
+        ):
+            with self.assertRaises(ValueError):
+                interrupted(invalid)
         with self.assertRaisesRegex(ValueError, "unexpected checkpoint"):
             node_trial(source, "delta", True, small_delta=True)
         for value in ("calls=0 hint_bytes=0", "calls=1 hint_bytes=1048577", "missing"):
