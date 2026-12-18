@@ -1503,7 +1503,7 @@ const RaftTableApplyStateMachine = struct {
     topology_apply_store: ?*DataRaftApplyStore = null,
     statement_server: ?*DataServer = null,
     // Borrowed only for one synchronous leader append under data_raft_mutex.
-    statement_permit: ?struct { group: u64, completed: u64, bytes: []const u8 } = null,
+    statement_permit: ?struct { group: u64, completed: u64, bytes: []const u8, target: ?[32]u8 = null } = null,
 
     applied_mutex: std.atomic.Mutex = .unlocked,
     applied_indexes: std.AutoHashMapUnmanaged(u64, u64) = .empty,
@@ -1545,6 +1545,7 @@ const RaftTableApplyStateMachine = struct {
         const observation = store.observeMergeMembership(self.alloc, context.group_id) catch return error.MembershipChangeFenced;
         const permit = if (self.statement_permit) |p| blk: {
             if (context.group_id != p.group or context.applied_index != p.completed) return error.MembershipChangeFenced;
+            if (!std.meta.eql(observation.statement_target, p.target)) return error.MembershipChangeFenced;
             break :blk p.bytes;
         } else null;
         try admission.checkWithInstall(self.alloc, observation, context, permit);
@@ -5588,6 +5589,9 @@ pub const DataServer = struct {
     initial_fk_retirement_running: std.atomic.Value(bool) = .init(false),
     graph_cleanup_running: std.atomic.Value(bool) = .init(false),
     graph_cleanup_sweep: @import("graph_cleanup_sweep.zig").Sweep = .{},
+    statement_sweep: @import("graph_cleanup_sweep.zig").Sweep = .{},
+    statement_sweeping: std.atomic.Value(bool) = .init(false),
+    statement_retry_ns: std.atomic.Value(u64) = .init(0),
     leann_replication_running: std.atomic.Value(bool) = .init(false),
     leann_replication_sweep: @import("graph_cleanup_sweep.zig").Sweep = .{},
     group_source_sweep: @import("graph_cleanup_sweep.zig").Sweep = .{},
@@ -6737,6 +6741,105 @@ pub const DataServer = struct {
     };
     // Dispatch only: waiting for an applied cleanup entry here would prevent
     // the control/Raft driver from advancing that very entry.
+    fn scheduleStatementClose(self: *DataServer) !void {
+        if (!linked_storage or !@import("../common/data_raft_protocol.zig").statement_v1_ready) return;
+        const runtime = self.backend_runtime orelse return;
+        if (self.data_raft == null or runtime.durable_jobs.executesInline() or self.background_jobs_shutdown.load(.acquire)) return;
+        if (self.dataRaftMonotonicNs() < self.statement_retry_ns.load(.acquire) or self.statement_sweeping.swap(true, .acq_rel)) return;
+        errdefer self.statement_sweeping.store(false, .release);
+        try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = self, .run = runStatementClose, .deinit = finishStatementClose });
+    }
+
+    fn finishStatementClose(ptr: *anyopaque) void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        self.statement_sweeping.store(false, .release);
+    }
+
+    fn runStatementClose(ptr: *anyopaque) !void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (self.background_jobs_shutdown.load(.acquire)) return;
+        const catalog = self.write_source.catalog;
+        const budget = catalog.budget(null);
+        const until = budget.nowNs() +| 100 * std.time.ns_per_ms;
+        const deadline = self.dataRaftMonotonicNs() +| 100 * std.time.ns_per_ms;
+        self.statement_retry_ns.store(deadline, .release);
+        for (0..8) |_| {
+            if (self.background_jobs_shutdown.load(.acquire) or self.dataRaftMonotonicNs() >= deadline) return;
+            const visit = try self.statement_sweep.next(self.alloc, catalog, until) orelse {
+                self.statement_retry_ns.store(self.dataRaftMonotonicNs() +| std.time.ns_per_s, .release);
+                return;
+            };
+            const table = visit.table orelse continue;
+            if (table.statement_timeline == null) continue;
+            self.tryCloseStatementRange(table.name, visit.range.group_id, until, deadline) catch |err| switch (err) {
+                error.NotLeader, error.ReadUnavailable, error.TopologyChanged, error.StorageBusy => continue,
+                else => return err,
+            };
+        }
+    }
+
+    fn tryCloseStatementRange(self: *DataServer, table: []const u8, group: u64, until: u64, deadline: u64) !void {
+        const owner = self.kernel_owner_source orelse return;
+        const before = try captureFrozenReadProof(self, group);
+        const catalog = self.write_source.catalog;
+        const routes = antfly.public_api.table_catalog;
+        var snapshot = try routes.authoritativeTableRoutingSnapshot(self.alloc, catalog, table, until) orelse return;
+        defer snapshot.deinit(self.alloc);
+        if (!snapshot.coversKeyspace()) return;
+        const fence = for (snapshot.ranges) |range| {
+            if (range.group_id != group) continue;
+            const route = snapshot.resolveRouteForKey(range.start_key) orelse return;
+            if (route.group_id != group) return;
+            break snapshot.fenceForRoute(route);
+        } else return;
+        const timeline = fence.statement_timeline orelse return;
+        if (comptime @hasField(@TypeOf(fence.route), "execution")) {
+            if (fence.route.execution != .raft) return;
+        }
+        const owner_deadline = owner.catalog.budget(null).nowNs() +| (deadline -| self.dataRaftMonotonicNs());
+        var desc = try owner.loadDescriptorWithDeadline(self.alloc, group, table, owner_deadline);
+        defer desc.deinit(self.alloc);
+        const probe = try owner.probeResidentTimeline(group, table, desc, timeline.lineage) orelse return;
+        const commands = @import("statement_entry.zig");
+        const target: commands.Target = .{ .table = table, .fence = &fence, .descriptor = desc.view() };
+        const digest = try target.admissionDigest(self.alloc);
+        // Encode and revalidate the catalog outside the Raft critical section.
+        const through = probe.progress.idleClose(self.dataRaftRealtimeNs()) orelse return;
+        const encoded = try commands.encode(self.alloc, target, .{ .close = through }, null);
+        defer self.alloc.free(encoded);
+        const admission_source = &(self.data_raft_apply orelse return).write_source;
+        const admission_deadline = admission_source.catalog.budget(null).nowNs() +| (deadline -| self.dataRaftMonotonicNs());
+        var guard = try admission_source.acquireRoutedWriteAdmission(self.alloc, table, fence, admission_deadline, .none);
+        defer guard.deinit();
+        try routes.validateCatalogRouteFenceUntil(self.alloc, catalog, table, fence, until);
+        if (!self.data_raft_mutex.tryLock()) return;
+        defer self.data_raft_mutex.unlock();
+        const proof = try self.statementBarrierLocked(group, before);
+        const host = self.data_raft.?.host.http_host.host;
+        const status = host.raftStatus(group) orelse return error.NotLeader;
+        const apply = self.data_raft_apply orelse return;
+        if (status.conf_state.voters_outgoing.len != 0 or
+            apply.statement_permit != null or apply.statement_server != self or apply.kernel_owner_source != owner) return;
+        if (!try commands.admitsClose(target, before, probe, .{
+            .group_id = group,
+            .local_leader = true,
+            .incarnation = proof.incarnation,
+            .mount = proof.local_mount,
+            .term = proof.term,
+            .committed = status.hard.commit_index,
+            .completed = proof.applied_index,
+            .current_term_barrier = .{ .term = proof.term, .index = proof.applied_index },
+            .activation = timeline,
+            .maintenance_allowed = true,
+            .outstanding_index = null,
+        }, status.last_index)) return;
+        if (self.background_jobs_shutdown.load(.acquire) or self.dataRaftMonotonicNs() >= deadline) return;
+        apply.statement_permit = .{ .group = group, .completed = proof.applied_index, .bytes = encoded, .target = digest };
+        defer apply.statement_permit = null;
+        var accepted: ?u64 = null;
+        try host.proposeWithReceipt(group, encoded, &accepted);
+    }
+
     fn runGraphEndpointCleanupRound(self: *DataServer) !void {
         const raft = self.data_raft orelse return;
         const runtime = self.backend_runtime orelse return;
@@ -9726,6 +9829,9 @@ pub const DataServer = struct {
         self.runGroupSourceRound() catch |err| {
             std.log.warn("group source dispatch deferred err={s}", .{@errorName(err)});
         };
+        self.scheduleStatementClose() catch |err| {
+            std.log.warn("statement close scheduling deferred err={s}", .{@errorName(err)});
+        };
         self.runGraphEndpointCleanupRound() catch |err| {
             std.log.warn("graph endpoint cleanup deferred err={s}", .{@errorName(err)});
         };
@@ -10096,6 +10202,7 @@ pub const DataServer = struct {
         self.group_source_sweep.deinit();
         if (self.group_source_worker) |*worker| worker.deinit();
         self.graph_cleanup_sweep.deinit();
+        self.statement_sweep.deinit();
         self.leann_replication_sweep.deinit();
         self.initial_fk_retirement_recovery_cursor.deinit();
         self.initial_fk_retirement_gc_cursor.deinit();
@@ -43558,6 +43665,9 @@ fn consumerTests() type {
             // A positive decoder probe is not leader authority.
             server.data_raft = null;
             var accepted: ?u64 = null;
+            // The probe must never open a cold owner to advance idle time.
+            server.kernel_owner_source = null;
+            try server.tryCloseStatementRange("docs", 21, deadline, deadline);
             try std.testing.expectError(error.NotLeader, server.appendStatementInstallLocked(21, .{
                 .incarnation = 7,
                 .term = 2,

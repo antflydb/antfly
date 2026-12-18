@@ -4924,7 +4924,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         };
     }
 
-    fn loadDescriptorWithDeadline(
+    pub fn loadDescriptorWithDeadline(
         self: *ProvisionedKernelOwnerSource,
         alloc: std.mem.Allocator,
         group_id: u64,
@@ -5965,6 +5965,19 @@ pub const ProvisionedKernelOwnerSource = struct {
     ) !?Lease {
         var descriptor = try self.loadDescriptor(self.alloc, group_id, table_name);
         defer descriptor.deinit(self.alloc);
+        return self.borrowObservation(group_id, table_name, descriptor);
+    }
+
+    /// Read progress only from an existing owner. Metadata discovery and
+    /// native I/O both run outside proposal serialization.
+    pub fn probeResidentTimeline(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8) !?@import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe {
+        var lease = try self.borrowObservation(group, table, descriptor) orelse return null;
+        defer lease.deinit();
+        const timeline = try lease.owner().timelineOwner(table, group);
+        return timeline.probeTimeline(lineage);
+    }
+
+    fn borrowObservation(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, descriptor: LoadedDescriptor) !?Lease {
         // Observation cannot change residency. A cold open reserves lifecycle
         // changes until dense recovery completes, but only the short state
         // lock is needed to borrow a validated, already resident sibling.

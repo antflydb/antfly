@@ -1082,14 +1082,24 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // which can include a local fallback on legacy commands.
                 const effect: Receipt.Effect = if (opts.timeline_assignment) |at|
                     .{ .explicit = at }
-                else if (opts.transaction_resolution != null)
-                    .legacy_resolution
+                else if (opts.transaction_resolution) |resolution|
+                    // Probe duplicate disposition here. The transaction
+                    // manager owns the actual receipt for a stamped decision.
+                    if (resolution.timeline_decision != null) .metadata else .legacy_resolution
                 else
                     .{ .rows = .{ .batch = &incoming_req, .clock = opts.timeline_clock } };
                 ordered_writes = (try timeline_receipt.prepareAt(S.ownerField(self, "core").*.store, identity, effect, .{
                     .root = S.ownerField(self, "root_incarnation").*,
                     .namespace = S.ownerField(self, "core").*.identity_namespace,
                 })) orelse {
+                    if (opts.transaction_resolution) |resolution| {
+                        if (resolution.timeline_decision) |stamp| try transactions_mod.verifyDecisionReplay(
+                            S.ownerField(self, "core").*.store,
+                            resolution.txn_id,
+                            resolution.commit_version,
+                            stamp,
+                        );
+                    }
                     unlockProfiledApply(self, profile, &apply_mutex_held, apply_lock_acquired_ns);
                     return;
                 };
@@ -1271,7 +1281,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         resolution.status,
                         resolution.commit_version,
                         .{
-                            .completion_writes = completion_writes,
+                            .timeline_decision = resolution.timeline_decision,
+                            .completion_writes = if (resolution.timeline_decision != null) &.{} else completion_writes,
                             .resolved_participant = resolution.resolved_participant,
                             .expected_intent_revision = resolution.expected_intent_revision,
                             .known_intent_keys = resolution.intent_keys,
@@ -3347,7 +3358,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         .expected_intent_revision = resolution.expected_intent_revision,
                         .known_intent_keys = resolution.intent_keys,
                         .skip_all_intent_application = relationalColumns(self) != null,
-                        .completion_writes = if (ordered_apply_receipt_write) |write| &.{write} else &.{},
+                        .timeline_decision = resolution.timeline_decision,
+                        .completion_writes = if (resolution.timeline_decision != null) &.{} else if (ordered_apply_receipt_write) |write| &.{write} else &.{},
                         .resolved_participant = resolution.resolved_participant,
                     },
                 );
@@ -4169,6 +4181,32 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return barrier;
         }
 
+        fn resolutionBinding(self: anytype) @import("../statement_range.zig").Binding {
+            return .{ .root = S.ownerField(self, "root_incarnation").*, .namespace = S.ownerField(self, "core").*.identity_namespace };
+        }
+
+        fn resolutionDisposition(self: anytype, identity: OrderedApplyReceipt, decision: ?transactions_mod.TimelineDecision, id: transactions_mod.TxnId, version: u64) !@import("apply_receipts.zig").OrderedApplyDisposition {
+            const store = S.ownerField(self, "core").*.store;
+            var receipt: @import("../statement_range.zig").MetadataReceipt = .{};
+            if (try receipt.prepareAt(store, identity, if (decision == null) .legacy_resolution else .metadata, resolutionBinding(self)) != null) return .apply;
+            if (decision) |stamp| try transactions_mod.verifyDecisionReplay(store, id, version, stamp);
+            return .already_applied;
+        }
+
+        /// Ordered internal phase two. TxnManager commits the decision,
+        /// primary rows, replay append and receipt in one native batch.
+        pub fn resolveTimelineDecision(self: anytype, id: transactions_mod.TxnId, version: u64, decision: transactions_mod.TimelineDecision) !void {
+            const binding = resolutionBinding(self);
+            if (!std.meta.eql(decision.entry.owner.incarnation, binding.domain() orelse return error.InvalidTimelineOwner))
+                return error.InvalidTimelineOwner;
+            const status: transactions_mod.TxnStatus = if (decision.commit != null) .committed else .aborted;
+            const receipt: OrderedApplyReceipt = .{ .term = decision.entry.term, .index = decision.entry.index };
+            var preparation: RequestPreparationContext = undefined;
+            preparation.init(self);
+            defer preparation.deinit();
+            resolvePreparedDecision(self, decision, id, status, version, .write, .none, receipt, null, &preparation.guard) catch |err| return preparation.mapError(err);
+        }
+
         pub fn resolveTransactionIntentsInternal(
             self: anytype,
             txn_id: transactions_mod.TxnId,
@@ -4205,6 +4243,21 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             resolved_participant: ?[]const u8,
             preparation: *PreparedRowAllocator,
         ) !void {
+            return resolvePreparedDecision(self, null, txn_id, status, commit_version, sync_level, visibility_cancellation, ordered_receipt, resolved_participant, preparation);
+        }
+
+        fn resolvePreparedDecision(
+            self: anytype,
+            decision: ?transactions_mod.TimelineDecision,
+            txn_id: transactions_mod.TxnId,
+            status: transactions_mod.TxnStatus,
+            commit_version: u64,
+            sync_level: types.SyncLevel,
+            visibility_cancellation: types.CancellationToken,
+            ordered_receipt: ?OrderedApplyReceipt,
+            resolved_participant: ?[]const u8,
+            preparation: *PreparedRowAllocator,
+        ) !void {
             const alloc = preparation.allocator();
             // Ordered apply must never await work whose publication needs a
             // subsequent Raft entry. The request coordinator owns the derived
@@ -4224,20 +4277,22 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 defer S.ownerField(self, "core").*.unlockApply();
                 var marker_value_buf: [ordered_apply_receipt_value_len]u8 = undefined;
                 const marker_writes: []const docstore_mod.KVPair = if (ordered_receipt) |identity| blk: {
-                    switch (try orderedApplyDisposition(try readOrderedApplyReceipt(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store), identity)) {
+                    switch (try resolutionDisposition(self, identity, decision, txn_id, commit_version)) {
                         .already_applied => return,
                         .apply => {},
                     }
                     break :blk &.{orderedApplyReceiptWrite(identity, &marker_value_buf)};
                 } else &.{};
                 _ = S.ownerField(self, "core").*.resolveTransactionIntentsWithExtraBatch(txn_id, status, commit_version, .{
-                    .completion_writes = marker_writes,
+                    .timeline_decision = decision,
+                    .completion_writes = if (decision != null) &.{} else marker_writes,
                     .resolved_participant = resolved_participant,
                 }) catch |err| switch (err) {
                     // An abort decision for a participant that was declared but
                     // never enlisted is already satisfied. Treat it as an
                     // idempotent no-op so coordinator recovery can acknowledge it.
                     transactions_mod.TxnError.TxnNotFound => {
+                        if (decision != null) return err;
                         if (marker_writes.len != 0) try S.ownerField(self, "core").*.store.putBatch(marker_writes, &.{});
                         return;
                     },
@@ -4263,7 +4318,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
                     var marker_value_buf: [ordered_apply_receipt_value_len]u8 = undefined;
                     const marker_writes: []const docstore_mod.KVPair = if (ordered_receipt) |identity| blk: {
-                        switch (try orderedApplyDisposition(try readOrderedApplyReceipt(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store), identity)) {
+                        errdefer S.ownerField(self, "core").*.unlockApply();
+                        switch (try resolutionDisposition(self, identity, decision, txn_id, commit_version)) {
                             .already_applied => {
                                 S.ownerField(self, "core").*.unlockApply();
                                 return;
@@ -4284,7 +4340,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         status,
                         commit_version,
                         .{
-                            .completion_writes = marker_writes,
+                            .timeline_decision = decision,
+                            .completion_writes = if (decision != null) &.{} else marker_writes,
                             .resolved_participant = resolved_participant,
                             .expected_intent_revision = intents.revision,
                             .known_intent_keys = intent_keys,
@@ -4325,6 +4382,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     .ordered_apply_receipt = ordered_receipt,
                     .durable_rows = &durable_rows,
                     .transaction_resolution = .{
+                        .timeline_decision = decision,
                         .txn_id = txn_id,
                         .status = status,
                         .commit_version = commit_version,

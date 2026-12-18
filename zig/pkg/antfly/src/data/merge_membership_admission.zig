@@ -37,6 +37,7 @@ pub const Receiver = struct {
 pub const Observation = struct {
     applied_index: u64 = 0,
     statement_installed: bool = false,
+    statement_target: ?[32]u8 = null,
     source_scope: ?source.Scope = null,
     receiver: ?Receiver = null,
 };
@@ -129,6 +130,13 @@ pub fn checkWithInstall(alloc: std.mem.Allocator, observed: Observation, context
             return error.MembershipChangeFenced;
         } else if (observed.statement_installed) {
             if (context.origin != .local or uncertain or pending_configuration or fenced) return error.MembershipChangeFenced;
+            // Every stamped command was checked against the leader's
+            // current route. Never inherit that authority for another
+            // member of a batch or for a forwarded proposal.
+            if (context.conf_state.voters_outgoing.len != 0) return error.MustLeaveJointFirst;
+            if (context.proposed_entries.len != 1 or observed.applied_index != context.applied_index or
+                !std.mem.eql(u8, permit orelse return error.MembershipChangeFenced, entry.data))
+                return error.MembershipChangeFenced;
         } else if (try acquires(alloc, entry.data)) {
             if (uncertain) return error.MembershipChangeFenced;
             if (pending_configuration) return error.PendingConfChange;
@@ -224,6 +232,18 @@ test "membership reducer rejects acquire plus configuration in either batch orde
     try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, plain, context, install));
     context.proposed_entries = entries[0..1];
     const installed: Observation = .{ .applied_index = 3, .statement_installed = true };
+    const stamped = "{\"table\":\"docs\",\"batch\":null,\"statement_v1\":{}}";
+    const proposal = raft.Entry{ .index = 4, .data = @constCast(stamped) };
+    context.proposed_entries = &.{proposal};
+    try std.testing.expect(try needsObservation(std.testing.failing_allocator, context.proposed_entries));
+    try std.testing.expectError(error.MembershipChangeFenced, check(alloc, installed, context));
+    try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, installed, context, install));
+    try checkWithInstall(alloc, installed, context, stamped);
+    context.origin = .forwarded;
+    try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, installed, context, stamped));
+    context.origin = .local;
+    context.proposed_entries = &.{ proposal, proposal };
+    try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, installed, context, stamped));
     const legacy = raft.Entry{ .index = 4, .data = ordinary };
     context.proposed_entries = &.{legacy};
     try std.testing.expectError(error.MembershipChangeFenced, check(alloc, installed, context));

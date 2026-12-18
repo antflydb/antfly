@@ -447,9 +447,30 @@ const TimelineEffect = struct {
     }
 };
 
+/// Validate terminal evidence even when the ordered marker already
+/// covers this position. Reclaimed evidence cannot authorize a new ack.
+pub fn verifyDecisionReplay(store: *DocStore, id: TxnId, version: u64, decision: TimelineDecision) !void {
+    var read = try store.beginProbeTxn();
+    defer read.abort();
+    const marker = try visibility_receipts.readOrderedApplyReceiptTxn(&read) orelse return error.InvalidTimelinePosition;
+    try range_visibility.verifyHead(&read, decision.entry.owner, marker);
+    const evidence = try range_visibility.outcome(&read, id) orelse return error.MissingTimelineDecision;
+    if (!std.meta.eql(evidence.commit, decision.commit)) return error.InvalidTimelineDecision;
+    const record = try decodeRecord(try read.get(&makeRecordKey(id)));
+    if (!record.intents_resolved_known or !record.intents_resolved or
+        (if (decision.commit != null) record.status != .committed or record.commit_version != version else record.status != .aborted))
+        return error.InvalidTimelineDecision;
+}
+
+pub const TimelineDecision = struct {
+    entry: range_visibility.Entry,
+    commit: ?VisibilityTime,
+    votes: []const TimelineVote = &.{},
+};
+
 pub const ResolutionExtraBatch = struct {
     /// Only an authenticated durable phase-two decision may supply this.
-    timeline_decision: ?struct { entry: range_visibility.Entry, commit: ?VisibilityTime, votes: []const TimelineVote = &.{} } = null,
+    timeline_decision: ?TimelineDecision = null,
     /// Borrowed through this resolution attempt. Terminal-decision retries do
     /// not attach it: they must never re-certify already applied row effects.
     commit_participant: ?@import("commit_participant.zig").Participant = null,

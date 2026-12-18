@@ -1350,6 +1350,7 @@ pub const RaftApplyStore = struct {
             defer route.deinit();
             if (route.value.installed.index > result.applied_index) return error.InvalidTimelinePosition;
             result.statement_installed = true;
+            result.statement_target = try route.value.target().admissionDigest(alloc);
         }
         const reservation = group_store.store.get(alloc, try arbitration.reservationKey(&key_buf, group_id)) catch |err| switch (err) {
             error.NotFound => null,

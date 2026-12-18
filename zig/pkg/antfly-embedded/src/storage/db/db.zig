@@ -28307,6 +28307,7 @@ pub const DB = struct {
         );
     }
 
+    pub const resolveTimelineDecision = local_mutation.resolveTimelineDecision;
     pub const resolveTransactionIntentsInternal = local_mutation.resolveTransactionIntentsInternal;
 
     pub const resolveTransactionIntentsPrepared = local_mutation.resolveTransactionIntentsPrepared;

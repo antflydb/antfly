@@ -75,6 +75,76 @@ fn statsAllocationFailure(a: std.mem.Allocator) !void {
     return error.MissingStats;
 }
 
+test "retained read client search cohort resolves prepared documents and visibility in one database mutation" {
+    const imports = @import("antfly_local_sources");
+    const tx = imports.storage_transactions;
+    const receipts = imports.storage_statement_read_fence.test_receipts;
+    const T = imports.storage_statement_read_fence.timeline.Time;
+    const a = std.testing.allocator;
+    var path = try TestDirectory.init("statement-phase-two");
+    defer path.cleanup();
+    const options = db_mod.OpenOptions{ .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 }, .start_optional_runtimes = false, .start_index_workers = false };
+    const id: tx.TxnId = @splat(11);
+    const value = "{\"n\":17}";
+    const lineage: [16]u8 = @splat(2);
+    {
+        var db = try db_mod.DB.open(a, path.path(), options);
+        defer db.close();
+        const domain = db.statementBinding().domain() orelse return error.InvalidTimelineOwner;
+        const owner = receipts.visibility.Owner{ .incarnation = domain, .lineage = lineage };
+        _ = try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, T.tick(1), imports.storage_statement_read_fence.RankedRead.rangeDigest("", ""));
+        var manager = try tx.TxnManager.init(a, db.core.store);
+        defer manager.deinit();
+        try manager.initTransaction(id, 100);
+        try db.core.writeIntentsExtraBatch(id, &.{.{ .key = "b", .value = value }}, &.{}, .{
+            .timeline_vote = .{
+                .entry = .{ .owner = owner, .term = 1, .index = 2, .predecessor = 1 },
+                .assignment = .{ .physical = 2, .dependency = T.tick(1), .proposed = T.tick(3) },
+            },
+        });
+        try db.applyOrderedTimelineClose(.{ .term = 1, .index = 3 }, owner, T.tick(9));
+        var decision: tx.TimelineDecision = .{
+            .entry = .{ .owner = owner, .term = 2, .index = 4, .predecessor = 3 },
+            .commit = T.tick(5),
+        };
+        decision.entry.owner.incarnation[0] ^= 1;
+        try std.testing.expectError(error.InvalidTimelineOwner, db.resolveTimelineDecision(id, 200, decision));
+        try std.testing.expect(try manager.hasIntents(id));
+        decision.entry.owner = owner;
+        try db.resolveTimelineDecision(id, 200, decision);
+        decision.entry.term += 1;
+        try std.testing.expectError(error.ConflictingOrderedApplyReceipt, db.resolveTimelineDecision(id, 200, decision));
+        decision.entry.term -= 1;
+        try std.testing.expectError(error.InvalidTimelineDecision, db.resolveTimelineDecision(id, 201, decision));
+        decision.commit = T.tick(6);
+        try std.testing.expectError(error.InvalidTimelineDecision, db.resolveTimelineDecision(id, 200, decision));
+        decision.commit = T.tick(5);
+        try db.resolveTimelineDecision(id, 200, decision);
+        try std.testing.expect(!try manager.hasIntents(id));
+        const other: tx.TxnId = @splat(12);
+        try manager.initTransaction(other, 201);
+        const abort: tx.TimelineDecision = .{
+            .entry = .{ .owner = owner, .term = 2, .index = 5, .predecessor = 4 },
+            .commit = null,
+        };
+        try db.resolveTimelineDecision(other, 202, abort);
+        try db.resolveTimelineDecision(other, 202, abort);
+        try db.resolveTimelineDecision(id, 200, decision);
+    }
+    var reopened = try db_mod.DB.open(a, path.path(), options);
+    defer reopened.close();
+    const row = try reopened.get(a, "b") orelse return error.MissingProjection;
+    defer a.free(row);
+    try std.testing.expectEqualStrings(value, row);
+    const state = try reopened.probeTimeline(lineage) orelse return error.MissingTimelineBaseline;
+    try std.testing.expectEqual(5, state.progress.position.index);
+    try std.testing.expectEqual(T.tick(9), state.progress.closed);
+    var read = try reopened.core.store.beginReadTxn();
+    defer read.abort();
+    const decision = try receipts.visibility.outcome(&read, id) orelse return error.MissingTimelineDecision;
+    try std.testing.expectEqual(T.tick(5), decision.commit.?);
+}
+
 test "retained read client search cohort distinguishes transaction debt from primary and replay contention" {
     const a = std.testing.allocator;
     var path = try TestDirectory.init("statement-fence-debt");
@@ -319,7 +389,27 @@ test "retained read client search cohort intersects native primary pins after co
     try std.testing.expect(l.held == null and r.held == null);
     const probe = try right.probeTimeline(idle.lineage) orelse return error.ExpectedIdleProbe;
     try std.testing.expectEqualDeep(idle, probe.progress.owner);
-    try Stamp.apply(&right, &right_route, .{ .term = 3, .index = 95 }, &try Stamp.encode(&right_route, .{ .close = probe.progress.idleClose(15) orelse return error.ExpectedIdleClose }), null, false);
+    const idle_target: ordered.Target = .{ .table = "docs", .fence = &right_route, .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 34, .range_id = 34 } } };
+    const idle_proof: imports.storage_read_consistency.ReadSafetyBarrier.FrozenProof = .{ .incarnation = 78, .term = 3, .applied_index = 94, .local_mount = 6 };
+    const idle_admission: @import("../data/statement_close.zig").Admission = .{
+        .group_id = 34,
+        .local_leader = true,
+        .incarnation = 78,
+        .mount = 6,
+        .term = 3,
+        .committed = 94,
+        .completed = 94,
+        .current_term_barrier = .{ .term = 3, .index = 94 },
+        .activation = timeline,
+        .maintenance_allowed = true,
+        .outstanding_index = null,
+    };
+    // A replacement scheduler lost its in-memory outstanding index.
+    try std.testing.expect(!try ordered.admitsClose(idle_target, idle_proof, probe, idle_admission, 95));
+    try std.testing.expect(try ordered.admitsClose(idle_target, idle_proof, probe, idle_admission, 94));
+    const close = try ordered.encode(a, idle_target, .{ .close = probe.progress.idleClose(15) orelse return error.ExpectedIdleClose }, null);
+    defer a.free(close);
+    try ordered.apply(a, &right, idle_target, .{ .term = 3, .index = 95 }, close, false);
     for (0..2) |round| {
         var current = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts);
         defer current.deinit();
