@@ -1755,27 +1755,7 @@ class ThreeByThreeBackupCluster:
             return None if current is None else self.metadata_public_urls[current - 1]
 
         for node_id in self.data_node_ids if node_ids is None else node_ids:
-            proof = subprocess.run(
-                [
-                    self.cli_binary,
-                    "internal",
-                    "store-root",
-                    "proof",
-                    "--replica-root-dir",
-                    str(self.root / f"data-{node_id}-replicas"),
-                    "--metadata-incarnation",
-                    incarnation,
-                    "--node-id",
-                    str(node_id),
-                    "--store-id",
-                    str(node_id),
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-                cwd=REPO_ROOT,
-            )
-            proof = json.loads(proof.stdout)
+            proof = self._store_root_proof(node_id, incarnation)
             if (self.backend == "quepaxa" and not self.auth_enabled) or (
                 self.backend == "raft" and not self.metadata_auth_enabled
             ):
@@ -1789,6 +1769,29 @@ class ThreeByThreeBackupCluster:
                     proof,
                     resolve_api_url=current_api_url,
                 )
+
+    def _store_root_proof(self, node_id, incarnation):
+        proof = subprocess.run(
+            [
+                self.cli_binary,
+                "internal",
+                "store-root",
+                "proof",
+                "--replica-root-dir",
+                str(self.root / f"data-{node_id}-replicas"),
+                "--metadata-incarnation",
+                incarnation,
+                "--node-id",
+                str(node_id),
+                "--store-id",
+                str(node_id),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            cwd=REPO_ROOT,
+        )
+        return json.loads(proof.stdout)
 
     def _enroll_root_internally(self, proof: dict) -> None:
         identity = proof["identity"]
@@ -3599,6 +3602,24 @@ def _replication_backends(**options):
 
 
 both_replication_backends = _replication_backends()
+
+
+@_replication_backends(auth_enabled=True, metadata_auth_enabled=False)
+def test_store_root_enrollment_survives_cold_catalog(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    incarnation = cluster.metadata_snapshot(0)["status"]["metadata_incarnation"]
+    proof = cluster._store_root_proof(cluster.data_node_ids[0], incarnation)
+    with requests.Session() as session:
+        _enroll_store_root_once(session, cluster.data_api_urls[0], proof)
+        cluster.restart_cold_majority(metadata=True)
+        response = session.post(
+            cluster.data_api_urls[1] + "/store-roots/enrollment-status",
+            json=proof["identity"],
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            timeout=15,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json() == proof["identity"]
 
 
 @pytest.mark.parametrize(
