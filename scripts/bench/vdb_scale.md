@@ -1533,6 +1533,59 @@ reserved and used bytes per checkpoint together with physical reads
 per row through catch-up and validation. Leave retention opt-in until
 both read windows improve without compromising serving or recovery.
 
+### Compact scan membership in the same node buffer
+
+For large nodes, the centroid bytes can consume most of the 32 MiB
+prefix budget. Once the centroid writer consumes a node, the scan pass
+needs only its leaf flag and member IDs. `flatten_members` reuses that
+space in node order and appends subsequent memberships until the buffer
+fills. A complete packed prefix bypasses compaction. Missing entries
+and pressure-triggered releases use ordinary node resolution. The
+buffer belongs to one builder and has no persisted representation.
+
+For the Linux screen, use a test-only 128 KiB budget in both arms to
+force a partial prefix at 4,096 rows and 1,536 dimensions.
+
+```sh
+ANTFLY_BENCH_FLATTEN_MEMBERS=1 ANTFLY_BENCH_SYNTHETIC_DIMS=1536 \
+  scripts/bench/run_hbc_flatten.sh "$binary" "$device" "$number" "$out"
+```
+
+Compare retained inputs and a forced eviction immediately before the
+scan. Both controls retain packed nodes. Require identical output hashes,
+ordered results, recall counts and WAL bytes. A treatment that cannot
+serve additional scan nodes is inconclusive. Compare physical scan reads,
+total reads, bytes and wall time independently. The small test cap has no
+effect in a production build.
+
+For a sustained comparison, append `flatten_members` to the
+`flatten_prefix` arms and use `--policy flatten_members`. The comparison
+requires at least one planned full publication with more scan hits than
+centroid hits, and checks that the control lacks compact memberships.
+`prefix_used` reports the representation retained for scans and
+`prefix_reserved` reports the full allocation.
+
+The local Linux screen (4 vCPUs, 8 GiB, 300 read IOPS) held the
+centroid pass at 19 hits and raised scan hits from 18 to 45. Both
+orders of each comparison matched on the 5,305,622-byte output hash,
+all eight ordered queries at five boundaries, 635/800 recall hits
+and the 832,957-byte WAL prefix. The first control overlapped the end
+of a separate native fixture on the host. Treat timings as exploratory.
+
+| Pages before scan | Buffer | Scan reads | Total reads | Total read bytes | Build ms | Build and publish ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Retained | Packed | 17, 16 | 92, 91 | 1,478,656 | 107, 126 | 163, 133 |
+| Retained | Compact | 17, 16 | 92, 91 | 1,478,656 | 119, 117 | 174, 125 |
+| Evicted | Packed | 43, 42 | 123, 122 | 1,794,048 | 227, 377 | 293, 421 |
+| Evicted | Compact | 40, 40 | 120, 120 | 1,720,320 | 205, 184 | 212, 193 |
+
+Compaction saved 72 KiB after eviction. With retained pages the two
+configurations read the same bytes and timings overlapped. This is a
+small checkpoint read optimization. It leaves write volume unchanged
+and does not establish a sustained throughput improvement. Keep it
+opt-in. Linux binary SHA-256 was
+`44e3b58dea198b3e4f4b1479abc05eac60e8d86d3fce102dbc3f482a31b6543f`.
+
 ### Isolating delta and full checkpoint planning
 
 Use the same cold suffix, hash, eviction and restart settings as the

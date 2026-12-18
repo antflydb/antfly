@@ -1462,7 +1462,12 @@ def checkpoint_work(path):
                 "prefix_scans",
             )
             prefix_hit = False
-            if name == "published" and any(k in fields for k in prefix_fields):
+            compact = "prefix_compact" in fields
+            if name == "published" and (
+                compact or any(k in fields for k in prefix_fields)
+            ):
+                if compact:
+                    counts["member_attempts"] = counts.get("member_attempts", 0) + 1
                 counts["prefix_attempts"] = counts.get("prefix_attempts", 0) + 1
                 reserved, used, centroids, scans = (
                     int(fields[k]) if fields.get(k, "").isdecimal() else -1
@@ -1472,7 +1477,9 @@ def checkpoint_work(path):
                     fields.get("kind") != "full"
                     or not 0 < reserved <= 32 * 1024**2
                     or not 0 <= used <= reserved
-                    or not 0 <= scans <= centroids <= used // 12
+                    or (compact and fields["prefix_compact"] != "1")
+                    or not 0 <= centroids <= (reserved if compact else used) // 12
+                    or not 0 <= scans <= (used // 13 if compact else centroids)
                 ):
                     counts["invalid_prefix"] = counts.get("invalid_prefix", 0) + 1
                 else:
@@ -1527,6 +1534,10 @@ def checkpoint_work(path):
                         "directory_plan_calls",
                     )
                 ):
+                    if prefix_hit and compact and scans > centroids > 0:
+                        counts["member_extensions"] = (
+                            counts.get("member_extensions", 0) + 1
+                        )
                     if prefix_hit:
                         counts["prefix_plans"] = counts.get("prefix_plans", 0) + 1
                     counts["combined_full_plans"] = (
@@ -3902,6 +3913,7 @@ POLICY_PARENT = {
     "coalesce_growth": "defer_obsolete",
     "obsolete_full_cost": "coalesce_growth",
     "flatten_prefix": "flatten_centroids",
+    "flatten_members": "flatten_prefix",
     "flatten_centroids": "flatten_inputs",
     "flatten_window": "flatten_defer",
     "broad_flatten": "broad",
@@ -4023,6 +4035,7 @@ def comparison_arms(checkpoint_policies, policy):
             "broad_refill",
             "flatten_centroids",
             "flatten_prefix",
+            "flatten_members",
             "flatten_stages",
             "delta_paired",
             "planned_paired",
@@ -4401,11 +4414,19 @@ def review_checkpoint_stages(receipts, arm, report):
             continue
         if (
             not combined
-            and arm not in ("flatten_inputs", "flatten_centroids", "flatten_prefix")
+            and arm
+            not in (
+                "flatten_inputs",
+                "flatten_centroids",
+                "flatten_prefix",
+                "flatten_members",
+            )
             and label not in ("shipping", arm)
         ):
             continue
-        if label == "flatten_prefix" and arm != label:
+        if label == "flatten_members" and arm != label:
+            continue
+        if label == "flatten_prefix" and arm not in (label, "flatten_members"):
             continue
         if arm == "flatten_inputs" and label == "flatten_centroids":
             continue
@@ -4427,9 +4448,19 @@ def review_checkpoint_stages(receipts, arm, report):
                 exercised = False
         both = label in ("checkpoint_stages", "logical_stages", "logical_reopen")
         delta = both or label == "checkpoint_plan"
-        inputs = label in ("flatten_inputs", "flatten_centroids", "flatten_prefix")
+        inputs = label in (
+            "flatten_inputs",
+            "flatten_centroids",
+            "flatten_prefix",
+            "flatten_members",
+        )
         full = both or label == "flatten_stages" or inputs
-        retained = label == "flatten_prefix"
+        retained = label in ("flatten_prefix", "flatten_members")
+        if (label == "flatten_members") != bool(events.get("member_attempts")) or (
+            label == "flatten_members" and not events.get("member_extensions")
+        ):
+            findings.append("unexpected_member_retention_" + label)
+            exercised = False
         if (
             events.get("invalid_prefix")
             or bool(events.get("prefix_plans")) != retained
@@ -4510,6 +4541,7 @@ def review_checkpoint_stages(receipts, arm, report):
             "flatten_inputs",
             "flatten_centroids",
             "flatten_prefix",
+            "flatten_members",
         ):
             comparison = review(candidate, metrics, stats)
             report["percent_vs_" + label] = comparison["percent_vs_shipping"]
@@ -4740,6 +4772,7 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 "flatten_inputs",
                 "flatten_centroids",
                 "flatten_prefix",
+                "flatten_members",
             ):
                 triggered = review_checkpoint_stages(receipts, arm, report)
             elif arm == "logical_wal":

@@ -6863,11 +6863,61 @@ const FlattenNodePrefix = struct {
     sealed: bool = false,
     cursors: [2]usize = .{ 0, 0 },
     hits: [2]usize = .{ 0, 0 },
+    compact: bool = false,
+    compact_used: usize = 0,
+    compact_through: u64 = 0,
+    compact_full: bool = false,
+
+    // After a centroid has been emitted only the leaf flag and IDs are
+    // needed. Reuse consumed space, never overwriting the next packed node.
+    // Later uncached nodes can then extend the scan prefix at no extra charge.
+    const Membership = struct {
+        is_leaf: bool,
+        ids_bytes: []const u8,
+
+        fn decode(bytes: []const u8) !Membership {
+            const node = try vectorindex_hbc.decodePackedNodeValue(bytes);
+            return .{ .is_leaf = node.header.is_leaf, .ids_bytes = node.ids_bytes };
+        }
+    };
+
+    fn retainMembership(self: *@This(), id: u64, member: Membership) void {
+        if (!self.compact or self.compact_full or self.bytes.len == 0) return;
+        const limit = if (self.cursors[0] == self.used) self.bytes.len else self.cursors[0];
+        const ids = member.ids_bytes;
+        const size = header + 1 +| ids.len;
+        if (size > limit - self.compact_used) {
+            self.compact_full = true;
+            return;
+        }
+        const out = self.bytes[self.compact_used..][0..size];
+        // IDs can alias this record. Packed node headers exceed the flag
+        // byte, so a forward copy always moves toward the start.
+        std.mem.copyForwards(u8, out[header + 1 ..], ids);
+        std.mem.writeInt(u64, out[0..8], id, .little);
+        std.mem.writeInt(u32, out[8..12], @intCast(1 + ids.len), .little);
+        out[header] = @intFromBool(member.is_leaf);
+        self.compact_used += size;
+        self.compact_through = id;
+    }
+
+    fn beginScan(self: *@This()) void {
+        if (!self.compact or self.bytes.len == 0) return;
+        self.used = self.compact_used;
+        self.through = self.compact_through;
+    }
+
+    fn membership(self: *@This(), id: u64) ?Membership {
+        if (!self.compact) return null;
+        const row = self.take(id, true) orelse return null;
+        return .{ .is_leaf = row[0] != 0, .ids_bytes = row[1..] };
+    }
 
     fn init(alloc: Allocator, manager: *resource_manager_mod.ResourceManager, count: u64, dims: usize) @This() {
         if (manager.physical_maintenance_stopping.load(.acquire)) return .{};
         const estimate = count *| (dims *| 4 +| 2048);
-        const size: usize = @intCast(@min(cap, estimate));
+        const budget = if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_SMALL_NODE_PREFIX")) @as(usize, 128 * 1024) else cap;
+        const size: usize = @intCast(@min(budget, estimate));
         var credit = manager.tryReserveOptional(.lsm_compaction_work, size) orelse return .{};
         const bytes = alloc.alloc(u8, size) catch {
             credit.release();
@@ -6918,6 +6968,40 @@ const FlattenNodePrefix = struct {
         self.through = 0;
     }
 };
+
+test "checkpoint patch window recycles consumed nodes into bounded scan memberships" {
+    var buf: [160]u8 = undefined;
+    var prefix = FlattenNodePrefix{ .bytes = &buf, .compact = true };
+    var input: [64]u8 = undefined;
+    for (&input, 0..) |*v, i| v.* = @intCast(i);
+    prefix.append(1, &input);
+    prefix.append(3, &input);
+    prefix.append(4, &input);
+    try std.testing.expectEqual(3, prefix.through);
+    const row = prefix.take(1, false).?;
+    // Exercise overlap with the source and preserve the next record.
+    prefix.retainMembership(1, .{ .is_leaf = true, .ids_bytes = row[16..] });
+    try std.testing.expect(prefix.take(2, false) == null);
+    try std.testing.expectEqualSlices(u8, &input, prefix.take(3, false).?);
+    prefix.retainMembership(3, .{ .is_leaf = false, .ids_bytes = "" });
+    prefix.retainMembership(4, .{ .is_leaf = true, .ids_bytes = &input });
+    prefix.retainMembership(5, .{ .is_leaf = true, .ids_bytes = &input });
+    prefix.retainMembership(6, .{ .is_leaf = true, .ids_bytes = "" });
+    prefix.beginScan();
+    try std.testing.expectEqual(4, prefix.through);
+    const one = prefix.membership(1).?;
+    try std.testing.expect(one.is_leaf);
+    try std.testing.expectEqualSlices(u8, input[16..], one.ids_bytes);
+    try std.testing.expect(prefix.membership(2) == null);
+    try std.testing.expect(!prefix.membership(3).?.is_leaf);
+    try std.testing.expectEqualSlices(u8, &input, prefix.membership(4).?.ids_bytes);
+    try std.testing.expect(prefix.membership(5) == null);
+    try std.testing.expect(prefix.membership(6) == null);
+    try std.testing.expectEqual([2]usize{ 2, 3 }, prefix.hits);
+    prefix.release();
+    prefix.beginScan();
+    try std.testing.expect(prefix.membership(4) == null);
+}
 
 test "checkpoint patch window node prefix retains both passes and yields credits on pressure" {
     const alloc = std.testing.allocator;
@@ -7008,7 +7092,9 @@ const FlattenNodes = struct {
 
     fn resolve(self: *@This(), alloc: Allocator, root: *ExperimentalPostingReadState, id: u64, final: bool) !?ExperimentalPostingResolvedValue {
         const key = experimentalPostingValueKey(id, .base);
-        if (self.prefix.take(id, final)) |bytes| return .{ .bytes = bytes };
+        if (!final or !self.prefix.compact) {
+            if (self.prefix.take(id, final)) |bytes| return .{ .bytes = bytes };
+        }
         if (self.retained != 0 and self.patches.contains(key)) {
             const slot = self.latest.getPtr(key).?;
             if (slot.*) |bytes| {
@@ -7658,6 +7744,7 @@ const CheckpointPatchStats = struct {
     prefix_used: usize = 0,
     prefix_centroids: usize = 0,
     prefix_scans: usize = 0,
+    prefix_compact: bool = false,
     node_reuse_hits: usize = 0,
     node_reuse_peak_bytes: usize = 0,
     deferred_patches: usize = 0,
@@ -7697,6 +7784,7 @@ const CheckpointPatchStats = struct {
         if (self.member_hints != 0) try w.print(" member_hints={}", .{self.member_hints});
         if (self.centroid_ranges != 0) try w.print(" centroid_ranges={} centroid_calls={} centroid_hint_bytes={}", .{ self.centroid_ranges, self.centroid_calls, self.centroid_hint_bytes });
         if (self.prefix_reserved != 0) try w.print(" prefix_reserved={} prefix_used={} prefix_centroids={} prefix_scans={}", .{ self.prefix_reserved, self.prefix_used, self.prefix_centroids, self.prefix_scans });
+        if (self.prefix_compact and self.prefix_reserved != 0) try w.writeAll(" prefix_compact=1");
         if (self.scan_input_ranges != 0) try w.print(" scan_input_ranges={}", .{self.scan_input_ranges});
         if (self.scan_plan_calls != 0) try w.print(" scan_plan_calls={} scan_plan_bytes={}", .{ self.scan_plan_calls, self.scan_plan_bytes });
         if (self.node_reuse_peak_bytes != 0 or self.deferred_patches != 0) {
@@ -15797,6 +15885,9 @@ pub const HBCIndex = struct {
             try evictFlattenInputs(alloc, root, posting_store, covered_source_sequence, "centroid");
         const sample_centroids = builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN") and root.retained_segments.len == 4;
         const centroid_io = if (sample_centroids) try PostingCheckpointPacing.Device.sample() else null;
+        // A complete packed prefix already serves both passes without I/O.
+        nodes.prefix.compact = nodes.prefix.sealed and nodes.prefix.bytes.len != 0 and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_MEMBERS");
         const centroid_start = nowNs();
         const plan_centroids = builtin.os.tag == .linux and root.retained_segments.len == root.segments.len and
             @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_CENTROID_PLAN");
@@ -15824,6 +15915,7 @@ pub const HBCIndex = struct {
                 var resolved = (try nodes.resolve(alloc, root, node_id, false)) orelse continue;
                 defer resolved.deinit(alloc);
                 const node = try vectorindex_hbc.decodePackedNodeValue(resolved.bytes);
+                defer nodes.prefix.retainMembership(node_id, .{ .is_leaf = node.header.is_leaf, .ids_bytes = node.ids_bytes });
                 if (!node.header.is_leaf or node.ids_bytes.len == 0) continue;
                 if (node.centroid_bytes.len != centroid.len * 4) return error.Corrupted;
                 @memcpy(std.mem.sliceAsBytes(centroid), node.centroid_bytes);
@@ -15839,6 +15931,7 @@ pub const HBCIndex = struct {
             try writer.appendWrittenValueAt(sink, 0, .centroid_directory, covered_source_sequence, finish.offset, finish.len, finish.checksum);
         }
 
+        nodes.prefix.beginScan();
         const centroid_ns = nowNs() -| centroid_start;
         if (centroid_io) |first| {
             const last = try PostingCheckpointPacing.Device.sample() orelse return error.MissingBenchmarkDevice;
@@ -15945,12 +16038,16 @@ pub const HBCIndex = struct {
             scan_pages.retained_through = nodes.prefix.through;
             if (plan_scans) scan_pages.prime(root, &latest, &deferred_patches, node_id, metadata.node_count, &scan);
             const node_start = nowNs();
-            const resolved_node = try nodes.resolve(alloc, root, node_id, true);
+            const membership = nodes.prefix.membership(node_id);
+            const resolved_node: ?ExperimentalPostingResolvedValue = if (membership != null)
+                .{ .bytes = &.{} }
+            else
+                try nodes.resolve(alloc, root, node_id, true);
             node_ns +|= elapsedSince(node_start);
             var packed_node_value = resolved_node orelse continue;
             defer packed_node_value.deinit(alloc);
             const packed_node = packed_node_value.bytes;
-            const decoded_node = try vectorindex_hbc.decodePackedNodeValue(packed_node);
+            const decoded_node = membership orelse try FlattenNodePrefix.Membership.decode(packed_node);
             if (row_leaves.contains(node_id)) {
                 const cost = try resolvedExperimentalPostingLeafScan(generation, node_id, metadata.dims, scanQuantizationBits(metadata));
                 quantized_directory.admission_stats.observeLeaf(cost.vector_count, cost.bytes);
@@ -15960,7 +16057,7 @@ pub const HBCIndex = struct {
             // Never let an encoded-row shortcut bypass a deferred patch.
             const needs_patch = defer_nonroot and deferred_patches.contains(experimentalPostingValueKey(node_id, .quantized_checkpoint));
             if (reuse_rows and !needs_patch and cold_base_reader != null and quantized_file_offset != null and
-                decoded_node.header.is_leaf and effective_projection_source != null and
+                decoded_node.is_leaf and effective_projection_source != null and
                 !effective_projection_source.?.retain_projection_plane)
             reuse: {
                 // Resolve through immutable shadow metadata too: checking only
@@ -15988,7 +16085,7 @@ pub const HBCIndex = struct {
                 continue;
             }
             const projection_start = nowNs();
-            const leaf_projections = if (decoded_node.header.is_leaf)
+            const leaf_projections = if (decoded_node.is_leaf)
                 try loadExperimentalLeafProjectionPlane(
                     alloc,
                     generation,
@@ -16006,7 +16103,7 @@ pub const HBCIndex = struct {
             projection_ns +|= elapsedSince(projection_start);
             var quantized_directory_entry_written = false;
             const logical_start = nowNs();
-            const copy = if (test_replica and needs_patch and decoded_node.header.is_leaf)
+            const copy = if (test_replica and needs_patch and decoded_node.is_leaf)
                 try replica.resolve(alloc, generation, node_id, decoded_node.ids_bytes)
             else
                 null;
@@ -16033,7 +16130,7 @@ pub const HBCIndex = struct {
                     sink,
                     node_id,
                     &decoded_quantized,
-                    if (decoded_node.header.is_leaf) decoded_node.ids_bytes else &.{},
+                    if (decoded_node.is_leaf) decoded_node.ids_bytes else &.{},
                     leaf_projections,
                 );
                 quantized_directory_entry_written = true;
@@ -16059,7 +16156,7 @@ pub const HBCIndex = struct {
                     sink,
                     node_id,
                     &borrowed_quantized,
-                    if (decoded_node.header.is_leaf) decoded_node.ids_bytes else &.{},
+                    if (decoded_node.is_leaf) decoded_node.ids_bytes else &.{},
                     leaf_projections,
                 );
                 quantized_directory_entry_written = true;
@@ -16075,13 +16172,13 @@ pub const HBCIndex = struct {
                     sink,
                     node_id,
                     &borrowed_quantized,
-                    if (decoded_node.header.is_leaf) decoded_node.ids_bytes else &.{},
+                    if (decoded_node.is_leaf) decoded_node.ids_bytes else &.{},
                     leaf_projections,
                 );
                 quantized_directory_entry_written = true;
                 base_reclaimer.observeQuantizedView(view);
             }
-            if (decoded_node.header.is_leaf and decoded_node.ids_bytes.len != 0 and !quantized_directory_entry_written) {
+            if (decoded_node.is_leaf and decoded_node.ids_bytes.len != 0 and !quantized_directory_entry_written) {
                 quantized_directory.observeFallbackLeaf(decoded_node.ids_bytes.len / @sizeOf(u64));
             }
             base_reclaimer.observe(packed_node);
@@ -16101,8 +16198,8 @@ pub const HBCIndex = struct {
             quantized_finish.len,
             quantized_finish.outer_checksum,
         );
-        if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN") and root.retained_segments.len == 4)
-            std.debug.print("checkpoint_node_prefix through={} enabled={} reserved={} used={} centroids={} scans={}\n", .{ covered_source_sequence, @intFromBool(keep_prefix), nodes.prefix.reserved, nodes.prefix.used, nodes.prefix.hits[0], nodes.prefix.hits[1] });
+        if (builtin.is_test and root.retained_segments.len == 4 and (platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN") or platform.env.getenvBool("ANTFLY_BENCH_SMALL_NODE_PREFIX")))
+            std.debug.print("checkpoint_node_prefix through={} enabled={} reserved={} used={} centroids={} scans={} compact={}\n", .{ covered_source_sequence, @intFromBool(keep_prefix), nodes.prefix.reserved, nodes.prefix.used, nodes.prefix.hits[0], nodes.prefix.hits[1], @intFromBool(nodes.prefix.compact) });
         nodes.release(alloc);
         if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN") and root.retained_segments.len == 4)
             std.debug.print("checkpoint_cold_rows through={} enabled={} scalar={} batches={} hits={} bytes={}\n", .{ covered_source_sequence, @intFromBool(cold_rows.enabled), cold_rows.scalar, cold_rows.calls, cold_rows.hits, cold_rows.bytes });
@@ -16252,6 +16349,7 @@ pub const HBCIndex = struct {
                     .prefix_used = nodes.prefix.used,
                     .prefix_centroids = nodes.prefix.hits[0],
                     .prefix_scans = nodes.prefix.hits[1],
+                    .prefix_compact = nodes.prefix.compact,
                     .node_reuse_hits = nodes.hits,
                     .node_reuse_peak_bytes = nodes.peak,
                     .deferred_patches = deferred_count,
