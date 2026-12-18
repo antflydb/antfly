@@ -5568,3 +5568,12 @@ and guest I/O separately. Both scans precede the second shutdown, so
 compare shutdown only between like audit modes. Sample mode retains the
 historical witness checks and cannot prove complete recovery. These are
 clean-restart checks. Crash recovery requires separate fault injection.
+
+Across revisions, report `faster_searchable_convergence` and
+`lower_checkpoint_bytes_per_row` separately against each pinned base.
+The rate through catch-up includes ingestion. A partial prefix or different
+probe schedule cannot supply that comparison. Compare `warm_p95_pairs`
+for the active and replacement indexes. A base without an exposed
+consolidation watermark can provide measured warm latencies, while
+`consolidation_proven_on_both` remains false. An inconclusive confidence
+interval does not establish a regression or a release pass.
