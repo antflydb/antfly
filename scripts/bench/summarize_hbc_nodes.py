@@ -34,6 +34,7 @@ def node_trial(
     localized=False,
     refill=False,
     sampled=False,
+    prefetch=False,
 ):
     # Early standalone builds escaped the line ending on this marker.
     text = re.sub(r"(quick_evicted segment=\d+ pages=\d+ bytes=\d+)\\n", r"\1\n", text)
@@ -42,6 +43,8 @@ def node_trial(
     if (localized or refill) and "reader drain ms" not in metrics:
         raise ValueError("localized trials require a pinned publication reader")
     lines = text.splitlines()
+    if not prefetch and any("dense_checkpoint_page_plan " in line for line in lines):
+        raise ValueError("unexpected checkpoint page plan")
     if sampled:
         if not refill:
             raise ValueError("sampling requires refill")
@@ -111,6 +114,15 @@ def node_trial(
                 "output_per_wal_byte": int(publication[1]) / int(publication[2]),
             }
         )
+        if prefetch:
+            plan = one(
+                rows,
+                rf"info: dense_checkpoint_page_plan sequence={end} calls=(\d+) hint_bytes=(\d+)",
+            )
+            n, size = map(int, plan.groups())
+            if not 0 < n <= size <= n * 1024**2:
+                raise ValueError("inactive or invalid checkpoint page plan")
+            cycles[-1].update(plan_calls=n, plan_hint_bytes=size)
         if full:
             published = one(
                 rows,
@@ -329,9 +341,13 @@ def compare_refill(folder, reference, *, localized=False, windows=None):
     return {"control": control, "candidate": candidate, "diagnostic_only": True}
 
 
-def compare_sampling(folder, *, localized=False):
+def compare_sampling(folder, *, localized=False, prefetch=False):
     read = verified_reader(folder)
-    order = ["delta", "refill", "sampled", "sampled", "refill", "delta"]
+    order = (
+        ["delta", "prefetch", "prefetch", "delta"]
+        if prefetch
+        else ["delta", "refill", "sampled", "sampled", "refill", "delta"]
+    )
     if read("order").split() != order:
         raise ValueError("unexpected sampling order")
     trials = []
@@ -343,7 +359,8 @@ def compare_sampling(folder, *, localized=False):
             True,
             small_delta=True,
             localized=localized,
-            refill=arm != "delta",
+            prefetch=arm == "prefetch",
+            refill=arm in ("refill", "sampled"),
             sampled=arm == "sampled",
         )
         if "reader drain ms" not in metrics:
@@ -415,7 +432,7 @@ def wal_trial(text, arm):
         raise ValueError("wrong reopen order")
     if sum(map(int, activation.groups()[1:])) > int(io[1]):
         raise ValueError("activation exceeds reopen interval")
-    hints = hint_bytes = calls = private_bytes = 0
+    hints = hint_bytes = calls = private_bytes = waves = 0
     workers = set()
     for line in replay[replay.index(activation[0]) + 1 :]:
         if line.startswith(
@@ -443,15 +460,23 @@ def wal_trial(text, arm):
         if arm != "planned" and line.startswith("info: dense_wal_page_plan "):
             raise ValueError("unexpected recovery plan")
     if arm == "planned":
-        ranges, hints, hint_bytes = map(
-            int,
-            one(
-                replay,
-                r"info: dense_wal_page_plan ranges=(\d+) hints=(\d+) hint_bytes=(\d+)",
-            ).groups(),
-        )
-        if not 0 < hints <= ranges <= 32768 or not 0 < hint_bytes <= 64 * 1024**2:
-            raise ValueError("invalid recovery plan")
+        for line in replay:
+            if not line.startswith("info: dense_wal_page_plan "):
+                continue
+            ranges, n, size = map(
+                int,
+                one(
+                    [line],
+                    r"info: dense_wal_page_plan ranges=(\d+) hints=(\d+) hint_bytes=(\d+)",
+                ).groups(),
+            )
+            if not (
+                n <= ranges <= 32768 and n <= size <= min(n * 1024**2, 64 * 1024**2)
+            ):
+                raise ValueError("invalid recovery plan")
+            waves += 1
+            hints += n
+            hint_bytes += size
     if arm != "control" and not (calls or hints):
         raise ValueError("inactive recovery optimization")
     return (device, sample, tuple(evicted), activation[1], order), {
@@ -464,6 +489,7 @@ def wal_trial(text, arm):
         "read_bytes": int(io[3]),
         "hints": hints,
         "hint_bytes": hint_bytes,
+        "waves": waves,
         "private_reads": calls,
         "private_bytes": private_bytes,
         "peak_bytes": int(one(lines, r"peak_bytes=([1-9]\d*)")[1]),
@@ -509,12 +535,18 @@ if __name__ == "__main__":
             ["layouts-refill"],
             ["layouts-combined"],
             ["layouts-sampling"],
+            ["layouts-plan"],
         ):
             sys.exit("expected a layout profile with --localized")
-    if len(sys.argv) == 3 and sys.argv[1] == "layouts-sampling":
+    if len(sys.argv) == 3 and sys.argv[1] in ("layouts-sampling", "layouts-plan"):
         print(
             json.dumps(
-                compare_sampling(Path(sys.argv[2]), localized=localized), indent=2
+                compare_sampling(
+                    Path(sys.argv[2]),
+                    localized=localized,
+                    prefetch=sys.argv[1] == "layouts-plan",
+                ),
+                indent=2,
             )
         )
         sys.exit(0)

@@ -104,6 +104,8 @@ class TestCycles(unittest.TestCase):
         data.insert(-5, hint)
         planned = "\n".join(data)
         self.assertEqual(wal_trial(planned, "planned")[1]["hints"], 4)
+        split = wal_trial(planned.replace(hint, hint + "\n" + hint), "planned")[1]
+        self.assertEqual((split["hints"], split["waves"]), (8, 2))
         with self.assertRaisesRegex(ValueError, "unexpected recovery plan"):
             wal_trial(planned, "control")
         for before, after in (
@@ -232,6 +234,35 @@ class TestCycles(unittest.TestCase):
                 "window",
                 True,
             )
+
+    def test_checkpoint_plans_require_bounded_activity_per_cycle(self):
+        from summarize_hbc_nodes import node_trial
+
+        source = (
+            self.small_receipt(self.window_receipt())
+            .replace("window_calls=1", "window_calls=0")
+            .replace("delta_prime_calls=2", "delta_prime_calls=0")
+            .replace("delta_group_calls=1", "delta_group_calls=0")
+        )
+        for end in (26624, 27648, 28672):
+            trigger = f"info: dense checkpoint patch costs sequence={end}"
+            source = source.replace(
+                trigger,
+                f"info: dense_checkpoint_page_plan sequence={end} calls=2 hint_bytes=8192\n"
+                + trigger,
+            )
+
+        def parse_plan(text):
+            return node_trial(text, "delta", True, small_delta=True, prefetch=True)[2]
+
+        self.assertEqual(
+            [c["plan_calls"] for c in parse_plan(source)["cycles"]], [2] * 3
+        )
+        with self.assertRaisesRegex(ValueError, "unexpected checkpoint"):
+            node_trial(source, "delta", True, small_delta=True)
+        for value in ("calls=0 hint_bytes=0", "calls=1 hint_bytes=1048577", "missing"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse_plan(source.replace("calls=2 hint_bytes=8192", value, 1))
 
     def test_window_candidate_requires_distinct_build_and_equal_cycle_sizes(self):
         from summarize_hbc_nodes import append_windows, node_trial

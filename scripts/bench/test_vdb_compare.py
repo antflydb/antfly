@@ -2310,6 +2310,42 @@ class CompareTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid worker clock"):
                 worker_windows(root, "x", samples)
 
+    def test_checkpoint_plan_requires_published_savings(self):
+        self.assertEqual(
+            arm_args("checkpoint_plan"),
+            ["-e", "ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN=1"],
+        )
+        trials = {a: fixture(a) for a in ("shipping", "checkpoint_plan")}
+        for name, (_, m) in trials.items():
+            m["guest_reads_per_row"] = m["reads_per_row_through_validation"] = (
+                2 if name == "shipping" else 1
+            )
+            m["guest_write_bytes_per_row"] = m[
+                "write_bytes_per_row_through_validation"
+            ] = 100
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+
+            def evidence(arm, calls, size, ns):
+                path.write_text(
+                    f"dense checkpoint patch costs quantized_lookup_ns={ns}\ndense posting checkpoint published kind=delta wal_prefix_bytes=1600 page_plan_calls={calls} page_plan_bytes={size}"
+                )
+                trials[arm][1]["checkpoint_work"] = checkpoint_work(path)
+
+            def issues(calls=2, size=8192, ns=2000000):
+                evidence("checkpoint_plan", calls, size, ns)
+                return compare(trials, policy="checkpoint_plan")["arms"][
+                    "checkpoint_plan"
+                ]["review"]
+
+            evidence("shipping", 0, 0, 4000000)
+            self.assertEqual([], issues())
+            self.assertIn("invalid_page_plan", issues(1, 1048577))
+            self.assertIn("checkpoint_policy_not_exercised", issues(0, 0))
+            self.assertIn("no_quantized_lookup_saving", issues(ns=4000000))
+            evidence("shipping", 1, 4096, 4000000)
+            self.assertIn("contaminated_page_plan_control", issues())
+
     def test_node_budget_requires_bounded_publication_and_measured_savings(self):
         self.assertEqual(
             arm_args("node_budget"), ["-e", "ANTFLY_EXPERIMENT_NODE_PATCH_BUDGET=1"]
