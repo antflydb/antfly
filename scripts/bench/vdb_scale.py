@@ -879,6 +879,11 @@ POLICY_FLAGS["checkpoint_stages"] = (
     *POLICY_FLAGS["checkpoint_plan"],
     *POLICY_FLAGS["flatten_stages"],
 )
+POLICY_FLAGS["logical_stages"] = (
+    *POLICY_FLAGS["checkpoint_stages"],
+    *POLICY_FLAGS["logical_wal"],
+)
+POLICY_FLAGS["logical_reopen"] = (*POLICY_FLAGS["logical_stages"], "REOPEN_NODE_PLAN")
 POLICY_FLAGS["broad_directory"] = (
     *POLICY_FLAGS["broad_flatten"],
     "FLATTEN_DIRECTORY_PLAN",
@@ -1114,7 +1119,7 @@ def effort_summary(samples, count):
     return results
 
 
-def restart_profiles(lines, started):
+def restart_profiles(lines, started, plans=None):
     """Keep only numeric DB-open stages from the last container invocation."""
     from datetime import datetime
 
@@ -1135,11 +1140,27 @@ def restart_profiles(lines, started):
     }
     profiles = []
     for line in lines:
-        if "db_open_profile " not in line:
+        is_plan = plans is not None and "dense posting admission plan " in line
+        if not is_plan and "db_open_profile " not in line:
             continue
         stamp, _, message = line.partition(" ")
         elapsed = (datetime.fromisoformat(stamp) - origin).total_seconds()
         if elapsed < 0:
+            continue
+        if is_plan:
+            match = re.search(
+                r"dense posting admission plan sequence=\d+ calls=(\d+) bytes=(\d+)(?:\s|$)",
+                message,
+            )
+            if not match:
+                raise ValueError("invalid reopen plan log")
+            calls, size = map(int, match.groups())
+            if not (
+                0 < calls * 8192 <= size <= min(calls * 1024**2, 8 * 1024**2)
+                and size % 4096 == 0
+            ):
+                raise ValueError("invalid reopen plan counters")
+            plans.append({"logged_s": elapsed, "calls": calls, "bytes": size})
             continue
         fields = {
             k: int(v)
@@ -1151,7 +1172,7 @@ def restart_profiles(lines, started):
     return profiles
 
 
-def collect_restart_profiles(name):
+def collect_restart_profiles(name, plans):
     # Read only after the measured shutdown. Do not buffer the entire log
     # in Python or persist a second copy of the server's paths.
     import tempfile
@@ -1168,7 +1189,7 @@ def collect_restart_profiles(name):
             timeout=180,
         )
         stream.seek(0)
-        return restart_profiles(stream, started)
+        return restart_profiles(stream, started, plans)
 
 
 def scan_memory(first, last):
@@ -2017,6 +2038,7 @@ def run(a):
         t = clock()
         start()
         restart = receipt["restart_observations"] = {
+            "node_plans": [],
             "client_ready_s": clock() - t,
             "document": {},
             "index": {},
@@ -2036,6 +2058,10 @@ def run(a):
         ):
             raise ValueError("lost replacement")
         receipt["recovered_query_s"] = clock() - t
+        # A fresh cgroup starts at zero. Sample after timing the first
+        # witness and before any follow-up reads or recovery audits.
+        restart["through_query_devices"] = sample()["devices"]
+        restart["device_sample_s"] = clock() - t
         restart["after_witness"] = replacement_boundary(status("replacement"), a.rows)
         restart["after_witness_s"] = clock() - t
         receipt["recovered_witnesses"] = 0
@@ -2098,7 +2124,9 @@ def run(a):
         if disk:
             receipt["read_cap"]["reopened"] = read_cap(name, disk)
         stop()
-        restart["database_opens"] = collect_restart_profiles(name)
+        restart["database_opens"] = collect_restart_profiles(
+            name, restart["node_plans"]
+        )
         receipt["verified"] = (
             not receipt["errors"]
             and not receipt["skips"]

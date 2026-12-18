@@ -31,6 +31,7 @@ from vdb_compare import (
     paired_effort,
     publication_windows,
     read,
+    review_reopen_plan,
     source_progress,
     tail_window,
     validation_metrics,
@@ -3202,6 +3203,100 @@ class CompareTests(unittest.TestCase):
             self.assertIn("checkpoint_policy_not_exercised", issues(kind="full"))
             self.assertIn("contaminated_membership_control", issues(existing=3))
             self.assertIn("no_saving_guest_reads_per_row", issues(reads=2))
+
+    def test_reopen_needs_actual_advice_before_first_query_and_new_cgroup_counters(
+        self,
+    ):
+        self.assertEqual(
+            comparison_arms(False, "logical_reopen"),
+            ("shipping", "checkpoint_stages", "logical_stages", "logical_reopen"),
+        )
+        trials = {}
+        plan = {"logged_s": 0.5, "calls": 1, "bytes": 8192}
+        for label in ("logical_stages", "logical_reopen"):
+            r, m = trials[label] = fixture(label)
+            r["read_cap"] = {"initial": {"device": "253:16"}}
+            enabled = label == "logical_reopen"
+            m["recovered_query_s"] = 1 if enabled else 2
+            m["restart_observations"] = {
+                "device_sample_s": 3,
+                "node_plans": [plan] if enabled else [],
+                "through_query_devices": {
+                    "253:16": {"rios": 5 if enabled else 10, "rbytes": 40960}
+                },
+            }
+        findings = []
+        self.assertTrue(review_reopen_plan(trials, findings))
+        self.assertEqual([], findings)
+        m["restart_observations"]["through_query_devices"]["253:16"]["rios"] = 10
+        plan["logged_s"] = 1.1
+        self.assertFalse(review_reopen_plan(trials, findings))
+        self.assertIn("unexpected_reopen_plan_logical_reopen", findings)
+        self.assertIn("no_reopen_read_saving", findings)
+        del m["restart_observations"]["through_query_devices"]
+        self.assertFalse(review_reopen_plan(trials, findings))
+        self.assertIn("missing_reopen_io_logical_reopen", findings)
+
+    def test_logical_stages_needs_less_device_writing_and_matched_planners(self):
+        policy = "logical_stages"
+        arms = comparison_arms(False, policy)
+        self.assertEqual(arms, ("shipping", "checkpoint_stages", policy))
+        self.assertEqual(
+            arm_args(policy), arm_args("checkpoint_stages") + arm_args("logical_wal")
+        )
+        trials = {}
+        for arm in arms:
+            _, metrics = trials[arm] = fixture(arm)
+            planned, logical = arm != "shipping", arm == policy
+            work = {
+                "published." + kind + ".bytes": {"total": 42}
+                for kind in ("delta", "full")
+            }
+            if planned:
+                for key in (
+                    "delta.page_plan_calls",
+                    "full.page_plan_calls",
+                    "full.deferred_patches",
+                    "full.scan_plan_calls",
+                    "full.directory_plan_calls",
+                ):
+                    work["published." + key] = {"total": 1}
+            wal = "logical_wal" if logical else "accelerated_wal"
+            metrics.update(
+                checkpoint_work={
+                    "work": work,
+                    "events": {"combined_full_plans": int(planned)},
+                    "broad_eligible_layouts": {"delta": {wal: 1}},
+                },
+                guest_reads_per_row=100 if planned else 200,
+                reads_per_row_through_validation=100 if planned else 200,
+                guest_write_bytes_per_row=90 if logical else 100,
+                write_bytes_per_row_through_validation=90 if logical else 100,
+                checkpoint_bytes_per_row=300 if logical else 512,
+                rows_per_s_through_catchup=110 if logical else 99,
+            )
+
+        def issues():
+            return compare(trials, policy=policy)["arms"][policy]["review"]
+
+        self.assertEqual([], issues())
+        metrics = trials[policy][1]
+        metrics["write_bytes_per_row_through_validation"] = 100
+        self.assertIn(
+            "write_amplification_write_bytes_per_row_through_validation_vs_checkpoint_stages",
+            issues(),
+        )
+        metrics["guest_reads_per_row"] = 105
+        self.assertIn(
+            "read_amplification_guest_reads_per_row_vs_checkpoint_stages", issues()
+        )
+        metrics["checkpoint_work"]["broad_eligible_layouts"]["delta"].clear()
+        self.assertIn("missing_logical_wal_publication", issues())
+        self.assertIn("checkpoint_policy_not_exercised", issues())
+        del trials["checkpoint_stages"][1]["checkpoint_work"]["events"][
+            "combined_full_plans"
+        ]
+        self.assertIn("unexpected_full_activity_checkpoint_stages", issues())
 
     def test_checkpoint_stages_requires_independent_published_controls(self):
         policy = "checkpoint_stages"
