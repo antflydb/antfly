@@ -3144,6 +3144,9 @@ def review_source_metadata(receipts, report):
             flags.append("missing_source_evidence_" + label)
             return False
         largest = max(stores, key=lambda entry: entry["blocks"])
+        if not all(0 <= x["metadata_blocks"] <= x["blocks"] for x in stores):
+            flags.append("invalid_source_metadata_" + label)
+            return False
         if (largest["metadata_blocks"] > 0) != (label == "source_metadata") or (
             label == "shipping" and any(x["metadata_blocks"] for x in stores)
         ):
@@ -3151,12 +3154,15 @@ def review_source_metadata(receipts, report):
             return False
         costs[label] = {
             "largest_store": largest,
+            "metadata_block_fraction": largest["metadata_blocks"] / largest["blocks"],
             "lexical_s": lexical - ready,
             "dense_s": query - lexical,
             "through_query_s": query,
             "reads": io["rios"],
             "bytes": io["rbytes"],
         }
+    if costs["source_metadata"]["bytes"] >= 1.05 * costs["shipping"]["bytes"]:
+        flags.append("source_reopen_byte_amplification")
     for key in ("reads", "through_query_s"):
         if costs["source_metadata"][key] >= costs["shipping"][key]:
             flags.append("no_source_saving_" + key)
@@ -4415,6 +4421,23 @@ def paired_warm_p95(reference, candidate, repetitions):
             "invalid paired warm samples",
         )
         waves.append(np.asarray(raw, dtype=np.float64).reshape(repetitions, 32).T)
+
+    # Keep the full measured interval for the gate. Adjacent passes can
+    # have very different tails even after a priming pass and consolidation.
+    def describe(matrix):
+        return {
+            "passes": [
+                {
+                    "ms": summary(row.tolist()),
+                    "at_or_above_50ms": int(np.count_nonzero(row >= 50)),
+                }
+                for row in matrix.T
+            ],
+            "positions_slow_multiple_passes": int(
+                np.count_nonzero(np.count_nonzero(matrix >= 50, axis=1) > 1)
+            ),
+        }
+
     values = np.stack(waves, axis=-1)
     rank = math.ceil(32 * repetitions * 0.95) - 1
     rng = np.random.default_rng(104729)
@@ -4428,6 +4451,8 @@ def paired_warm_p95(reference, candidate, repetitions):
     return {
         "queries": 32,
         "repetitions": repetitions,
+        "reference_passes": describe(waves[0]),
+        "candidate_passes": describe(waves[1]),
         "ci95_pct": [(lo - 1) * 100, (hi - 1) * 100],
         "decision": "regression"
         if lo > 1.05
