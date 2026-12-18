@@ -1381,6 +1381,21 @@ pub const VerifiedReader = struct {
         return self.reader.findIndex(posting_id);
     }
 
+    /// A resident payload bypasses getSearchAt, so a denied route copy
+    /// otherwise never retries for a fully hot working set. Only retry on
+    /// a search that already had to consult the mapped directory. Keep
+    /// maintenance lookups and resident borrows free of promotion work.
+    pub fn resolveSearchIndex(self: *VerifiedReader, posting_id: u64) ?usize {
+        if (self.hot.limit == 0) return self.reader.findIndex(posting_id);
+        if (self.residentRoutes()) |routes|
+            return std.sort.binarySearch(HotLeaves.Route, routes, posting_id, HotLeaves.Route.compare);
+        const index = self.reader.findIndex(posting_id) orelse return null;
+        const slots = self.hot.slots.load(.acquire) orelse return index;
+        if (slots[index].phase.load(.monotonic) == .ready)
+            self.hot.tryRoutes(&slots[0], self.reader);
+        return index;
+    }
+
     pub fn scanBytesAt(self: *const VerifiedReader, index: usize, filtered: bool) u64 {
         std.debug.assert(index < self.reader.posting_count);
         const bytes = if (self.residentRoutes()) |routes| routes[index].cost else self.reader.indexScanBytes(index);
@@ -2243,9 +2258,8 @@ const HotLeaves = struct {
     // the first-touch scan and never displace payloads to make room.
     fn copyRoutes(self: *HotLeaves, reader: Reader) ?[*]Route {
         const count = reader.posting_count;
-        if (count < 2 or count > (1024 * 1024) / index_entry_size) return null;
         const charge = rounded(count * @sizeOf(Route));
-        if (charge > self.limit / 16 or !self.reserve(charge, false)) return null;
+        if (!self.reserve(charge, false)) return null;
         var published = false;
         defer if (!published) self.release(charge);
         const index_bytes = reader.data[reader.index_offset..];
@@ -2304,6 +2318,10 @@ const HotLeaves = struct {
     // at most once per 64 opportunities. Never delay a reader for a copy.
     fn tryRoutes(self: *HotLeaves, first: *Slot, reader: Reader) void {
         if (first.routes.load(.acquire) != null) return;
+        // Don't contend on the retry counter for permanently ineligible tables.
+        const count = reader.posting_count;
+        if (count < 2 or count > (1024 * 1024) / index_entry_size or
+            rounded(count * @sizeOf(Route)) > self.limit / 16) return;
         const busy = std.math.maxInt(u8);
         const remaining = first.route_retry.load(.acquire);
         if (remaining == busy) return;
@@ -2882,6 +2900,38 @@ test "hot posting admission routes share only a pinned mapping and preserve both
     defer alloc.free(encoded);
     var budget: HotLeaves.Counter = .{};
     const page = std.heap.pageSize();
+    // Initial pressure can deny the route table while leaving room for
+    // the slots. A promoted payload then bypasses getSearchAt indefinitely.
+    {
+        var reader = try VerifiedReader.init(alloc, encoded);
+        defer reader.deinit();
+        reader.hot.counter = &budget;
+        reader.mapped_checksum_reads = true;
+        reader.enableHotLeaves(32 * page);
+        const pressure = reader.hot.limit - HotLeaves.rounded(3 * @sizeOf(HotLeaves.Slot));
+        try std.testing.expect(reader.hot.reserve(pressure, false));
+        var pin: hbc_runtime.NativeLeafLease = .{};
+        defer pin.release();
+        _ = try reader.getSearchAt(1, 12, &pin);
+        reader.hot.release(pressure);
+        _ = try reader.getSearchAt(1, 12, &pin);
+        pin.release();
+        pin = .{};
+        try std.testing.expect(reader.hotSearchReady(1));
+        try std.testing.expect(reader.residentRoutes() == null);
+        const before = budget.bytes.load(.acquire);
+        for (0..64) |_| _ = reader.resolveIndex(12);
+        try std.testing.expect(reader.residentRoutes() == null);
+        for (0..64) |_| {
+            try std.testing.expectEqual(@as(?usize, 1), reader.resolveSearchIndex(12));
+            try std.testing.expect((try reader.borrowResident(1, 12, &pin)) != null);
+            pin.release();
+            pin = .{};
+        }
+        try std.testing.expect(reader.residentRoutes() != null);
+        try std.testing.expectEqual(before + page, budget.bytes.load(.acquire));
+    }
+    try std.testing.expectEqual(@as(usize, 0), budget.bytes.load(.acquire));
     {
         var successor = try VerifiedReader.init(alloc, encoded);
         defer successor.deinit();
