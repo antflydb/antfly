@@ -8309,6 +8309,34 @@ const ExperimentalPostingCheckpointBuild = struct {
         };
     }
 
+    // The synthetic fixture uses a single closed extent. Never read the
+    // active suffix or apply its changes to the generation under test.
+    fn sealedFixtureWal(self: *@This(), alloc: Allocator) !posting_segment_store_mod.RecoveredWal {
+        const root = experimentalPostingRootState(self.source_generation) orelse return error.NoGeneration;
+        const source = root.fixture_checkpoint orelse return error.WrongCheckpointBoundary;
+        const store = &self.staging_store;
+        const cp = store.checkpoint orelse return error.WrongCheckpointBoundary;
+        if (cp.segmentCount() == 0 or source.segmentCount() != cp.segmentCount() or
+            cp.sealed_wal_count != 1 or self.flattened_wal_bytes == 0 or self.flattened_wal_bytes > 32 * 1024 * 1024)
+            return error.WrongCheckpointBoundary;
+        for (0..source.segmentCount()) |i| {
+            if (!std.meta.eql(source.segment(i), cp.segment(i))) return error.WrongCheckpointBoundary;
+        }
+        const extent = cp.sealed_wals[0];
+        if (extent.committed_bytes != self.flattened_wal_bytes or extent.generation >= cp.wal_generation or
+            extent.covered_source_sequence != self.covered_source_sequence) return error.InvalidPostingWalBoundary;
+        const path = try posting_segment_store_mod.checkpointWalPathAlloc(alloc, store.root_dir, extent.generation);
+        defer alloc.free(path);
+        const bytes = try store.storage.readFileAlloc(alloc, path, @intCast(extent.committed_bytes + 1));
+        errdefer alloc.free(bytes);
+        var replay = try vectorindex_posting_wal.CheckpointPatchExperiment.indexSealed(alloc, bytes);
+        errdefer replay.deinit();
+        if (bytes.len != extent.committed_bytes or replay.committed_bytes != bytes.len or
+            replay.last_committed_batch != extent.last_batch or replay.covered_source_sequence != extent.covered_source_sequence)
+            return error.InvalidPostingWalBoundary;
+        return .{ .alloc = alloc, .bytes = bytes, .replay = replay };
+    }
+
     fn buildAndStageDelta(self: *ExperimentalPostingCheckpointBuild, build_alloc: Allocator) !?StagedExperimentalPostingCheckpoint {
         const open_start = nowNs();
         var staged_writer = try self.staging_store.beginStagedCheckpointSegment(self.segment_generation);
@@ -8329,6 +8357,18 @@ const ExperimentalPostingCheckpointBuild = struct {
             (platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE") or platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_CHAIN")) and !platform.env.getenvBool("ANTFLY_BENCH_SEARCH_LIFECYCLE"))
             writer.sink.capEdgeBudgetForTest(384 * 1024);
         const append_start = nowNs();
+        var fixture_wal: ?posting_segment_store_mod.RecoveredWal = if (builtin.is_test and self.pacing.compose)
+            try self.sealedFixtureWal(build_alloc)
+        else
+            null;
+        if (builtin.is_test) if (fixture_wal) |*wal| {
+            self.pacing.fixture_wal = &wal.replay;
+            self.pacing.direct_fixture = platform.env.getenvBool("ANTFLY_BENCH_WAL_DIRECT");
+        };
+        defer if (builtin.is_test) if (fixture_wal) |*wal| {
+            self.pacing.fixture_wal = null;
+            wal.deinit();
+        };
         var result = try HBCIndex.appendExperimentalPostingDeltaFromGenerationMode(
             build_alloc,
             self.source_generation,
@@ -8342,6 +8382,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             if (self.scan_only) null else .{ .generation = self.segment_generation, .ingest = self.ingest_repack, .idle = self.idle_repack, .tail = self.allow_tail_repack, .logical = self.defer_scan_build, .wal_bytes = self.flattened_wal_bytes },
         );
         self.delta_append_ns = elapsedSince(append_start);
+        if (builtin.is_test and fixture_wal != null) std.debug.print("checkpoint_composed through={} wal={} nodes={} quantized={} direct={}\n", .{ self.covered_source_sequence, self.flattened_wal_bytes, self.pacing.composed[0], self.pacing.composed[1], self.pacing.direct_count });
         result.patch_stats.edge_hint_bytes = writer.sink.retainedEdgeBytes();
         result.patch_stats.scan_padding_bytes = writer.scan_padding_bytes;
         result.patch_stats.compact_hint_bytes = writer.compact_hints;
@@ -8425,6 +8466,11 @@ const PostingCheckpointPacing = struct {
     pause_for_close: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     // Test-only samples taken by the builder. Capture counters before the
     // publication call can release the completed worker and its staging data.
+    compose: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
+    fixture_wal: if (builtin.is_test) ?*const vectorindex_posting_wal.Replay else void = if (builtin.is_test) null else {},
+    composed: if (builtin.is_test) [2]usize else void = if (builtin.is_test) @splat(0) else {},
+    direct_fixture: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
+    direct_count: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     phase_io: if (builtin.is_test) [4]?Device else void = if (builtin.is_test) @splat(null) else {},
 
     forced: std.atomic.Value(bool) = .init(false),
@@ -8794,6 +8840,7 @@ pub const HBCIndex = struct {
     overlay_reader_probe: if (builtin.is_test) ?*?*ExperimentalPostingReadGeneration else void = if (builtin.is_test) null else {},
     after_sync_test: if (builtin.is_test) ?PostingFrontier else void = if (builtin.is_test) null else {},
     idle_row_sample_test: if (builtin.is_test) ?struct { now: u64, total: u64, excess: u64 } else void = if (builtin.is_test) null else {},
+    compose_checkpoint_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     pause_checkpoint_for_close_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     lifecycle_test: if (builtin.is_test) struct {
         wal: u64 = 0,
@@ -13396,6 +13443,7 @@ pub const HBCIndex = struct {
         build.* = .{
             .owner_alloc = self.alloc,
             .pacing = .{
+                .compose = if (builtin.is_test) self.compose_checkpoint_test else {},
                 .pause_for_close = if (builtin.is_test) self.pause_checkpoint_for_close_test else {},
                 .pause = .{ .short_writes = kind == .delta and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DELTA_WRITE_SLICE") },
                 // Compare longer foreground pauses with identical work slices and admission.
@@ -15499,7 +15547,7 @@ pub const HBCIndex = struct {
     // Fault injection only on the final synthetic three-delta rewrite.
     fn evictFlattenInputs(alloc: Allocator, root: *ExperimentalPostingReadState, posting_store: *posting_segment_store_mod.Store, covered_source_sequence: u64, comptime phase: []const u8) !void {
         if (!builtin.is_test or !platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN") or root.retained_segments.len != 4) return;
-        const checkpoint = root.peer_checkpoint orelse return error.WrongCheckpointBoundary;
+        const checkpoint = root.fixture_checkpoint orelse return error.WrongCheckpointBoundary;
         if (checkpoint.segmentCount() != root.retained_segments.len) return error.WrongCheckpointBoundary;
         var pages_dropped: usize = 0;
         for (root.retained_segments, 0..) |segment, i| {
@@ -16631,52 +16679,74 @@ pub const HBCIndex = struct {
                 var emitted_patch = false;
                 if (if (posting_rows.isManifest(value_bytes)) null else experimentalPostingSegmentPatchKind(record_kind)) |patch_kind| {
                     const lookup_start = nowNs();
-                    if (window) |*w| w.remaining = keys[visited..];
-                    const bounded = node_budget.allows(record_kind, value_bytes.len);
-                    var base_value = if (resident_only or bounded)
-                        root.cachedCheckpointBase(id, record_kind)
-                    else
-                        try root.checkpointPatchBaseWindow(alloc, id, record_kind, compact_deltas, if (window) |*w| w else null);
-                    if (bounded and base_value == null) node_budget.charge(value_bytes.len);
-                    patch_stats.attempts += 1;
-                    if (record_kind == .base) {
-                        patch_stats.node_lookup_ns +|= elapsedSince(lookup_start);
-                    } else {
-                        patch_stats.quantized_lookup_ns +|= elapsedSince(lookup_start);
-                    }
-                    if (base_value) |*base| {
-                        defer base.deinit(alloc);
-                        // A pin counts a cache hit. An uncached disk base can
-                        // also produce a smaller patch. Track these separately.
-                        if (record_kind == .base) patch_stats.node_bases += 1 else patch_stats.quantized_bases += 1;
-                        if (base.pin != null) {
-                            patch_stats.hits += 1;
-                            if (record_kind == .base) patch_stats.node_hits += 1;
-                            patch_stats.hit_bytes +|= base.value.bytes.len;
-                        }
-                        const encode_start = nowNs();
-                        const patch = if (filter_anchors)
-                            try vectorindex_posting_wal.encodeFilteredReplacementPatchAlloc(alloc, record_kind, base.value.bytes, value_bytes)
+                    const patch = encode: {
+                        if (builtin.is_test) if (pacing) |worker| if (worker.fixture_wal) |wal| {
+                            // Only skip the optional diff. The pinned value is
+                            // authoritative even when a later mutation exists.
+                            if (worker.direct_fixture) if (wal.latest(id, record_kind)) |record| {
+                                if (std.mem.eql(u8, record.payload, value_bytes)) {
+                                    worker.direct_count += 1;
+                                    patch_stats.encode_ns +|= elapsedSince(lookup_start);
+                                    break :encode null;
+                                }
+                            };
+                            if (try vectorindex_posting_wal.CheckpointPatchExperiment.compose(alloc, wal, id, record_kind, value_bytes)) |encoded| {
+                                worker.composed[if (record_kind == .base) @as(usize, 0) else 1] += 1;
+                                patch_stats.encode_ns +|= elapsedSince(lookup_start);
+                                break :encode encoded;
+                            }
+                        };
+                        if (window) |*w| w.remaining = keys[visited..];
+                        const bounded = node_budget.allows(record_kind, value_bytes.len);
+                        var base_value = if (resident_only or bounded)
+                            root.cachedCheckpointBase(id, record_kind)
                         else
-                            try vectorindex_posting_wal.encodeReplacementPatchAlloc(alloc, record_kind, base.value.bytes, value_bytes);
-                        patch_stats.encode_ns +|= elapsedSince(encode_start);
-                        if (patch.len < value_bytes.len) {
+                            try root.checkpointPatchBaseWindow(alloc, id, record_kind, compact_deltas, if (window) |*w| w else null);
+                        if (bounded and base_value == null) node_budget.charge(value_bytes.len);
+                        patch_stats.attempts += 1;
+                        if (record_kind == .base) {
+                            patch_stats.node_lookup_ns +|= elapsedSince(lookup_start);
+                        } else {
+                            patch_stats.quantized_lookup_ns +|= elapsedSince(lookup_start);
+                        }
+                        if (base_value) |*base| {
+                            defer base.deinit(alloc);
+                            // A pin counts a cache hit. An uncached disk base can
+                            // also produce a smaller patch. Track these separately.
+                            if (record_kind == .base) patch_stats.node_bases += 1 else patch_stats.quantized_bases += 1;
+                            if (base.pin != null) {
+                                patch_stats.hits += 1;
+                                if (record_kind == .base) patch_stats.node_hits += 1;
+                                patch_stats.hit_bytes +|= base.value.bytes.len;
+                            }
+                            const encode_start = nowNs();
+                            const diff = if (filter_anchors)
+                                try vectorindex_posting_wal.encodeFilteredReplacementPatchAlloc(alloc, record_kind, base.value.bytes, value_bytes)
+                            else
+                                try vectorindex_posting_wal.encodeReplacementPatchAlloc(alloc, record_kind, base.value.bytes, value_bytes);
+                            patch_stats.encode_ns +|= elapsedSince(encode_start);
+                            break :encode diff;
+                        }
+                        break :encode null;
+                    };
+                    if (patch) |encoded| {
+                        if (encoded.len < value_bytes.len) {
                             patch_count = std.math.add(u64, patch_count, 1) catch return error.PostingSegmentTooLarge;
                             patched_value_bytes = std.math.add(u64, patched_value_bytes, value_bytes.len) catch
                                 return error.PostingSegmentTooLarge;
-                            encoded_patch_bytes = std.math.add(u64, encoded_patch_bytes, patch.len) catch
+                            encoded_patch_bytes = std.math.add(u64, encoded_patch_bytes, encoded.len) catch
                                 return error.PostingSegmentTooLarge;
                             if (record_kind == .base) {
                                 patch_stats.node_patches += 1;
-                                patch_stats.node_saved += value_bytes.len - patch.len;
+                                patch_stats.node_saved += value_bytes.len - encoded.len;
                             } else {
                                 patch_stats.quantized_patches += 1;
-                                patch_stats.quantized_saved += value_bytes.len - patch.len;
+                                patch_stats.quantized_saved += value_bytes.len - encoded.len;
                             }
-                            try writer.appendValueOwnedAt(id, patch_kind, covered_source_sequence, patch);
+                            try writer.appendValueOwnedAt(id, patch_kind, covered_source_sequence, encoded);
                             emitted_patch = true;
                         } else {
-                            alloc.free(patch);
+                            alloc.free(encoded);
                         }
                     }
                 }
@@ -45828,6 +45898,8 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             if (collapse and idx.experimental_posting_write_store.?.deltaSegmentCount() != 3) return error.MissingDeltaChain;
             const kind: ExperimentalPostingCheckpointKind = if (layout == .full) .full else .delta;
             const cold_chain = layout == .delta and platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_CHAIN");
+            idx.compose_checkpoint_test = cold_chain and platform.env.getenvBool("ANTFLY_BENCH_WAL_COMPOSE");
+            defer idx.compose_checkpoint_test = false;
             const transition = layout == .rows and platform.env.getenvBool("ANTFLY_BENCH_ROW_TRANSITION") and idx.experimental_posting_write_store.?.deltaSegmentCount() == 3;
             const cold_suffix = layout == .delta and platform.env.getenvBool("ANTFLY_BENCH_COLD_SUFFIX");
             const initial = if (cold_chain or transition or cold_suffix or (collapse and platform.env.getenvBool("ANTFLY_BENCH_COLD_FLATTEN")))
@@ -45857,6 +45929,11 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             const append = build.delta_append_ns;
             const broad = broadPostingOverlay(build.source_generation);
             if (build.covered_source_sequence != through or wal == 0) return error.WrongCheckpointBoundary;
+            const audit_source = if (idx.compose_checkpoint_test or (cold_chain and platform.env.getenvBool("ANTFLY_BENCH_WAL_CONTROL"))) build.source_generation else null;
+            const composed = build.pacing.composed[0] + build.pacing.composed[1];
+            if (idx.compose_checkpoint_test and composed == 0) return error.NoComposedPatches;
+            if (audit_source) |source| source.retain();
+            defer if (audit_source) |source| source.release();
             if (!try idx.publishReadyExperimentalPostingCheckpointForRecovery()) return error.CheckpointNotPublished;
             const installed = nowNs();
             if (initial) |first| {
@@ -45905,12 +45982,29 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             var keys = last.keys();
             var bytes: [256]u64 = @splat(0);
             var entries: [256]usize = @splat(0);
+            var verified_patches: usize = 0;
+            var verified_full: usize = 0;
             var overhead: u64 = result.segment_len;
             while (try keys.next()) |key| {
+                if (audit_source) |expected| if (experimentalPostingWalKindFromSegment(key.kind)) |info| {
+                    if (info.patch or (!info.tombstone and (info.kind == .base or info.kind == .quantized_checkpoint))) {
+                        var stored = (try gen.root.?.resolveSegmentValueAlloc(idx.alloc, segments.len, key.id, info.kind)) orelse return error.MissingPublishedPatch;
+                        defer stored.deinit(idx.alloc);
+                        var prior = (try expected.resolveValueAlloc(idx.alloc, key.id, info.kind)) orelse return error.MissingSourceValue;
+                        defer prior.deinit(idx.alloc);
+                        if (!std.mem.eql(u8, prior.bytes, stored.bytes)) return error.ComposedPatchMismatch;
+                        if (info.patch) verified_patches += 1 else verified_full += 1;
+                    }
+                };
+
                 const tag = @backingInt(key.kind);
                 entries[tag] += 1;
                 bytes[tag] += key.payload_len;
                 overhead = std.math.sub(u64, overhead, key.payload_len) catch return error.BadSegmentAccounting;
+            }
+            if (audit_source != null) {
+                if (verified_patches == 0 or verified_patches < composed) return error.NoVerifiedPatches;
+                std.debug.print("checkpoint_patch_audit through={} verified={} full={}\n", .{ through, verified_patches, verified_full });
             }
             for (entries, 0..) |count, tag| {
                 if (count == 0) continue;

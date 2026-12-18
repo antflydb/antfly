@@ -501,6 +501,10 @@ pub const Replay = struct {
     covered_source_sequence: u64 = 0,
 
     pub fn parse(alloc: Allocator, bytes: []const u8) !Replay {
+        return parseIndex(alloc, bytes, false);
+    }
+
+    fn parseIndex(alloc: Allocator, bytes: []const u8, comptime patches_only: bool) !Replay {
         var replay: Replay = .{ .alloc = alloc };
         errdefer replay.deinit();
 
@@ -541,7 +545,12 @@ pub const Replay = struct {
                     open_batch = record.batch_id;
                     open_batch_start = replay.records.items.len;
                 }
-                try replay.records.append(alloc, record);
+                // Validate framing, CRC, ordering and commit coverage even for
+                // rows that the checkpoint experiment won't look up.
+                if (!patches_only or switch (record.kind) {
+                    .base, .quantized_checkpoint, .mutation, .tombstone, .base_tombstone, .quantized_checkpoint_tombstone => true,
+                    else => false,
+                }) try replay.records.append(alloc, record);
                 open_batch_records += 1;
                 open_batch_max_sequence = @max(open_batch_max_sequence, record.source_sequence);
             }
@@ -1289,7 +1298,15 @@ test "posting WAL coverage records advance a committed source sequence" {
 /// Benchmark only. Compose committed replacement operations in memory without
 /// consulting the immutable base. Only the ordinary decoder can verify that
 /// base. Always decode against it and compare the complete result after timing.
-const CheckpointPatchExperiment = struct {
+pub const CheckpointPatchExperiment = if (!@import("builtin").is_test) void else struct {
+    /// For patch construction only. Never use this partial index to recover a store.
+    pub fn indexSealed(alloc: Allocator, bytes: []const u8) !Replay {
+        var replay = try Replay.parseIndex(alloc, bytes, true);
+        errdefer replay.deinit();
+        if (replay.committed_bytes != bytes.len) return error.PostingWalUncommittedTail;
+        return replay;
+    }
+
     const Span = struct { end: usize, source: union(enum) { base: usize, literal: []const u8 } };
     const Spans = std.ArrayListUnmanaged(Span);
 
@@ -1313,7 +1330,7 @@ const CheckpointPatchExperiment = struct {
         }
     }
 
-    fn compose(alloc: Allocator, replay: *const Replay, id: PostingId, kind: RecordKind, current: []const u8) !?[]u8 {
+    pub fn compose(alloc: Allocator, replay: *const Replay, id: PostingId, kind: RecordKind, current: []const u8) !?[]u8 {
         if (kind != .base and kind != .quantized_checkpoint) return null;
         var prev = Spans.empty;
         defer prev.deinit(alloc);
@@ -1513,4 +1530,33 @@ test "composed checkpoint refuses a missing intermediate update" {
     var replay = try Replay.parse(a, w.bytes());
     defer replay.deinit();
     try std.testing.expectError(error.PostingPatchBaseMismatch, CheckpointPatchExperiment.compose(a, &replay, 9, .base, "final"));
+}
+
+test "composed checkpoint indexes only posting history but authenticates skipped records" {
+    const alloc = std.testing.allocator;
+    var w = Writer.init(alloc);
+    defer w.deinit();
+    for (0..4096) |i| try w.append(.vector_metadata, 1, i + 1, 1, "meta");
+    try w.commit(1, 1);
+    const history_start = w.bytes().len;
+    try w.append(.base, 2, 9, 1, "before");
+    try w.append(.quantized_checkpoint, 2, 9, 1, "codes");
+    try w.commit(2, 1);
+    try w.append(.base_tombstone, 3, 9, 1, &.{});
+    try w.commit(3, 1);
+    var scratch: [8192]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    try std.testing.expectError(error.OutOfMemory, Replay.parse(fixed.allocator(), w.bytes()));
+    fixed.reset();
+    var indexed = try CheckpointPatchExperiment.indexSealed(fixed.allocator(), w.bytes());
+    defer indexed.deinit();
+    try std.testing.expectEqual(@as(usize, 3), indexed.records.items.len);
+    try std.testing.expectEqual(w.bytes().len, indexed.committed_bytes);
+    try std.testing.expect(indexed.resolve(9, .base) == .tombstone);
+    try std.testing.expectEqualSlices(u8, "codes", indexed.latest(9, .quantized_checkpoint).?.payload);
+    try std.testing.expectError(error.PostingWalUncommittedTail, CheckpointPatchExperiment.indexSealed(alloc, w.bytes()[0 .. history_start + frame_header_len + 6]));
+    const damaged = try alloc.dupe(u8, w.bytes());
+    defer alloc.free(damaged);
+    damaged[frame_header_len] ^= 1;
+    try std.testing.expectError(error.PostingWalChecksumMismatch, CheckpointPatchExperiment.indexSealed(alloc, damaged));
 }

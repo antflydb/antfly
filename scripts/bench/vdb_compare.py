@@ -1750,7 +1750,9 @@ def ingestion_windows(path, device, baseline, samples, initial_rows=0):
     return result
 
 
-def checkpoint_intervals(root, *, repacks=None, attempts=None, reader_blocks=None):
+def checkpoint_intervals(
+    root, *, repacks=None, attempts=None, reader_blocks=None, classified=None
+):
     # Queue, admission and worker times share the container's CLOCK_MONOTONIC.
     # Retain failed builds as real competing work. Never infer an end time
     # from the eventual publication or a sample of the searchable frontier.
@@ -1794,6 +1796,11 @@ def checkpoint_intervals(root, *, repacks=None, attempts=None, reader_blocks=Non
             queued = int(key[-1].split("_")[0])
             admitted = queued + int(event["queue_ns"]) + int(event["admission_ns"])
             intervals.append((admitted, admitted + int(event["build_wall_ns"])))
+            if classified is not None:
+                trigger = starts.get(key, {}).get("trigger", "unknown")
+                classified.append(
+                    (*intervals[-1], event.get("kind", "unknown") + "." + trigger)
+                )
             if (
                 reader_blocks is not None
                 and event.get("reader_blocks_start_ns", "null") != "null"
@@ -1983,7 +1990,10 @@ def worker_windows(
         records.append(terminal)
     repacks = []
     blocks = []
-    merged = checkpoint_intervals(root, repacks=repacks, reader_blocks=blocks)
+    classified = []
+    merged = checkpoint_intervals(
+        root, repacks=repacks, reader_blocks=blocks, classified=classified
+    )
     # Require an interval entirely inside one recorded stage. Never infer
     # a start time by subtracting duration from checkpoint completion.
     block_starts = []
@@ -1994,6 +2004,22 @@ def worker_windows(
     reader_group = {"samples": [], "guest_ns": 0, "windows": 0, "io": Counter()}
     if isinstance(merged, dict):
         return merged
+    # The merged union can span retries or overlapping workers. Attribute
+    # a window to a trigger only when exactly one worker touches it.
+    classified.sort()
+    worker_begins = [t[0] for t in classified]
+    latest_end = []
+    for _, end, _ in classified:
+        latest_end.append(max(end, latest_end[-1] if latest_end else 0))
+    by_trigger = {}
+
+    def trigger_label(left, right):
+        i = bisect_left(worker_begins, right) - 1
+        if i < 0 or (i > 0 and latest_end[i - 1] > left):
+            return "mixed"
+        begin, end, label = classified[i]
+        return label if begin <= left and right <= end else "mixed"
+
     # A whole request must fit inside a single successful repacking
     # worker. Never join adjacent workers to manufacture coverage.
     repack_starts = []
@@ -2130,6 +2156,25 @@ def worker_windows(
             bucket["io"].update(delta)
             if subset["io"] is not None:
                 subset["io"].update(delta)
+        if state == "building":
+            label = trigger_label(left, right)
+            phase = "unknown"
+            if ingestion_s is not None:
+                phase = (
+                    "ingest"
+                    if finish <= ingestion_s
+                    else ("drain" if begin >= ingestion_s else "boundary")
+                )
+            detail = by_trigger.setdefault(phase, {}).setdefault(
+                label, {"samples": [], "io": Counter(), "guest_ns": 0, "windows": 0}
+            )
+            detail["windows"] += 1
+            detail["samples"].extend(ordered[pos:stop])
+            detail["guest_ns"] += right - left
+            if delta is None:
+                detail["io"] = None
+            elif detail["io"] is not None:
+                detail["io"].update(delta)
         if inside_repack(left, right):
             repack_ns += right - left
             if delta is None:
@@ -2252,6 +2297,10 @@ def worker_windows(
         reader_group.update(arrivals(reader_group.pop("samples")))
         groups["building"]["reader_blocks"] = reader_group
     if "building" in groups:
+        for phase_groups in by_trigger.values():
+            for detail in phase_groups.values():
+                detail.update(arrivals(detail.pop("samples")))
+        groups["building"]["by_trigger"] = by_trigger
         # Include only attempts fully observed in the measurement period.
         observed = [
             (end - start, leaves)

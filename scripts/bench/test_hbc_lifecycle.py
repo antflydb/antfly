@@ -733,6 +733,34 @@ class Lifecycle(unittest.TestCase):
         base, paired, hinted = (
             member_chain(receipt(p, h)) for p, h in ((0, 0), (8, 0), (8, 2))
         )
+        from hbc_compose import validated
+
+        raw = receipt(0, 0).replace(
+            "written=64", "patch_attempts=0 patches=5 written=64"
+        )
+        for cut in (8, 12, 16, 20):
+            raw += f"\ncheckpoint_component layout=delta through={cut} kind=quantized_directory entries=1 bytes=64\ncheckpoint_patch_audit through={cut} verified=5 full=0\ncheckpoint_delta_advice through={cut} page_plan_calls=0 page_plan_bytes=0\ncheckpoint_composed through={cut} wal=10 nodes=2 quantized=3 direct=0"
+        self.assertEqual(validated(raw, "compose")["quantized"], 12)
+        self.assertEqual(validated(raw, "compose")["scan_directory_bytes"], 256)
+        with self.assertRaises(ValueError):
+            validated(
+                raw.replace("entries=1 bytes=64", "entries=1 bytes=32", 1), "compose"
+            )
+        with self.assertRaises(ValueError):
+            validated(raw, "direct")
+        with self.assertRaises(ValueError):
+            validated(raw.replace("direct=0", "direct=1"), "direct")
+        for old, new in (
+            ("verified=5", "verified=4"),
+            ("nodes=2", "nodes=3"),
+            ("wal=10 nodes", "wal=12 nodes"),
+            ("page_plan_calls=0", "page_plan_calls=1"),
+            ("composed through=8", "composed through=12"),
+        ):
+            with self.assertRaises(ValueError):
+                validated(raw.replace(old, new, 1), "compose")
+        with self.assertRaises(ValueError):
+            validated(raw, "control")
         self.assertTrue(compare_members(base, paired, hinted)["diagnostic_only"])
         self.assertEqual(hinted["member_hits"], 8)
         self.assertEqual(hinted["checkpoint_reads"], 16)

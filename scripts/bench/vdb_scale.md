@@ -7515,3 +7515,75 @@ It reports vector witness overlap in driver time and bounds worker overlap
 using guest clock samples on each side. Missing brackets leave worker
 attribution unavailable. These intervals can overlap and cannot establish
 which operation delayed the write. An unconfirmed request is separate.
+
+### Reusing committed posting patches during checkpoint construction
+
+Run `scripts/bench/run_hbc_compose.sh BINARY /dev/vda 254:0 NEW_DIRECTORY`
+with a Linux `install-checkpoint-layout-bench` executable. Substitute the
+actual block device and cgroup device number for the disposable volume.
+The script checks the binary digest and the 300 read IOPS cap. It places
+the executable in tmpfs to exclude its delayed writeback. Each process
+gets a separate scratch volume, four CPUs, 8 GiB of memory and no swap.
+The default synthetic workload starts at 3,840 vectors and appends four
+batches of 64 at 1,536 dimensions. Set `ANTFLY_BENCH_SYNTHETIC_DIMS=384`
+for a smaller smoke test without the direct arm. The smoke data have
+no full replacements.
+
+The test evicts the committed posting files at each boundary. The sealed
+WAL can still be resident. Control performs ordinary base lookups. Plan
+adds checkpoint page planning. Compose translates successive WAL copies
+and literals into one patch relative to the original immutable value.
+Direct also skips an optional diff when the WAL contains a full value
+equal to the pinned source. It still emits the pinned source bytes.
+The ordinary decoder independently reconstructs each published patch
+after timing. Every full base and quantized value in the new segment is
+also compared with the pinned source. A byte mismatch, changed ordered
+result or missing treatment evidence invalidates the comparison.
+
+Two reversed-order Debug runs of fixture SHA-256
+`1a681828eced06a70c851fb5ee4dbbb30fe848aeaafaf9a2f7ebc90f43a03df7`
+gave these totals across the four checkpoint windows. The fixture used
+the full replay index. Subsequent test code indexes just the posting
+history needed for patch composition and still validates every WAL frame.
+
+| Method | Device reads | Device bytes read | Checkpoint wall time | Fallback base lookups |
+| --- | ---: | ---: | ---: | ---: |
+| Control | 4,122 | 16,920,576 | 13.658–13.671 s | 274 |
+| Plan | 337 | 16,920,576 | 1.154–1.158 s | 274 |
+| Compose | 414 | 1,732,608 | 1.286–1.313 s | 10 |
+| Direct | 241 | 1,024,000 | 0.732–0.736 s | 0 |
+
+All eight trials verified 264 patches and ten full values. Ordered IDs
+matched across five boundaries and after reopening. Recall was 484/800
+against exhaustive top-100 results. The first eight reopened searches
+issued 30 reads. Direct spent 194 of its 241 reads preparing readers and
+47 constructing and sealing scans. The device allows short bursts.
+
+Each run produced 16,291,661 segment bytes from 2,113,490 WAL bytes.
+Quantized scan directories alone accounted for 13,351,788 bytes. These
+results support reducing base lookups. They show no write amplification
+saving. The test accepts one sealed extent up to 32 MiB, reads it into
+memory, and checks the retained segment identity and commit boundary.
+Repeating Direct with this reduced index on main and v0.3.x produced
+241 reads, the same 16,291,661 output bytes and matching order hashes.
+A separate test fits three relevant records alongside 4,096 unrelated
+metadata records in an 8 KiB indexing budget. It rejects corruption in
+a skipped record as well as a partial commit. The input buffer is outside
+this budget. The production
+recovery parser retains all records. Neither the fixture nor its reduced
+lookup index authorizes WAL trimming or a production policy change.
+
+### Attributing skipped arrivals to checkpoint work
+
+`worker_windows.building.by_trigger` splits complete guest observation
+windows by ingestion, drain or the boundary between them. A window must
+fit in exactly one worker to receive its kind and trigger. Overlapping
+workers and merged intervals across retries fall into `mixed`. Failed
+workers count toward interference. Missing device evidence stays unknown.
+
+In the `37e6297d2a` planned-read trial on the public 1M + 250K workload,
+377 of 2,021 scheduled arrivals were skipped in drain windows wholly
+inside full obsolete-scan cleanup. An additional 153 of 1,224 were
+skipped in drain windows inside WAL-triggered delta workers. Across the
+entire run 590 skips fell outside checkpoint workers. These are timing
+associations. Worker activity alone cannot explain all missed arrivals.
