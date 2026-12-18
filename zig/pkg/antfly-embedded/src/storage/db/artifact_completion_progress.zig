@@ -808,14 +808,14 @@ pub fn collectObsoletePage(alloc: std.mem.Allocator, store: anytype, root: u128)
 }
 
 test "ordered artifact inventory projection completion reconstructs independent receiver evidence" {
-    try checkProjectionCompletion(false);
+    try checkProjectionCompletion(@import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter, false);
 }
 
 test "ordered artifact inventory dense projection requires independent receiver evidence" {
-    try checkProjectionCompletion(true);
+    try checkProjectionCompletion(@import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter, true);
 }
 
-fn checkProjectionCompletion(dense: bool) !void {
+fn checkProjectionCompletion(comptime adapter: type, dense: bool) !void {
     const index_name = if (dense) "vectors" else "text";
     const alloc = std.testing.allocator;
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
@@ -844,9 +844,9 @@ fn checkProjectionCompletion(dense: bool) !void {
     var activation: publication.Command = .{ .mode = .activate, .namespace = catalog.namespace, .authority_epoch = catalog.binding.epoch, .catalog_digest = catalog.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
     activation.publication_digest = activation.digest();
     for ([_]*db_mod.DB{ &source, &target }) |db| {
-        try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .artifact_catalog = catalog }, .{ .term = 1, .index = 1 });
-        try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .artifact_publication = activation }, .{ .term = 1, .index = 2 });
-        try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"independent replica\",\"embedding\":[1,0,0]}" }}, .sync_level = .full_index, .timestamp_ns = 100 }, .{ .term = 1, .index = 3 });
+        try adapter.applyOrdered(&db, .{ .artifact_catalog = catalog }, .{ .term = 1, .index = 1 });
+        try adapter.applyOrdered(&db, .{ .artifact_publication = activation }, .{ .term = 1, .index = 2 });
+        try adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"independent replica\",\"embedding\":[1,0,0]}" }}, .sync_level = .full_index, .timestamp_ns = 100 }, .{ .term = 1, .index = 3 });
         try db.runUntilIdle();
         var pin = try db.core.index_manager.acquireWritePlanSnapshot();
         defer pin.release();
@@ -883,9 +883,9 @@ fn checkProjectionCompletion(dense: bool) !void {
         try txn.commit();
     }
     const command = try prepared.command();
-    try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&target, .{ .artifact_publication = command }, .{ .term = 1, .index = 4 });
+    try adapter.applyOrdered(&target, .{ .artifact_publication = command }, .{ .term = 1, .index = 4 });
     // Lost replies retry the same ordered entry without reopening obligations.
-    try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&target, .{ .artifact_publication = command }, .{ .term = 1, .index = 4 });
+    try adapter.applyOrdered(&target, .{ .artifact_publication = command }, .{ .term = 1, .index = 4 });
     var read = try target.core.store.beginReadTxn();
     defer read.abort();
     try std.testing.expectEqual(target.root_incarnation, ((try certificates.load(&read, &certificates.key(index_name))) orelse return error.TestMissingProjectionCertificate).root);
