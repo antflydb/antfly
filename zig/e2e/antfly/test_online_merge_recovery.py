@@ -1364,9 +1364,9 @@ class BackupReplyFault(OwnerLinkFault):
     def block(self, index, body):
         if self.window == "backup_export_crash" or not super().block(index, body):
             return False
-        # Release is issued only after the aggregate manifest is durable.
-        # Cut delivery before the owner can write its release tombstone.
-        if self.window == "backup_release_crash":
+        # Kill before the owner can seal a frozen shard or release a
+        # published pin, depending on the intercepted request.
+        if self.window in ("backup_release_crash", "backup_freeze_crash"):
             with self.lock:
                 if not self.crashed.is_set():
                     self.coordinator.kill()
@@ -1382,6 +1382,7 @@ class BackupReplyFault(OwnerLinkFault):
             "backup_release_reply": "release",
             "backup_release_crash": "release",
             "backup_export_crash": "backup_id",
+            "backup_freeze_crash": "seal",
         }[self.window]
         return field in body and body.get("_fault_path", "").endswith("/backup-shard")
 
@@ -1419,6 +1420,7 @@ def owner_link_fault(request, monkeypatch):
         "backup_release_reply",
         "backup_release_crash",
         "backup_export_crash",
+        "backup_freeze_crash",
     ):
         fault_type = BackupReplyFault
     elif request.param.startswith("cdc_"):
@@ -1682,6 +1684,7 @@ def faulted_merge_cluster(owner_link_fault, three_by_three_backup_cluster):
         "backup_release_reply",
         "backup_release_crash",
         "backup_export_crash",
+        "backup_freeze_crash",
     ],
     indirect=True,
 )
@@ -1711,7 +1714,8 @@ def test_backup_recovers_lost_owner_reply(
         }
 
     unpublished = owner_link_fault.window == "backup_export_crash"
-    crash = unpublished or owner_link_fault.window == "backup_release_crash"
+    frozen = owner_link_fault.window == "backup_freeze_crash"
+    crash = frozen or unpublished or owner_link_fault.window == "backup_release_crash"
     pin = owner_link_fault.window != "backup_shard_reply"
     with requests.Session() as session, ExitStack() as stack:
         backups._create_cluster_table_when_admitted(
@@ -1752,25 +1756,77 @@ def test_backup_recovers_lost_owner_reply(
                 submit(request)
             assert owner_link_fault.crashed.wait(10), cluster.debug_logs()
             assert owner_link_fault.coordinator.poll() is not None
+            reservation = repository / ".antfly-cluster-reservation"
+
+            # Simulate expiry on isolated fixture leases without changing
+            # their generation identities or production lease durations.
+            def expire(path):
+                owner, deadline = path.read_bytes().splitlines()
+                assert int(deadline) > time.time_ns()
+                staged = path.with_name(path.name + ".expired")
+                staged.write_bytes(owner + b"\n1\n")
+                staged.replace(path)
+                return owner
+
+            if frozen:
+                (index,) = owner_link_fault.observed()
+                assert not owner_link_fault.seals
+                assert not list(cluster.root.rglob("cohort-pin-*"))
+                api = cluster.data_api_urls[0]
+                batch = f"{api}/tables/{table}/batch"
+                doc = {"title": "after cancellation"}
+                mutation = {"inserts": {"doc:2": doc}, "sync_level": "write"}
+
+                def frozen_write_rejected():
+                    # The killed coordinator may also be the metadata leader.
+                    # Wait through election without mistaking it for a freeze.
+                    blocked = session.post(batch, json=mutation, timeout=15)
+                    if (
+                        blocked.status_code == 503
+                        and blocked.text.strip() == "write unavailable"
+                    ):
+                        return False
+                    assert blocked.status_code == 409, blocked.text
+                    assert blocked.json()["code"] == "integrity_topology_busy"
+                    return True
+
+                assert wait_until(frozen_write_rejected, timeout_s=30), (
+                    cluster.debug_logs()
+                )
+                owner_link_fault.heal()
+                expire(reservation)
+                node_id = cluster.data_node_ids[index]
+                root = cluster.root / f"data-{node_id}-replicas"
+
+                def cancelled():
+                    markers = list(cluster.root.rglob("cohort-pin-*.released"))
+                    return (
+                        len(markers) == 1
+                        and markers[0].is_relative_to(root)
+                        and markers[0].read_bytes() == bytes(32)
+                    )
+
+                assert wait_until(cancelled, timeout_s=30), cluster.debug_logs()
+                assert not aggregate_path.exists()
+                assert not reservation.exists()
+                resumed = session.post(batch, json=mutation, timeout=15)
+                assert resumed.status_code == 201, resumed.text
+                assert resumed.json()["status"] == "committed"
+                assert resumed.json()["inserted"] == 1
+                assert (
+                    backups._lookup_doc_from_url(
+                        session, api, table, "doc:2", consistency="read_index"
+                    )
+                    == doc
+                )
+                return
             if unpublished:
                 assert not aggregate_path.exists()
                 ((_, export, accepted),) = owner_link_fault.replies
                 snapshot = repository / accepted["shards"][0]["snapshot_path"]
                 saved = artifact_contents(snapshot)
                 assert saved
-                reservation = repository / ".antfly-cluster-reservation"
                 writer = repository / f"{export['backup_id']}-writer-lease"
-
-                # The coordinator is dead and the shard has completed its
-                # export. Simulate expiry on those two isolated fixture leases
-                # in order, preserving their exact generation identities.
-                def expire(path):
-                    owner, deadline = path.read_bytes().splitlines()
-                    assert int(deadline) > time.time_ns()
-                    staged = path.with_name(path.name + ".expired")
-                    staged.write_bytes(owner + b"\n1\n")
-                    staged.replace(path)
-                    return owner
 
                 attempt = expire(reservation)
                 assert wait_until(

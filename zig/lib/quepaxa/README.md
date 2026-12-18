@@ -186,6 +186,12 @@ the owner. A surviving server resumes cleanup from the catalog, leaving
 the committed manifest unchanged and recording the release only on the
 original capture node.
 
+A crash before seal delivery leaves the shard frozen. The test requires a
+write to report an integrity topology conflict before it simulates reservation
+expiry. The surviving coordinator must cancel the freeze and record a
+tombstone on the capture node even though no pin was created. The same write
+must then commit and appear in a strong read.
+
 Another case kills the coordinator after shard export and before aggregate
 publication. The fixture simulates expiration of the cluster reservation
 and then the table writer lease. Cleanup must preserve the pin and exported
