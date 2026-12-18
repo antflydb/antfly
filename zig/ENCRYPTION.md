@@ -2816,7 +2816,12 @@ missing, extra or duplicate keys and refuses to count the active issuer
 as retired. Omitting rotation from both inputs qualifies only the TLS
 policy. [Example rotation](../scripts/test_transport.py)
 
-The offline check emits a receipt with both input digests on success.
+The offline check reads two regular files and emits a receipt with both
+input digests on success. Keep both files unchanged through verification.
+The CLI rechecks file identities and evidence age before issuing the
+receipt. Each channel must connect every listed proxy to both an
+originating client and a terminal server. A valid API path cannot
+satisfy the same proxy's missing Pgwire path.
 The operator must authenticate the collector and establish inventory
 completeness. Local fixtures and a receipt alone cannot qualify a hosted
 deployment.

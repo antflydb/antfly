@@ -294,3 +294,76 @@ def test_issuer_rotation_must_be_pinned_and_observed_on_same_hop(rotation, index
     ingress["issuer_rotation"] = upstream.pop("issuer_rotation")
     with pytest.raises(ValueError, match="paired issuer rotation"):
         verify(*rotation, NOW)
+
+
+@pytest.mark.parametrize("fault", ["plan", "evidence", "expired", "rollback"])
+def test_cli_requires_current_inputs_at_receipt(
+    inputs, tmp_path, monkeypatch, capsys, fault
+):
+    from recovery import transport
+
+    plan, data = inputs
+    pins = tmp_path / "plan.json"
+    observed = tmp_path / "observation.json"
+    pins.write_text(json.dumps(plan))
+    observed.write_text(json.dumps(data))
+    monkeypatch.setattr(sys, "argv", ["transport", str(pins), str(observed)])
+    finish = {
+        "rollback": NOW.replace(hour=11),
+        "expired": NOW.replace(minute=2),
+    }.get(fault, NOW)
+    ticks = iter((NOW, finish))
+
+    class Clock:
+        @staticmethod
+        def now(zone):
+            assert zone is UTC
+            return next(ticks)
+
+    def replace_after_verification(*args):
+        receipt = verify(*args)
+        if fault in ("plan", "evidence"):
+            path = pins if fault == "plan" else observed
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(path.read_bytes())
+            replacement.replace(path)
+        return receipt
+
+    monkeypatch.setattr(transport, "datetime", Clock)
+    monkeypatch.setattr(transport, "verify", replace_after_verification)
+    assert main() == 1
+    output = capsys.readouterr()
+    assert not output.out
+    assert (
+        "inputs changed" if fault in ("plan", "evidence") else "clock moved"
+    ) in output.err
+
+
+def test_long_proxy_path_needs_terminal_per_channel(inputs):
+    plan, data = inputs
+    chain = [f"proxy-{n}" for n in range(1500)]
+    plan["proxies"] = chain
+    clients = ["client", *chain]
+    servers = [*chain, "terminal"]
+    for doc in (plan, data):
+        template = doc["hops"][0]
+        doc["hops"] = []
+        for channel in ("api", "pgwire"):
+            for i, (client, server) in enumerate(zip(clients, servers, strict=True)):
+                name = f"{channel}-{i}"
+                hop = dict(
+                    template,
+                    id=name,
+                    channel=channel,
+                    client=client,
+                    server=server,
+                    endpoint=f"{server}.example.org:443",
+                )
+                if doc is data:
+                    hop["connection_id"] = name
+                doc["hops"].append(hop)
+    assert len(verify(plan, data, NOW)["verified_hops"]) == 3002
+    for doc in (plan, data):
+        doc["hops"][-1]["server"] = chain[0]
+    with pytest.raises(ValueError, match="terminal server"):
+        verify(plan, data, NOW)

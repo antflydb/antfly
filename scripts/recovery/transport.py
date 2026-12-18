@@ -29,13 +29,16 @@ paths, or establish that an untested client enforces the same policy.
 import argparse
 import hashlib
 import json
+import os
+import stat
 import re
 import sys
+from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .evidence import string_set, timestamp, unique_fields
+from .evidence import file_generation, string_set, timestamp, unique_fields
 
 _GROUPS = {
     "require_hybrid": {"X25519MLKEM768", "SecP384r1MLKEM1024"},
@@ -148,6 +151,39 @@ def _issuer_rotation(hop, row, observed):
     }
 
 
+def _check_paths(hops, proxies):
+    """Each proxy needs an origin and destination on the same channel."""
+    if not proxies:
+        return
+    incoming, outgoing = defaultdict(list), defaultdict(list)
+    for hop in hops:
+        client = hop["channel"], hop["client"]
+        server = hop["channel"], hop["server"]
+        incoming[server].append(client)
+        outgoing[client].append(server)
+    nodes = incoming.keys() | outgoing.keys()
+    if proxies - {name for _, name in nodes} or any(
+        node[1] in proxies and (node not in incoming or node not in outgoing)
+        for node in nodes
+    ):
+        raise ValueError("proxy needs ingress and upstream evidence for every channel")
+
+    # Walk both directions from non-proxy endpoints. A cycle with no
+    # origin or no terminal can have perfectly balanced ingress and egress.
+    for edges in (incoming, outgoing):
+        seen = {node for node in nodes if node[1] not in proxies}
+        pending = list(seen)
+        while pending:
+            for neighbor in edges.get(pending.pop(), ()):
+                if neighbor not in seen:
+                    seen.add(neighbor)
+                    pending.append(neighbor)
+        if seen != nodes:
+            raise ValueError(
+                "proxy path lacks an originating client or terminal server"
+            )
+
+
 def verify(plan, evidence, now=None):
     """Return a receipt only when every planned link has matching evidence."""
     pinned = _hops(plan, plan=True)
@@ -165,34 +201,7 @@ def verify(plan, evidence, now=None):
     age = plan["max_age_seconds"]
     if type(age) is not int or age <= 0:
         raise ValueError("expected a positive maximum evidence age")
-    proxies = string_set(plan.get("proxies", []))
-    for proxy in proxies:
-        incoming = {h["channel"] for h in pinned.values() if h["server"] == proxy}
-        outgoing = {h["channel"] for h in pinned.values() if h["client"] == proxy}
-        if not incoming or incoming != outgoing:
-            raise ValueError(
-                "proxy needs ingress and upstream evidence for every channel"
-            )
-
-    # Matching names alone would accept a cycle made entirely of proxies.
-    for channel in {hop["channel"] for hop in pinned.values()}:
-        edges = [
-            (hop["client"], hop["server"])
-            for hop in pinned.values()
-            if hop["channel"] == channel
-        ]
-        nodes = {node for pair in edges for node in pair}
-        for direction in (edges, [(v, u) for u, v in edges]):
-            seen = nodes - proxies
-            while True:
-                reached = seen | {v for u, v in direction if u in seen}
-                if reached == seen:
-                    break
-                seen = reached
-            if seen != nodes:
-                raise ValueError(
-                    "proxy path lacks an originating client or terminal server"
-                )
+    _check_paths(pinned.values(), string_set(plan.get("proxies", [])))
     now = datetime.now(UTC) if now is None else now
     connections = set()
     verified = []
@@ -255,24 +264,47 @@ def verify(plan, evidence, now=None):
     }
 
 
+def _read_input(path, generation):
+    with path.open("rb") as stream:
+        if file_generation(os.fstat(stream.fileno())) != generation:
+            raise ValueError("transport inputs changed before read")
+        raw = stream.read()
+        if file_generation(os.fstat(stream.fileno())) != generation:
+            raise ValueError("transport inputs changed during read")
+    return json.loads(raw, object_pairs_hook=unique_fields), hashlib.sha256(
+        raw
+    ).hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plan", type=Path)
     parser.add_argument("evidence", type=Path)
     args = parser.parse_args()
     try:
-        plan, evidence = args.plan.read_bytes(), args.evidence.read_bytes()
-        result = verify(
-            *(
-                json.loads(raw, object_pairs_hook=unique_fields)
-                for raw in (plan, evidence)
-            )
-        )
+        paths = args.plan, args.evidence
+        files = [path.stat() for path in paths]
+        if not all(stat.S_ISREG(info.st_mode) for info in files):
+            raise ValueError("transport inputs must be regular files")
+        generations = [file_generation(info) for info in files]
+        inventory, plan_digest = _read_input(args.plan, generations[0])
+        observations, evidence_digest = _read_input(args.evidence, generations[1])
+        started = datetime.now(UTC)
+        result = verify(inventory, observations, started)
+        result["plan_sha256"] = plan_digest
+        result["evidence_sha256"] = evidence_digest
+        if generations != [file_generation(path.stat()) for path in paths]:
+            raise ValueError("transport inputs changed during verification")
+        finished = datetime.now(UTC)
+        oldest = timestamp(min(hop["observed_at"] for hop in result["verified_hops"]))
+        if (
+            finished < started
+            or (finished - oldest).total_seconds() > inventory["max_age_seconds"]
+        ):
+            raise ValueError("transport clock moved backwards or evidence expired")
     except (ValueError, OSError) as error:
         print(f"transport verification failed: {error}", file=sys.stderr)
         return 1
-    result["plan_sha256"] = hashlib.sha256(plan).hexdigest()
-    result["evidence_sha256"] = hashlib.sha256(evidence).hexdigest()
     print(json.dumps(result, sort_keys=True))
     return 0
 
