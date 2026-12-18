@@ -1447,11 +1447,8 @@ fn consumeTestStartFailure() bool {
 }
 
 fn isRecoverableMergeAdmissionError(err: anyerror) bool {
+    if (index_manager_mod.IndexManager.isTextMergeContention(err)) return true;
     return switch (err) {
-        error.FileBusy,
-        error.WouldBlock,
-        error.WriterLocked,
-        error.LiteRetirementBacklogExceeded,
         error.ResourceBudgetExceeded,
         error.PersistentDescriptorAdmissionExhausted,
         => true,
