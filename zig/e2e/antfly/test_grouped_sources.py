@@ -171,6 +171,27 @@ def test_distributed_grouped_generation_survives_cold_data_quorum(
     monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "")
     api = request.getfixturevalue("stateful_api")
 
+    def worker_logs():
+        # The external API fixture owns no server logs. Keep visibility errors
+        # from every voter in the bounded assertion tail after a cold restart.
+        logs = cluster.debug_logs()
+        failures = [
+            line
+            for line in logs.splitlines()
+            if any(
+                term in line
+                for term in (
+                    "visibility requires repair",
+                    "transaction ",
+                    "completion ",
+                    "decision ",
+                )
+            )
+        ]
+        return "\n".join([logs, *failures[-40:]])
+
+    monkeypatch.setattr(api, "debug_logs", worker_logs)
+
     def create_table(table, *, num_shards):
         created = api.create_table(table, num_shards=num_shards)
         cluster.table_ids[table] = int(created["table_id"])
@@ -182,9 +203,15 @@ def test_distributed_grouped_generation_survives_cold_data_quorum(
     def restart():
         cluster.restart_cold_majority(metadata=False, voters=(0, 1))
 
-    _exercise_grouped_generation(
-        api, PhaseTimings(request.node.name), create_table=create_table, restart=restart
-    )
+    try:
+        _exercise_grouped_generation(
+            api,
+            PhaseTimings(request.node.name),
+            create_table=create_table,
+            restart=restart,
+        )
+    except requests.RequestException as exc:
+        raise AssertionError(worker_logs()[-16000:]) from exc
 
 
 def _exercise_grouped_generation(
