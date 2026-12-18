@@ -4135,9 +4135,9 @@ latency improves on the capped device. Use a matched server binary for
 the latter comparison and keep the budget opt-in until that run.
 
 For a Linux device comparison, build the same standalone fixture on both
-revisions. When testing the original cache at `629ca4f1ea`, copy only the
-new build step and `lib/vectorindex/posting_pressure.zig` into that
-checkout. Run from each Zig directory with an appropriate Linux target.
+revisions. For the admission comparison, copy the candidate's
+`lib/vectorindex/posting_pressure.zig` into a disposable checkout of
+`e93ffcec9a`. Run from each Zig directory with an appropriate Linux target.
 
 ```sh
 zig build install-posting-pressure -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast -Dstrip=true
@@ -4156,9 +4156,44 @@ fixture uses one process per treatment to isolate eviction cooldowns. It
 warms 12 leaves of 76 rows each, introduces an optional competitor, drops
 the synced file's page cache and verifies eviction with mincore before
 each of three searches. Each query scores the same 912 rows with four-bit
-extended codes at 1,536 dimensions. Ordered IDs and float scores must
-match an uncached reference. It measures access to preselected leaves.
-It excludes routing, eligibility, exact reranking and document retrieval.
+extended codes at 1,536 dimensions. The `admission=1` proof covers posting
+ID resolution, both filtered and unfiltered scan charges, ordered row
+IDs and float scores against an uncached reference. This starts with
+preselected posting IDs and excludes centroid routing, eligibility,
+exact reranking and document retrieval.
+
+The opt-in cache can retain IDs and both scan charges with the leaf slots.
+It copies at most 1 MiB of source index, rechecks the directory checksum
+and reserves at most one sixteenth of the configured budget per table
+without displacing other data. Identical mappings share the table until
+the last owner releases it. On Linux, unknown or partial page residency
+skips the copy. Residency is a point-in-time hint and can change during
+the copy.
+
+On Linux with 4 CPUs, 8 GiB, 300 read IOPS and a 1 MiB budget, both
+repeats gave these first-search device reads after eviction. Each pair
+lists the extended control at `e93ffcec9a` followed by the candidate.
+
+| Treatment | Random mapping | Normal read-ahead |
+|---|---:|---:|
+| Cache disabled | 210 → 210 | 3 → 3 |
+| All 12 leaves retained | 1 → 0 | 3 → 0 |
+| One competing leaf | 21 → 21 | 3 → 3 |
+| Oversized request | 1 → 0 | 3 → 0 |
+
+The competing case still fetched 86,016 bytes with random mapping and
+1,974,272 bytes with normal read-ahead. A separate cold one-leaf probe
+over 1,024 entries exposed a cost of copying a cold admission table.
+Reads rose from 5 to 16 before the residency check. With that check,
+all eight probes across cache settings read 20,480 bytes in 5 reads
+and charged 48 scan bytes. These are fixture results only.
+
+#### Historical pre-resolved leaf comparison
+
+The earlier fixture at `e93ffcec9a` compared against `629ca4f1ea` without
+repeating ID resolution or scan charging. Its proof is incompatible with
+the admission runner. Use the earlier runner, build step and fixture
+from `e93ffcec9a` for both historical binaries.
 
 On local Linux with 4 CPUs, 8 GiB, 300 read IOPS and a 1 MiB cache budget,
 the first search after eviction gave these read counts in both trials.
