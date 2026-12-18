@@ -3153,6 +3153,59 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer response.deinit();
     }
 
+    fn acquireOrderedApplyLease(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        descriptor: descriptor_contract.Descriptor,
+        needs_index_catalog: bool,
+        position: db_types.OrderedApplyReceipt,
+    ) !Lease {
+        return if (!@import("builtin").is_test or self.apply_control_started.load(.acquire))
+            try self.acquireApplyOnlyWithCatalog(group_id, table_name, descriptor, needs_index_catalog, position)
+        else blk: {
+            // Direct owner tests and non-hosted callers have no progress
+            // driver or borrowed control executor. Hosted Raft always binds
+            // the control worker before attaching the state machine.
+            const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
+            defer alloc.free(path);
+            break :blk self.acquireDescriptorOnce(group_id, table_name, path, descriptor, .shared, .resident, .{ .historical_raft_apply = true, .prepare_graph_indexes = needs_index_catalog }) catch |err| switch (err) {
+                error.StorageKernelOwnerTransitionRequired => return error.StorageBusy,
+                else => return err,
+            };
+        };
+    }
+
+    /// The caller holds the replicated route for this log position. Never
+    /// consult current metadata or wait on a control task on the apply thread.
+    pub fn applyPreparedStatementAtRaftEntry(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        target: @import("../data/statement_entry.zig").Target,
+        position: db_types.OrderedApplyReceipt,
+        bytes: []const u8,
+        terminal_failure: *const fn (anyerror, db_types.BatchRequest) bool,
+    ) !void {
+        if (position.term == 0 or position.index == 0 or group_id != target.fence.route.group_id) return error.InvalidTimelinePosition;
+        var decoded = try @import("../data/statement_entry.zig").decode(alloc, target, bytes);
+        defer decoded.deinit(alloc);
+        const fence = try std.json.Stringify.valueAlloc(alloc, target.fence.*, .{});
+        defer alloc.free(fence);
+        const rows = if (decoded.rows) |r| try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(alloc, r.req) else null;
+        defer if (rows) |body| alloc.free(body);
+        var lease = try self.acquireOrderedApplyLease(alloc, group_id, target.table, target.descriptor, rows != null, position);
+        defer lease.deinit();
+        lease.owner().statementAtRaftEntry(target.table, fence, decoded.stamp, rows orelse "", position.term, position.index) catch |err| {
+            if (decoded.rows) |r| {
+                if (err == error.HistoryFull or terminal_failure(err, r.req)) lease.entry.apply_handoff_until_ns.store(0, .release);
+            }
+            return err;
+        };
+        lease.entry.apply_handoff_until_ns.store(0, .release);
+    }
+
     /// Apply one exact committed Raft entry. The provider persists the log
     /// identity in the same physical batch as the mutation, making retries
     /// after an apply-watermark crash safe across the compiled boundary.
@@ -3188,19 +3241,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // Their pinned graph write plan must exist before ordered apply.
         const needs_index_catalog = req.graph_writes.len != 0 or req.graph_deletes.len != 0 or
             req.writes.len != 0 or req.deletes.len != 0 or req.transforms.len != 0 or req.transaction != null;
-        var lease = if (!@import("builtin").is_test or self.apply_control_started.load(.acquire))
-            try self.acquireApplyOnlyWithCatalog(group_id, table_name, descriptor, needs_index_catalog, .{ .term = raft_term, .index = raft_index })
-        else blk: {
-            // Direct owner tests and non-hosted callers have no progress
-            // driver or borrowed control executor. Hosted Raft always binds
-            // the control worker before attaching the state machine.
-            const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
-            defer alloc.free(path);
-            break :blk self.acquireDescriptorOnce(group_id, table_name, path, descriptor, .shared, .resident, .{ .historical_raft_apply = true, .prepare_graph_indexes = needs_index_catalog }) catch |err| switch (err) {
-                error.StorageKernelOwnerTransitionRequired => return error.StorageBusy,
-                else => return err,
-            };
-        };
+        var lease = try self.acquireOrderedApplyLease(alloc, group_id, table_name, descriptor, needs_index_catalog, .{ .term = raft_term, .index = raft_index });
         defer lease.deinit();
         const request_json = try table_writes.encodeStorageKernelBatchRequest(alloc, req);
         defer alloc.free(request_json);

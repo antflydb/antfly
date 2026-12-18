@@ -84,7 +84,7 @@ fn check(payload: Stamp.Payload, rows: ?Request) !void {
     }
 }
 
-fn decodeRows(a: std.mem.Allocator, payload: Stamp.Payload, body: ?[]const u8) !?batch.OwnedBatchRequest {
+pub fn decodeRows(a: std.mem.Allocator, payload: Stamp.Payload, body: ?[]const u8) !?batch.OwnedBatchRequest {
     if (body) |json| {
         if (payload != .rows) return error.UnsupportedTimelineEffect;
         var parsed = try batch.parseInternalBatchRequest(a, json);
@@ -172,6 +172,13 @@ pub fn checkOrderedEnvelope() !void {
         unsafe.deinit(a);
         return error.LegacyDecoderAcceptedTimeline;
     } else |err| if (err == error.OutOfMemory) return err;
+    // A mixed envelope must not downgrade to an ordinary write or barrier.
+    inline for (.{ "statement_v1", "statement_rows" }) |key| {
+        inline for (.{ "\"batch\":{}", "\"protocol_barrier\":1" }) |effect| {
+            const mixed = "{\"table\":\"docs\",\"" ++ key ++ "\":null," ++ effect ++ "}";
+            try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, @import("raft_batch.zig").decode(a, mixed));
+        }
+    }
     var decoded = try decode(a, target, encoded);
     defer decoded.deinit(a);
     try std.testing.expectEqualDeep(payload, try Stamp.decode(&decoded.stamp, &fence));

@@ -4738,6 +4738,80 @@ pub fn storageOwnerReplicatedBatchJson(
     return .ok;
 }
 
+pub fn storageOwnerStatementProgress(owner: ?*anyopaque, request: *const kernel_owner_abi.StatementProgressRequest, out: *kernel_owner_abi.StatementProgressResult) callconv(.c) kernel_owner_abi.Status {
+    out.* = .{};
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    const handle = asHandle(owner) orelse return .invalid_argument;
+    if (request.group_id == 0 or request.group_id != handle.storage_owner_group_id or !borrowedBytesValid(request.table_name)) return .invalid_argument;
+    _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
+    const binding = handle.db.statementBinding();
+    const domain = binding.domain() orelse return .invalid_argument;
+    var result: kernel_owner_abi.StatementProgressResult = .{
+        .table_id = binding.namespace.table_id,
+        .shard_id = binding.namespace.shard_id,
+        .range_id = binding.namespace.range_id,
+    };
+    std.mem.writeInt(u128, &result.root, binding.root, .big);
+    const instant = std.mem.readInt(u128, &request.baseline, .big);
+    if (request.operation != .install and (instant != 0 or request.term != 0 or request.index != 0 or request.predecessor != 0)) return .invalid_argument;
+    if (request.operation == .binding) {
+        if (!std.mem.allEqual(u8, &request.domain, 0) or !std.mem.allEqual(u8, &request.lineage, 0)) return .invalid_argument;
+        out.* = result;
+        return .ok;
+    }
+    if (!std.meta.eql(domain, request.domain) or std.mem.allEqual(u8, &request.lineage, 0)) return .invalid_argument;
+    const progress = switch (request.operation) {
+        .probe => blk: {
+            const sample = handle.db.probeTimeline(request.lineage) catch |err| return storageOwnerStatusFromError(err);
+            const observed = sample orelse return storageOwnerStatusFromError(error.StorageBusy);
+            if (!std.meta.eql(observed.binding, binding)) return .invalid_argument;
+            break :blk observed.progress;
+        },
+        .install => blk: {
+            if (request.term == 0 or request.index == 0 or request.predecessor >= request.index or instant == 0) return .invalid_argument;
+            const installed = handle.db.applyOrderedTimelineBaseline(.{
+                .owner = .{ .lineage = request.lineage, .incarnation = domain },
+                .term = request.term,
+                .index = request.index,
+                .predecessor = request.predecessor,
+            }, @fromBackingInt(instant)) catch |err| return storageOwnerStatusFromError(err);
+            break :blk installed.progress;
+        },
+        else => return .invalid_argument,
+    };
+    result.term = progress.position.term;
+    result.index = progress.position.index;
+    std.mem.writeInt(u128, &result.last, @backingInt(progress.last), .big);
+    std.mem.writeInt(u128, &result.closed, @backingInt(progress.closed), .big);
+    out.* = result;
+    return .ok;
+}
+
+pub fn storageOwnerStatementAtRaftEntry(owner: ?*anyopaque, request: *const kernel_owner_abi.StatementAtRaftEntryRequest) callconv(.c) kernel_owner_abi.Status {
+    const entry = request.entry;
+    if (entry.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    const ordered = @import("../data/statement_entry.zig");
+    const Stamp = @import("../data/statement_close.zig").Stamp;
+    const Fence = @import("antfly_local_sources").metadata_catalog_route_contract.CatalogRouteFence;
+    if (entry._reserved0 != 0 or entry.raft_term == 0 or entry.raft_index == 0 or
+        request.fence_json.len == 0 or request.fence_json.len > 1024 * 1024 or
+        !borrowedBytesValid(entry.table_name) or entry.request_json.len > ordered.max_bytes or !borrowedBytesValid(entry.request_json) or
+        !borrowedBytesValid(request.fence_json)) return .invalid_argument;
+    const handle = asHandle(owner) orelse return .invalid_argument;
+    _ = storageOwnerTableName(handle, entry.table_name) orelse return .invalid_argument;
+    const expected = std.json.parseFromSlice(Fence, handle.alloc, request.fence_json.slice(), .{ .duplicate_field_behavior = .@"error" }) catch |err| return storageOwnerStatusFromError(err);
+    defer expected.deinit();
+    const fence = &expected.value;
+    if (fence.route.group_id != handle.storage_owner_group_id) return .invalid_argument;
+    const payload = Stamp.decode(&request.stamp, fence) catch |err| return storageOwnerStatusFromError(err);
+    var rows = ordered.decodeRows(handle.alloc, payload, if (entry.request_json.len == 0) null else entry.request_json.slice()) catch |err| return storageOwnerStatusFromError(err);
+    defer if (rows) |*r| r.deinit(handle.alloc);
+    Stamp.apply(&handle.db, fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, if (rows) |r| r.req else null, true) catch |err| {
+        return storageOwnerStatusFromError(@import("../storage/server_db_adapter.zig").normalizeOrderedApplyError(err));
+    };
+    return .ok;
+}
+
 pub fn storageOwnerReplicatedBatchAtRaftEntryJson(
     owner: ?*anyopaque,
     request: *const kernel_owner_abi.ReplicatedBatchAtRaftEntryRequest,

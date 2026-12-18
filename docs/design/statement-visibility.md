@@ -62,6 +62,27 @@ a valid cut, wait within budget or fail closed.
    Revalidate placement and schema on admission. Retry the whole acquisition
    on mismatch. Never splice a new owner into an executing statement.
 
+## Replicated storage owner boundary
+
+A prepared range identifies both a physical root and its logical namespace.
+While holding the descriptor lease, sample the binding for the drain plan.
+Apply the ordered baseline only to that planned domain and predecessor.
+Sign the resulting installed baseline. Inspection and progress probes are
+read-only and cannot substitute for this installation receipt. Preserve
+the full 128 bits of each logical instant across the kernel boundary.
+
+For row and idle-close entries, acquire the route and descriptor for the
+log position independently of the command. Reject mixed legacy envelopes
+at every decoder. Validate the stamp against the route again inside the
+owner, then advance the primary receipt and timeline in the same commit.
+An unavailable probe yields to the apply driver. After restart derive
+progress from durable state and the matching applied receipt.
+
+This interface is internal. Keep all-member advertisement disabled until
+every append, projection, retry, terminal rejection, transaction decision,
+split, standby and restore path preserves these invariants. A successful
+owner test alone does not qualify a live data group.
+
 ## One read transaction
 
 Each participant describes the logical times it can serve in a common

@@ -137,15 +137,22 @@ pub const Stamp = struct {
     /// its physical incarnation and receipt during the primary commit.
     pub fn apply(db: anytype, expected: *const Fence, receipt: Receipt, bytes: []const u8, rows: ?local.storage_db_selected_root.db.types.BatchRequest, bypass: bool) !void {
         const payload = try decode(bytes, expected);
-        const probe = try db.probeTimeline(expected.statement_timeline.?.lineage) orelse return error.RaftApplyWriterUnavailable;
+        // The descriptor lease pins the mount. MetadataReceipt.prepareAt
+        // validates the durable lineage, physical domain and ordered position
+        // under apply admission, including on duplicate entries. A speculative
+        // progress probe here can race maintenance on a freshly opened owner.
+        const binding = db.statementBinding();
         const ns = expected.route.identity_namespace;
-        if (!probe.binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }))
+        if (!binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }))
             return error.InvalidTimelineOwner;
         switch (payload) {
             .rows => |clock| try db.applyOrderedTimelineMutation(rows orelse return error.MissingTimelineRows, receipt, clock, bypass),
             .close => |through| {
                 if (rows != null) return error.UnsupportedTimelineEffect;
-                try db.applyOrderedTimelineClose(receipt, probe.progress.owner, through);
+                try db.applyOrderedTimelineClose(receipt, .{
+                    .lineage = expected.statement_timeline.?.lineage,
+                    .incarnation = binding.domain() orelse return error.InvalidTimelineOwner,
+                }, through);
             },
         }
     }

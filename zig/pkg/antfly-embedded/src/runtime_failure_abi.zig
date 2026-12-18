@@ -882,6 +882,12 @@ pub const Status = enum(u32) {
     commit_requirement_failed = 922,
     replay_document_not_visible = 923,
     lite_retirement_backlog_exceeded = 1156,
+    missing_timeline_baseline = 1157,
+    incompatible_timeline = 1158,
+    invalid_timeline_owner = 1159,
+    invalid_timeline_position = 1160,
+    invalid_timeline_record = 1161,
+    invalid_timeline_baseline = 1162,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

@@ -9039,10 +9039,7 @@ pub const DB = struct {
         return apply_receipts.visibility.alreadyApplied(self.core.store, self.statementBinding(), identity);
     }
 
-    pub const TimelineProbe = struct {
-        binding: apply_receipts.visibility.Binding,
-        progress: apply_receipts.visibility.Progress,
-    };
+    pub const TimelineProbe = apply_receipts.visibility.TimelineProbe;
 
     /// Sample one consistent applied prefix without waiting behind a writer.
     /// The proposer must still revalidate leadership and the route after this call.
@@ -21902,7 +21899,7 @@ pub const DB = struct {
 
     // Local sequences can repeat after replacement. A token from another
     // physical history is never a reason to wait for sequence catch-up.
-    fn statementBinding(self: *const DB) apply_receipts.visibility.Binding {
+    pub fn statementBinding(self: *const DB) apply_receipts.visibility.Binding {
         return .{ .root = self.root_incarnation, .namespace = self.core.identity_namespace };
     }
 
