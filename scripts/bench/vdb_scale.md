@@ -3313,8 +3313,15 @@ sequence numbers, or prove that a checkpoint was ready. Use worker and
 handoff events to establish that timing independently.
 
 `source_progress.dense_stalls` reports the longest sampled interval with
-an unchanged sequence behind a nondecreasing target. It measures replay
-position and searchable coverage separately. A missing watermark gives
+an unchanged sequence behind a nondecreasing target. It measures the
+active replay cursor, applied sequence and searchable coverage separately.
+An aborted worker can retain its last cursor after returning to idle.
+The `idle_debt` interval requires an unchanged applied sequence, an
+inactive catch-up session in the idle phase and an unchanged progress
+counter at each observation. This can include legitimate waits. It does
+not prove continuous inactivity or a terminal worker failure. Inspect
+`derived_worker_failures` in the server log analysis for that evidence.
+A missing watermark gives
 no evidence of searchability. Each interval runs from the end of the
 first status request to the start of the last. Missing or overlapping
 observations break the interval. Scheduled slots, skips and errors use
