@@ -3839,6 +3839,45 @@ a variant issued no requests. Exit 0 means the comparison was exercised.
 Inspect `beats_controls` separately for device reads, build time and total
 time including publication. These two repeats screen candidates only.
 
+### Borrowed topology inputs during full checkpoints
+
+On the 1M plus 250K `checkpoint_plan` trial at `37e6297d2a`, the final
+full rewrite staged 1,489,877,084 bytes in 2,122.55 s. Scan construction
+took 1,383.19 s, topology including centroids 613.95 s, vector directory
+106.32 s, overlay discovery 19.07 s and final sync 0.025 s. These are
+wall times under contention. The trial exercised delta planning and
+does not establish the benefit of planning full rewrites.
+
+Set `ANTFLY_BENCH_REFAULT_TOPOLOGY=1` on the isolated Linux runner above.
+The control plans base and patch dependencies. The treatment also plans
+the winning mapped node, range and posting-state values borrowed from
+immutable deltas. Both keep the same scan and vector-directory plans.
+The retained pair follows normal overlay discovery and cache advice.
+The evicted pair drops all four input mappings again before topology.
+Each pair runs in both orders. Require positive `borrowed_ranges`,
+identical full segment hashes and ordered results, and inspect topology
+and whole-checkpoint physical reads, bytes and wall time separately.
+Range counts alone cannot establish a device improvement. This switch
+only affects the Zig test binary.
+
+Local Docker screening results with 4 vCPUs, 8 GiB, 300 read IOPS,
+4,096 synthetic vectors and 1,536 dimensions follow. Each cell gives
+the two runs in round order. Times include publication.
+
+| Cache and policy | Topology reads | Total reads | Read bytes per run | Wall ms |
+|---|---:|---:|---:|---:|
+| Normal control | 42, 42 | 92, 91 | 1,478,656 | 145.5, 107.6 |
+| Normal with borrowed ranges | 42, 42 | 92, 91 | 1,478,656 | 311.2, 109.1 |
+| Forced eviction control | 54, 54 | 110, 109 | 1,646,592 | 357.8, 369.7 |
+| Forced eviction with borrowed ranges | 52, 52 | 107, 107 | 1,646,592 | 187.6, 197.5 |
+
+All four treatments planned 11 additional ranges. All eight runs emitted
+identical 5,305,622-byte checkpoints and ordered results for eight queries
+across five boundaries. All scored 635/800 recall hits. Normal topology
+reads were unchanged. Forced eviction saved two topology reads at equal
+bytes. The short runs are sensitive to device throttling bursts and cannot
+establish a sustained latency gain. Keep this experiment test-only.
+
 ### Delta membership discovery
 
 Compare `--policy delta_members` to shipping on fresh copies of the same
