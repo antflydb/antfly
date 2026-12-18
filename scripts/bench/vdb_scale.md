@@ -7836,6 +7836,25 @@ separately. The two configurations produced 11 and 16 checkpoints with
 different trigger mixes. These observations do not isolate a causal
 effect of planning on full rewrites.
 
+The archived receipts give the following totals for successful handoffs
+and the subsequent document audit. The audit ran outside the timed load.
+
+| Policy | Handoff GB | Output / WAL prefix | First document after restart | Audit device reads |
+|---|---:|---:|---:|---:|
+| PR defaults | 13.04 | 6.30 | 3.57 s | 2,111,278 |
+| Planned checkpoint reads | 18.18 | 8.58 | 3.28 s | 2,045,307 |
+
+All 11 and 16 handoffs respectively matched unique positive WAL prefixes.
+These ratios measure segment bytes relative to the covered WAL bytes.
+Device writes also include other traffic. Both audits recovered all
+1,250,000 documents with matching ID digests across 612 pages. Neither
+audit checked every vector. Each arm reproduced its own 1,000 ordered
+replacement results across restart, but 132 results differed between
+arms both before and after restart. This fails the storage-only ranking
+gate. A fixed mutation and publication schedule is needed to distinguish
+a planner defect from different index evolution during the timed runs.
+Neither arm met the two-second restart or zero-skip targets.
+
 ### Attribute full rewrite time by trigger
 
 For each group in `checkpoint_work.publication_costs.groups`, compare

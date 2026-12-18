@@ -892,9 +892,17 @@ pub const DocStore = struct {
         }
 
         fn openCursorAdapter(self: *Txn) !CursorAdapter {
+            return self.openForwardPrefixCursor(null);
+        }
+
+        /// Borrow the prefix until close. The caller must seek at or above
+        /// the prefix and still check keys on raw backends. Guard logical
+        /// resolution before reading an external artifact beyond
+        /// the scan, including on backends without upper-bound support.
+        pub fn openForwardPrefixCursor(self: *Txn, prefix: ?[]const u8) !CursorAdapter {
             var cursor_adapter = try self.openPhysicalCursorAdapter();
             errdefer cursor_adapter.close();
-            return try wrapPayloadCursor(self.alloc, cursor_adapter, self.payload_session, self.current_scan != null or self.probe != null);
+            return try wrapPayloadCursor(self.alloc, cursor_adapter, self.payload_session, self.current_scan != null or self.probe != null, prefix);
         }
 
         pub fn hasPrefix(self: *Txn, prefix: []const u8) !bool {
@@ -1128,7 +1136,7 @@ pub const DocStore = struct {
             pub fn openCursor(self: @This()) !backend_erased.Cursor {
                 var physical = try self.openPhysicalCursorAdapter();
                 errdefer physical.close();
-                return try wrapPayloadCursor(self.alloc, physical, self.payload_session, false);
+                return try wrapPayloadCursor(self.alloc, physical, self.payload_session, false, null);
             }
 
             pub fn setReplayOpaque(self: @This(), sequence: u64, payload: []const u8) !void {
@@ -1327,6 +1335,7 @@ pub const DocStore = struct {
     }
 
     const PayloadCursor = struct {
+        forward_prefix: ?[]const u8,
         physical: backend_erased.Cursor,
         session: ?*artifact_payload.Session,
         arena: std.heap.ArenaAllocator,
@@ -1339,6 +1348,9 @@ pub const DocStore = struct {
         fn resolve(self: *@This(), entry: ?backend_erased.Entry) !?backend_erased.Entry {
             _ = self.arena.reset(.retain_capacity);
             const value = entry orelse return null;
+            if (self.forward_prefix) |prefix| {
+                if (!std.mem.startsWith(u8, value.key, prefix)) return null;
+            }
             if (self.session) |session| return .{ .key = value.key, .value = try session.getAlloc(self.arena.allocator(), value.key, value.value) };
             if (artifact_payload.isEmbeddingKey(value.key) and artifact_payload.isReference(value.value))
                 return error.VectorMigrationReadEpochChanged;
@@ -1367,12 +1379,13 @@ pub const DocStore = struct {
         }
     };
 
-    fn wrapPayloadCursor(alloc: Allocator, physical: backend_erased.Cursor, session: ?*artifact_payload.Session, live: bool) !backend_erased.Cursor {
+    fn wrapPayloadCursor(alloc: Allocator, physical: backend_erased.Cursor, session: ?*artifact_payload.Session, live: bool, prefix: ?[]const u8) !backend_erased.Cursor {
         if (session == null and !live) return physical;
         if (session) |owner| owner.retain();
         errdefer if (session) |owner| owner.release();
         return try backend_erased.cursorFrom(alloc, PayloadCursor{
             .physical = physical,
+            .forward_prefix = prefix,
             .session = session,
             .arena = std.heap.ArenaAllocator.init(alloc),
         });
@@ -3011,7 +3024,7 @@ pub const DocStore = struct {
 
     /// Scan a prefix from an existing point-in-time read transaction.
     pub fn scanPrefixTxn(alloc: Allocator, txn: *Txn, prefix: []const u8) ![]OwnedKVPair {
-        var cur = try txn.openCursor();
+        var cur = try txn.openForwardPrefixCursor(prefix);
         defer cur.close();
 
         var results = std.ArrayListUnmanaged(OwnedKVPair).empty;
@@ -3057,7 +3070,7 @@ pub const DocStore = struct {
         var txn = try self.beginReadTxn();
         defer txn.abort();
 
-        var cur = try txn.openCursor();
+        var cur = try txn.openForwardPrefixCursor(prefix);
         defer cur.close();
 
         var results = std.ArrayListUnmanaged(OwnedKVPair).empty;

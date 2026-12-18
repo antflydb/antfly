@@ -291,7 +291,7 @@ pub fn loadEmbeddingFieldsTxn(self: Source, alloc: Allocator, doc_key: []const u
 fn loadEmbeddingFieldsFromTxn(alloc: Allocator, doc_key: []const u8, read_txn: *docstore_mod.DocStore.Txn) !?db_query_projection.EmbeddingFields {
     const prefix = try internal_keys.artifactTypePrefixAlloc(alloc, doc_key, "embedding");
     defer alloc.free(prefix);
-    var cursor = try read_txn.openCursor();
+    var cursor = try read_txn.openForwardPrefixCursor(prefix);
     defer cursor.close();
     var next = try cursor.seekAtOrAfter(prefix);
     var fields: db_query_projection.EmbeddingFields = .{};
