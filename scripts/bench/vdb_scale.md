@@ -3238,6 +3238,15 @@ failure for each pair. It cannot distinguish shards with identical names and
 sequence numbers, or prove that a checkpoint was ready. Use worker and
 handoff events to establish that timing independently.
 
+`source_progress.dense_stalls` reports the longest sampled interval with
+an unchanged sequence behind a nondecreasing target. It measures replay
+position and searchable coverage separately. A missing watermark gives
+no evidence of searchability. Each interval runs from the end of the
+first status request to the start of the last. Missing or overlapping
+observations break the interval. Scheduled slots, skips and errors use
+arrival times within that window. The overlap alone cannot establish
+what caused the stall or the skips.
+
 If the writer finishes but the drain reaches its deadline, compare-bases
 retains the last observed backlog, elapsed drain, WAL failures, device I/O
 and serving phases. Elapsed drain is a lower bound on observation time.

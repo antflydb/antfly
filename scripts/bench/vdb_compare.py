@@ -356,6 +356,57 @@ def indexing_intervals(records, kind):
     }
 
 
+def longest_dense_stall(records, arrivals, *, replay=False):
+    """Bound an unchanged sampled sequence while the target is ahead."""
+    best = start = previous_end = previous_sequence = previous_target = None
+    for record in records:
+        dense = record["dense"]
+        if replay:
+            catchup = (dense.get("async_indexing") or {}).get("dense_catch_up") or {}
+            seq = (
+                catchup.get("current_sequence")
+                if catchup.get("phase") == "replay"
+                else None
+            )
+            target = catchup.get("current_target_sequence")
+        else:
+            seq = (dense.get("dense_posting_frontier") or {}).get("searchable")
+            target = dense.get("dense_replay_target_sequence")
+        window = record.get("observation_s", {}).get("dense")
+        if not (
+            type(seq) is int
+            and type(target) is int
+            and 0 <= seq < target
+            and isinstance(window, (list, tuple))
+            and len(window) == 2
+            and all(type(t) in (int, float) and math.isfinite(t) for t in window)
+            and 0 <= window[0] <= window[1]
+        ):
+            start = None
+            continue
+        begin, end = window
+        # The first observation may have sampled as late as its response,
+        # and the last as early as dispatch. No credit for a slow probe.
+        if (
+            start is None
+            or previous_sequence != seq
+            or previous_target > target
+            or previous_end > begin
+        ):
+            start = end
+        elif begin > start and (best is None or begin - start > best["duration_s"]):
+            best = dict(begin_s=start, end_s=begin, duration_s=begin - start)
+        previous_sequence, previous_target, previous_end = seq, target, end
+    if best is not None and arrivals is not None:
+        slots = [s for s in arrivals if best["begin_s"] <= s["i"] * 0.5 < best["end_s"]]
+        best.update(
+            scheduled=len(slots),
+            skips=sum("skip" in s for s in slots),
+            errors=sum("error" in s for s in slots),
+        )
+    return best
+
+
 def source_progress(
     path,
     preload,
@@ -473,6 +524,11 @@ def source_progress(
         phases["tail"] = [
             r for r in loading if r.get("rows", 0) >= expected_rows - 250_000
         ]
+    records = loading + draining
+    out["dense_stalls"] = {
+        "searchable": longest_dense_stall(records, arrivals),
+        "replay": longest_dense_stall(records, arrivals, replay=True),
+    }
     out["indexing"] = {
         phase: {k: indexing_intervals(samples, k) for k in ("dense", "text")}
         for phase, samples in phases.items()

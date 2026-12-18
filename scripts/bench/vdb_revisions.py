@@ -169,6 +169,7 @@ def performance(r, m):
         ),
         "passed": r["complete"],
         "progress_review": serving_progress_review(r, m),
+        "dense_stalls": m.get("source_progress", {}).get("dense_stalls"),
         "acknowledged": r["acknowledged"],
         "ingestion_rows_s": m["rows_per_s"],
         "searchable_rows_s": m["rows_per_s_through_catchup"],
@@ -287,6 +288,9 @@ def compare(base_path, base_sha, pr_path, pr_sha):
                         "io_through_last_sample",
                     )
                 }
+                report[name]["dense_stalls"] = observation.get(
+                    "source_progress", {}
+                ).get("dense_stalls")
                 report[name]["wal_rejections"] = observation["checkpoint_work"][
                     "wal_rejections"
                 ]
