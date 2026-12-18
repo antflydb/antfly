@@ -34102,6 +34102,26 @@ pub const DB = struct {
         try ticket.wait();
     }
 
+    /// Ordered phase one for literal participants with an existing BEGIN.
+    /// The Raft position identifies an immutable command. The vote and
+    /// intents share a receipt, including across recovery after phase two.
+    pub fn prepareTimelineVote(self: *DB, txn_id: types.TxnId, writes: []const types.TransactionWrite, deletes: []const []const u8, vote: transactions_mod.TimelinePrepare) !void {
+        if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
+        if (writes.len == 0 and deletes.len == 0) return error.InvalidTimelineVote;
+        if (!std.meta.eql(vote.entry.owner.incarnation, self.statementBinding().domain() orelse return error.InvalidTimelineOwner))
+            return error.InvalidTimelineOwner;
+        const identity: OrderedApplyReceipt = .{ .term = vote.entry.term, .index = vote.entry.index };
+        const probe = try self.probeTimeline(vote.entry.owner.lineage) orelse return error.RaftApplyWriterUnavailable;
+        if (!std.meta.eql(probe.progress.owner, vote.entry.owner)) return error.InvalidTimelineOwner;
+        if (try orderedApplyDisposition(probe.progress.position, identity) == .already_applied) return;
+        const req: types.TransactionIntentRequest = if (comptime @hasField(types.TransactionIntentRequest, "timestamp_ns"))
+            .{ .writes = writes, .deletes = deletes, .timestamp_ns = vote.assignment.physical }
+        else
+            .{ .writes = writes, .deletes = deletes };
+        const ticket = try self.writeTransactionInternalMode(txn_id, req, identity, null, vote);
+        try ticket.wait();
+    }
+
     pub fn writeReplicatedTransactionAtOrderedReceipt(
         self: *DB,
         txn_id: types.TxnId,
@@ -34265,7 +34285,7 @@ pub const DB = struct {
                 execution.replication_mutation = self.acquireReplicationMutationShared();
             }
             execution.snapshot_owner.* = if (execution.snapshot_parent) |parent| parent.retain() else self.core.snapshot_admission.acquireMutation();
-            const ticket = self.writeTransactionInternalMode(id, intent, null, &execution) catch |err| switch (err) {
+            const ticket = self.writeTransactionInternalMode(id, intent, null, &execution, null) catch |err| switch (err) {
                 error.PreparedGenerationChanged, error.PreparedReadSetChanged => {
                     if (execution.options.primary_committed.?.*) return err;
                     if (retries == 2) return err;
@@ -34364,11 +34384,11 @@ pub const DB = struct {
         req: types.TransactionIntentRequest,
         ordered_receipt: ?OrderedApplyReceipt,
     ) !backend_erased_mod.Ticket {
-        return self.writeTransactionInternalMode(txn_id, req, ordered_receipt, null);
+        return self.writeTransactionInternalMode(txn_id, req, ordered_receipt, null, null);
     }
 
     const TransactionPolicyPhase = enum { shape, verify, principal_gate, raw_gate, prepare };
-    fn writeTransactionInternalMode(self: *DB, txn_id: types.TxnId, req: types.TransactionIntentRequest, ordered_receipt: ?OrderedApplyReceipt, atomic_execution: ?*NativeAtomicExecution) !backend_erased_mod.Ticket {
+    fn writeTransactionInternalMode(self: *DB, txn_id: types.TxnId, req: types.TransactionIntentRequest, ordered_receipt: ?OrderedApplyReceipt, atomic_execution: ?*NativeAtomicExecution, timeline_vote: ?transactions_mod.TimelinePrepare) !backend_erased_mod.Ticket {
         if (req.dag_source_provisional and (ordered_receipt == null or atomic_execution != null or
             req.external_decision_owner == null or req.external_activation or req.restore_staging_scope != null))
             return error.InvalidBatchRequest;
@@ -34381,7 +34401,7 @@ pub const DB = struct {
             return backend_erased_mod.Ticket.alreadyDurable();
         }
         var policy_phase: TransactionPolicyPhase = .shape;
-        return self.writeTransactionInternalModePolicyObserved(txn_id, req, ordered_receipt, atomic_execution, &policy_phase) catch |err| {
+        return self.writeTransactionInternalModePolicyObserved(txn_id, req, ordered_receipt, atomic_execution, &policy_phase, timeline_vote) catch |err| {
             if (comptime @import("builtin").mode == .debug) {
                 const Trace = struct {
                     var reported: std.atomic.Value(bool) = .init(false);
@@ -34393,7 +34413,7 @@ pub const DB = struct {
         };
     }
 
-    fn writeTransactionInternalModePolicyObserved(self: *DB, txn_id: types.TxnId, req: types.TransactionIntentRequest, ordered_receipt: ?OrderedApplyReceipt, atomic_execution: ?*NativeAtomicExecution, policy_phase: *TransactionPolicyPhase) !backend_erased_mod.Ticket {
+    fn writeTransactionInternalModePolicyObserved(self: *DB, txn_id: types.TxnId, req: types.TransactionIntentRequest, ordered_receipt: ?OrderedApplyReceipt, atomic_execution: ?*NativeAtomicExecution, policy_phase: *TransactionPolicyPhase, timeline_vote: ?transactions_mod.TimelinePrepare) !backend_erased_mod.Ticket {
         if (req.external_decision_owner) |owner| {
             const admitted_at_ns = if (ordered_receipt == null)
                 @max(1, currentTimeNs())
@@ -34444,7 +34464,7 @@ pub const DB = struct {
         const max_prepared_retries = 2;
         var retries: usize = 0;
         while (true) {
-            const ticket = self.writeTransactionInternalOnce(txn_id, req, ordered_receipt, preparation.guard.allocator(), if (verified_principal) |*principal| &principal.value else null, if (row_policy_lease) |*lease| lease else null, atomic_execution) catch |err| switch (err) {
+            const ticket = self.writeTransactionInternalOnce(txn_id, req, ordered_receipt, timeline_vote, preparation.guard.allocator(), if (verified_principal) |*principal| &principal.value else null, if (row_policy_lease) |*lease| lease else null, atomic_execution) catch |err| switch (err) {
                 error.PreparedGenerationChanged, error.PreparedReadSetChanged => {
                     if (atomic_execution != null) return err;
                     if (retries >= max_prepared_retries) return err;
@@ -34468,6 +34488,7 @@ pub const DB = struct {
         txn_id: types.TxnId,
         incoming_req: types.TransactionIntentRequest,
         ordered_receipt: ?OrderedApplyReceipt,
+        timeline_vote: ?transactions_mod.TimelinePrepare,
         preparation_alloc: Allocator,
         row_policy_principal: ?*const row_policy_authority_mod.Payload,
         row_policy_lease: ?*const row_policy_gate_mod.Gate.Lease,
@@ -34534,6 +34555,7 @@ pub const DB = struct {
                 }
             }
             if (try manager.completionPrepareProducerStatus(txn_id, req.completion_input_digest, source_purpose, req.completion_owner, req.completion_source_scope, req.completion_ordinary_producer, req.completion_legacy_producer)) |prepared| {
+                if (timeline_vote != null) return error.InvalidTimelineVote;
                 if (ordered_receipt == null) {
                     var read = try self.core.store.beginReadTxn();
                     defer read.abort();
@@ -35246,7 +35268,7 @@ pub const DB = struct {
                 txn_id,
                 locked.final_intents,
                 locked.final_predicates,
-                .{ .dag_prepare = dag_prepare, .dag_source_provisional = req.dag_source_provisional, .dag_source_input_digest = dag_source_input_digest, .document_revision_scope = if (req.document_revision_handoff) |value| value.scope else null, .document_revision_references = if (req.document_revision_handoff) |value| value.references else &.{}, .replication_prepare = source_prepare, .publication_capture = capture_input, .prepared_enrichments_json = req.prepared_enrichments_json, .external_decision_owner = req.external_decision_owner, .native_pin = try self.relationPhysicalPin(), .ordinary_producer = req.completion_ordinary_producer, .legacy_producer = req.completion_legacy_producer, .completion_owner = req.completion_owner, .completion_input_digest = req.completion_input_digest, .source_purpose = source_purpose, .source_scope = req.completion_source_scope, .writes = &.{marker}, .schema_binding = .{ .version = if (prepared_schema_view) |view| view.version() else null }, .preparation_allocator = preparation_alloc, .index_span_digests = index_spans, .graph_sources = graph_sources, .document_revisions = req.document_version_scheme == .revision_v1 or (req.document_version_scheme == .admit_current and ordered_receipt == null) },
+                .{ .dag_prepare = dag_prepare, .dag_source_provisional = req.dag_source_provisional, .dag_source_input_digest = dag_source_input_digest, .document_revision_scope = if (req.document_revision_handoff) |value| value.scope else null, .document_revision_references = if (req.document_revision_handoff) |value| value.references else &.{}, .replication_prepare = source_prepare, .publication_capture = capture_input, .prepared_enrichments_json = req.prepared_enrichments_json, .external_decision_owner = req.external_decision_owner, .native_pin = try self.relationPhysicalPin(), .ordinary_producer = req.completion_ordinary_producer, .legacy_producer = req.completion_legacy_producer, .completion_owner = req.completion_owner, .completion_input_digest = req.completion_input_digest, .source_purpose = source_purpose, .source_scope = req.completion_source_scope, .timeline_vote = timeline_vote, .writes = if (timeline_vote == null) &.{marker} else &.{}, .schema_binding = .{ .version = if (prepared_schema_view) |view| view.version() else null }, .preparation_allocator = preparation_alloc, .index_span_digests = index_spans, .graph_sources = graph_sources, .document_revisions = req.document_version_scheme == .revision_v1 or (req.document_version_scheme == .admit_current and ordered_receipt == null) },
             );
             try ticket.wait();
             if (source_prepare != null) self.core.table_catalog.logical_capture_format = @max(self.core.table_catalog.logical_capture_format, table_catalog_mod.replication_source_apply_format);
@@ -54187,7 +54209,14 @@ pub const DB = struct {
             const handle = try storage_engine.call("tryStatementReadFence", .{self});
             return if (handle) |issued| try StatementReadFence.fromHandle(issued, self) else null;
         }
-        return self.tryPrimaryReadFence(false);
+        return self.tryPrimaryReadFence(.statement);
+    }
+
+    /// Only ranked statement execution validates the pinned visibility
+    /// interval before doing any work. Keep ordinary scans conservative.
+    pub fn tryRankedStatementReadFence(self: *DB) !?StatementReadFence {
+        if (comptime storage_engine.enabled) return self.tryStatementReadFence();
+        return self.tryPrimaryReadFence(.ranked);
     }
 
     /// A complete embedded backup excludes native intents and captures only
@@ -54198,10 +54227,11 @@ pub const DB = struct {
             const handle = try storage_engine.call("tryEmbeddedBackupReadFence", .{self});
             return if (handle) |issued| try StatementReadFence.fromHandle(issued, self) else null;
         }
-        return self.tryPrimaryReadFence(true);
+        return self.tryPrimaryReadFence(.backup);
     }
 
-    fn tryPrimaryReadFence(self: *DB, allow_unresolved: bool) !?StatementReadFence {
+    fn tryPrimaryReadFence(self: *DB, mode: enum { statement, ranked, backup }) !?StatementReadFence {
+        const allow_unresolved = mode == .backup;
         const admission = self.core.snapshot_admission;
         const shard = self.core.identity_namespace.shard_id;
         var primary = admission.tryAcquireCapture() orelse {
@@ -54221,7 +54251,7 @@ pub const DB = struct {
         // would incorrectly reject ordinary SQL on such tables.
         var manager = try self.core.initTxnManager();
         defer manager.deinit();
-        if (!allow_unresolved and try manager.hasStatementReadDebt()) {
+        if (!allow_unresolved and try manager.hasReadDebtForFence(mode == .ranked)) {
             replay.release();
             primary.release();
             admission.recordConflict(.transaction, shard);

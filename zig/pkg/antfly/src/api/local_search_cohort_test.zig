@@ -115,12 +115,16 @@ test "retained read client search cohort resolves prepared documents and visibil
         var manager = try tx.TxnManager.init(a, db.core.store);
         defer manager.deinit();
         try manager.initTransaction(id, 100);
-        try db.core.writeIntentsExtraBatch(id, &.{.{ .key = "b", .value = value }}, &.{}, .{
-            .timeline_vote = .{
-                .entry = .{ .owner = owner, .term = 1, .index = 2, .predecessor = 1 },
-                .assignment = .{ .physical = 2, .dependency = T.tick(1), .proposed = T.tick(3) },
-            },
-        });
+        const vote: tx.TimelinePrepare = .{
+            .entry = .{ .owner = owner, .term = 1, .index = 2, .predecessor = 1 },
+            .assignment = .{ .physical = 2, .dependency = T.tick(1), .proposed = T.tick(3) },
+        };
+        var wrong = vote;
+        wrong.entry.owner.incarnation[0] ^= 1;
+        try std.testing.expectError(error.InvalidTimelineOwner, db.prepareTimelineVote(id, &.{.{ .key = "b", .value = value }}, &.{}, wrong));
+        try std.testing.expect(!try manager.hasIntents(id));
+        for (0..2) |_| try db.prepareTimelineVote(id, &.{.{ .key = "b", .value = value }}, &.{}, vote);
+        try std.testing.expect(try manager.hasIntents(id));
         try db.applyOrderedTimelineClose(.{ .term = 1, .index = 3 }, owner, T.tick(9));
         var decision: tx.TimelineDecision = .{
             .entry = .{ .owner = owner, .term = 2, .index = 4, .predecessor = 3 },
@@ -131,6 +135,8 @@ test "retained read client search cohort resolves prepared documents and visibil
         try std.testing.expect(try manager.hasIntents(id));
         decision.entry.owner = owner;
         try db.resolveTimelineDecision(id, 200, decision);
+        try db.prepareTimelineVote(id, &.{.{ .key = "b", .value = value }}, &.{}, vote);
+        try std.testing.expect(!try manager.hasIntents(id));
         decision.entry.term += 1;
         try std.testing.expectError(error.ConflictingOrderedApplyReceipt, db.resolveTimelineDecision(id, 200, decision));
         decision.entry.term -= 1;
@@ -448,6 +454,75 @@ test "retained read client search cohort intersects native primary pins after co
         try std.testing.expectEqual(1, totals.aggregation_results.len);
         try std.testing.expectEqualStrings(if (round == 0) "17" else "38", totals.aggregation_results[0].value_json.?);
     }
+
+    // Commit on the coordinator while the other owner's reservation
+    // still caps visibility. Both owners can close beyond that vote.
+    const tx = imports.storage_transactions;
+    const id: tx.TxnId = @splat(56);
+    const roster = [_][]const u8{ "left", "right" };
+    var votes: [2]tx.TimelineVote = undefined;
+    var decisions: [2]tx.TimelineDecision = undefined;
+    for ([_]*db_mod.DB{ &left, &right }, 0..) |database, i| {
+        const owner = receipts.visibility.Owner{ .lineage = timeline.lineage, .incarnation = domains[i] };
+        const index: u64 = if (i == 0) 11 else 110;
+        var manager = try tx.TxnManager.init(a, database.core.store);
+        defer manager.deinit();
+        try manager.initTransactionWithParticipantsCreatedAtAndRole(id, 100, 100, &roster, i == 0);
+        try database.prepareTimelineVote(id, &.{.{ .key = if (i == 0) "a" else "z", .value = "{\"n\":13}" }}, &.{}, .{
+            .entry = .{ .owner = owner, .term = 5, .index = index, .predecessor = index - 1 },
+            .assignment = .{ .physical = 25, .dependency = T.tick(23), .proposed = T.tick(if (i == 0) 27 else 31) },
+        });
+        try database.applyOrderedTimelineClose(.{ .term = 5, .index = index + 1 }, owner, T.tick(40 + i));
+        var other_owner = owner;
+        other_owner.incarnation = domains[1 - i];
+        try std.testing.expectError(error.InvalidTimelineOwner, manager.readTimelineVote(id, other_owner, &roster, roster[i]));
+        try std.testing.expectError(error.InvalidTimelineVote, manager.readTimelineVote(id, owner, &.{ "left", "other" }, roster[i]));
+        try std.testing.expectError(error.InvalidTimelineVote, manager.readTimelineVote(id, owner, &roster, roster[1 - i]));
+        votes[i] = try manager.readTimelineVote(id, owner, &roster, roster[i]);
+        decisions[i] = .{ .entry = .{ .owner = owner, .term = 6, .index = index + 2, .predecessor = index + 1 }, .commit = null };
+    }
+    try std.testing.expectEqual(T.tick(31), votes[1].at);
+    // Both votes remain unresolved. Read the complete pre-commit image.
+    try std.testing.expect((try left.tryStatementReadFence()) == null);
+    {
+        var before_vote = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts);
+        defer before_vote.deinit();
+        try std.testing.expect(@backingInt(before_vote.read_time orelse return error.MissingVisibility) < @backingInt(votes[0].at));
+        var previous = query_api.QueryResponseMeta{};
+        defer previous.deinit(a);
+        var old_rows = try @import("table_reads.zig").executeRankedCohort(a, &ids, request, &before_vote, &previous);
+        defer old_rows.deinit();
+        try std.testing.expectEqual(1, old_rows.total_hits);
+        try std.testing.expectEqual(1, previous.aggregation_results.len);
+        try std.testing.expectEqualStrings("38", previous.aggregation_results[0].value_json.?);
+    }
+    decisions[0].commit = votes[1].at;
+    decisions[0].votes = &votes;
+    try left.resolveTimelineDecision(id, 200, decisions[0]);
+    try std.testing.expectError(error.IndexRebuilding, sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts));
+    try std.testing.expect(l.held == null and r.held == null);
+    {
+        var manager = try tx.TxnManager.init(a, left.core.store);
+        defer manager.deinit();
+        try std.testing.expectError(error.InvalidTimelineVote, manager.readTimelineVote(id, decisions[0].entry.owner, &roster, roster[0]));
+        const page = try manager.listTransactionsPage(a, null, 64);
+        defer a.free(page.items);
+        try std.testing.expectEqual(1, page.items.len);
+        const recovered = try manager.readRecoveryDecision(a, page.items[0]);
+        defer recovered.deinit(a);
+        decisions[1].commit = recovered.logical;
+        try right.resolveTimelineDecision(recovered.id, recovered.version, decisions[1]);
+    }
+    var final = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts);
+    defer final.deinit();
+    try std.testing.expectEqual(T.tick(40), final.read_time orelse return error.MissingVisibility);
+    var meta = query_api.QueryResponseMeta{};
+    defer meta.deinit(a);
+    var reduced = try @import("table_reads.zig").executeRankedCohort(a, &ids, request, &final, &meta);
+    defer reduced.deinit();
+    try std.testing.expectEqual(2, reduced.total_hits);
+    try std.testing.expectEqual(1, meta.aggregation_results.len);
+    try std.testing.expectEqualStrings("26", meta.aggregation_results[0].value_json.?);
 }
 
 pub fn rankedAggregation(comptime Owner: type) !void {

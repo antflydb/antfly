@@ -351,6 +351,34 @@ interval before releasing admission and keeps the original mapping and
 index readers. Never widen an issued proof, including a retained cursor.
 When rows differ, retain the cached proof. A hole in coverage stays a hole.
 
+### Preparing and recovering a participant
+
+An existing BEGIN fixes the participant roster and coordinator role.
+For literal writes and deletes, the native ordered owner enters the
+replicated intent pipeline with a separate typed vote. Reuse the schema,
+predicate and index checks there. The transaction manager stages the
+reservation, prepared rows and the sole ordered receipt atomically.
+Neither a marker-only completion nor the ordinary row projector may
+acknowledge a prepare. A duplicate immutable Raft entry may skip work
+after the decision. A lost **vote reply** requires a separate read of
+the mounted owner, pending record, exact roster and original reservation
+in one transaction. A resolved vote cannot be reissued.
+
+A ranked reader can safely encounter an unresolved reservation if the
+pinned visibility interval ends at or before that vote. An ordinary
+intent without such evidence still blocks capture. When the coordinator
+already exposes the decision but another owner is awaiting delivery,
+their current primary intervals may be disjoint. Release all readers
+and retry admission within budget. Recovery delivers the same logical
+decision even when both owners have since advanced their closes.
+
+This database interface does not authorize network callers to choose
+timestamps. Bind the vote to the participant's authenticated route and
+Raft entry before exposing it through the distributed worker. Keep
+prepared intents out of split row projections. Only resolution may
+publish committed post-images. External decision owners, provisional
+graph writes and publication commands need their own effect validation.
+
 ### Durable phase two and idle progress
 
 For a stamped decision, the native transaction manager owns the only

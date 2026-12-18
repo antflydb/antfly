@@ -119,6 +119,10 @@ pub fn checkExternalReadAdmission(view: anytype) !void {
 /// examining its rows. Fail closed at the shared admission limit, including a
 /// corrupt/missing owner record. Every observation uses one immutable root.
 fn statementReadHasDebt(read: anytype) !bool {
+    return readDebtForFence(read, false);
+}
+
+fn readDebtForFence(read: anytype, ranked: bool) !bool {
     if (try externalReadBarrierCount(read) != 0) return true;
     var cursor = try read.openCursor();
     defer cursor.close();
@@ -134,7 +138,15 @@ fn statementReadHasDebt(read: anytype) !bool {
             else => return err,
         };
         const record = try decodeRecord(bytes);
-        if (record.external_decision_owner == null) return true;
+        if (record.external_decision_owner == null) {
+            // The unresolved reservation caps the pinned interval. Never
+            // discount a legacy intent or an unbound physical reader.
+            if (!ranked or try range_visibility.recoveryOwner(read) == null) return true;
+            _ = range_visibility.reservation(read, id) catch |err| switch (err) {
+                error.MissingTimelineVote => return true,
+                else => return err,
+            };
+        }
         if (record.status != .pending or !record.prepared or record.external_commit_started) return error.InvalidTxnRecord;
         var next: [intents_prefix.len + 17]u8 = undefined;
         @memcpy(next[0..intents_prefix.len], intents_prefix);
@@ -904,8 +916,13 @@ pub const ReplicationAcknowledgement = struct {
     position: @import("db/receipt_position.zig").Position,
 };
 
+pub const TimelinePrepare = struct {
+    entry: range_visibility.Entry,
+    assignment: range_visibility.Assignment,
+};
+
 pub const MutationExtraBatch = struct {
-    timeline_vote: ?struct { entry: range_visibility.Entry, assignment: range_visibility.Assignment } = null,
+    timeline_vote: ?TimelinePrepare = null,
     /// A replicated coordinator ACK may race with an external ABORT that
     /// arrived before BEGIN and already resolved its only local participant.
     ordered_coordinator_ack: bool = false,
@@ -3899,9 +3916,39 @@ pub const TxnManager = struct {
     /// so they still block. External PREPARED votes expose only old primary
     /// rows; a durable activation counter fences their eventual publication.
     pub fn hasStatementReadDebt(self: *TxnManager) !bool {
+        return self.hasReadDebtForFence(false);
+    }
+
+    pub fn hasReadDebtForFence(self: *TxnManager, ranked: bool) !bool {
         var read = try self.store.beginRead();
         defer read.abort();
-        return statementReadHasDebt(&read);
+        return readDebtForFence(&read, ranked);
+    }
+
+    /// Recover a lost prepare reply without issuing another vote. The
+    /// routed owner supplies its own participant name and incarnation.
+    /// The returned name borrows that argument, never the read transaction.
+    pub fn readTimelineVote(self: *TxnManager, id: TxnId, owner: RecoveryOwner, roster: []const []const u8, participant: []const u8) !TimelineVote {
+        if (participant.len == 0 or roster.len == 0) return error.InvalidTimelineVote;
+        var read = try self.store.beginRead();
+        defer read.abort();
+        const actual = try range_visibility.recoveryOwner(&read) orelse return error.MissingTimelineBaseline;
+        if (!std.meta.eql(owner, actual)) return error.InvalidTimelineOwner;
+        const record = try decodeRecord(try read.get(&makeRecordKey(id)));
+        if (record.status != .pending or !record.prepared or !record.coordinator_known or
+            record.coordinator != std.mem.eql(u8, roster[0], participant) or
+            try range_visibility.outcome(&read, id) != null) return error.InvalidTimelineVote;
+        const members = try decodeParticipantList(self.alloc, try read.get(&makeSidecarKey(participants_prefix, id)));
+        defer freeParticipantList(self.alloc, members);
+        if (!participantListsEqual(members, roster)) return error.InvalidTimelineVote;
+        var found = false;
+        for (members) |member| {
+            if (!std.mem.eql(u8, member, participant)) continue;
+            if (found) return error.InvalidTimelineVote;
+            found = true;
+        }
+        if (!found) return error.InvalidTimelineVote;
+        return .{ .id = id, .participant = participant, .at = try range_visibility.reservation(&read, id) };
     }
 
     /// Rehydrate the roster one coordinator at a time. All authority must

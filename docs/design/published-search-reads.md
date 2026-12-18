@@ -36,6 +36,20 @@ results apply only to the tested revision. **Activation is disabled.**
 
 ## Release evidence and remaining cases
 
+- Metadata queue retirement e6c8defcbf / 7f09c76d7d passed all 49 checks
+  per branch including legacy replay, an unchanged table predecessor
+  and the disabled protocol across ordinary metadata rounds.
+- Two embedded owners at independent Raft positions use the native
+  replicated intent pipeline. Before the fence change, v0.3.x returned
+  Backpressured for a stamped reservation without evaluating its interval.
+  With the change, the ranked cohort suite on both branches checks the
+  old sum of 38 across outstanding prepares, no admissible mixed cut
+  after the first commit, and two rows summing to 26 at logical time 40
+  after recovering the coordinator decision. The earlier ordinary scan
+  stays blocked. Run `zig build antfly-api-ranked-cohort-test -Dstrip=true
+  -j1`. These tests call native owners directly. Network dispatch,
+  activation, replacement during recovery and #2164 remain open.
+
 - Removed the unused metadata candidate queue on both branches. Test
   explicit legacy replay and stability of the table predecessor across
   service rounds with `zig build antfly-statement-frontier-worker-test
