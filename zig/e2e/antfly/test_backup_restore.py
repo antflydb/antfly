@@ -1327,6 +1327,7 @@ class ThreeByThreeBackupCluster:
         default_shards_per_table: int = 3,
         data_voters: int = 3,
         document_artifacts=None,
+        inference_config=None,
     ):
         self.binary = binary
         self.metadata_command_prefix = (
@@ -1344,6 +1345,7 @@ class ThreeByThreeBackupCluster:
         self.repair_placements = repair_placements
         self.default_shards_per_table = default_shards_per_table
         self.document_artifacts = document_artifacts
+        self.inference_config = inference_config
         if auth_enabled is not None:
             self.auth_enabled = auth_enabled
         self.process_env = dict(os.environ)
@@ -1472,6 +1474,11 @@ class ThreeByThreeBackupCluster:
             "default_shards_per_table": self.default_shards_per_table,
             **shard_allocation,
         }
+        if self.inference_config is not None:
+            config["connections"].update(self.inference_config["connections"])
+            config["secrets"] = self.inference_config["secrets"]
+            config["public_inference"] = {"enabled": True}
+            config["connectors"] = {"chatgpt": {"enabled": False}}
         if self.document_artifacts is not None:
             from test_cdc import _cdc_artifact_config
 
@@ -2519,6 +2526,8 @@ def three_by_three_backup_cluster(
     with ExitStack() as stack:
         if isinstance(options, dict):
             options = options.copy()
+            if fixture := options.pop("inference_config_fixture", None):
+                options["inference_config"] = request.getfixturevalue(fixture)
             if options.pop("shared_document_artifacts", False):
                 from test_secrets import TableObjectStorage
 

@@ -38,6 +38,10 @@ import pytest
 import requests
 from conftest import DEFAULT_ANTFLY_BIN, StandaloneAntflyServer, resolve_binary_path
 from helpers import start_http_server, wait_until
+from test_backup_restore import _replication_backends
+from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
+
+three_by_three_backup_cluster = _cluster_fixture
 
 MODEL = "shared/embedder"
 DIMENSIONS = 4
@@ -606,3 +610,44 @@ def test_default_inference_api_key_reaches_remote_tasks_only_at_default_endpoint
             srv.shutdown()
             srv.server_close()
             thread.join(timeout=5)
+
+
+@pytest.fixture
+def distributed_inference_config(tmp_path, shared_inference):
+    return json.loads(_write_config(tmp_path, shared_inference.api_url).read_text())
+
+
+@_replication_backends(inference_config_fixture="distributed_inference_config")
+def test_distributed_inference_connection(
+    three_by_three_backup_cluster, shared_inference
+):
+    cluster = three_by_three_backup_cluster
+    connection = "cloudaf-antfly-inference"
+    for index in (0, 1):
+        if index:
+            cluster.restart_cold_majority(metadata=False)
+        base = cluster.data_api_urls[index] + "/connections"
+        listing = requests.get(base, timeout=15)
+        listing.raise_for_status()
+        assert API_KEY not in listing.text
+        assert connection in {row["id"] for row in listing.json()["connections"]}
+        result = requests.post(
+            f"{base}/{connection}/inference/embed",
+            json={"model": MODEL, "input": ["first", "second"]},
+            timeout=15,
+        )
+        assert result.status_code == 200, result.text
+        assert [row["embedding"] for row in result.json()["data"]] == [
+            [0.5, 0.25, 0.125, 0.0625]
+        ] * 2
+        for method, suffix in (
+            ("GET", "chatgpt/accounts"),
+            ("GET", "chatgpt/attempts/absent"),
+            ("GET", "absent/chatgpt/models"),
+            ("POST", "chatgpt/authorize"),
+            ("POST", "absent/chatgpt/disconnect"),
+        ):
+            denied = requests.request(method, f"{base}/{suffix}", timeout=15)
+            assert denied.status_code == 403, denied.text
+            assert denied.json() == {"error_code": "ChatGPTDisabled"}
+    assert shared_inference.embed_authorizations() == [f"Bearer {API_KEY}"] * 2
