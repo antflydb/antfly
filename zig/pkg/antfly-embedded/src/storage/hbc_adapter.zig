@@ -4555,6 +4555,8 @@ const RowSpace = struct {
     }
 };
 
+const RewriteWindow = @import("posting_rewrite_window.zig");
+
 // An idle maintenance turn can run in every gap between source commits.
 // Only allow it to use idle thresholds after actual source quiescence.
 // While busy, let ordinary WAL checkpoints absorb the oldest due leaves.
@@ -4578,42 +4580,28 @@ const RowCheckpointSchedule = struct {
     // probes can read the active deadline but never start or extend it.
     rewrite_after_ns: AtomicU64 = .init(0),
     rewrite_wal_generation: AtomicU64 = .init(0),
-    rewrite_growth_window_ns: u64 = 0,
+    rewrite: RewriteWindow = .{},
 
-    fn armRewriteDelay(self: *@This(), installed: u64, generation: u64, tail: u64, enabled: bool) void {
+    fn armRewrite(self: *@This(), installed: u64, generation: u64, tail: u64, mode: RewriteWindow.Mode) void {
+        // Let the first actual optional request record its deferred prefix.
+        // Only then suppress maintenance polling until the next deadline.
         self.rewrite_after_ns.store(0, .release);
-        self.rewrite_growth_window_ns = 0;
-        if (!enabled or tail >= managedPostingDeltaCheckpointWalBytes) return;
-        const wait = @min(self.last_build_ns.load(.acquire), 30 * std.time.ns_per_s);
-        if (wait == 0) return;
+        self.rewrite = RewriteWindow.arm(mode, installed, generation, tail, self.last_build_ns.load(.acquire));
         self.rewrite_wal_generation.store(generation, .release);
-        if (tail < managedPostingIdleCheckpointWalBytes) {
-            self.rewrite_growth_window_ns = wait;
-        } else {
-            self.rewrite_after_ns.store(installed +| wait, .release);
-        }
     }
 
     fn optionalRewrite(wal: u64, trigger: HBCIndex.CheckpointTrigger) bool {
         return switch (trigger) {
-            .obsolete, .acceleration, .idle_wal => wal >= managedPostingIdleCheckpointWalBytes and wal < managedPostingDeltaCheckpointWalBytes,
+            .obsolete, .acceleration, .idle_wal => RewriteWindow.eligible(wal),
             else => false,
         };
     }
 
     fn deferRewriteLocked(self: *@This(), generation: u64, wal: u64, trigger: HBCIndex.CheckpointTrigger, at: u64) bool {
-        if (self.rewrite_growth_window_ns != 0 and optionalRewrite(wal, trigger) and
-            generation == self.rewrite_wal_generation.load(.acquire))
-        {
-            // Count quiet time already spent since the source commit. A
-            // late poll must never add another delay after ingestion stops.
-            const wait = self.rewrite_growth_window_ns;
-            self.rewrite_growth_window_ns = 0;
-            const last = self.last_commit.load(.acquire);
-            if (last != 0 and last <= at and last > self.last_checkpoint_activity.load(.acquire))
-                self.rewrite_after_ns.store(last +| wait, .release);
-        }
-        return self.delayObsoleteRewrite(generation, wal, trigger, at);
+        if (!optionalRewrite(wal, trigger) or generation != self.rewrite.generation) return false;
+        const deadline = self.rewrite.deadline(generation, wal, self.last_commit.load(.acquire), at);
+        self.rewrite_after_ns.store(deadline, .release);
+        return deadline != 0;
     }
 
     fn delayObsoleteRewrite(self: *const @This(), generation: u64, wal: u64, trigger: HBCIndex.CheckpointTrigger, at: u64) bool {
@@ -8141,9 +8129,9 @@ const ExperimentalPostingCheckpointBuild = struct {
             const cpu_end = platform.time.threadCpuNs();
             const cpu_ns: ?u64 = if (cpu_start != null and cpu_end != null and cpu_end.? >= cpu_start.?) cpu_end.? - cpu_start.? else null;
             // Keep the event atomic and within std.fmt's argument limit.
-            var pause_buf: [192]u8 = undefined;
-            const pause_fields = std.fmt.bufPrint(&pause_buf, "write_pause_ns={} query_pause_ns={} read_queue_pause_ns={} short_write_slices={}", .{
-                self.pacing.pause.write_ns, self.pacing.pause.query_ns, self.pacing.pause.read_queue_ns, self.pacing.pause.short_write_slices,
+            var pause_buf: [256]u8 = undefined;
+            const pause_fields = std.fmt.bufPrint(&pause_buf, "write_pause_ns={} query_pause_ns={} read_queue_pause_ns={} short_write_slices={} staged_bytes={}", .{
+                self.pacing.pause.write_ns, self.pacing.pause.query_ns, self.pacing.pause.read_queue_ns, self.pacing.pause.short_write_slices, if (self.staged) |segment| segment.bytes else 0,
             }) catch unreachable;
             std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={} attempt={}_{} reader_open_ns={?} reader_blocks_ns={?} reader_scan_ns={?} reader_debt_ns={?} reader_classic_prefix={} reader_pause_ns={?} reader_captured_costs={} reader_resolved_costs={} reader_inherited_scans={} reader_latest_ns={} reader_prior_ns={} reader_latest_rows={} reader_prior_rows={} reader_hint_bytes={} reader_blocks_start_ns={?} {s}", .{
                 self.segment_generation,      self.covered_source_sequence,                @tagName(self.kind),
@@ -8589,8 +8577,8 @@ pub const ExperimentalPostingWalAppendOptions = posting_segment_store_mod.Append
 /// reduces whole-index rewrites while keeping restart work explicitly bounded.
 const managedPostingOverlayCollapseBytes: u64 = 32 * 1024 * 1024;
 const managedPostingMaxLiveOverlayDepth: u32 = 16;
-const managedPostingIdleCheckpointWalBytes: u64 = 64 * 1024 * 1024;
-const managedPostingDeltaCheckpointWalBytes: u64 = 128 * 1024 * 1024;
+const managedPostingIdleCheckpointWalBytes: u64 = RewriteWindow.min_bytes;
+const managedPostingDeltaCheckpointWalBytes: u64 = RewriteWindow.limit_bytes;
 const managedPostingFullCheckpointWalBytes: u64 = 192 * 1024 * 1024;
 const managedPostingCheckpointHardWalBytes: u64 = 256 * 1024 * 1024;
 // Patched deltas are much smaller than full generations. Use the complete
@@ -13614,7 +13602,7 @@ pub const HBCIndex = struct {
             return error.PostingCheckpointSourceBoundaryMismatch;
         }
         const delay_rewrite = compact_obsolete_scans and kind_override == null and
-            (self.row_checkpoint_schedule.rewrite_growth_window_ns != 0 or self.row_checkpoint_schedule.rewrite_after_ns.load(.acquire) != 0) and
+            self.row_checkpoint_schedule.rewrite.mode != .off and
             self.row_checkpoint_schedule.deferRewriteLocked(source_wal_generation, source_wal_bytes, trigger, nowNs());
         if (delay_rewrite or (!compact_obsolete_scans and kind_override == null and
             (trigger == .idle_wal or trigger == .acceleration) and
@@ -13792,8 +13780,8 @@ pub const HBCIndex = struct {
         if (self.wide_maintenance_deferred) |pending| {
             self.wide_maintenance_deferred = null;
             if (pending.wal_generation == source_wal_generation and pending.prefix <= build.flattened_wal_bytes and pending.sequence <= build.covered_source_sequence)
-                std.log.info("dense posting checkpoint resumed generation={} sequence={} kind={s} attempt={}_{} deferred_prefix={} deferred_sequence={}", .{
-                    build.segment_generation, build.covered_source_sequence, @tagName(build.kind), build.queued_ns, build.attempt, pending.prefix, pending.sequence,
+                std.log.info("dense posting checkpoint resumed generation={} sequence={} kind={s} attempt={}_{} deferred_prefix={} deferred_sequence={} growth_window_ns={}", .{
+                    build.segment_generation, build.covered_source_sequence, @tagName(build.kind), build.queued_ns, build.attempt, pending.prefix, pending.sequence, self.row_checkpoint_schedule.rewrite.extension_ns,
                 });
         }
         std.log.info("dense posting checkpoint build started generation={} sequence={} wal_prefix_bytes={} kind={s} chain_deltas={} obsolete_scan_bytes={} trigger={s} broad_rewrite={} broad_eligible={} changed_scan_keys={} node_count={} attempt={}_{}", .{
@@ -13932,8 +13920,16 @@ pub const HBCIndex = struct {
         // start another optional repack immediately after installing it.
         const installed_ns = nowNs();
         self.row_checkpoint_schedule.recordPublication(build.queued_ns, installed_ns, build.pacing.waited_ns);
-        self.row_checkpoint_schedule.armRewriteDelay(installed_ns, posting_store.wal_generation, posting_store.wal_committed_bytes, build.kind == .delta and
-            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DEFER_OBSOLETE_REWRITE"));
+        const experiments = @import("dense_perf_experiments.zig");
+        const mode: RewriteWindow.Mode = if (build.kind != .delta)
+            .off
+        else if (experiments.enabled("ANTFLY_EXPERIMENT_COALESCE_OBSOLETE_GROWTH"))
+            .growing
+        else if (experiments.enabled("ANTFLY_EXPERIMENT_DEFER_OBSOLETE_REWRITE"))
+            .fixed
+        else
+            .off;
+        self.row_checkpoint_schedule.armRewrite(installed_ns, posting_store.wal_generation, posting_store.wal_committed_bytes, mode);
         std.log.info("dense checkpoint handoff generation={} sequence={} kind={s} completed_wait_ns={} prepare_ns={} install_ns={} written_bytes={} retained_bytes={} attempt={}_{}", .{
             build.segment_generation,                 build.covered_source_sequence,                     @tagName(build.kind),
             prepare_started_ns -| build.completed_ns, install_started_ns -| prepare_started_ns,          nowNs() -| install_started_ns,
@@ -17244,12 +17240,17 @@ pub const HBCIndex = struct {
             if (!try self.consolidateInitialPostingProjection()) return err;
             break :retry try self.stageInitialPostingCheckpoint(posting_store, generation, sequence, check, context);
         };
+        // Account for completed files even if cancellation or a failed
+        // publication prevents installation. Direct builds have no worker.
+        var installed = false;
+        defer std.log.info("dense checkpoint direct generation={} sequence={} source=initial staged_bytes={} installed={}", .{ generation, sequence, result.staged.bytes, installed });
         // Preparation and authority handoff are outside the retryable staging
         // operation. Never retry an allocation failure after CURRENT may change.
         if (check) |active| try active(context.?);
         var prepared = try posting_store.prepareStagedCheckpoint(generation, sequence, result.staged);
         defer prepared.deinit();
         try self.installPreparedExperimentalPostingCheckpoint(posting_store, &prepared);
+        installed = true;
         self.experimental_posting_overlay_collapsed_wal_bytes = posting_store.wal_committed_bytes;
         return .{ .generation = generation, .covered_source_sequence = sequence, .posting_count = result.posting_count, .segment_bytes = result.staged.bytes, .flattened_generation = false };
     }
@@ -17467,10 +17468,15 @@ pub const HBCIndex = struct {
             check,
             context,
         );
+        // Account for completed files even if cancellation or a failed
+        // publication prevents installation. Direct builds have no worker.
+        var installed = false;
+        defer std.log.info("dense checkpoint direct generation={} sequence={} source=flatten staged_bytes={} installed={}", .{ generation, covered_source_sequence, staged.staged.bytes, installed });
         if (check) |active| try active(context.?);
         var prepared = try posting_store.prepareStagedCheckpoint(generation, covered_source_sequence, staged.staged);
         defer prepared.deinit();
         try self.installPreparedExperimentalPostingCheckpoint(&posting_store, &prepared);
+        installed = true;
         self.experimental_posting_overlay_collapsed_wal_bytes = posting_store.wal_committed_bytes;
         return .{ .generation = generation, .covered_source_sequence = covered_source_sequence, .posting_count = staged.result.posting_count, .segment_bytes = staged.staged.bytes, .flattened_generation = true };
     }
@@ -35645,15 +35651,48 @@ test "native posting row integration survives a newer shadow without admission m
     }
 }
 
+test "checkpoint patch window extends obsolete debt only during bounded source growth" {
+    const sec = std.time.ns_per_s;
+    const t = 1000 * sec;
+    const wal = managedPostingIdleCheckpointWalBytes;
+    var s = RowCheckpointSchedule{};
+    s.recordPublication(0, t, 0);
+    s.armRewrite(t, 11, wal, .growing);
+    try std.testing.expect(s.deferRewriteLocked(11, wal, .obsolete, t));
+    for (1..5) |i| {
+        const at = t + i * 30 * sec;
+        s.recordCommit(at - sec, false);
+        try std.testing.expect(!s.deferRewriteLocked(12, wal, .obsolete, at));
+        try std.testing.expect(!s.deferRewriteLocked(11, wal, .capacity, at));
+        try std.testing.expect(!s.deferRewriteLocked(11, wal, .readiness, at));
+        try std.testing.expect(!s.deferRewriteLocked(11, managedPostingDeltaCheckpointWalBytes, .obsolete, at));
+        try std.testing.expectEqual(i < 4, s.deferRewriteLocked(11, wal + i, .obsolete, at));
+    }
+    try std.testing.expect(s.rewrite.extension_ns != 0);
+    s.recordCommit(t + 121 * sec, false);
+    try std.testing.expect(!s.deferRewriteLocked(11, wal, .idle_wal, t + 121 * sec));
+    s.armRewrite(t + 125 * sec, 12, 0, .growing);
+    s.recordCommit(t + 150 * sec, false);
+    try std.testing.expect(s.deferRewriteLocked(12, wal, .acceleration, t + 151 * sec));
+    try std.testing.expect(!s.deferRewriteLocked(12, wal, .obsolete, t + 180 * sec));
+    try std.testing.expectEqual(0, s.rewrite.extension_ns);
+    s.armRewrite(t + 200 * sec, 13, wal, .growing);
+    try std.testing.expect(!s.deferRewriteLocked(13, wal, .obsolete, t + 231 * sec));
+    s.armRewrite(t + 250 * sec, 14, wal, .off);
+    try std.testing.expect(!s.deferRewriteLocked(14, wal, .obsolete, t + 250 * sec));
+}
+
 test "checkpoint patch window bounds full rewrite after a slow delta with a rebased WAL" {
     const sec = std.time.ns_per_s;
     const installed = 1900 * sec;
     const tail = 127623146;
     var schedule = RowCheckpointSchedule{};
     schedule.recordPublication(23 * sec, installed, 0);
-    schedule.armRewriteDelay(installed, 41, tail, false);
+    schedule.armRewrite(installed, 41, tail, .off);
     try std.testing.expect(!schedule.delayObsoleteRewrite(41, tail, .acceleration, installed));
-    schedule.armRewriteDelay(installed, 41, tail, true);
+    schedule.armRewrite(installed, 41, tail, .fixed);
+    try std.testing.expect(!schedule.delayObsoleteRewrite(41, tail, .obsolete, installed));
+    try std.testing.expect(schedule.deferRewriteLocked(41, tail, .obsolete, installed));
     for ([_]HBCIndex.CheckpointTrigger{ .obsolete, .acceleration, .idle_wal }) |reason| {
         try std.testing.expect(schedule.delayObsoleteRewrite(41, tail, reason, installed));
         schedule.recordCommit(installed + 29 * sec, false);
@@ -35664,9 +35703,10 @@ test "checkpoint patch window bounds full rewrite after a slow delta with a reba
     for ([_]HBCIndex.CheckpointTrigger{ .explicit, .wal, .capacity, .readiness, .row_ingest, .row_idle, .row_space, .row_burst }) |reason|
         try std.testing.expect(!schedule.delayObsoleteRewrite(41, tail, reason, installed));
     schedule.recordPublication(installed, installed + 5 * sec, 4 * sec);
-    schedule.armRewriteDelay(installed + 5 * sec, 42, tail, true);
+    schedule.armRewrite(installed + 5 * sec, 42, tail, .fixed);
+    try std.testing.expect(schedule.deferRewriteLocked(42, tail, .obsolete, installed + 5 * sec));
     try std.testing.expect(!schedule.delayObsoleteRewrite(42, tail, .obsolete, installed + 6 * sec));
-    schedule.armRewriteDelay(installed + 5 * sec, 42, 0, true);
+    schedule.armRewrite(installed + 5 * sec, 42, 0, .fixed);
     try std.testing.expect(!schedule.delayObsoleteRewrite(42, tail, .obsolete, installed + 5 * sec));
 }
 
@@ -35791,7 +35831,7 @@ test "checkpoint patch window coalesces a late obsolete threshold crossing once"
     const prefix = 68336604;
     var schedule = RowCheckpointSchedule{};
     schedule.recordPublication(0, installed, 0);
-    schedule.armRewriteDelay(installed, 53, tail, true);
+    schedule.armRewrite(installed, 53, tail, .fixed);
     schedule.recordCommit(crossed, false);
     try std.testing.expect(!schedule.delayObsoleteRewrite(53, prefix, .obsolete, crossed));
     try std.testing.expect(!schedule.deferRewriteLocked(52, prefix, .obsolete, crossed));
@@ -35803,12 +35843,12 @@ test "checkpoint patch window coalesces a late obsolete threshold crossing once"
     try std.testing.expect(!schedule.deferRewriteLocked(53, managedPostingDeltaCheckpointWalBytes, .obsolete, crossed + 4 * sec));
     schedule.recordCommit(crossed + 29 * sec, false);
     try std.testing.expect(!schedule.deferRewriteLocked(53, prefix + 1, .idle_wal, crossed + 30 * sec));
-    schedule.armRewriteDelay(installed, 53, tail, true);
+    schedule.armRewrite(installed, 53, tail, .fixed);
     try std.testing.expect(!schedule.deferRewriteLocked(53, prefix, .obsolete, crossed + 60 * sec));
     schedule.recordCommit(crossed + 61 * sec, false);
     try std.testing.expect(!schedule.deferRewriteLocked(53, prefix, .obsolete, crossed + 61 * sec));
-    schedule.armRewriteDelay(installed, 53, 0, true);
-    schedule.armRewriteDelay(installed, 54, 0, false);
+    schedule.armRewrite(installed, 53, 0, .fixed);
+    schedule.armRewrite(installed, 54, 0, .off);
     try std.testing.expect(!schedule.deferRewriteLocked(54, prefix, .obsolete, crossed + 62 * sec));
 }
 
@@ -40958,6 +40998,7 @@ test "native posting row capture packs unpublished appends and reopens the WAL w
 }
 
 test "native posting row integration survives mutation checkpoint and reopen" {
+    if (platform.env.getenvBool("ANTFLY_BENCH_SEGMENT_ACCOUNTING")) std.testing.log_level = .info;
     for ([_]bool{ false, true }) |trim| try exerciseNativePostingRowLifecycle(trim);
 }
 

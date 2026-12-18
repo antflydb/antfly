@@ -548,6 +548,9 @@ def checkpoint_layouts(
                 or not written
             ):
                 continue
+            growth = resumes[0].get("growth_window_ns", "0")
+            if not growth.isdecimal() or int(growth) > 90 * 10**9:
+                continue
             prior = resumes[0].get("deferred_prefix", "")
             seq = resumes[0].get("deferred_sequence", "")
             current = start.get("sequence", "")
@@ -616,6 +619,11 @@ def checkpoint_layouts(
         )
         row["count"] += 1
         if resumed_only:
+            if int(growth):
+                row["extended"] = row.get("extended", 0) + 1
+                row["max_extension_ns"] = max(
+                    row.get("max_extension_ns", 0), int(growth)
+                )
             row["extra_prefix_bytes"] = (
                 row.get("extra_prefix_bytes", 0) + prefix - int(prior)
             )
@@ -901,10 +909,83 @@ def published_patch_costs(attempts):
     return result
 
 
+def segment_output(attempts, direct, observed):
+    """Count each finished segment once, even if its publication failed.
+
+    Joins require attempt tags. A successful worker can also be a no-op.
+    Hand-offs are evidence for installation, never additional file writes.
+    """
+    counts = Counter()
+    completed = installed = direct_bytes = 0
+    issues = set()
+    for (_, _, _, tag), events in attempts.items():
+        if not any(k in events for k in ("start", "worker", "handoff")):
+            continue
+        for event in ("start", "worker", "handoff"):
+            counts[event] += len(events.get(event, ()))
+        workers = events.get("worker", ())
+        handoffs = events.get("handoff", ())
+        if (
+            not tag
+            or len(workers) != 1
+            or len(handoffs) > 1
+            or len(events.get("start", ())) != 1
+        ):
+            issues.add("ambiguous_or_incomplete_attempt")
+            continue
+        worker = workers[0]
+        size = worker.get("staged_bytes", "")
+        if not size.isdecimal() or worker.get("success") not in ("true", "false"):
+            issues.add("missing_worker_output")
+            continue
+        size = int(size)
+        completed += size
+        if handoffs:
+            if (
+                not size
+                or worker["success"] != "true"
+                or handoffs[0].get("written_bytes") != str(size)
+            ):
+                issues.add("handoff_mismatch")
+                continue
+            installed += size
+    for item in direct:
+        size = item.get("staged_bytes", "")
+        if (
+            not size.isdecimal()
+            or not int(size)
+            or item.get("installed") not in ("true", "false")
+            or item.get("source") not in ("initial", "flatten")
+        ):
+            issues.add("invalid_direct_output")
+            continue
+        completed += int(size)
+        direct_bytes += int(size)
+        if item["installed"] == "true":
+            installed += int(size)
+            counts["direct_installed"] += 1
+    if any(counts[k] != observed[k] for k in ("start", "worker", "handoff")):
+        issues.add("untagged_events")
+    if counts["handoff"] + counts["direct_installed"] != observed["install"]:
+        issues.add("unmatched_installs")
+    if not counts["worker"] and not direct:
+        issues.add("no_segments_observed")
+    return {
+        "issues": sorted(issues),
+        "completed_bytes": completed if not issues else None,
+        "installed_bytes": installed if not issues else None,
+        "unpublished_bytes": completed - installed if not issues else None,
+        "direct_bytes": direct_bytes if not issues else None,
+    }
+
+
 def checkpoint_work(path):
     """Summarize worker attempts independently of published byte totals."""
     replay_pressure = []
+    direct_outputs = []
+    observed = Counter()
     events = {
+        "direct": (),
         "worker": (
             "queue",
             "admission",
@@ -962,10 +1043,6 @@ def checkpoint_work(path):
         ),
         "staging": (
             "deferred_patches",
-            "prefix_reserved",
-            "prefix_used",
-            "prefix_centroids",
-            "prefix_scans",
             "centroid_ranges",
             "centroid_calls",
             "centroid_hint_bytes",
@@ -980,6 +1057,10 @@ def checkpoint_work(path):
             "replay_install",
         ),
         "published": (
+            "prefix_reserved",
+            "prefix_used",
+            "prefix_centroids",
+            "prefix_scans",
             "node_reuse_hits",
             "node_reuse_peak_bytes",
             "deferred_patches",
@@ -1152,6 +1233,9 @@ def checkpoint_work(path):
             if not name:
                 continue
             fields = dict(re.findall(r"\b(\w+)=(\w+)", body))
+            observed[name] += 1
+            if name == "direct":
+                direct_outputs.append(fields)
             if name in (
                 "start",
                 "resumed",
@@ -1446,6 +1530,7 @@ def checkpoint_work(path):
                         stages.setdefault(handoff + "." + stage, []).append(ms)
     return {
         "events": counts,
+        "segment_output": segment_output(attempts, direct_outputs, observed),
         "replay_pressure_ns": replay_pressure,
         "watchdog_exits": shutdown_timeouts,
         "close_phases_ms": {
@@ -2451,7 +2536,57 @@ def failed_write_overlap(root, last, terminal, interval):
     return {"clock_uncertainty_ns": high - low, "workers": workers}
 
 
-def slowest_acknowledged_write(root, intervals, arrivals):
+def enclosing_io(left, right, interval, device):
+    """Whole-device pressure in the enclosing sample, not per-request I/O."""
+    if not (left and right and interval and device):
+        return None
+    start = left.get("observation_s", {}).get("system")
+    end = right.get("observation_s", {}).get("system")
+    if (
+        not start
+        or not end
+        or not start[1] <= interval["begin_s"] < interval["end_s"] <= end[0]
+    ):
+        return None
+    a, b = left["system"], right["system"]
+    if not a.get("monotonic_ns") or not b.get("monotonic_ns"):
+        return None
+    seconds = (b["monotonic_ns"] - a["monotonic_ns"]) / 1e9
+    if (
+        not end[0] - start[1] - 1e-6 <= seconds <= end[1] - start[0] + 1e-6
+        or seconds <= 0
+    ):
+        return None
+    io = device_difference(a, b).get(device)
+    if io is None or "rios" not in io:
+        return None
+    out = {
+        "guest_seconds": seconds,
+        "request_fraction": min(
+            1.0, (interval["end_s"] - interval["begin_s"]) / seconds
+        ),
+        "device": device,
+        "counters": io,
+        "read_iops": io["rios"] / seconds,
+    }
+    for group, field, unit in (
+        ("io_pressure_us", "full", 1e6),
+        ("io_pressure_us", "some", 1e6),
+        ("memory_stat", "pgmajfault", 1),
+        ("memory_stat", "workingset_refault_file", 1),
+    ):
+        before, after = (x.get(group, {}).get(field) for x in (a, b))
+        if type(before) is int and type(after) is int and 0 <= before <= after:
+            key = (
+                "io_pressure_" + field + "_fraction"
+                if group == "io_pressure_us"
+                else field + "_per_s"
+            )
+            out[key] = (after - before) / unit / seconds
+    return out
+
+
+def slowest_acknowledged_write(root, intervals, arrivals, device=None):
     """Join the worst confirmed batch with scheduled reads and observed workers."""
     if not intervals:
         return None
@@ -2484,6 +2619,9 @@ def slowest_acknowledged_write(root, intervals, arrivals):
         "skips": sum("skip" in item for item in during),
         "errors": sum("error" in item for item in during),
         "vector_probe_overlap_s": None if incomplete else probe_s,
+        "enclosing_io": enclosing_io(
+            left, right, {"begin_s": begin, "end_s": end}, device
+        ),
         "checkpoint_overlap": (
             failed_write_overlap(root, left, right, {"begin_s": begin, "end_s": end})
             if left and right
@@ -2565,10 +2703,13 @@ def partial_ingestion(root, device):
         "scheduled_seconds": end,
         "acknowledged_writes_ms": summary(writes),
         "slowest_acknowledged_write": slowest_acknowledged_write(
-            root, write_intervals, samples
+            root, write_intervals, samples, device
         ),
         "unconfirmed_batch": interval,
         "scheduled_reads_by_unconfirmed_batch": exposure,
+        "unconfirmed_write_enclosing_io": enclosing_io(
+            last, terminal, interval, device
+        ),
         "unconfirmed_write_checkpoint_overlap": failed_write_overlap(
             root, last, terminal, interval
         ),
@@ -3246,9 +3387,11 @@ def read(root, device, *, replay_probe=False):
         io == r["load_and_drain_io"] and device in io,
         "missing or inconsistent guest I/O",
     )
+    history = checkpoint_work(root / "server.log")
+    finished = history["segment_output"]["completed_bytes"]
     metrics = {
         "slowest_acknowledged_write": slowest_acknowledged_write(
-            root, write_intervals, samples
+            root, write_intervals, samples, device
         ),
         "source_progress": source_progress(
             root / "progress.jsonl",
@@ -3264,7 +3407,10 @@ def read(root, device, *, replay_probe=False):
         "tail_rows": r.get("tail_rows"),
         "tail_window": tail_window(r, samples, writes),
         "rows_per_s_through_catchup": rows / (r["ingestion_s"] + r["catchup_s"]),
-        "checkpoint_work": checkpoint_work(root / "server.log"),
+        "checkpoint_work": history,
+        "completed_segment_bytes_per_row": finished / rows
+        if finished is not None
+        else None,
         "checkpoint_bytes_per_row": checkpoints["written_bytes"] / rows,
         "guest_io": io[device],
         "guest_reads_per_row": io[device]["rios"] / rows,
@@ -3460,6 +3606,7 @@ POLICY_PARENT = {
     "flatten_scans": "flatten_defer",
     "flatten_stages": "flatten_scans",
     "flatten_inputs": "flatten_stages",
+    "coalesce_growth": "defer_obsolete",
     "flatten_prefix": "flatten_centroids",
     "flatten_centroids": "flatten_inputs",
     "flatten_window": "flatten_defer",
@@ -4486,7 +4633,6 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         if arm == "row_nodes":
                             count_key = "patch costs.node_hits"
                             stage = "patch costs.node_lookup"
-
                             missing, slower = (
                                 "no_extra_node_hits",
                                 "no_node_lookup_saving",
@@ -4793,15 +4939,47 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                                 report["review"].append(
                                     f"write_amplification_{field}_vs_{baseline}"
                                 )
-            elif arm in ("defer_wide", "defer_obsolete"):
+            elif arm in ("defer_wide", "defer_obsolete", "coalesce_growth"):
                 resumed = counters.get(
                     "resumed_obsolete_layouts"
-                    if arm == "defer_obsolete"
+                    if arm != "defer_wide"
                     else "resumed_layouts",
                     {},
                 )
                 report["resumed_layouts"] = resumed
                 triggered = resumed.get("advanced", {}).get("count", 0)
+                if arm == "coalesce_growth":
+                    triggered = resumed.get("advanced", {}).get("extended", 0)
+                    fixed = receipts["defer_obsolete"][1]
+                    prior = fixed.get("checkpoint_work", {}).get(
+                        "resumed_obsolete_layouts", {}
+                    )
+                    if not prior.get("advanced", {}).get("count") or any(
+                        v.get("extended") for v in prior.values()
+                    ):
+                        report["review"].append("missing_fixed_delay_control")
+                    for label in ("shipping", "defer_obsolete"):
+                        previous, metrics = receipts[label]
+                        if not r.get("_ranking_proof") or r[
+                            "_ranking_proof"
+                        ] != previous.get("_ranking_proof"):
+                            report["review"].append("replacement_order_vs_" + label)
+                        for field in (
+                            "checkpoint_bytes_per_row",
+                            "completed_segment_bytes_per_row",
+                            "write_bytes_per_row_through_validation",
+                        ):
+                            if not 0 < (m.get(field) or 0) < (metrics.get(field) or 0):
+                                report["review"].append(
+                                    "no_saving_" + field + "_vs_" + label
+                                )
+                        if (
+                            m["rows_per_s_through_catchup"]
+                            <= metrics["rows_per_s_through_catchup"]
+                        ):
+                            report["review"].append("no_faster_convergence_vs_" + label)
+                elif any(v.get("extended") for v in resumed.values()):
+                    report["review"].append("unexpected_extended_delay")
                 if sum(row["count"] for row in resumed.values()) != counters.get(
                     "events", {}
                 ).get("wide_resumed", 0):

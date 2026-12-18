@@ -7047,6 +7047,74 @@ search latency, skipped arrivals and shutdown. The delay can amortize
 work across source batches. It does not cap a running worker's I/O
 or establish recovery from the observed timeout.
 
+### Extending the quiet period under source writes
+
+Use `zig test pkg/antfly-embedded/src/storage/posting_rewrite_window.zig`
+from `zig/` to exercise the same scheduling policy without building the
+server. The fixture starts at 68,336,604 WAL bytes, the prefix of a
+2,124 s full rewrite triggered by obsolete scans in the 1M + 250K
+planner trial. Changed scan keys were 5,340 against 10,975 nodes.
+Two WAL-triggered full builds in the defaults trial took 26.6 and
+29.7 s, with changed-key counts near 90% of the node count. These
+observations differ in input, cache state and timing. They motivate
+testing whether accumulating more writes reduces consolidation work.
+
+At a synthetic 1 MiB/s with one poll per second and a slow previous
+build, the first permitted optional rewrite is at second 0 for defaults,
+30 for the fixed policy and 63 for the growing policy. These are dispatch
+decisions, not checkpoint or search latencies. Only a committed source
+write can renew the quiet period. Stop at four windows in total, each
+at most 30 seconds, or when the prefix reaches 128 MiB. Required WAL,
+capacity, readiness and explicit requests bypass the delay. Scans and
+WAL replay continue to use the current generation.
+
+Run `--policy coalesce_growth` with matched `shipping`,
+`defer_obsolete` and `coalesce_growth` receipts. The latter uses
+`ANTFLY_EXPERIMENT_COALESCE_OBSOLETE_GROWTH=1` independently of
+the fixed delay switch. Require an actual deferral beyond the initial
+deadline followed by a full publication at an advanced sequence and
+larger prefix. The logged `growth_window_ns` is the extension of the
+deadline at that refusal, not elapsed wall time. Require fewer segment
+and device write bytes per insert through validation, faster convergence
+and unchanged rankings against both controls. Use separate gates for
+availability, warm latency and recovery.
+
+### Checking segment output and device pressure
+
+`checkpoint_bytes_per_row` counts worker handoffs. For instrumented
+binaries, `completed_segment_bytes_per_row` counts every finished
+worker segment plus direct builds, including files discarded before
+publication. The denominator is the inserted suffix. The underlying
+`checkpoint_work.segment_output` records installed and unpublished
+bytes separately. Direct bytes are a subset of completed bytes.
+Ambiguous attempts, missing output counters or unmatched installs
+leave totals unknown. A worker that exits before finishing a segment
+may still have written partial data. Keep the device counters alongside
+the file totals. Neither counts only the logical payload of new rows.
+
+For a quick integration check, run the checkpoint layout binary with
+`ANTFLY_BENCH_SEGMENT_ACCOUNTING=1` and
+`--suite-filter "native posting row integration survives"`. Pass the
+combined stdout and stderr log to `vdb_compare.checkpoint_work`.
+With the two trim settings and three distance metrics, the local
+fixture observed 791,340 completed bytes, including 96,458 direct
+bytes. Of the completed bytes, 776,222 were installed and 15,118
+unpublished. These are fixture counts. Do not extrapolate a savings
+rate to the retained corpus.
+
+Final cross-revision qualification with `--require-vector-audit`
+also requires the candidate's completed segment total. Archived older
+bases still provide a lower bound using published bytes. Failure to
+beat that bound alone leaves the comparison inconclusive.
+
+For the slowest acknowledged batch and an unconfirmed batch, inspect
+`enclosing_io` and `unconfirmed_write_enclosing_io` respectively.
+These are whole-device samples bracketing the request. Check the
+request fraction, physical reads per second, major faults and pressure
+before interpreting latency. The samples can include other writers,
+queries and maintenance. Incompatible clocks or absent counters leave
+the corresponding evidence unavailable.
+
 ### Testing the broad rewrite threshold
 
 `checkpoint_work.delta_threshold_coverage` reports published deltas
