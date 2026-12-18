@@ -755,6 +755,43 @@ class CompareTests(unittest.TestCase):
                 total == 0,
             )
 
+    def test_classic_admission_requires_reuse_and_device_savings(self):
+        self.assertEqual(
+            arm_args("classic_inherit"),
+            ["-e", "ANTFLY_EXPERIMENT_INHERIT_DELTA_SCANS=1"],
+        )
+        trials = {arm: fixture(arm) for arm in ("shipping", "classic_inherit")}
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+
+            def evidence(arm, reads, ns, inherited, captured):
+                log.write_text(
+                    "dense checkpoint worker kind=delta success=true "
+                    f"reader_blocks_ns={ns} reader_scan_ns={ns} reader_latest_rows=10 "
+                    f"reader_prior_rows={10 - inherited} reader_inherited_scans={inherited} "
+                    f"reader_captured_costs={captured} reader_resolved_costs={4 - captured}\n"
+                )
+                trials[arm][1].update(
+                    checkpoint_work=checkpoint_work(log),
+                    guest_reads_per_row=reads,
+                    reads_per_row_through_validation=reads,
+                )
+
+            def flags():
+                return compare(trials, policy="classic_inherit")["arms"][
+                    "classic_inherit"
+                ]["review"]
+
+            evidence("shipping", 2, 1000000, 0, 0)
+            evidence("classic_inherit", 1, 900000, 10, 4)
+            self.assertEqual([], flags())
+            evidence("classic_inherit", 2, 1000000, 0, 4)
+            self.assertIn("incomplete_classic_reuse", flags())
+            self.assertIn("no_classic_admission_saving", flags())
+            self.assertIn("no_saving_reads_per_row_through_validation", flags())
+            evidence("shipping", 2, 1000000, 1, 0)
+            self.assertIn("inheritance_in_control", flags())
+
     def test_metadata_pages_require_observed_work_and_physical_savings(self):
         trials = {arm: fixture(arm) for arm in ("shipping", "metadata_pages")}
         with tempfile.TemporaryDirectory() as tmp:

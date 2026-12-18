@@ -2263,6 +2263,58 @@ def comparison_arms(checkpoint_policies, policy):
     return CHECKPOINT_ARMS if checkpoint_policies else ARMS
 
 
+def review_classic_inheritance(receipts, report):
+    """Compare all physical reads and setup work per logical admission."""
+    prefix = "worker.delta.true"
+    findings = report["review"]
+    base, control = receipts["shipping"]
+    candidate, metrics = receipts["classic_inherit"]
+    if "_ranking_proof" not in base or "_ranking_proof" not in candidate:
+        findings.append("missing_ordered_comparison")
+    for field in ("guest_reads_per_row", "reads_per_row_through_validation"):
+        if not 0 < metrics.get(field, 0) < control.get(field, 0):
+            findings.append("no_saving_" + field)
+    rates = []
+    for trial in (control, metrics):
+        stats = trial.get("checkpoint_work", {})
+        count = stats.get("events", {}).get(prefix, 0)
+        counts = [
+            stats.get("work", {}).get(prefix + ".reader_" + name, {})
+            for name in (
+                "prior_rows",
+                "inherited_scans",
+                "captured_costs",
+                "resolved_costs",
+                "latest_rows",
+            )
+        ]
+        times = [
+            stats.get("stages_ms", {}).get(prefix + ".reader_" + name, {})
+            for name in ("blocks", "scan")
+        ]
+        if not count or any(v.get("samples") != count for v in (*counts, *times)):
+            findings.append("incomplete_classic_admission")
+            return 0
+        prior, inherited, captured, resolved, latest = (v["total"] for v in counts)
+        if trial is control:
+            if inherited or captured:
+                findings.append("inheritance_in_control")
+            if not prior or not resolved:
+                findings.append("missing_classic_debt")
+        elif not inherited or not captured:
+            findings.append("incomplete_classic_reuse")
+        # Unchanged directories must remain in the denominator even when
+        # their metadata is inherited without a single mapped page access.
+        units = prior + inherited + latest + captured + resolved
+        if not units or any(t["total"] <= 0 for t in times):
+            findings.append("missing_classic_timing")
+            return 0
+        rates.append(sum(t["total"] for t in times) / units)
+    if rates[1] >= rates[0]:
+        findings.append("no_classic_admission_saving")
+    return inherited + captured
+
+
 def review_scan_edges(arm, parent, receipts, report):
     base, control = receipts["shipping"]
     r, m = receipts[arm]
@@ -2887,6 +2939,8 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 "delta_reserved",
             ):
                 triggered = review_scan_edges(arm, parent, receipts, report)
+            elif arm == "classic_inherit":
+                triggered = review_classic_inheritance(receipts, report)
             elif arm == "delta_write_slice":
                 prefix = "worker.delta.true."
                 work = counters.get("work", {})

@@ -5451,3 +5451,29 @@ and ordered results. Allow output sizes to differ across policies and
 compare those bytes with the reads and time for both checkpointing and
 the first two successor search waves. A reduction in node lookup time
 alone cannot qualify the change.
+
+### Classic delta reader inheritance
+
+Use `--policy classic_inherit` with `shipping` on the same executable,
+seed and observation schedule. This enables only
+`ANTFLY_EXPERIMENT_INHERIT_DELTA_SCANS`. A staged append over an identical
+immutable prefix can inherit unchanged scan metadata and use captured
+logical costs for changed records without an accelerated directory.
+The latter requires exactly one appended segment, a matching quantizer
+and a cost in the newest relevant overlay. Restart recomputes costs.
+
+Require both paths to run. Report time in reader block preparation and
+scan admission per logical record, including inherited and captured
+records. Also require fewer physical reads per inserted row through
+catch-up and through validation, with ordered comparisons available.
+Use this comparison separately from directory-edge retention.
+
+For context, three consecutive delta builds on the retained 1M seed
+with `delta_scan_edges` at `e60fc83a19` took 1,364, 924 and 1,556 s.
+In the last build, staging readers took 301 s, including 210 s opening
+6,988 latest rows, 39 s opening 1,865 prior rows and 32 s in scan
+admission with 66 resolved costs. The next full checkpoint took 253 s
+including 1.8 s of reader preparation. It covered a different WAL prefix
+and touched 8,682 keys versus 7,054 in the preceding delta. These
+observations identify costs to reproduce. They cannot estimate the gain
+from switching policies on identical inputs.
