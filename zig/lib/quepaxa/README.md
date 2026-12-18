@@ -642,6 +642,23 @@ the provider. The destination checks that assignment on publication. A unit
 reconciliation command can acquire current authority at admission because it
 rechecks existing receipts and carries no provider output.
 
+For an embedding over document units, the completion plan schedules the unit
+jobs before their consumers. The vector scan joins its observation with the
+verified unit inventory at the same document revision. Each receiver repeats
+that check against its own physical root, including for empty replacements.
+
+The AVP3 census record tracks whether any accepted member produced a live
+vector. The ordered transaction updates the index's per-document coverage
+marker and counters with the final page. A retry cannot increment coverage
+twice. AVP2 records lack the live-output flag, so the receiver scans those
+prefixes again before deriving coverage.
+
+Dense projection evidence for journaled rows requires a clean replay
+checkpoint and a matching durable and query-visible index generation. The
+receiver holds the catalog and index apply locks through the certificate
+commit. The certificate is scoped to the physical root and projection
+lifecycle. Unjournaled rows still require separate baseline evidence.
+
 ## Cold migration of a Raft raw shard
 
 The host provisions a unique migration ID, a source group and voter set, an ordered destination roster and the hash of the exported raw application snapshot. It drains work and stops every source voter. Each source acquires the same exclusive WAL lock that its Raft runtime holds while serving. Preparation checks the stored voter set, final log term, committed and completed application indexes, absence of an uncommitted suffix and the digest of the local application image. The controller can hold all preparations and abort by releasing them before it seals the first voter.

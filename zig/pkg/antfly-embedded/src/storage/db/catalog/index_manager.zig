@@ -10788,6 +10788,70 @@ pub const IndexManager = struct {
         return .{ .alloc = alloc, .apply_guard = .{ .manager = self, .mutex = entry.apply_mutex }, .snapshot = snapshot, .admission_key = admission_key, .index_name = entry.config.name, .seal = seal, .checkpoint = checkpoint };
     }
 
+    pub const DenseProjectionGuard = struct {
+        alloc: Allocator,
+        apply_guard: ManagedIndexApplyGuard,
+        snapshot: *apply_state.ProjectionSnapshot,
+        admission_key: []u8,
+        index_name: []const u8,
+        root: u128,
+        generation: u64,
+        checkpoint: apply_state.ProjectionCheckpoint,
+
+        pub fn deinit(self: *@This()) void {
+            self.alloc.free(self.admission_key);
+            self.apply_guard.unlock();
+            self.* = undefined;
+        }
+
+        pub fn requireCurrent(self: *const @This(), txn: anytype) !void {
+            try self.snapshot.requireCurrent(txn);
+            if (self.apply_guard.manager.artifact_projection_root != self.root) return error.EnrichmentSourceChanged;
+            _ = txn.get(self.admission_key) catch |err| if (err == error.NotFound) return else return err;
+            return error.EnrichmentSourceChanged;
+        }
+    };
+
+    /// The replay sidecar and the physical, query-visible generation must
+    /// agree. Never grant a certificate from a mutable vector count alone.
+    /// Hold both leases through the evidence commit, as for full text.
+    pub fn tryValidateDenseProjection(self: *IndexManager, alloc: Allocator, snapshot: *apply_state.ProjectionSnapshot, index_name: []const u8, expected_generation: u64) !?DenseProjectionGuard {
+        if (self.artifact_projection_root == 0 or !self.catalog_mutex.tryLockShared()) return null;
+        var catalog_owned = true;
+        defer if (catalog_owned) self.catalog_mutex.unlockShared();
+        const entry = self.denseIndex(index_name) orelse return null;
+        if (coverageGenerationForConfig(entry.config) != expected_generation or entry.index.leann != null) return null;
+        if (self.repair_unavailable_indexes.get(index_name)) |slot| if (slot.retained()) return null;
+        if (!self.managed_admission_mutex.tryLock()) return null;
+        const pending = self.managed_admission_indexes.contains(index_name);
+        self.managed_admission_mutex.unlock();
+        if (pending or !entry.apply_mutex.tryLock()) return null;
+        var apply_owned = true;
+        defer if (apply_owned) entry.apply_mutex.unlock();
+        var checkpoint = snapshot.get(index_name) orelse return null;
+        if (checkpoint.status != .clean or checkpoint.config_hash != types.indexConfigHash(entry.config)) return null;
+        const physical = denseProjectionCheckpointMetadataForEntry(entry) orelse return null;
+        if (physical.status != .clean or physical.config_hash != checkpoint.config_hash or
+            physical.generation != checkpoint.generation or physical.applied_sequence < checkpoint.applied_sequence) return null;
+        if (entry.index.experimentalPostingWalAuthoritative()) {
+            const serving = entry.index.nativeServingSnapshot() orelse return null;
+            // Native posting WAL commits advance independently of the count
+            // sidecar. Its count describes only its own sequence.
+            if (serving.source_sequence != physical.applied_sequence) return null;
+            if (physical.applied_sequence > checkpoint.applied_sequence) checkpoint = physical;
+            if (checkpoint.published_count) |published| if (serving.active_count != published) return null;
+        } else if (!entry.hasValidatedServingCertificate(checkpoint)) return null;
+        const path = try std.fmt.allocPrint(alloc, "{s}/indexes/{s}", .{ self.base_path, index_name });
+        defer alloc.free(path);
+        var rebuilding = try self.rebuildState(.dense_vector, path, entry.config).loadWithIo(alloc, self.checkpointIo());
+        defer rebuilding.deinit(alloc);
+        if (rebuilding != .absent) return null;
+        const admission_key = try internal_keys.managedIndexAdmissionKeyAlloc(alloc, index_name);
+        catalog_owned = false;
+        apply_owned = false;
+        return .{ .alloc = alloc, .apply_guard = .{ .manager = self, .mutex = entry.apply_mutex }, .snapshot = snapshot, .admission_key = admission_key, .index_name = entry.config.name, .root = self.artifact_projection_root, .generation = expected_generation, .checkpoint = checkpoint };
+    }
+
     pub fn publishFullTextReplaySeal(self: *IndexManager, update: apply_state.AppliedSequenceUpdate) !void {
         if (self.artifact_projection_root == 0) return;
         const store = self.primary_store orelse return;
