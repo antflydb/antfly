@@ -1157,6 +1157,7 @@ pub const StorageIo = struct {
     // admission locks, so they must never queue behind a device permit.
     // Count only actual waiting reads, never a checkpoint waiting on itself.
     waiting_reads: std.atomic.Value(u32) = .init(0),
+    reported_replay_pressure: bool = false,
 
     pub fn readPressure(self: *const StorageIo) bool {
         return self.enabled and self.waiting_reads.load(.monotonic) != 0;
@@ -1169,6 +1170,35 @@ pub const StorageIo = struct {
             .replay => if (queries.active != 0 or queries.queued != 0) 1 else 3,
             .checkpoint => 1,
         };
+    }
+
+    // A replay batch already has one guaranteed participant (the caller).
+    // Optional workers must never occupy the shared helper pool while queued
+    // behind it. The snapshot bounds dispatch; recheck before each claim.
+    pub fn replayParallelism(self: *StorageIo) usize {
+        if (!self.enabled) return std.math.maxInt(usize);
+        if (!self.mutex.tryLock()) return 1;
+        const lane = &self.lanes[@backingInt(Class.replay)];
+        const capacity = self.limit(.replay);
+        const available = if (lane.queued != 0) 1 else @max(1, capacity -| lane.active);
+        const report = capacity == 1 and !self.reported_replay_pressure;
+        if (report) self.reported_replay_pressure = true;
+        self.mutex.unlock();
+        // One observation per resource manager, outside the admission lock.
+        if (report and !builtin.is_test)
+            std.log.info("dense replay helpers foreground_limit=1 at_ns={}", .{platform_time.monotonicNs()});
+        return available;
+    }
+
+    pub fn tryReplayHelper(self: *StorageIo) ?Lease {
+        if (!self.enabled) return .{};
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock();
+        const lane = &self.lanes[@backingInt(Class.replay)];
+        const capacity = self.limit(.replay);
+        if (capacity <= 1 or lane.queued != 0 or lane.active >= capacity) return null;
+        lane.active += 1;
+        return .{ .owner = self, .class = .replay };
     }
 
     // A release in one lane can change admission in another. Dispatch

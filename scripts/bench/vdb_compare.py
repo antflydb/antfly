@@ -900,6 +900,7 @@ def published_patch_costs(attempts):
 
 def checkpoint_work(path):
     """Summarize worker attempts independently of published byte totals."""
+    replay_pressure = []
     events = {
         "worker": (
             "queue",
@@ -1100,6 +1101,13 @@ def checkpoint_work(path):
                     counts["wal_folded_runs"] = counts.get("wal_folded_runs", 0) + int(
                         folded[1]
                     )
+            if "dense replay helpers " in line:
+                match = re.search(
+                    r"dense replay helpers foreground_limit=1 at_ns=([1-9]\d*)(?=\s|$)",
+                    line,
+                )
+                if match:
+                    replay_pressure.append(int(match[1]))
             if "dense replay sliced apply " in line:
                 fields = dict(re.findall(r"(\w+)=(\d+)(?=\s|$)", line))
                 if (
@@ -1380,6 +1388,7 @@ def checkpoint_work(path):
                         stages.setdefault(handoff + "." + stage, []).append(ms)
     return {
         "events": counts,
+        "replay_pressure_ns": replay_pressure,
         "watchdog_exits": shutdown_timeouts,
         "close_phases_ms": {
             phase: {"count": len(values), "max": max(values), "total": sum(values)}
@@ -4477,6 +4486,23 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 ):
                     if not 0 < m.get(field, 0) < control.get(field, 0):
                         report["review"].append("no_saving_" + field)
+                if "_ranking_proof" not in base or "_ranking_proof" not in r:
+                    report["review"].append("missing_ordered_comparison")
+            elif arm == "storage_io":
+                # An observation during seeding or reopen cannot establish
+                # contention while the insertion schedule was active.
+                start = r.get("baseline", {}).get("monotonic_ns")
+                end = r.get("before_restart", {}).get("monotonic_ns")
+                triggered = bool(
+                    start
+                    and end
+                    and any(
+                        start <= t <= end
+                        for t in counters.get("replay_pressure_ns", ())
+                    )
+                )
+                if control.get("checkpoint_work", {}).get("replay_pressure_ns"):
+                    report["review"].append("unexpected_replay_pressure_control")
                 if "_ranking_proof" not in base or "_ranking_proof" not in r:
                     report["review"].append("missing_ordered_comparison")
             elif arm in ("rotation", "timed_rotation"):

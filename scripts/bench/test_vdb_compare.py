@@ -1530,6 +1530,32 @@ class CompareTests(unittest.TestCase):
                 compare(trials, policy="row_paired")["arms"]["row_paired"]["review"],
             )
 
+    def test_replay_helpers_require_foreground_overlap_before_validation(self):
+        trials = {arm: fixture(arm) for arm in ("shipping", "storage_io")}
+        self.assertEqual(
+            arm_args("storage_io"), ["-e", "ANTFLY_EXPERIMENT_STORAGE_IO=1"]
+        )
+        r, m = trials["storage_io"]
+        r.update(baseline={"monotonic_ns": 100}, before_restart={"monotonic_ns": 300})
+
+        def issues():
+            return compare(trials, policy="storage_io")["arms"]["storage_io"]["review"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            path.write_text(
+                "dense replay helpers foreground_limit=1 at_ns=50\n"
+                "dense replay helpers foreground_limit=1 at_ns=450\n"
+                "dense replay helpers foreground_limit=1 at_ns=210x\n"
+            )
+            m["checkpoint_work"] = checkpoint_work(path)
+            self.assertIn("checkpoint_policy_not_exercised", issues())
+            path.write_text("dense replay helpers foreground_limit=1 at_ns=210\n")
+            m["checkpoint_work"] = checkpoint_work(path)
+            self.assertEqual([], issues())
+            trials["shipping"][1]["checkpoint_work"] = checkpoint_work(path)
+            self.assertIn("unexpected_replay_pressure_control", issues())
+
     def test_checkpoint_policy_isolation(self):
         from vdb_scale import parse_args
 
