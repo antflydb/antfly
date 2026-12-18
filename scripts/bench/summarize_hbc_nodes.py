@@ -535,6 +535,8 @@ def compare_sampling(
             )
         trials.append(metrics)
     if reservation:
+        if len({"lifecycle reads" in trial for trial in trials}) != 1:
+            raise ValueError("mixed lifecycle coverage")
         if len({"reopen reads" in trial for trial in trials}) != 1:
             raise ValueError("mixed reopen coverage")
         if (

@@ -3300,6 +3300,16 @@ def paired_warm_p95(reference, candidate, repetitions):
     }
 
 
+def absolute_latency_limits(m):
+    """A relative improvement alone cannot satisfy a release latency target."""
+    return {
+        "warm_latency": m["warm_after"]["1"]["ms"]["p95"] >= 50,
+        "warm_latency_8": m["warm_after"]["8"]["ms"]["p95"] >= 50,
+        "write_latency": m["writes_ms"]["p95"] >= 500,
+        "restart_latency": m["document_s"] >= 2,
+    }
+
+
 def review(r, m, control):
     flags = []
     changes = {}
@@ -3367,10 +3377,7 @@ def review(r, m, control):
         "serving": not r["complete"] or m["errors"] or m["skips"],
         "ranking_changed": m["ordered_sha256"] != control["ordered_sha256"],
         "lower_recall": m["recall_at_100"] < control["recall_at_100"],
-        "warm_latency": m["warm_after"]["1"]["ms"]["p95"] >= 50,
-        "warm_latency_8": m["warm_after"]["8"]["ms"]["p95"] >= 50,
-        "write_latency": m["writes_ms"]["p95"] >= 500,
-        "restart_latency": m["document_s"] >= 2,
+        **absolute_latency_limits(m),
         "no_precheckpoint_witness": not m["progress"][
             "distinct_rank_one_ahead_of_checkpoint"
         ],

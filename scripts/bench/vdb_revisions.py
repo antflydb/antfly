@@ -21,6 +21,7 @@ import re
 from pathlib import Path
 
 from vdb_compare import (
+    absolute_latency_limits,
     check,
     inserted,
     paired_warm_p95,
@@ -93,6 +94,10 @@ def performance(r, m):
         "writes_ms": r["writes_ms"],
         "search_ms": r["search_ms"],
         "warm_p95_ms": r["warm_after"]["1"]["ms"]["p95"],
+        "warm_8_p95_ms": r["warm_after"]["8"]["ms"]["p95"],
+        "latency_failures": [
+            issue for issue, exceeded in absolute_latency_limits(m).items() if exceeded
+        ],
         "replacement_p95_ms": r["replacement_warm"]["ms"]["p95"],
         "reopened_p95_ms": r["reopened_warm"]["ms"]["p95"],
         "skips": r["skips"],
@@ -247,6 +252,8 @@ def compare_bases(main, main_sha, release, release_sha, pr, pr_sha):
             missing.append(f"{name}:incomplete")
             continue
         candidate = report["pr"]
+        for issue in candidate["latency_failures"]:
+            failed.append(f"{name}:{issue}")
         if not report["both_valid"]:
             missing.append(f"{name}:invalid_pair")
         if (
@@ -275,7 +282,14 @@ def compare_bases(main, main_sha, release, release_sha, pr, pr_sha):
             bucket.append(f"{name}:checkpoint_amplification")
         if not report["consolidation_proven_on_both"]:
             missing.append(f"{name}:consolidation")
-        elif report["warm_latency_evidence"] != "pass":
+        else:
+            for phase in ("replacement", "reopened"):
+                if candidate[phase + "_p95_ms"] >= 50:
+                    failed.append(f"{name}:{phase}_warm_latency")
+        if (
+            report["consolidation_proven_on_both"]
+            and report["warm_latency_evidence"] != "pass"
+        ):
             bucket = (
                 failed if report["warm_latency_evidence"] == "regression" else missing
             )

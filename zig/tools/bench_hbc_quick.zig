@@ -578,6 +578,9 @@ pub fn main(init: std.process.Init) !void {
     } else false;
     if (cycles > 1 and only_search) return error.ExpectedCheckpointComparison;
     const cycle_rows = suffix / cycles;
+    var lifecycle_io: ?Source.Device = null;
+    var lifecycle_start: u64 = 0;
+    var lifecycle_loads: u64 = 0;
     const normal_edges = resources.dense_scan_edges;
     const seed_override = std.c.getenv("ANTFLY_BENCH_HBC_SEED_EDGES");
     if (seed_override) |raw| {
@@ -661,6 +664,12 @@ pub fn main(init: std.process.Init) !void {
             if (track) meter.sample("searched");
             try memory(init.io, "before");
             if (only_search) return;
+            // Continuous device scope includes inter-stage probes and close.
+            if (mapped and cycles > 1) {
+                lifecycle_io = try src.sample();
+                lifecycle_loads = src.loads.load(.monotonic);
+                lifecycle_start = now();
+            }
             const trace_enabled = if (@import("builtin").os.tag == .linux)
                 if (std.c.getenv("ANTFLY_BENCH_HBC_BATCH_TRACE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false
             else
@@ -784,6 +793,8 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("quick_reopen_and_search_us={} ordered_hash={x}\n", .{ reopen_ns / 1000, std.hash.Wyhash.hash(0, std.mem.asBytes(&final)) });
     if (restart_sample != null) {
         try src.report("reopen_and_search", restart_sample, reopen_ns, restart_loads, false);
+        if (lifecycle_io != null)
+            try src.report("insert_through_reopen", lifecycle_io, now() - lifecycle_start, lifecycle_loads, false);
         std.debug.print("quick_reopen open_ns={} probes_ns={}\n", .{ open_ns, reopen_ns - open_ns });
     }
     if (std.c.getenv("ANTFLY_BENCH_HBC_RECALL")) |v| {

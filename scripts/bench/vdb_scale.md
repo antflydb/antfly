@@ -5614,6 +5614,13 @@ for the active and replacement indexes. A base without an exposed
 consolidation watermark can provide measured warm latencies, while
 `consolidation_proven_on_both` remains false. An inconclusive confidence
 interval does not establish a regression or a release pass.
+The cross-revision gate also checks absolute limits on the candidate.
+Require warm p95 below 50 ms at both serving widths, write p95 below
+500 ms and the first acknowledged document within strictly less than
+two seconds after restart. Apply the same warm limit to replacement
+and reopened searches when both trials prove consolidation. A failed
+absolute limit remains a failure even when the branch comparison is
+inconclusive.
 
 A single asynchronous probe may still be active at the last readiness
 sample. In this case `final_probe_busy` means there was no new dispatch.
@@ -5716,6 +5723,40 @@ separate. New runs record `reopen reads`, `reopen open ms` and
 `reopen probes ms`. Probe time includes reporting the memory sample.
 The sum `capture_publication_reopen_reads` excludes seed construction,
 standalone warm timing loops, shutdown and forced eviction.
+
+For new Linux mapped trials, use `lifecycle reads` to compare total
+device demand. The continuous `insert_through_reopen` interval starts
+after the initial warm-up and ends after the 64 reopened searches.
+It includes the three insert rounds, ranking probes, warm loops,
+publication, close and reopen. It excludes seed construction and final
+teardown. The guest cgroup counters describe I/O charged during that
+interval. Delayed writeback can extend beyond it. Compare logical
+checkpoint output independently.
+
+The `between stages` counters subtract all disjoint capture, fragmented
+probe, checkpoint, published probe and reopen windows from the continuous
+interval. This residual includes uninstrumented ranking and close work.
+It cannot attribute a read to one of those operations. Concurrent readers
+run during insertion and publication, so also report the number of
+queries completed in each trial. Do not pool receipts with different
+counter coverage.
+
+A repeat with reopen counters on the same sample produced the following
+observations. Each row represents a separate run in dispatch order.
+
+| Directory reservation | Capture reads | Publication reads | Reopen and search reads | Open ms | First 64 searches ms |
+|---|---:|---:|---:|---:|---:|
+| Off | 1,459 | 2,628 | 724 | 10.4 | 2,596 |
+| On | 1,764 | 2,153 | 2,154 | 73.5 | 7,638 |
+| On | 1,768 | 1,905 | 900 | 72.5 | 2,960 |
+| Off | 1,457 | 2,612 | 724 | 5.6 | 2,697 |
+
+All four trials used 760 exact loads after reopen and preserved the
+three ordered ranking hashes. The reserved trials saved publication
+reads and added capture and reopen reads. The 2,154-read observation
+did not repeat. These windows predate the continuous counter. Their
+sums overlap across policies, so publication alone cannot justify a
+default change.
 
 For a future sustained comparison use `--policy planned_reserved`
 with `shipping`, `checkpoint_plan` and `planned_reserved` from the same

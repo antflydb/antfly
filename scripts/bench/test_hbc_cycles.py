@@ -72,6 +72,26 @@ class TestCycles(unittest.TestCase):
         self.assertNotIn("reopen reads", parse(original, 1)[1])
         extra = "\nquick phase=reopened queries=64 p95_us=10\nquick_reopen open_ns=12000000 probes_ns=345099\nquick_io stage=reopen_and_search elapsed_ns=12345099 loads=10 reads=8 read_bytes=32768 writes=0 written_bytes=0"
         self.assertEqual(8, parse(original + extra, 1)[1]["reopen reads"])
+        stages = "".join(
+            f"quick_io stage={phase}_{run} elapsed_ns=1000 loads=0 reads=1 read_bytes=4096 writes=0 written_bytes=0\n"
+            for phase in ("fragmented", "published")
+            for run in ("first", "repeat")
+        )
+        body = original.replace("quick_cycle end=", stages + "quick_cycle end=")
+        scope = "\nquick_io stage=insert_through_reopen elapsed_ns=7000000000 loads=16 reads=38 read_bytes=155648 writes=6 written_bytes=12000"
+        full = body + extra + scope
+        metrics = parse(full, 1)[1]
+        self.assertEqual(38, metrics["lifecycle reads"])
+        self.assertEqual(6, metrics["between stages reads"])
+        for bad in (
+            body + scope,
+            full + scope,
+            full.replace("reads=38", "reads=31"),
+            full.replace("writes=6", "writes=5"),
+            full.replace("fragmented_first", "missing", 1),
+        ):
+            with self.assertRaises(ValueError):
+                parse(bad, 1)
         for bad in (
             extra.replace("345099", "345000", 1),
             extra.replace("queries=64", "queries=8"),
