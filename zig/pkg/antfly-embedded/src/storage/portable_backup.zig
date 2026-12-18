@@ -877,6 +877,10 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
     // when its ordered admission proves that ledger stays on the receiver.
     const inventory = @import("db/artifact_inventory.zig");
     const online_source = @import("db/online_source.zig");
+    // The pinned activation roster is recovery state even before the first
+    // source fence. No merge enrollment can substitute for that pending job.
+    if (try @import("../graph/dag_authority.zig").ActivationJobUpdate.hasPending(scan))
+        return error.CoordinatedConstraintPortableBackupUnsupported;
     const dag_enrollment = if (source_copy) |proof| dag: {
         const progress = online_source.status(scan, proof.scope) catch |err| switch (err) {
             error.OnlineSourceScopeChanged => break :dag null,
