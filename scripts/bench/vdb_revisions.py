@@ -255,6 +255,7 @@ def compare(base_path, base_sha, pr_path, pr_sha):
     if min(base["acknowledged"], pr["acknowledged"]) < inserted(base):
         return {
             **result,
+            "candidate_drain_outcome": pr.get("drain_outcome"),
             **prefix_metrics(base_path, base, pr_path, pr, ("base", "pr")),
         }
     device = key(base)["cap"]["device"]
@@ -385,11 +386,19 @@ def compare_bases(
                             else missing
                         )
                         target.append(f"{name}:{side}_drain_{outcome}")
+                if report["pr"].get("drain_outcome") in ("deadline", "interrupted"):
+                    continue
+                # The baseline stalled. Absolute gates still apply to the
+                # completed candidate, even without a paired measurement.
+            else:
+                if report.get("candidate_drain_outcome") == "deadline":
+                    failed.append(f"{name}:pr_drain_deadline")
+                missing.append(
+                    f"{name}:profiled"
+                    if "pr_over_base" in report
+                    else f"{name}:incomplete"
+                )
                 continue
-            missing.append(
-                f"{name}:profiled" if "pr_over_base" in report else f"{name}:incomplete"
-            )
-            continue
         candidate = report["pr"]
         for issue in candidate["progress_review"]:
             bucket = (
@@ -404,12 +413,8 @@ def compare_bases(
                 else failed
             )
             bucket.append(f"{name}:{issue}")
-        for issue in report["base"]["progress_review"]:
-            missing.append(f"{name}:baseline_{issue}")
         for issue in candidate["latency_failures"]:
             failed.append(f"{name}:{issue}")
-        if not report["both_valid"]:
-            missing.append(f"{name}:invalid_pair")
         if (
             not candidate["passed"]
             or candidate["watchdogs"]
@@ -417,6 +422,17 @@ def compare_bases(
             or candidate["skips"]
         ):
             failed.append(f"{name}:serving_or_recovery")
+        audit = candidate["recovery_audit"]
+        if not audit:
+            missing.append(f"{name}:document_audit")
+        elif require_vector_audit and audit.get("vectors") != audit["documents"]:
+            missing.append(f"{name}:vector_audit")
+        if report.get("incomplete_drain"):
+            continue
+        for issue in report["base"]["progress_review"]:
+            missing.append(f"{name}:baseline_{issue}")
+        if not report["both_valid"]:
+            missing.append(f"{name}:invalid_pair")
         for metric in (
             "ordered_equal",
             "faster_searchable_convergence",
@@ -471,11 +487,6 @@ def compare_bases(
                 failed if report["warm_latency_evidence"] == "regression" else missing
             )
             bucket.append(f"{name}:warm_latency")
-        audit = candidate["recovery_audit"]
-        if not audit:
-            missing.append(f"{name}:document_audit")
-        elif require_vector_audit and audit.get("vectors") != audit["documents"]:
-            missing.append(f"{name}:vector_audit")
     return {
         "required_recovery_audit": "vectors" if require_vector_audit else "documents",
         "comparisons": reports,

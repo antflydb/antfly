@@ -254,7 +254,19 @@ class Revisions(unittest.TestCase):
             patch.object(rev, "receipt", side_effect=lambda path, sha: runs[path]),
             patch.object(rev, "diagnose", return_value=diagnosis) as diagnose,
             patch.object(rev, "read", return_value=(self.pr, {})),
-            patch.object(rev, "performance", return_value={"passed": True}),
+            patch.object(
+                rev,
+                "performance",
+                return_value=dict(
+                    passed=True,
+                    progress_review=[],
+                    latency_failures=[],
+                    errors=0,
+                    skips=0,
+                    watchdogs=0,
+                    recovery_audit={"documents": 1250000},
+                ),
+            ) as metrics,
         ):
             report = rev.compare_bases("m", "1", "r", "2", "p", "3")
             self.assertEqual(report["decision"], "inconclusive")
@@ -263,6 +275,14 @@ class Revisions(unittest.TestCase):
             self.assertEqual(main["base"]["observed_drain_s"], 7195)
             self.assertEqual(main["base"]["wal_rejections"]["repeated"], 11)
             self.assertNotIn("faster_searchable_convergence", main)
+            metrics.return_value.update(skips=1, latency_failures=["write_latency"])
+            report = rev.compare_bases(
+                "m", "1", "r", "2", "p", "3", require_vector_audit=True
+            )
+            self.assertEqual(report["decision"], "fail")
+            self.assertIn("main:serving_or_recovery", report["failed"])
+            self.assertIn("v0.3.x:write_latency", report["failed"])
+            self.assertIn("main:vector_audit", report["inconclusive"])
             runs["p"] = dict(self.pr, complete=False, drain_outcome="deadline")
             report = rev.compare_bases("m", "1", "r", "2", "p", "3")
             self.assertIn("main:pr_drain_deadline", report["failed"])
