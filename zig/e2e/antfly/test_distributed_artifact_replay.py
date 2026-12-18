@@ -29,6 +29,7 @@ from test_artifacts import (
     _document_artifact_path,
     _document_units_index_config,
     _manifest_ready,
+    _request_artifact_replay,
 )
 from test_backup_restore import both_replication_backends
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
@@ -103,14 +104,33 @@ def test_distributed_extraction_recreate(three_by_three_backup_cluster, replicat
             timeout_s=45,
         )
         assert current is not None, three_by_three_backup_cluster.debug_logs()
+        assert current["generation"] == 1
+        assert not json.loads(current["manifest_json"]).get("reprocess_sequence")
         return current["source_fingerprint"]
 
+    def replay():
+        receipt = _request_artifact_replay(api, path, three_by_three_backup_cluster)
+        sequence = receipt["accepted_sequence"]
+        selected = wait_until(
+            lambda: _manifest_ready(api, table, "doc"),
+            ready_when=lambda m: (
+                m is not None
+                and json.loads(m["manifest_json"]).get("reprocess_sequence") == sequence
+            ),
+            timeout_s=45,
+        )
+        assert selected is not None, three_by_three_backup_cluster.debug_logs()
+        assert selected["generation"] == 2
+        return sequence
+
     first = publish(b"before")
+    original = replay()
     api.batch_write(table, deletes=["doc"], sync_level="full_index")
     read_committed_document(api, f"/tables/{table}/documents/doc", 404)
     removed = api._request("GET", f"{path}?detail=raw")
     assert removed.status_code == 404, removed.text[:1000]
     assert first != publish(b"after")
+    assert replay() > original
 
 
 @both_replication_backends

@@ -185400,3 +185400,34 @@ test "capacity pressure follows named default root and filter text bindings" {
     try std.testing.expectError(error.CapacityUnavailable, checkTextCapacity(fake, fake, .{ .index_name = "vec", .filter_text = .match_all }));
     try std.testing.expectError(error.CapacityUnavailable, checkTextCapacity(fake, fake, .{ .full_text_queries = &.{.{ .name = "q", .index_name = "", .query = .match_all }} }));
 }
+
+test "ordered artifact inventory document delete preserves extraction ordinals beside graph retirements" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("graph-retirement-ordinal");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const edge = try internal_keys.graphRelationshipArtifactKeyAlloc(scratch, "doc", "g", "R", "target", "doc", "edge");
+    const marker = try internal_keys.graphRetirementKeyAlloc(scratch, edge);
+    const receipt = try @import("artifact_reprocess_intent.zig").receiptKeyAlloc(scratch, "doc", "graph");
+    try db.core.store.put(marker, "1");
+    try db.core.store.put(receipt, "old");
+    for ([_][]const u8{ "units", "graph" }) |name| {
+        const scope = try @import("artifact_generation_scope.zig").extractionKeyAlloc(scratch, "doc", name);
+        const spec = try @import("artifact_chunk_generation.zig").Spec.init(.{ .namespace = @splat(1), .epoch = 1, .catalog_digest = @splat(2) }, scope, @splat(3), @import("artifact_chunk_manifest.zig").Builder.init().finish(), 1);
+        var plan = try @import("artifact_extraction_generation.zig").Plan.init(scratch, scope, spec);
+        defer plan.deinit();
+        const ordinal = try std.mem.concat(scratch, u8, &.{ plan.ordinals, &.{ 0, 0, 0, 0 } });
+        try db.core.store.put(ordinal, "ordinal");
+    }
+    var deletes: std.ArrayListUnmanaged([]const u8) = .empty;
+    var owned: std.ArrayListUnmanaged([]u8) = .empty;
+    var artifacts: std.ArrayListUnmanaged([]u8) = .empty;
+    var selected: std.StringHashMapUnmanaged(void) = .empty;
+    try collectEnrichmentArtifactDeleteKeysForDocContext(scratch, db.core.store, "doc", &deletes, &owned, &artifacts, &selected);
+    try std.testing.expectEqual(@as(usize, 2), deletes.items.len);
+    for (deletes.items) |key| try std.testing.expect(std.mem.eql(u8, key, marker) or std.mem.eql(u8, key, receipt));
+}

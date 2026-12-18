@@ -692,7 +692,8 @@ test "ordered artifact inventory staged extraction binds page order, producer an
         try bind.commit();
     }
     var txn = try db.core.store.beginWriteTxn();
-    defer txn.abort();
+    var txn_open = true;
+    defer if (txn_open) txn.abort();
     const primary = try keys.documentKeyAlloc(a, "doc");
     defer a.free(primary);
     const timestamp = try keys.ttlKeyAlloc(a, "doc");
@@ -999,6 +1000,10 @@ test "ordered artifact inventory staged extraction binds page order, producer an
     try txn.put(head, &empty_encoded);
     try publication.stageArtifactRevisions(a, &txn, empty_publish, position);
     try provenance.stageIndexed(&txn, empty_publish, raw_proof, position, &refs);
+    try txn.commit();
+    txn_open = false;
+    txn = try db.core.store.beginWriteTxn();
+    txn_open = true;
     var current = try requests.capture(a, &txn, "doc", "units");
     defer current.deinit();
     var cleanup = try current.command(&.{});
@@ -1008,6 +1013,10 @@ test "ordered artifact inventory staged extraction binds page order, producer an
     var collection = try prepareControl(a, &txn, cleanup, catalogs);
     defer collection.deinit();
     try collection.stage(a, &txn);
+    try txn.commit();
+    txn_open = false;
+    txn = try db.core.store.beginWriteTxn();
+    txn_open = true;
     try std.testing.expectError(error.NotFound, prepared.page.named.plan.core.load(&txn));
     try std.testing.expectError(error.EnrichmentSourceChanged, prepareControl(a, &txn, cleanup, catalogs));
     var surviving = try provenance.AcceptedDirectory(@TypeOf(&txn)).open(a, &txn, authority, "doc", "units");

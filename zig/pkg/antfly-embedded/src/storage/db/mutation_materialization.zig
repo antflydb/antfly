@@ -6410,8 +6410,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // a fresh generation and tombstone completion can settle.
                     const is_reprocess_intent = key.len > ctx.document_prefix_len and
                         (key[ctx.document_prefix_len] == internal_keys.asset_reprocess_intent_kind or
+                            key[ctx.document_prefix_len] == internal_keys.asset_reprocess_receipt_kind or
                             key[ctx.document_prefix_len] == internal_keys.embedding_reprocess_intent_kind);
-                    if (!is_artifact and !is_reprocess_intent and
+                    // Graph retirements share a historical kind byte with the
+                    // reverse index of an extraction. Only the generation
+                    // collector can delete that index alongside its state.
+                    if (!is_artifact and !is_reprocess_intent and !internal_keys.isGraphRetirementKey(key) and
                         !std.mem.startsWith(u8, key, ctx.asset_state_prefix) and
                         !std.mem.startsWith(u8, key, ctx.graph_asset_state_prefix) and
                         !std.mem.startsWith(u8, key, ctx.graph_edge_contender_prefix) and
@@ -6444,9 +6448,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .selected_artifacts = selected_artifacts,
             };
             try store.scanWithContext(document_prefix, upper orelse "", .{}, &scan_context, ScanContext.visit);
-            const retired_prefix = try internal_keys.graphRetirementPrefixAlloc(alloc, doc_key);
-            defer alloc.free(retired_prefix);
-            try collectDeleteKeysForPrefix(alloc, store, retired_prefix, delete_keys, owned_delete_keys, null);
 
             // Standalone witnesses retain a per-document prefix, using a digest
             // for oversized IDs. Retire every policy generation beside the

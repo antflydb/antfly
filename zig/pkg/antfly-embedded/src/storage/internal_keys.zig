@@ -2976,7 +2976,11 @@ pub fn graphRetirementPrefixAlloc(alloc: Allocator, owner: []const u8) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     try appendDocumentPrefix(&out, alloc, owner);
+    // The historical kind byte also prefixes extraction ordinals.
+    // A producer can itself be called "graph", so readers still check
+    // isGraphRetirementKey before interpreting or deleting a record.
     try out.append(alloc, graph_retirement_kind);
+    try appendEncodedComponent(&out, alloc, "graph");
     return out.toOwnedSlice(alloc);
 }
 

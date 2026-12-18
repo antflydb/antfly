@@ -2817,7 +2817,7 @@ pub const DocStore = struct {
             const cost = entry.key.len +| (if (job.phase != .retirements and contract.isReplayInput(entry.key)) value.len else 0);
             if (page.inspected != 0 and (page.inspected >= 255 or page.bytes +| cost +| 21 +| job.owner.len +| entry.key.len > 256 * 1024)) break;
             if (job.phase == .retirements) {
-                if (try contract.retirementGeneration(value) < job.generation) {
+                if (internal_keys.isGraphRetirementKey(entry.key) and try contract.retirementGeneration(value) < job.generation) {
                     const key = try alloc.dupe(u8, entry.key);
                     deletes.append(alloc, key) catch |err| {
                         alloc.free(key);
