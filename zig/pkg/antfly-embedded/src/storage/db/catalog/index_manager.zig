@@ -23060,7 +23060,7 @@ pub const IndexManager = struct {
             };
             defer result.deinit(self.alloc);
             const published = while (true) {
-                _ = self.finishTextMergeTask(&task, &result) catch |err| switch (err) {
+                const applied = self.finishTextMergeTask(&task, &result) catch |err| switch (err) {
                     // This synchronous scheduler does not acquire the runtime's
                     // database-wide apply lock. Prepare outside IndexManager's
                     // short per-index publication critical section and retry.
@@ -23071,6 +23071,11 @@ pub const IndexManager = struct {
                     error.EnrichmentWaitCanceled => break false,
                     else => return err,
                 };
+                // A stale result retires its own tracking and re-arms the
+                // index as needed. It published nothing. Yield to the owner
+                // so it can refresh the tip or release its apply lock before
+                // planning the same expensive inputs again.
+                if (!applied) return completed;
                 break true;
             };
             if (!published) {
@@ -28533,6 +28538,7 @@ pub const IndexManager = struct {
             index_apply_locked = false;
         }
 
+        if (scope_changed) self.text_merge_scheduler.skipped_stale_merges += 1;
         switch (refresh) {
             .current => if (applied and !try self.textIndexNeedsMerge(&entry.persistent, activeTextMergePolicy())) {
                 TextMergeScheduler.noteComplete(entry);
@@ -28593,11 +28599,13 @@ pub const IndexManager = struct {
         const now_ns = platform_time.monotonicNs();
         // The requests this refresh answers: those made before it reads the tip.
         const covers = entry.tip_refresh_requested.load(.acquire);
-        // From the changed records when their history is complete; the
-        // tip is read whole only when it is not.
+        // The feed can exclude commits with this handle's origin. Once
+        // publication has contradicted our view, an empty delta cannot
+        // establish that the same inputs are safe to schedule again.
         if (entry.persistent.prepareRefreshFromChanges()) |maybe_changes| changes: {
             var changes = maybe_changes orelse break :changes;
             defer changes.deinit(entry.persistent.alloc);
+            if (changes.delta == null) break :changes;
             if (builtin.is_test) if (test_after_tip_refresh_prepared) |hook| hook(entry);
             if (!entry.apply_mutex.tryLock()) {
                 entry.merge_retry_after_ns.store(now_ns +| text_merge_refresh_deferred_retry_ns, .release);
@@ -52615,6 +52623,34 @@ const StaleTextMergeFixture = struct {
 // is behind; nothing is planned until the refresh run outside that lock
 // takes the index from the tip, and the next plan starts from the peer's
 // segments instead of the stale inputs.
+test "text merge scheduler reports no progress for a refused publication" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    setBenchmarkTextMergePolicyOverride(.{ .max_segments_per_tier = 2, .max_segment_size = 5 * 1024 * 1024 * 1024, .floor_segment_size = 0 });
+    defer setBenchmarkTextMergePolicyOverride(null);
+    var fixture: StaleTextMergeFixture = undefined;
+    try fixture.initWith(alloc, &tmp, true);
+    // Simulate a local retirement filtered out of the change feed.
+    fixture.peer_feed.origin = fixture.own_feed.origin;
+    defer fixture.deinit();
+
+    var task = (try fixture.manager.beginTextMergeTask()) orelse return error.TestExpectedMergeTask;
+    defer task.deinit(alloc);
+    try fixture.peerRetiresInputs(&task);
+    fixture.manager.cancelTextMergeTask(&task);
+    try std.testing.expectEqual(@as(usize, 0), try fixture.manager.runTextMergeScheduler(1));
+    try std.testing.expect(fixture.textEntry().tipRefreshRequired());
+    try std.testing.expectEqual(@as(u64, 0), fixture.manager.textMergeStats().completed_merges);
+    try std.testing.expectEqual(@as(u64, 0), fixture.manager.textMergeStats().in_flight_merges);
+    try std.testing.expectEqual(@as(u64, 1), fixture.manager.textMergeStats().skipped_stale_merges);
+    const loads = fixture.sink.full_loads;
+    fixture.manager.refreshTextIndexesBehindTip();
+    try std.testing.expect(fixture.sink.full_loads > loads);
+    try std.testing.expect(!fixture.textEntry().tipRefreshRequired());
+    try fixture.expectPeerActiveSet();
+}
+
 test "text merge refused at a peer-advanced tip replans from the peer's segments" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
