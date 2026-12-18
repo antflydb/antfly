@@ -61,6 +61,16 @@ if [[ "$refault" == 1 ]]; then
     fi
     arms=(1-retained 1-retainedinputs 1-evicted 1-evictedinputs 2-evictedinputs 2-evicted 2-retainedinputs 2-retained)
 fi
+prefix=3840
+private=${ANTFLY_BENCH_PRIVATE_PREFIX:-}
+if [[ -n "$private" ]]; then
+    [[ "$refault" == 0 && "$extra" == 0 ]] || exit 2
+    [[ "$private" == 3840 || "$private" == 3968 || "$private" == 4092 ]] || exit 2
+    prefix=$private
+    echo private >"$out/profile"
+    echo "$prefix" >"$out/prefix"
+    arms=(1-scalar 1-batched 2-batched 2-scalar)
+fi
 for spec in "${arms[@]}"; do
     log="$out/$spec.log"
     arm=${spec#*-}
@@ -70,7 +80,16 @@ for spec in "${arms[@]}"; do
     combined=0
     evict=0
     inputs=0
+    batch=0
+    hash=$refault
     case "$arm" in
+        scalar|batched)
+            combined=1
+            plan=1
+            inputs=1
+            hash=1
+            if [[ "$arm" == batched ]]; then batch=1; fi
+            ;;
         retained|retainedinputs|evicted|evictedinputs)
             plan=1
             combined=1
@@ -103,7 +122,7 @@ for spec in "${arms[@]}"; do
         -e "FIXTURE_SHA256=$digest" -e "ANTFLY_BENCH_DENSE_IO_DEVICE=$number" \
         -e ANTFLY_BENCH_RESTART_PATH=fixture -e ANTFLY_BENCH_FLATTEN_CHAIN=1 \
         -e ANTFLY_BENCH_COLD_FLATTEN=1 -e ANTFLY_BENCH_SYNTHETIC_ROWS=4096 \
-        -e ANTFLY_CHECKPOINT_PREFIX=3840 -e "ANTFLY_BENCH_SYNTHETIC_DIMS=$dims" \
+        -e "ANTFLY_CHECKPOINT_PREFIX=$prefix" -e "ANTFLY_BENCH_SYNTHETIC_DIMS=$dims" \
         -e "ANTFLY_EXPERIMENT_DEFER_CHECKPOINT_PATCHES=$deferred" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_PAGE_PLAN=$combined" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_DIRECTORY_PLAN=$combined" \
@@ -113,7 +132,7 @@ for spec in "${arms[@]}"; do
         -e "ANTFLY_BENCH_REFAULT_CENTROIDS=$centroid_evict" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_CENTROID_PLAN=$centroid_plan" \
         -e "ANTFLY_BENCH_REFAULT_SCANS=$evict" \
-        -e "ANTFLY_BENCH_FLATTEN_HASH=$refault" \
+        -e "ANTFLY_BENCH_FLATTEN_HASH=$hash" -e "ANTFLY_BENCH_FLATTEN_COLD_ROWS=$batch" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_SCAN_INPUTS=$inputs" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_SCAN_WINDOW=$window" \
         "${ANTFLY_BENCH_ALPINE_IMAGE:-alpine:3.22}" sh -ec '

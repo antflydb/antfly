@@ -85,7 +85,31 @@ def centroid_costs(record, cold, enabled):
     return data
 
 
-def read_run(path, *, evicted=None, centroid_plan=None, topology_inputs=None):
+def private_reads(record, through, enabled):
+    data = {k: int(v) for k, v in record.items()}
+    calls, hits, size = (data[k] for k in ("batches", "hits", "bytes"))
+    if (
+        data["through"] != through
+        or data["enabled"] != int(enabled)
+        or min(data["scalar"], calls, hits, size) < 0
+        or not calls <= hits <= 128 * calls
+        or not calls <= size <= 1048576 * calls
+        or (not enabled and calls)
+    ):
+        raise ValueError("inconsistent private scan reads")
+    data["entries"] = data["scalar"] + calls + hits
+    return data
+
+
+def read_run(
+    path,
+    *,
+    evicted=None,
+    centroid_plan=None,
+    topology_inputs=None,
+    private_plan=None,
+    inserted=256,
+):
     text = path.read_text()
 
     def one(tag):
@@ -116,7 +140,7 @@ def read_run(path, *, evicted=None, centroid_plan=None, topology_inputs=None):
     cold = {k: int(v) for k, v in one("checkpoint_cold").items()}
     flat = {k: int(v) for k, v in one("checkpoint_flatten").items()}
     final = one("checkpoint_suffix arm=delta")
-    require(int(final["recall_total"]) == 800 and int(final["inserted"]) == 256)
+    require(int(final["recall_total"]) == 800 and int(final["inserted"]) == inserted)
     require(0 <= int(final["recall_hits"]) <= 800)
     require(cold["through"] == flat["through"] == int(fixture["rows"]) == 4096)
     require(cold["wall_ns"] == flat["build_ns"] + flat["publish_ns"])
@@ -159,6 +183,21 @@ def read_run(path, *, evicted=None, centroid_plan=None, topology_inputs=None):
         if topology_inputs is not None:
             phase = "topology"
         proof += (refault_proof(text, cold, flat, evicted, phase),)
+    if private_plan is not None or "checkpoint_cold_rows " in text:
+        cold["private"] = private_reads(
+            one("checkpoint_cold_rows"), cold["through"], bool(private_plan)
+        )
+    if private_plan is not None:
+        require(
+            "phases" in cold
+            and not flat["window_calls"]
+            and flat["deferred_patches"] > 0
+        )
+        proof += (
+            cold["private"]["entries"],
+            flat["deferred_patches"],
+            refault_proof(text, cold, flat, False),
+        )
     if topology_inputs is not None or "checkpoint_topology_inputs " in text:
         record = one("checkpoint_topology_inputs")
         require(int(record["through"]) == cold["through"])
@@ -188,6 +227,42 @@ def summarize(folder):
         if (folder / "profile").exists()
         else None
     )
+    if profile == "private":
+        prefix = int((folder / "prefix").read_text())
+        if prefix not in (3840, 3968, 4092):
+            raise ValueError("invalid private prefix")
+        for arm in ("scalar", "batched"):
+            trials[arm] = []
+            for n in (1, 2):
+                path = folder / f"{n}-{arm}.log"
+                proof, m = read_run(
+                    path, private_plan=arm == "batched", inserted=4096 - prefix
+                )
+                if reference is None:
+                    reference = proof
+                if reference != proof:
+                    raise ValueError(
+                        f"{path}: private rewrite changed output or workload"
+                    )
+                if arm == "batched" and not m["private"]["hits"]:
+                    missing.append(path.name + ":private_hits")
+                trials[arm].append(m)
+        a, b = trials["scalar"], trials["batched"]
+        return dict(
+            binary_sha256=digest,
+            prefix=prefix,
+            proof=reference,
+            inactive=missing,
+            trials=trials,
+            beats_controls={
+                "reads": max(x["reads"] for x in b) < min(x["reads"] for x in a),
+                "scan_reads": max(x["phases"]["scans"]["reads"] for x in b)
+                < min(x["phases"]["scans"]["reads"] for x in a),
+                "no_extra_bytes": max(x["read_bytes"] for x in b)
+                <= min(x["read_bytes"] for x in a),
+                "wall_ns": max(x["wall_ns"] for x in b) < min(x["wall_ns"] for x in a),
+            },
+        )
     if profile not in (None, "stages", "refault", "centroids", "topology"):
         raise ValueError("unknown rewrite profile")
     stages = profile is not None

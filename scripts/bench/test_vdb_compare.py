@@ -2472,6 +2472,31 @@ class CompareTests(unittest.TestCase):
             )
             self.assertNotIn("extended_delta_edges", checkpoint_work(path)["events"])
 
+    def test_full_scan_timings_require_a_complete_nonoverlapping_record(self):
+        line = (
+            "dense posting checkpoint staging sequence=8 scans_ns=20000000 "
+            "scan_node_ns=1000000 scan_projection_ns=0 scan_logical_ns=5000000 "
+            "scan_private_ns=3000000 scan_scalar_reads=12\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            log.write_text(
+                "dense posting checkpoint staging sequence=3 scans_ns=40000000\n" + line
+            )
+            report = checkpoint_work(log)
+            times = report["stages_ms"]
+            self.assertEqual(times["staging.scans"]["total"], 60)
+            self.assertEqual(times["staging.scan_other"]["total"], 11)
+            self.assertEqual(times["staging.scan_private"]["total"], 3)
+            self.assertEqual(report["work"]["staging.scan_scalar_reads"]["total"], 12)
+            for bad in (
+                line.replace("scan_node_ns", "missing"),
+                line.replace("20000000", "8000000"),
+            ):
+                log.write_text(bad)
+                with self.assertRaisesRegex(ValueError, "scan timing"):
+                    checkpoint_work(log)
+
     def test_checkpoint_patch_and_full_rewrite_costs_are_independent(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "server.log"
