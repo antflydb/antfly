@@ -51609,6 +51609,24 @@ fn testOrderedChunkVectorCallback(dense: bool) !void {
                         const counter = try epoch.counter(alloc, epoch.forCommand(page_command), page_command.producer_name, page_command.producer_generation, outcome);
                         defer alloc.free(counter);
                         try std.testing.expectEqual(@as(u64, 1), try internal_keys.decodeDerivedCoverageOutcomeCount(try writer.get(counter)));
+
+                        // A closed legacy record authenticated its members but
+                        // omitted the live-output bit. It cannot retire work
+                        // before the receiver independently rescans the prefix.
+                        var legacy = checked_page.record.progress;
+                        legacy.produced = false;
+                        const raw = try alloc.dupe(u8, checked_page.encoded);
+                        defer alloc.free(raw);
+                        @memcpy(raw[0..4], "AVP2");
+                        @memcpy(raw[36..68], &try @import("../artifact_stream_census.zig").boundDigest(vector_request, plan.plan(), legacy));
+                        raw[68] = 1;
+                        std.crypto.hash.Blake3.hash(raw[0 .. raw.len - 32], raw[raw.len - 32 ..][0..32], .{});
+                        try writer.put(&checked_page.selected, raw);
+                        try std.testing.expectError(error.ArtifactPublicationPending, stream_progress.prepareClosure(alloc, &writer, db.root_incarnation, vector_request, plan.plan()));
+                        var rescanned = (try stream_progress.prepare(alloc, &writer, db.root_incarnation, vector_request, plan.plan(), .{ .visits = 1 }, null)) orelse return error.TestMissingCensusRescan;
+                        defer rescanned.deinit();
+                        try std.testing.expect(rescanned.record.tracks_production);
+                        try std.testing.expect(try stream_progress.stage(&writer, db.root_incarnation, &rescanned));
                     }
                 }
                 const replay = db.core.store.lastReplaySequence(0);

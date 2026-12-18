@@ -143,7 +143,10 @@ pub fn prepareClosure(alloc: std.mem.Allocator, txn: anytype, root: u128, reques
     const requirement = try completion.providerFor(request);
     if (!completion.unit_children.contains(request.artifact_name) and !try completion.rootChunkScopeClosed(request.artifact_name)) return error.ArtifactPublicationPending;
     const record = (try load(txn, root, request, plan)) orelse return error.ArtifactPublicationPending;
-    if (!record.closed) return error.ArtifactPublicationPending;
+    // A completion pass can race the producer's first scan after reopening
+    // an AVP2 prefix. Keep the obligation live until that scan has verified
+    // the outcome and installed a current record.
+    if (!record.closed or !record.tracks_production) return error.ArtifactPublicationPending;
     var observation = record.progress.observation;
     try observation.requireCurrent(txn, request.doc_key);
     if (completion.unit_children.contains(request.artifact_name))
