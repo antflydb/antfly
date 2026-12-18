@@ -920,6 +920,7 @@ POLICY_FLAGS = {
         "DELTA_METADATA_RANGES",
     ),
 }
+POLICY_FLAGS["paced_replay"] = (*POLICY_FLAGS["query_scope"], "PACE_COLD_REPLAY")
 POLICY_FLAGS["record_shared"] = (*POLICY_FLAGS["record_replay"], "DENSE_REPLAY_SLICES")
 POLICY_FLAGS["record_handoff"] = (
     *POLICY_FLAGS["record_shared"],

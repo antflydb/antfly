@@ -1388,6 +1388,7 @@ def checkpoint_work(path, *, cuts=None):
     """Summarize worker attempts independently of published byte totals."""
     replay_pressure = []
     query_gap = []
+    replay_paced = []
     worker_failures = Counter()
     direct_outputs = []
     observed = Counter()
@@ -1616,6 +1617,12 @@ def checkpoint_work(path, *, cuts=None):
                     counts["wal_folded_runs"] = counts.get("wal_folded_runs", 0) + int(
                         folded[1]
                     )
+            if "dense replay paced " in line:
+                pace = re.search(
+                    r"dense replay paced delay_ms=8 at_ns=([1-9]\d*)(?=\s|$)", line
+                )
+                if pace:
+                    replay_paced.append(int(pace[1]))
             if "dense replay helpers " in line:
                 match = re.search(
                     r"dense replay helpers foreground_limit=1 at_ns=([1-9]\d*)(?=\s|$)",
@@ -2048,6 +2055,7 @@ def checkpoint_work(path, *, cuts=None):
         "installed_worker_windows": installed_worker_windows(attempts, observed, cuts),
         "replay_pressure_ns": replay_pressure,
         "query_gap_ns": query_gap,
+        "replay_paced_ns": replay_paced,
         "derived_worker_failures": dict(worker_failures),
         "watchdog_exits": shutdown_timeouts,
         "close_phases_ms": {
@@ -4433,6 +4441,7 @@ def grouped_reads(work):
 
 POLICY_PARENT = {
     "query_scope": "storage_io",
+    "paced_replay": "query_scope",
     "flatten_scans": "flatten_defer",
     "flatten_stages": "flatten_scans",
     "flatten_inputs": "flatten_stages",
@@ -4556,6 +4565,8 @@ def comparison_arms(checkpoint_policies, policy):
             and (policy in POLICY_FLAGS or policy in ("layouts", "packed_lifecycle")),
             "invalid policy selection",
         )
+        if policy == "paced_replay":
+            return (*comparison_arms(False, "query_scope"), policy)
         if policy == "broad_plan":
             return ("shipping", "broad", "checkpoint_plan", policy)
         if policy == "broad_defer":
@@ -6054,23 +6065,24 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                         report["review"].append("no_saving_" + field)
                 if "_ranking_proof" not in base or "_ranking_proof" not in r:
                     report["review"].append("missing_ordered_comparison")
-            elif arm == "query_scope":
+            elif arm in ("query_scope", "paced_replay"):
                 bounds = (
                     (m.get("worker_windows") or {})
                     .get("saturation", {})
                     .get("ingest_guest_ns")
                 )
+                effect = "replay_paced" if arm == "paced_replay" else "query_gap"
                 triggered = bool(
                     bounds
                     and any(
                         bounds[0] < t < bounds[1]
-                        for t in counters.get("query_gap_ns", ())
+                        for t in counters.get(effect + "_ns", ())
                     )
                 )
-                for prior in ("shipping", "storage_io"):
+                for prior in comparison_arms(False, arm)[:-1]:
                     reference, stats = receipts[prior]
-                    if stats.get("checkpoint_work", {}).get("query_gap_ns"):
-                        report["review"].append("unexpected_query_gap_" + prior)
+                    if stats.get("checkpoint_work", {}).get(effect + "_ns"):
+                        report["review"].append("unexpected_" + effect + "_" + prior)
                     if "_ranking_proof" not in reference or "_ranking_proof" not in r:
                         report["review"].append(
                             "missing_ordered_comparison_vs_" + prior

@@ -1159,6 +1159,8 @@ pub const StorageIo = struct {
     reported_replay_pressure: bool = false,
     query_scoped_helpers: bool = false,
     next_query_report_ns: u64 = 0,
+    pace_cold_replay: bool = false,
+    next_pace_report_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
 
     pub fn readPressure(self: *const StorageIo) bool {
         return self.enabled and self.waiting_reads.load(.monotonic) != 0;
@@ -1661,6 +1663,7 @@ pub const ResourceManager = struct {
             .storage_io = .{
                 .enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_STORAGE_IO"),
                 .query_scoped_helpers = dense_perf.enabled("ANTFLY_EXPERIMENT_REPLAY_QUERY_SCOPE"),
+                .pace_cold_replay = dense_perf.enabled("ANTFLY_EXPERIMENT_PACE_COLD_REPLAY"),
             },
             .dense_checkpoint_during_capture = dense_perf.enabled("ANTFLY_EXPERIMENT_CHECKPOINT_DURING_CAPTURE"),
             .dense_replay_headroom = dense_perf.enabled("ANTFLY_EXPERIMENT_REPLAY_HEADROOM"),

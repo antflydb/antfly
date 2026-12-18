@@ -5148,6 +5148,51 @@ fn readWindowClock(_: anytype) u64 {
     return @import("antfly_platform").time.monotonicNs();
 }
 
+// A device can deliver a burst of cheap reads between stalls. Give
+// interactive work a short head start after a slow replay read. Never
+// carry delay across batches or charge time spent awaiting a permit.
+const ReplayPace = struct {
+    until: u64 = 0,
+    remaining: u8 = 12,
+
+    fn observe(self: *@This(), before: u64, after: u64) void {
+        if (after -| before >= 2 * std.time.ns_per_ms)
+            self.until = after +| 100 * std.time.ns_per_ms;
+    }
+
+    fn take(self: *@This(), now: u64, active: bool) bool {
+        if (!active or now >= self.until or self.remaining == 0) return false;
+        self.remaining -= 1;
+        return true;
+    }
+
+    fn yield(self: *@This(), manager: *resource_manager_mod.ResourceManager, io: std.Io) std.Io.Cancelable!void {
+        if (self.until == 0 or self.remaining == 0 or manager.physical_maintenance_stopping.load(.acquire)) return;
+        const now = readWindowClock({});
+        if (!self.take(now, manager.foreground_query_sessions.load(.acquire) != 0)) return;
+        try io.sleep(.fromMilliseconds(8), .awake);
+        const next = &manager.storage_io.next_pace_report_ns;
+        const previous = next.load(.monotonic);
+        if (now >= previous and next.cmpxchgStrong(previous, now +| std.time.ns_per_s, .monotonic, .monotonic) == null and !builtin.is_test)
+            std.log.info("dense replay paced delay_ms=8 at_ns={}", .{now});
+    }
+};
+
+test "storage.vector_block_store replay helper pace expires and caps delay under continuous pressure" {
+    var pace: ReplayPace = .{};
+    const ms = std.time.ns_per_ms;
+    pace.observe(0, ms);
+    try std.testing.expect(!pace.take(ms, true));
+    pace.observe(ms, 3 * ms);
+    try std.testing.expect(!pace.take(4 * ms, false));
+    try std.testing.expect(!pace.take(103 * ms, true));
+    for (0..20) |i| {
+        const t = (110 + 10 * i) * ms;
+        pace.observe(t, t + 3 * ms);
+        try std.testing.expectEqual(i < 12, pace.take(t + 4 * ms, true));
+    }
+}
+
 fn runPositionalReadBatchProfiled(
     comptime Request: type,
     context: anytype,
@@ -5236,6 +5281,9 @@ fn runPositionalReadBatchProfiled(
         }
 
         fn drain(work: *@This(), comptime helper: bool) std.Io.Cancelable!void {
+            const paced = !helper and work.class == .replay and work.manager != null and
+                work.manager.?.storage_io.enabled and work.manager.?.storage_io.query_scoped_helpers and work.manager.?.storage_io.pace_cold_replay;
+            var pace: ReplayPace = .{};
             const optional = helper and work.class == .replay and work.manager != null and work.manager.?.storage_io.enabled;
             while (true) {
                 // An optional replay helper may exit at any boundary. Acquire
@@ -5246,6 +5294,7 @@ fn runPositionalReadBatchProfiled(
                 defer permit.release();
                 const index = work.next.fetchAdd(1, .monotonic);
                 if (index >= work.requests.len) return;
+                if (paced) try pace.yield(work.manager.?, work.wait_io);
                 if (!optional) permit = try IoBudget.acquireControlled(work.manager, work.class, work.wait_io, work.control);
                 if (comptime builtin.os.tag == .linux and Request == ExactReadRequest and @TypeOf(context) == *const Opened) {
                     // Only hint after real reads crossed the adaptive latency
@@ -5253,7 +5302,9 @@ fn runPositionalReadBatchProfiled(
                     if (work.cold_mapped and index % 16 == 0)
                         work.context.adviseColdExactReads(work.requests[index..][0..@min(16, work.requests.len - index)]);
                 }
+                const before = if (paced) readWindowClock({}) else 0;
                 try run(work.context, &work.requests[index]);
+                if (paced) pace.observe(before, readWindowClock({}));
             }
         }
     };
@@ -5368,6 +5419,115 @@ test "storage.vector_block_store mapped exact batches validate CRC and retire st
     _ = try opened.readExactIntoBatch(null, &requests);
     try std.testing.expectEqual(error.BufferTooSmall, requests[0].err.?);
     try std.testing.expect(requests[0].value == null);
+}
+
+test "storage.vector_block_store replay helper scheduled device contention" {
+    if (comptime builtin.os.tag != .linux or builtin.single_threaded) return;
+    const perf = @import("dense_perf_experiments.zig");
+    if (!perf.enabled("ANTFLY_BENCH_REPLAY_DEVICE")) return;
+    const Device = @import("benchmark_device_io.zig").Device;
+    const Budget = resource_manager_mod.StorageIo;
+    const Runner = struct {
+        const Request = struct { page: usize, ok: bool = false };
+        file: std.Io.File,
+        io: std.Io,
+        manager: *resource_manager_mod.ResourceManager,
+        start: u64,
+        replay_ns: u64 = 0,
+        helpers: u64 = 0,
+        progress: std.atomic.Value(usize) = .init(0),
+        latencies: [8]u64 = @splat(0),
+        ends: [8]u64 = @splat(0),
+
+        fn read(self: *@This(), req: *Request) std.Io.Cancelable!void {
+            var buf: [4096]u8 = undefined;
+            const size = self.file.readPositionalAll(self.io, &buf, req.page * 4096) catch return error.Canceled;
+            req.ok = !req.ok and size == buf.len and std.mem.readInt(u64, buf[0..8], .little) == req.page;
+            if (req.page >= 512) _ = self.progress.fetchAdd(1, .monotonic);
+        }
+
+        fn replay(self: *@This()) void {
+            Budget.current = .replay;
+            for (0..64) |batch| {
+                var items: [32]Request = undefined;
+                for (&items, 0..) |*item, i| item.* = .{ .page = 512 + ((batch * 32 + i) * 709) % 2048 };
+                var stats: ReadDispatchStats = .{};
+                runPositionalReadBatchProfiled(Request, self, self.io, &items, read, self.manager, &stats) catch return;
+                for (items) |item| if (!item.ok) return;
+                self.helpers += stats.helpers;
+            }
+            self.replay_ns = readWindowClock({}) - self.start;
+        }
+
+        fn query(self: *@This(), id: usize) void {
+            const due = self.start + id * 500 * std.time.ns_per_ms;
+            const delay = due -| readWindowClock({});
+            if (delay != 0) self.io.sleep(.fromNanoseconds(@intCast(delay)), .awake) catch return;
+            self.manager.beginForegroundQuery();
+            defer self.manager.finishForegroundQuery();
+            for (0..64) |i| {
+                var item: Request = .{ .page = ((id * 64 + i) * 173) % 512 };
+                {
+                    var permit = Budget.acquireFor(self.manager, .interactive, self.io) catch return;
+                    defer permit.release();
+                    read(self, &item) catch return;
+                    if (!item.ok) return;
+                }
+                // Fixed work outside the permit models inter-leaf processing.
+                if (i != 63) self.io.sleep(.fromMilliseconds(1), .awake) catch return;
+            }
+            const end = readWindowClock({});
+            self.ends[id] = end - self.start;
+            self.latencies[id] = end - due;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.Io.Threaded.init(std.heap.smp_allocator, .{ .concurrent_limit = .limited(8) });
+    defer pool.deinit();
+    const io = pool.io();
+    const file = try tmp.dir.createFile(io, "pages", .{ .read = true });
+    defer file.close(io);
+    var page: [4096]u8 = @splat(19);
+    for (0..2560) |i| {
+        std.mem.writeInt(u64, page[0..8], i, .little);
+        try file.writeStreamingAll(io, &page);
+    }
+    try file.sync(io);
+    for ([_]usize{ std.os.linux.POSIX_FADV.RANDOM, std.os.linux.POSIX_FADV.DONTNEED }) |hint|
+        try std.testing.expectEqual(@as(usize, 0), std.os.linux.fadvise(file.handle, 0, 0, @intCast(hint)));
+    var manager = resource_manager_mod.ResourceManager.init(.{ .dense_read_extra_task_limit = 8 });
+    defer manager.deinit(std.heap.smp_allocator);
+    manager.dense_read_inline = false;
+    manager.dense_read_single_helper = false;
+    manager.dense_read_adaptive = false;
+    const active = perf.enabled("ANTFLY_BENCH_WITH_REPLAY");
+    const baseline = try Device.sample() orelse return error.MissingBenchmarkDevice;
+    var run: Runner = .{ .io = io, .manager = &manager, .file = file, .start = readWindowClock({}) };
+    var progress: usize = 0;
+    {
+        const worker = if (active) try std.Thread.spawn(.{}, Runner.replay, .{&run}) else null;
+        defer if (worker) |thread| thread.join();
+        var threads: [8]std.Thread = undefined;
+        var started: usize = 0;
+        {
+            defer for (threads[0..started]) |thread| thread.join();
+            for (&threads, 0..) |*thread, id| {
+                thread.* = try std.Thread.spawn(.{}, Runner.query, .{ &run, id });
+                started += 1;
+            }
+        }
+        progress = run.progress.load(.monotonic);
+    }
+    const cost = try (try Device.sample() orelse return error.MissingBenchmarkDevice).difference(baseline);
+    try std.testing.expect(@reduce(.Min, @as(@Vector(8, u64), run.latencies)) > 0);
+    if (active) try std.testing.expect(run.replay_ns > 0 and run.progress.load(.monotonic) == 2048 and progress > 0);
+    try std.testing.expect(cost.bytes >= @as(u64, if (active) 2560 else 512) * 4096);
+    std.debug.print("\nreplay_wave active={} budget={} scoped={} observed={} paced={} latency_ns={any} wave_ns={} replay_ns={} pages_at_wave={} helpers={} reads={} bytes={}\n", .{
+        active,        manager.storage_io.enabled,                    manager.storage_io.query_scoped_helpers, manager.storage_io.next_query_report_ns != 0, manager.storage_io.next_pace_report_ns.load(.monotonic) != 0,
+        run.latencies, @reduce(.Max, @as(@Vector(8, u64), run.ends)), run.replay_ns,                           progress,                                     run.helpers,
+        cost.reads,    cost.bytes,
+    });
 }
 
 test "storage.vector_block_store replay helper yields after a foreground arrival" {
