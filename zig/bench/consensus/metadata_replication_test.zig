@@ -4347,6 +4347,32 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
         defer resolver_after.deinit(a);
         const resolver_published = try std.json.parseFromSliceLeaky(ResolverPage, tmp, resolver_after.body, resolver_parse_options);
         try std.testing.expect(resolver_published.admission.?.native);
+
+        const template = "concept/{{uslug _entity.text}}";
+        const redirect = try std.json.parseFromSliceLeaky(std.json.Value, tmp,
+            \\{"key":"concept/alpha","target":"concept/beta"}
+        , .{});
+        const origin = try std.json.parseFromSliceLeaky(std.json.Value, tmp,
+            \\{"key":"concept/alpha","target":"concept/beta","origin":{"origin":"manual","actor":"","reason":"","created_at_ms":1797566797862,"revision":1,"proposal_id":null,"cascade_from":null}}
+        , .{});
+        const correction: CatalogCall = .{ .resolver_authority_mutate = .{
+            .table_id = resolver_page.table.table_id,
+            .catalog_revision = resolver_published.revision,
+            .schema = try antfly.metadata.quepaxa_catalog_http.TestDriver.resolverSchemaFingerprint(tmp, resolver_physical),
+            .owned_templates = &.{template},
+            .patches = &.{.{
+                .expected_revision = 0,
+                .next = .{ .key_template = template, .revision = 1, .adoption_revision = resolver_published.revision },
+                .edits = &.{
+                    .{ .kind = .redirect, .id = "concept/alpha", .value = redirect },
+                    .{ .kind = .redirect_origin, .id = "concept/alpha", .value = origin },
+                },
+            }},
+        } };
+        const corrected = try client.forwardSystemCatalog(peer_uri, correction, forwarding, false);
+        defer a.free(corrected);
+        const correction_receipt = try std.json.parseFromSliceLeaky(struct { receipt: bool, definition_changed: bool }, tmp, corrected, resolver_parse_options);
+        try std.testing.expect(correction_receipt.receipt and correction_receipt.definition_changed);
     }
     {
         const lake_write: CatalogCall = .{ .lake_index_lifecycle_mutate = .{

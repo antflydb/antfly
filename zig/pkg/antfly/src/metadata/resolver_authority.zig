@@ -168,10 +168,16 @@ pub fn mutateOnService(svc: anytype, a: A, write: Write, caller: local.api_opera
     const body = try std.json.Stringify.valueAlloc(a, write, .{});
     defer a.free(body);
     const receipt = try @import("service.zig").proposeCatalogWithContext(svc, context, .{ .apply_resolver_authority = body });
-    svc.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
+    svc.waitForTransitionAppliedWithContext(receipt, context) catch |err| {
+        std.log.warn("resolver authority apply pending group={} table={} err={s}", .{ svc.metadata_group_id, write.table_id, @errorName(err) });
+        return error.MetadataMutationOutcomeUnknown;
+    };
     return observeMutation(svc, a, write, receipt) catch |err| switch (err) {
         error.CatalogGenerationChanged, error.ResolverCurationConflict => |conflict| return conflict,
-        else => return error.MetadataMutationOutcomeUnknown,
+        else => {
+            std.log.warn("resolver authority receipt unavailable group={} table={} err={s}", .{ svc.metadata_group_id, write.table_id, @errorName(err) });
+            return error.MetadataMutationOutcomeUnknown;
+        },
     };
 }
 

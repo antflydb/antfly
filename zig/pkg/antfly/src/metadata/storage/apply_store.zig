@@ -48005,12 +48005,22 @@ pub const ApplyStore = struct {
     }
 
     fn admittedResolverProjectionTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_id: u64, record: metadata.TableRecord) !?metadata.TableRecord {
+        return self.prepareResolverProjectionTxn(a, txn, group_id, record, .catalog);
+    }
+
+    // Only applyResolverAuthorityTxn constructs discovery references from
+    // validated, transaction-local heads. No incoming table definition may
+    // select that path, including FK and restore publications.
+    const ResolverProjectionOrigin = enum { catalog, resolver_heads };
+
+    fn prepareResolverProjectionTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_id: u64, record: metadata.TableRecord, origin: ResolverProjectionOrigin) !?metadata.TableRecord {
         var key_buf: [160]u8 = undefined;
         if (try stagingGet(txn, try tableKeyForGroup(&key_buf, group_id, record.table_id))) |raw| {
             const previous = try decodeTableRecord(a, raw);
             if (previous.indexes_json.len > 0) {
                 const old = try std.json.parseFromSliceLeaky(std.json.Value, a, previous.indexes_json, .{});
-                if (@import("../resolver_authority.zig").isNative(old) and !try resolverNamespaceAdoptionAllowedTxn(txn, group_id, a, previous, record)) return null;
+                if (origin == .catalog and @import("../resolver_authority.zig").isNative(old) and
+                    (record.indexes_json.len == 0 or !try resolverNamespaceAdoptionAllowedTxn(txn, group_id, a, previous, record))) return null;
             }
         }
         if (record.indexes_json.len == 0) return record;
@@ -48344,7 +48354,9 @@ pub const ApplyStore = struct {
                 try bridge.flush(a);
                 // Only private resolver discovery references changed. Schema,
                 // physical identity and all other metadata match the live proof.
-                try self.putTableRecordTxnModeRaw(txn, group, table_key, replacement, true);
+                var prepared = (try self.prepareTableProjectionTxn(txn, group, table_key, replacement, true, .{}, &.{}, null, null, .resolver_heads)) orelse return error.GenerationPublicationChanged;
+                defer prepared.deinit(self.alloc);
+                try self.writePreparedTableRecordTxn(txn, group, table_key, prepared);
                 definition_changed = true;
             }
         }
@@ -50196,10 +50208,26 @@ pub const ApplyStore = struct {
         native_publication: ?@import("../sql/relation_lifecycle/attestation.zig").CreationScope,
         policy_publication: ?sql_policies.Publication,
     ) !?PreparedTableRecordWrite {
+        return self.prepareTableProjectionTxn(txn, group_id, key, input_record, published_fk_generation, sequence_overlay, explicit_renames, native_publication, policy_publication, .catalog);
+    }
+
+    fn prepareTableProjectionTxn(
+        self: *ApplyStore,
+        txn: *docstore.DocStore.Txn,
+        group_id: u64,
+        key: []const u8,
+        input_record: metadata.TableRecord,
+        published_fk_generation: bool,
+        sequence_overlay: sql_sequence_bindings.Overlay,
+        explicit_renames: []const object_annotations.Rename,
+        native_publication: ?@import("../sql/relation_lifecycle/attestation.zig").CreationScope,
+        policy_publication: ?sql_policies.Publication,
+        origin: ResolverProjectionOrigin,
+    ) !?PreparedTableRecordWrite {
         if (try scope_retirement.member(txn, group_id, .table, input_record.table_id) != null) return error.TableTransitionActive;
         var resolver_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer resolver_arena.deinit();
-        const record = (try self.admittedResolverProjectionTxn(resolver_arena.allocator(), txn, group_id, input_record)) orelse return null;
+        const record = (try self.prepareResolverProjectionTxn(resolver_arena.allocator(), txn, group_id, input_record, origin)) orelse return null;
         sql_native_indexes.validateStoredGinBindings(resolver_arena.allocator(), record.schema_json, record.indexes_json, record.sql_native_indexes_json) catch |err| switch (err) {
             error.InvalidSchemaUpdateRequest => return null,
             else => return err,
@@ -78925,9 +78953,11 @@ test "resolver curation namespace propagation native authority commits deltas an
     try std.testing.expectEqualStrings("concept/b", view.namespaces[0].namespace.merges[0].target);
     // Ordinary DDL cannot remove or replace native authority references.
     var bypass = table;
-    bypass.indexes_json = "{}";
-    try store.applyStandaloneCommand(group, .{ .compare_and_replace_table = .{ .expected = table, .replacement = bypass } });
-    try std.testing.expectEqualStrings(table.indexes_json, (try store.getTable(scratch, group, 1)).?.indexes_json);
+    for ([_][]const u8{ "{}", "" }) |indexes| {
+        bypass.indexes_json = indexes;
+        try store.applyStandaloneCommand(group, .{ .compare_and_replace_table = .{ .expected = table, .replacement = bypass } });
+        try std.testing.expectEqualStrings(table.indexes_json, (try store.getTable(scratch, group, 1)).?.indexes_json);
+    }
     var next = namespace;
     next.revision = 2;
     next.merges = &.{};
