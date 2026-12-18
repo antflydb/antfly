@@ -791,11 +791,12 @@ The [catalog session test](../../e2e/antfly/test_system_catalog.py) stages
 a write, renames its table and creates a replacement under the original name.
 A second stage targeting the replacement must conflict. After both quorums
 restart, a commit and its retry must preserve the original response name and
-write only to the renamed table. Each table receives a transaction while all
-voters are online. This exercises recovery with an active protocol version.
-In a separate run, a Raft shard that had only received ordinary writes could
-not activate the transaction protocol with one voter offline. Its first BEGIN
-returned an unknown outcome that persisted through 40 seconds of retries.
+write only to the renamed table. The test runs with the transaction protocol
+already active and with ordinary marker writes only. In the latter case
+QuePaxa must complete its first transaction on the surviving majority. Raft
+can require the missing data voter to activate a new protocol version. If
+BEGIN returns an unknown outcome, the test checks the durable session
+status, restarts that voter and retries the same transaction ID.
 
 The stripped ReleaseFast servers at `e038941a8e` also passed the shared
 SQL scope-retirement test on both backends. The test checks that schema

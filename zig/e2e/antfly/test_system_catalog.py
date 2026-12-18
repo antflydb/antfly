@@ -42,6 +42,7 @@ from test_backup_restore import (
     _is_metadata_not_leader_response,
     _quepaxa_backend,
     _replication_backends,
+    _seed_cluster_docs_when_writable,
     both_replication_backends,
 )
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
@@ -3545,8 +3546,9 @@ def test_catalog_transaction_session_keeps_bound_identity_through_rename(statefu
 
 
 @both_replication_backends
+@pytest.mark.parametrize("first_use", [False, True], ids=["activated", "first-use"])
 def test_distributed_session_binding_survives_name_reuse(
-    three_by_three_backup_cluster, monkeypatch, request
+    three_by_three_backup_cluster, monkeypatch, request, first_use
 ):
     cluster = three_by_three_backup_cluster
     monkeypatch.setenv("ANTFLY_STATEFUL_URL", cluster.data_urls[0])
@@ -3557,10 +3559,10 @@ def test_distributed_session_binding_survives_name_reuse(
         cluster.restart_cold_majority(metadata=True)
         cluster.restart_cold_majority(metadata=False, voters=(0, 1))
 
-    _assert_session_binding(api, reopen, cluster=cluster)
+    _assert_session_binding(api, reopen, cluster=cluster, first_use=first_use)
 
 
-def _assert_session_binding(api, reopen, *, cluster=None):
+def _assert_session_binding(api, reopen, *, cluster=None, first_use=False):
     def create(name, marker):
         if cluster is None:
             api.post(f"/tables/{name}", {})
@@ -3569,6 +3571,12 @@ def _assert_session_binding(api, reopen, *, cluster=None):
         assert wait_until(
             lambda: cluster.fully_replicated_topology(name, shard_count=1), timeout_s=90
         ), cluster.debug_logs()
+
+        if first_use:
+            _seed_cluster_docs_when_writable(
+                cluster, api.s, name, {"marker": {"id": marker}}
+            )
+            return
 
         # Exercise the transaction protocol while every voter can attest
         # support. A cold Raft quorum cannot activate a new wire version.
@@ -3622,7 +3630,34 @@ def _assert_session_binding(api, reopen, *, cluster=None):
             timeout_s=40,
         ), cluster.debug_logs()
 
-    status, result = api.commit_transaction_session(txn_id)
+    if first_use and cluster.data_backend == "raft":
+
+        def commit():
+            try:
+                return api.commit_transaction_session(txn_id)
+            except requests.HTTPError as exc:
+                response = exc.response
+                if (
+                    response is None
+                    or response.status_code != 503
+                    or response.text
+                    != "transaction outcome is unknown; retry this transaction id"
+                ):
+                    raise
+                return None
+
+        outcome = commit()
+        if outcome is None:
+            assert (
+                api.get(f"/transactions/{txn_id}/status")["disposition"]
+                == "outcome_unknown"
+            )
+            cluster.restart_crashed_node(metadata=False, index=2)
+            outcome = wait_until(commit, timeout_s=45)
+            assert outcome is not None, cluster.debug_logs()
+        status, result = outcome
+    else:
+        status, result = api.commit_transaction_session(txn_id)
     assert status == 200, result
     assert original in result["tables"]
     assert api.get(f"/tables/{renamed}/documents/doc:1") == {"value": "bound"}
