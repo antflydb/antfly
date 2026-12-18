@@ -79,6 +79,33 @@ def receipt(arms=("defaults", "rows")):
 
 
 class Lifecycle(unittest.TestCase):
+    def test_record_cut_negative_control_and_reopen(self):
+        from hbc_replay_cuts import check_schedule
+
+        log = [
+            "checkpoint_fixture rows=4096",
+            "checkpoint_schedule_options streaming=true bulk=true coalesce=true deferred_splits=true deferred_codes=true",
+            "checkpoint_record_cuts records=4 joined=2 separated=4",
+        ]
+        for arm in ("every", "final_only", "deltas", "alternate", "regroup", "records"):
+            for i in range(5):
+                changed = int(arm == "regroup" and i > 0)
+                log.append(
+                    f"checkpoint_schedule schedule={arm} cut={i} through={2048 + i * 512} placement=true queries=16 changed={changed}"
+                )
+        text = "\n".join(log + ["1 passed; 0 skipped; 0 failed; 0 leaked."])
+        self.assertEqual(check_schedule(text)["joined_changes"], [1] * 4)
+        for bad in (
+            text.replace("changed=1", "changed=0"),
+            text.replace("placement=true", "placement=false"),
+            text.replace("joined=2", "joined=4"),
+            text.replace("1 passed", "0 passed"),
+            text.replace("streaming=true", "streaming=false"),
+            text.replace("through=4096", "through=4000"),
+        ):
+            with self.assertRaises(ValueError):
+                check_schedule(bad)
+
     def test_retained_node_credits(self):
         from hbc_flatten import node_costs
 

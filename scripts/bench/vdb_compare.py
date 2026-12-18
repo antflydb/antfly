@@ -1259,6 +1259,20 @@ def checkpoint_work(path):
                 )
                 if match:
                     replay_pressure.append(int(match[1]))
+            if "dense replay record boundaries " in line:
+                fields = dict(re.findall(r"(\w+)=(\d+)(?=\s|$)", line))
+                windows = int(fields.get("windows", 0))
+                records = int(fields.get("records", 0))
+                if 0 < records <= windows and int(fields.get("items", 0)) > 0:
+                    counts["record_calls"] = counts.get("record_calls", 0) + 1
+                    for key in ("windows", "records", "items", "apply_ns"):
+                        if key in fields:
+                            name = "record_" + key
+                            counts[name] = counts.get(name, 0) + int(fields[key])
+                else:
+                    counts["invalid_record_calls"] = (
+                        counts.get("invalid_record_calls", 0) + 1
+                    )
             if "dense replay sliced apply " in line:
                 fields = dict(re.findall(r"(\w+)=(\d+)(?=\s|$)", line))
                 if (
@@ -3806,6 +3820,7 @@ POLICY_PARENT = {
     "delta_paired": "delta_reserved",
     "paired_members": "delta_paired",
     "planned_reserved": "checkpoint_plan",
+    "record_plan": "record_replay",
     "planned_paired": "planned_reserved",
     "planned_elastic": "planned_paired",
     "planned_refill": "checkpoint_plan",
@@ -4493,7 +4508,45 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                     )
         if arm in POLICY_FLAGS:
             counters = m.get("checkpoint_work", {})
-            if arm == "source_metadata":
+            if arm in ("record_replay", "record_plan"):
+                events = counters.get("events", {})
+                triggered = events.get("record_calls", 0)
+                if events.get("invalid_record_calls"):
+                    report["review"].append("invalid_record_calls")
+                if (
+                    control.get("checkpoint_work", {})
+                    .get("events", {})
+                    .get("record_calls")
+                ):
+                    report["review"].append("contaminated_record_control")
+                calls = (
+                    counters.get("work", {})
+                    .get("published.delta.page_plan_calls", {})
+                    .get("total", 0)
+                )
+                if arm == "record_plan":
+                    prior, prior_metrics = receipts["record_replay"]
+                    if not calls or events.get("invalid_page_plan"):
+                        report["review"].append("missing_valid_record_plan")
+                    if (
+                        not prior_metrics.get("checkpoint_work", {})
+                        .get("events", {})
+                        .get("record_calls")
+                    ):
+                        report["review"].append("missing_record_control")
+                    if not prior.get("_ranking_proof") or not r.get("_ranking_proof"):
+                        report["review"].append("missing_record_rankings")
+                    else:
+                        report["replacement_drift_vs_record_replay"] = (
+                            replacement_drift(prior, r)
+                        )
+                        if prior["_ranking_proof"] != r["_ranking_proof"]:
+                            report["review"].append(
+                                "replacement_order_vs_record_replay"
+                            )
+                elif calls:
+                    report["review"].append("contaminated_record_plan_control")
+            elif arm == "source_metadata":
                 triggered = review_source_metadata(receipts, report)
             elif policy in (
                 "checkpoint_stages",

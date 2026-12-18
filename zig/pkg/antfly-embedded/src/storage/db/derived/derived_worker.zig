@@ -141,6 +141,9 @@ pub const CatchUpOptions = struct {
     begin_catch_up_fn: ?BeginCatchUpFn = null,
     finish_catch_up_fn: ?FinishCatchUpFn = null,
     max_records_per_window: usize = catch_up_max_records_per_window_default,
+    /// Diagnostic override. Keep one routing batch per matching dense
+    /// record even if several such batches share a durable capture.
+    dense_record_boundaries: ?bool = null,
     max_chunk_bytes: u64 = catch_up_max_chunk_bytes_default,
     max_items_per_window: usize = 0,
     max_windows_per_call: usize = 0,
@@ -298,6 +301,12 @@ pub fn catchUpIndexFromMatchingCursor(
 ) !CatchUpStats {
     var stats = CatchUpStats{};
     var completed_windows: usize = 0;
+    // Grouped HBC routing looks up every destination before updating the
+    // tree. Combining consecutive records makes placement depend on how
+    // far the replay cursor happened to lag behind foreground ingestion.
+    // Limit collection itself, before key coalescing loses the boundaries.
+    const separate_dense = index_ref.kind == .dense_vector and
+        (options.dense_record_boundaries orelse @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DENSE_RECORD_BOUNDARIES"));
     const call_started_ns = monotonicTimeNs();
     var call_bytes: u64 = 0;
     // Scratch belongs to this catch-up call, rather than one replay window.
@@ -346,7 +355,7 @@ pub fn catchUpIndexFromMatchingCursor(
         const collect_started_ns = monotonicTimeNs();
         const had_retained_scratch = decode_scratch.retainedCapacityBytes() != 0;
         var retried_fresh = false;
-        var collection_limit = options.max_records_per_window;
+        var collection_limit: usize = if (separate_dense) 1 else options.max_records_per_window;
         var retry_stats = replay_source_mod.MatchingRecordStats{};
         const chunk_stats = collect: while (true) {
             const collected = replay_cursor.forEachNext(collection_limit, &builder, replayChunkConsumeRecord) catch |err| {
@@ -374,6 +383,7 @@ pub fn catchUpIndexFromMatchingCursor(
             break :collect retry_stats;
         };
         stats.window_collect_ns += monotonicTimeNs() - collect_started_ns;
+        if (separate_dense and chunk_stats.matched_entries > 1) return error.InvalidDenseReplayBoundary;
         if (chunk_stats.last_sequence == 0) {
             // A resume point at or below the next record bounded this window
             // to nothing; it is stale. The stopped record is still at the
@@ -530,6 +540,11 @@ pub fn catchUpIndexFromMatchingCursor(
             if (monotonicTimeNs() >= deadline) break;
         }
         if (options.max_windows_per_call > 0 and completed_windows >= options.max_windows_per_call) break;
+    }
+    if (separate_dense and stats.applied_entries > 0) {
+        index_manager_mod.IndexManager.logDenseBenchmark("dense replay record boundaries windows={} records={} items={} apply_ns={}", .{
+            completed_windows, stats.applied_entries, stats.applied_items, stats.apply_ns,
+        });
     }
     return stats;
 }
@@ -1600,6 +1615,66 @@ test "coalesced replay byte and time quanta stop only after a complete record" {
             try std.testing.expectEqual(@as(usize, 1), stats.scanned_entries);
             sequence = stats.last_sequence;
         }
+    }
+}
+
+/// Return observed apply cuts from the real matching cursor. A synthetic
+/// record identifies one group of external vectors in the HBC fixture.
+pub fn replayCutsForTest(alloc: Allocator, records: usize, limit: usize, separate: bool) ![]u64 {
+    if (!@import("builtin").is_test) @compileError("test-only replay cursor");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/replay-cuts", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var journal = try change_journal_mod.Journal.open(path, testInMemoryJournalOpenOptions());
+    defer journal.close();
+    for (0..records) |i| {
+        var buf: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "doc:{}", .{i});
+        try appendChangeJournalRecord(&journal, alloc, .{
+            .sequence = i + 1,
+            .changed_doc_keys = &.{key},
+            .target_hints = &.{.dense_vector},
+        });
+    }
+    var capture = TestApplyCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const stats = try catchUpIndexWithOptions(alloc, replay_source_mod.Source.fromJournal(&journal), .{ .name = "dv_v1", .kind = .dense_vector }, 0, &capture, testApplyCapture, .{
+        .dense_record_boundaries = separate,
+        .max_records_per_window = limit,
+    });
+    try std.testing.expectEqual(records, stats.last_sequence);
+    return capture.sequences.toOwnedSlice(alloc);
+}
+
+test "dense record boundaries preserve source batches within one catch-up session" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/record-cuts", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var journal = try change_journal_mod.Journal.open(path, testInMemoryJournalOpenOptions());
+    defer journal.close();
+    for (1..4) |seq| try appendChangeJournalRecord(&journal, alloc, .{
+        .sequence = seq,
+        .changed_doc_keys = &.{ "doc:a", "doc:b" },
+        .target_hints = &.{.dense_vector},
+    });
+    for ([_]bool{ false, true }) |separate| {
+        var capture = TestApplyCapture{ .alloc = alloc };
+        defer capture.deinit();
+        var hooks = TestCatchUpHooks{};
+        const stats = try catchUpIndexWithOptions(alloc, replay_source_mod.Source.fromJournal(&journal), .{ .name = "dv_v1", .kind = .dense_vector }, 0, &capture, testApplyCapture, .{
+            .catch_up_ctx = &hooks,
+            .begin_catch_up_fn = testBeginCatchUpHook,
+            .finish_catch_up_fn = testFinishCatchUpHook,
+            .dense_record_boundaries = separate,
+            .max_records_per_window = 3,
+        });
+        try std.testing.expectEqual(@as(u64, 3), stats.last_sequence);
+        try std.testing.expectEqualSlices(u64, if (separate) &.{ 1, 2, 3 } else &.{3}, capture.sequences.items);
+        try std.testing.expectEqual(@as(usize, 1), hooks.begin_calls);
+        try std.testing.expectEqual(@as(usize, 1), hooks.successful_finishes);
     }
 }
 
