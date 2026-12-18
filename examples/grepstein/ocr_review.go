@@ -176,7 +176,7 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		if token := r.Header.Get("X-Grepstein-Reviewer"); token != "" {
 			auth = "Bearer " + token
 		}
-		reviewer, _ := r.Context().Value(iapIdentity{}).(string)
+		reviewer := iapActor(r.Context())
 		if reviewer == "" && os.Getenv("GREPSTEIN_IAP_AUDIENCE") == "" {
 			reviewer = reviewPrincipal(auth)
 		}
