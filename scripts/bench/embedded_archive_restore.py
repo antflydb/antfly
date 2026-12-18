@@ -18,11 +18,13 @@
 
 import argparse
 import base64
+import hashlib
 import json
 import multiprocessing
 import os
 import random
 import resource
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -204,6 +206,7 @@ def restore(root, destination=None, file_keyring=None):
     recovery = file_keyring or root / "restore-key.json"
     with restore_directory(root, destination) as tmp:
         path = tmp / "target.aflite"
+        cpu_start = time.process_time()
         start = time.monotonic()
         with af.create(path, file_keyring=recovery) as db:
             ready = time.monotonic()
@@ -213,6 +216,7 @@ def restore(root, destination=None, file_keyring=None):
             imported = time.monotonic()
             import_peak = peak_rss_bytes()
         closed = time.monotonic()
+        cpu_seconds = time.process_time() - cpu_start
         peak = peak_rss_bytes()
         verification = verify_restored(path, recovery, info)
         print(
@@ -222,6 +226,7 @@ def restore(root, destination=None, file_keyring=None):
                     **verification,
                     "archive_bytes": archive.stat().st_size,
                     "restore_seconds": closed - start,
+                    "restore_cpu_seconds": cpu_seconds,
                     "archive_restore_bytes_per_second": archive.stat().st_size
                     / (closed - start),
                     "create_seconds": ready - start,
@@ -268,7 +273,7 @@ def parse_profile(stderr):
     return events
 
 
-def profiled_restore(root, destination=None, file_keyring=None):
+def profiled_restore(root, destination=None, file_keyring=None, *, library=None):
     # Use a separate process so native diagnostics and RSS belong to one
     # restore. Its internal timer still excludes startup and verification.
     command = [sys.executable, __file__, "restore", str(root)]
@@ -276,19 +281,84 @@ def profiled_restore(root, destination=None, file_keyring=None):
         command.extend(["--destination-dir", str(destination)])
     if file_keyring is not None:
         command.extend(["--file-keyring", str(file_keyring)])
+    env = {**os.environ, "ANTFLY_LITE_RESTORE_PROFILE": "1"}
+    if library is not None:
+        env.update(ANTFLY_LIBRARY=str(library), ANTFLY_LITE_REQUIRE_LIBRARY="1")
     result = subprocess.run(
         command,
         check=False,
         capture_output=True,
         text=True,
-        env={**os.environ, "ANTFLY_LITE_RESTORE_PROFILE": "1"},
+        env=env,
     )
     if result.returncode:
         print(result.stderr, file=sys.stderr, end="")
         result.check_returncode()
     report = json.loads(result.stdout)
     report["restore_phases"] = parse_profile(result.stderr)
-    print(json.dumps(report))
+    report["worker_retry_warnings"] = result.stderr.count(
+        "derived worker retrying recoverable failure"
+    )
+    return report
+
+
+def _digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def compare(root, baseline, candidate, trials):
+    """Alternate fresh processes over the same immutable archive and keyrings."""
+    if trials < 1:
+        raise ValueError("expected a positive trial count")
+    files = [
+        root / name
+        for name in (
+            "backup.afe",
+            "fixture.json",
+            "archive-key.json",
+            "restore-key.json",
+        )
+    ]
+    original = [_digest(path) for path in files]
+    libraries = {
+        "baseline": baseline.resolve(strict=True),
+        "candidate": candidate.resolve(strict=True),
+    }
+    digests = {name: _digest(path) for name, path in libraries.items()}
+    if digests["baseline"] == digests["candidate"]:
+        raise ValueError("expected two distinct library builds")
+    runs = {name: [] for name in libraries}
+    for trial in range(trials):
+        for name in list(libraries) if trial % 2 == 0 else reversed(libraries):
+            library = libraries[name]
+            if _digest(library) != digests[name]:
+                raise ValueError("library changed during comparison")
+            report = profiled_restore(root, library=library)
+            if _digest(library) != digests[name]:
+                raise ValueError("library changed during restore")
+            if [_digest(path) for path in files] != original:
+                raise ValueError("restore fixture changed during comparison")
+            runs[name].append(report)
+    return {
+        "archive_sha256": original[0],
+        "library_sha256": digests,
+        "median": {
+            name: {
+                key: statistics.median(row[key] for row in rows)
+                for key in (
+                    "restore_seconds",
+                    "restore_cpu_seconds",
+                    "peak_through_import_bytes",
+                    "peak_rss_bytes",
+                    "archive_restore_bytes_per_second",
+                    "restored_file_bytes",
+                )
+            }
+            for name, rows in runs.items()
+        },
+        "trials": runs,
+    }
 
 
 def main():
@@ -314,6 +384,15 @@ def main():
     )
     create.add_argument("--rows", type=int, default=512)
     create.add_argument("--value-bytes", type=int, default=32768)
+    paired = commands.add_parser(
+        "compare", help="compare two stripped SDK builds on one fixture"
+    )
+    paired.add_argument("directory", type=Path)
+    paired.add_argument("--baseline", type=Path, required=True)
+    paired.add_argument("--candidate", type=Path, required=True)
+    paired.add_argument(
+        "--trials", type=int, default=4, help="fresh processes per build"
+    )
     read = commands.add_parser("restore", help="measure one restore")
     read.add_argument("directory", type=Path)
     read.add_argument(
@@ -358,12 +437,24 @@ def main():
             without_text=args.without_text,
             index_searches=args.index_searches,
         )
+    elif args.command == "compare":
+        print(
+            json.dumps(
+                compare(args.directory, args.baseline, args.candidate, args.trials)
+            )
+        )
     elif args.command == "reopen":
         info = json.loads(args.fixture.read_text())
         result = verify_restored(args.database, args.file_keyring, info)
         print(json.dumps({**result, "peak_rss_bytes": peak_rss_bytes()}))
     elif args.profile:
-        profiled_restore(args.directory, args.destination_dir, args.file_keyring)
+        print(
+            json.dumps(
+                profiled_restore(
+                    args.directory, args.destination_dir, args.file_keyring
+                )
+            )
+        )
     else:
         restore(args.directory, args.destination_dir, args.file_keyring)
 

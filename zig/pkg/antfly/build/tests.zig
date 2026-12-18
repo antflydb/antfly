@@ -5121,6 +5121,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "storage.",
     };
     const lib_storage_runtime_filters = selectTestFilters(b, &lib_storage_default_filters);
+    const catalog_payload_tests = b.addTest(.{
+        .root_module = antfly_test_mod,
+        .filters = &.{ "storage.mem_ordered.", "storage.native_catalog_backend." },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const catalog_payload_run = addFilteredTestRunArtifact(b, catalog_payload_tests);
+    catalog_payload_run.addArg("--require-no-skips");
+    b.step("native-catalog-payload-test", "Verify immutable catalog payload lifetimes across transactions and snapshots").dependOn(&catalog_payload_run.step);
     const lib_storage_tests = b.addTest(.{
         .root_module = antfly_test_mod,
         .filters = lib_storage_runtime_filters,

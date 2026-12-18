@@ -1257,9 +1257,9 @@ pub const Backend = struct {
         backend: *Backend,
         read_only: bool,
         rc: ?*RcState,
-        // Durable replay log for this transaction, in call order. Built from
-        // a private arena so individual mutation byte slices need no manual
-        // freeing; the arena is torn down once, in `teardown`.
+        // Keep large immutable payloads alive until submission, including
+        // overwritten or deleted entries. The arena owns smaller copies.
+        pending_values: std.ArrayListUnmanaged(ordered.ValueLease) = .empty,
         pending: std.ArrayListUnmanaged(Mutation) = .empty,
         pending_arena: std.heap.ArenaAllocator,
         closed: bool = false,
@@ -1315,11 +1315,12 @@ pub const Backend = struct {
                 self.backend.mutex.unlock();
                 self.rc = null;
             }
-            self.releaseBorrowedTrees();
-            self.pending_arena.deinit();
+            self.releaseTransactionStorage();
         }
 
-        fn releaseBorrowedTrees(self: *NamespaceTxn) void {
+        fn releaseTransactionStorage(self: *NamespaceTxn) void {
+            for (self.pending_values.items) |lease| lease.release(self.allocator);
+            self.pending_arena.deinit();
             for (self.borrowed_trees.items) |*tree| tree.release(self.allocator);
             self.borrowed_trees.deinit(self.allocator);
             self.borrowed_trees = .empty;
@@ -1479,8 +1480,7 @@ pub const Backend = struct {
             self.backend.mutex.unlock();
             self.rc = null;
             self.closed = true;
-            self.releaseBorrowedTrees();
-            self.pending_arena.deinit();
+            self.releaseTransactionStorage();
         }
 
         /// Stages `resolver` (see `Resolver`); the caller keeps it alive
@@ -1584,12 +1584,21 @@ pub const Backend = struct {
             if (self.read_only) return error.ReadOnly;
             if ((self.backend.tipReads() and isTipNamespace(namespace.name)) or isStagedOnly(namespace.name)) return self.stage(namespace, key, value, false);
             if (self.read_since_write) try self.borrowed_trees.ensureUnusedCapacity(self.allocator, 1);
-            self.replaceTree(try self.rc.?.state.tree.put(self.allocator, namespace.name, key, value));
-            try self.pending.append(self.pending_arena.allocator(), .{
-                .namespace = try dupeOpt(self.pending_arena.allocator(), namespace.name),
-                .key = try self.pending_arena.allocator().dupe(u8, key),
-                .value = try self.pending_arena.allocator().dupe(u8, value),
-            });
+            const arena = self.pending_arena.allocator();
+            try self.pending.ensureUnusedCapacity(arena, 1);
+            const name = try dupeOpt(arena, namespace.name);
+            const pending_key = try arena.dupe(u8, key);
+            const large = value.len >= ordered.min_lease_bytes;
+            if (large) try self.pending_values.ensureUnusedCapacity(arena, 1);
+            const small_copy = if (large) null else try arena.dupe(u8, value);
+            const next = try self.rc.?.state.tree.put(self.allocator, namespace.name, key, value);
+            const pending_value = small_copy orelse blk: {
+                const lease = next.retainValue(namespace.name, key) orelse unreachable;
+                self.pending_values.appendAssumeCapacity(lease);
+                break :blk lease.bytes();
+            };
+            self.replaceTree(next);
+            self.pending.appendAssumeCapacity(.{ .namespace = name, .key = pending_key, .value = pending_value });
         }
 
         /// Stages a `tip_namespace` mutation for the sink without touching
@@ -2017,6 +2026,29 @@ test "native catalog backend supports prefix cursors over a namespace" {
         found = try cursor.next();
     }
     try std.testing.expectEqual(@as(usize, 2), count);
+}
+
+test "native catalog backend pins pending segment values independently through replacement and deletion" {
+    const a = std.testing.allocator;
+    var test_sink = TestSink{ .allocator = a };
+    defer test_sink.deinit();
+    var backend = try Backend.init(a, .{ .sink = test_sink.sink(), .scope = "index" });
+    defer backend.close();
+    const ns: backend_types.Namespace = .{ .name = "segments" };
+    for ([_]bool{ false, true }) |commit| {
+        var txn = try backend.beginWrite();
+        defer txn.abort();
+        var value: [ordered.min_lease_bytes]u8 = @splat(17);
+        try txn.put(ns, "segment", &value);
+        const original = txn.pending.items[0].value;
+        try std.testing.expect(original.ptr == txn.rc.?.state.tree.get(ns.name, "segment").?.ptr);
+        @memset(&value, 42);
+        try txn.put(ns, "segment", &value);
+        try txn.delete(ns, "segment");
+        try std.testing.expect(std.mem.allEqual(u8, original, 17));
+        try std.testing.expectEqualSlices(u8, &value, txn.pending.items[1].value);
+        if (commit) try txn.commit();
+    }
 }
 
 test "native catalog backend keeps a value read back in a write transaction alive across later writes" {

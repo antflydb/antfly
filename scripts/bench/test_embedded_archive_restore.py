@@ -69,3 +69,54 @@ def test_profile_preserves_retries_and_forwards_unrelated_diagnostics(capsys):
 def test_profile_rejects_missing_or_invalid_evidence(stderr):
     with pytest.raises(ValueError):
         parse_profile(stderr)
+
+
+def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
+    tmp_path, monkeypatch
+):
+    import json
+    import subprocess
+    from embedded_archive_restore import compare
+
+    baseline, candidate = tmp_path / "baseline", tmp_path / "candidate"
+    baseline.write_bytes(b"old")
+    candidate.write_bytes(b"new")
+    for name in ("backup.afe", "fixture.json", "archive-key.json", "restore-key.json"):
+        (tmp_path / name).write_text("test")
+
+    order = []
+
+    def run(command, *, env, **kwargs):
+        order.append(env["ANTFLY_LIBRARY"])
+        assert env["ANTFLY_LITE_RESTORE_PROFILE"] == "1"
+        if len(order) > 4:
+            (tmp_path / "backup.afe").write_bytes(b"changed")
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            json.dumps(
+                dict.fromkeys(
+                    (
+                        "restore_seconds",
+                        "restore_cpu_seconds",
+                        "peak_through_import_bytes",
+                        "peak_rss_bytes",
+                        "archive_restore_bytes_per_second",
+                        "restored_file_bytes",
+                    ),
+                    len(order),
+                )
+            ),
+            profile(),
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(ValueError, match="distinct"):
+        compare(tmp_path, baseline, baseline, 1)
+    result = compare(tmp_path, baseline, candidate, 2)
+    assert order == [
+        str(p.resolve()) for p in (baseline, candidate, candidate, baseline)
+    ]
+    assert result["median"]["baseline"]["peak_rss_bytes"] == 2.5
+    with pytest.raises(ValueError, match="fixture changed"):
+        compare(tmp_path, baseline, candidate, 1)
