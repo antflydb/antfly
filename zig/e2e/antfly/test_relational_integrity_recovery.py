@@ -2477,4 +2477,8 @@ def test_truncate_child_retires_external_parent_references(
         cluster.restart_cold_majority(metadata=False)
         base = cluster.data_api_urls[1]
         assert sql(f"SELECT id FROM {child}")["rows"] == [["2"]]
+        # The child and parent can recover their routes independently.
+        # Check both before the single-shot delete. An ambiguous mutation
+        # result cannot be retried as evidence of referential integrity.
+        assert sql(f"SELECT id FROM {parent}")["rows"] == [["7"]]
         assert sql(delete, allowed="23503")["code"] == "23503"
