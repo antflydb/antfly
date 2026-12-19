@@ -4327,6 +4327,7 @@ test "compiled timeline owner metadata adapter distinguishes absent decisions fr
     try std.testing.expect(try store.decidedStatementSplit(a, group, 9, .{}) == null);
     try std.testing.expectError(error.InvalidTableTransitionFence, store.statementSplitDelivery(a, group, 9, 303, @splat(1), .{}));
     try std.testing.expect(!try store.statementSplitPublished(group, 9, @splat(1), .{}));
+    try std.testing.expect(!try store.statementSplitMatches(group, .{ .table = 9, .transition = 1, .activation = @splat(1), .generation = 3, .active = true, .record = @splat(9) }, .{}));
 }
 
 test "compiled timeline owner survives remount and rejects obsolete apply" {

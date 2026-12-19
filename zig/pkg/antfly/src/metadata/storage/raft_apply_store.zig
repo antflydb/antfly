@@ -14340,6 +14340,7 @@ pub fn validateTransitionCommandDataGroupIds(command: TransitionCommand) !void {
         .remove_range => |record| try group_ids.requireDataGroupId(record.group_id),
         .advance_statement_split => |advance| {
             const record = advance.record;
+            try record.table_contract.validateForSplit();
             try group_ids.requireDataGroupId(record.source_group_id);
             try group_ids.requireDataGroupId(record.destination_group_id);
             if (record.source_group_id == record.destination_group_id or record.attempt_epoch == 0 or
@@ -35694,6 +35695,26 @@ pub const RaftApplyStore = struct {
 
     pub fn requireStatementActivation(self: *RaftApplyStore, group: u64, intent: statement_activation.Intent, budget: StatementBudget) !void {
         if (!try self.statementActivationMatches(group, intent.table, StatementActivationReceipt.from(intent).encode(), budget)) return error.InvalidTableTransitionFence;
+    }
+
+    // Read the activation, decision, fence and exact transition in one
+    // metadata snapshot. A Raft apply index can also name a stale no-op.
+    pub fn statementSplitMatches(self: *RaftApplyStore, group: u64, expected: apply_contract.StatementSplitStepCheck, budget: StatementBudget) !bool {
+        try budget.checkpoint();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var buf: [192]u8 = undefined;
+        const bytes = try stagingGet(&txn, try statementActivationKey(&buf, group, expected.table)) orelse return false;
+        const active = try StatementActivationReceipt.read(bytes) orelse return false;
+        if (active.table != expected.table or !std.meta.eql(active.digest, expected.activation)) return false;
+        if (try stagingGet(&txn, try statementSplitDecisionKey(&buf, group, expected.table)) != null) return false;
+        const fence = try self.loadTableTransitionFenceTxn(&txn, group, expected.table);
+        if (fence.generation != expected.generation or fence.active_count != @as(u32, @intFromBool(expected.active))) return false;
+        const row = try stagingGet(&txn, try splitTransitionKeyForGroup(&buf, group, expected.transition)) orelse return false;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(row, &digest, .{});
+        try budget.checkpoint();
+        return std.meta.eql(expected.record, digest);
     }
 
     pub fn statementSplitPublished(self: *RaftApplyStore, group: u64, table: u64, decision: [32]u8, budget: StatementBudget) !bool {
@@ -69253,6 +69274,17 @@ fn decodeTableTransitionFence(encoded: []const u8) !TableTransitionFence {
         );
     }
     return fence;
+}
+
+pub fn statementSplitStepCheck(a: std.mem.Allocator, advance: @FieldType(TransitionCommand, "advance_statement_split")) !apply_contract.StatementSplitStepCheck {
+    try validateTransitionCommandDataGroupIds(.{ .advance_statement_split = advance });
+    const bytes = try encodeSplitTransitionRecord(a, advance.record);
+    defer a.free(bytes);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+    const active = splitTransitionActive(advance.record);
+    const delta: u64 = @intFromBool(active != (advance.previous != null));
+    return .{ .table = advance.record.table_contract.table_id, .transition = advance.record.transition_id, .record = digest, .activation = advance.activation, .active = active, .generation = std.math.add(u64, advance.generation, delta) catch return error.InvalidTableTransitionFence };
 }
 
 fn statementSplitStep(previous: ?metadata.TransitionPhase, next: metadata.TransitionPhase) bool {

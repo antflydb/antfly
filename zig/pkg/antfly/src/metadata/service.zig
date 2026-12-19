@@ -11630,6 +11630,27 @@ pub const MetadataHttpService = struct {
         }
     };
 
+    /// Called only by the fenced timeline controller. The legacy split
+    /// reconciler has neither the activation receipt nor the captured term.
+    pub fn advanceStatementSplit(self: *MetadataHttpService, term: u64, advance: @FieldType(metadata_storage.TransitionCommand, "advance_statement_split"), context: api_operation.RequestContext) !void {
+        const request = try context.platformDeadline();
+        try request.ensureActive();
+        if (!metadata_api.statement_split_decoder_ready) return error.UnsupportedRaftBatchProtocolVersion;
+        if (request.deadline_ns == null) return error.InvalidTableTransitionFence;
+        if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
+        const expected = try @import("storage/raft_apply_store.zig").statementSplitStepCheck(self.alloc, advance);
+        const group = self.metadata_group_id;
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        const budget = @import("antfly_local_sources").api_routing_budget.RoutingBudget{ .deadline_ns = request.deadline_ns, .cancellation = request.cancellation };
+        try self.ensureLinearizableReadWithContext(request);
+        if (!try store.statementSplitMatches(group, expected, budget)) {
+            const receipt = try self.proposeTransitionCommandWithReceiptInContext(.{ .advance_statement_split = advance }, term, null, null, request, true, null);
+            try self.waitForTransitionAppliedWithContext(receipt, request);
+            if (!try store.statementSplitMatches(group, expected, budget)) return error.InvalidTableTransitionFence;
+        }
+        if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
+    }
+
     /// The controller passes the term under which it gathered the sealed
     /// cover. A stale proposal can commit as a no-op, so the applied index
     /// alone must never authorize a successor installation.
@@ -23239,6 +23260,35 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         try std.testing.expectError(error.InvalidTableTransitionFence, svc.loadStatementSplitDelivery(a, decision_term, 99, 303, @splat(0), request));
         try std.testing.expectError(error.NotLeader, svc.publishStatementSplit(decision_term + 1, invalid_publication, request));
         try std.testing.expectError(error.InvalidTableTransitionFence, svc.publishStatementSplit(decision_term, invalid_publication, request));
+        // Exercise admission on the real voter. Lost replies must not
+        // allocate another attempt. A stale phase cannot start rollback.
+        const definition = try store.getTable(a, group, 99) orelse return error.MissingStatementRoute;
+        defer metadata_table_manager.freeTable(a, definition);
+        const starting = try store.getTableTransitionFence(group, 99);
+        const namespace = transition_state.TransitionIdentity{ .shard_id = owner.shard, .range_id = owner.range };
+        var step: @FieldType(metadata_storage.TransitionCommand, "advance_statement_split") = .{
+            .activation = prior_cover.logicalDigest(),
+            .generation = starting.generation,
+            .previous = null,
+            .record = .{ .transition_id = 7, .attempt_epoch = 1, .source_group_id = owner.group, .destination_group_id = 101, .split_key = "m", .table_contract = .{ .table_id = 99, .table_name = "docs", .schema_json = definition.schema_json, .indexes_json = definition.indexes_json, .source_identity = namespace, .target_identity = namespace } },
+        };
+        try std.testing.expectError(error.NotLeader, svc.advanceStatementSplit(decision_term + 1, step, request));
+        try svc.advanceStatementSplit(decision_term, step, request);
+        try svc.advanceStatementSplit(decision_term, step, request);
+        step.generation += 1;
+        step.previous = .prepare;
+        step.record.phase = .bootstrap_peer;
+        try svc.advanceStatementSplit(decision_term, step, request);
+        step.record.phase = .rolling_back;
+        try std.testing.expectError(error.InvalidTableTransitionFence, svc.advanceStatementSplit(decision_term, step, request));
+        step.previous = .bootstrap_peer;
+        try svc.advanceStatementSplit(decision_term, step, request);
+        step.previous = .rolling_back;
+        step.record.phase = .rolled_back;
+        try svc.advanceStatementSplit(decision_term, step, request);
+        const released = try store.getTableTransitionFence(group, 99);
+        try std.testing.expectEqual(starting.generation + 2, released.generation);
+        try std.testing.expect(!released.active());
         try std.testing.expect(try store.decidedStatementSplit(a, group, 99, .{}) == null);
         try std.testing.expect(!try store.hasStatementFrontier(group, head.table));
         return;

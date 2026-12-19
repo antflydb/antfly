@@ -475,6 +475,10 @@ pub const RaftApplyStore = struct {
         return .{ .parent_key = bytes[0..32].*, .decision = try alloc.dupe(u8, bytes[32..]) };
     }
 
+    pub fn statementSplitMatches(self: *RaftApplyStore, group: u64, expected: contract.StatementSplitStepCheck, budget: ProjectionBudget) !bool {
+        return self.controlledProjection(bool, self.alloc, group, .{ .statement_split_matches = expected }, budget);
+    }
+
     pub fn statementSplitPublished(self: *RaftApplyStore, group: u64, table: u64, decision: [32]u8, budget: ProjectionBudget) !bool {
         return self.controlledProjection(bool, self.alloc, group, .{ .statement_split_published = .{ .table = table, .decision = decision } }, budget);
     }

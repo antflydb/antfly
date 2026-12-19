@@ -133,8 +133,15 @@ validation as separate gates.
   metadata commands. Verify stale digest, generation and phase rejection
   and both outcomes of the decision versus rollback race. The eight
   metadata and eight worker checks use the frontier commands above.
-- [ ] Recheck the projected verifier and mixed profile 7/8 peer set under
-  the runtime protocol filter. Verify service readback on a real voter.
+- [x] Main passed eight runtime preflight checks with
+  `zig build antfly-data-runtime-test -Dtest-filter="protocol preflight" -Dstrip=true -j1`.
+  This compiles the projected verifier and rejects peers advertising
+  profile 7. It does not exercise a live multi-owner installation.
+- [x] The frontier worker command passed eight checks including a real
+  metadata voter. The service repeated admission, advanced to bootstrap,
+  rejected a stale rollback and completed rollback from the right phase.
+  A point read compares activation, fence and encoded transition after
+  apply. A committed no-op cannot authorize the next phase.
 - [ ] Exercise local and remote delivery against fresh leaders. Include
   a copied daughter, a shortened source and an unchanged neighbor.
   Verify preflight, replay and lost replies at each real Raft owner.

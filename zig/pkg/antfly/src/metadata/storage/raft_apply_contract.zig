@@ -438,6 +438,15 @@ pub const StatementProtocolObservation = struct {
 
 pub const PendingStatementPage = struct { after: u64, table: ?u64 };
 
+pub const StatementSplitStepCheck = struct {
+    table: u64,
+    transition: u64,
+    activation: [32]u8,
+    generation: u64,
+    active: bool,
+    record: [32]u8,
+};
+
 pub const CatalogProjectionRequest = union(enum) {
     statement_protocol: void,
     // Closed extension-family projections use the existing owned JSON CABI.
@@ -634,6 +643,7 @@ pub const CatalogProjectionRequest = union(enum) {
     // historical 32-byte public key. Partition keys need not be UTF-8.
     statement_split_decision: u64,
     statement_split_delivery: struct { table: u64, receiver: u64, expected: [32]u8 },
+    statement_split_matches: StatementSplitStepCheck,
     statement_split_published: struct { table: u64, decision: [32]u8 },
     statement_activation_matches: struct { table: u64, receipt: [124]u8 },
     statement_preparation: u64,

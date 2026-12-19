@@ -2860,7 +2860,7 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.statementBase(group_id, input.incarnation, input.table, input.ids, ranges, budget) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
-                .statement_pending_page, .statement_activation_matches, .statement_split_page, .statement_split_decision, .statement_split_delivery, .statement_split_published => {
+                .statement_pending_page, .statement_activation_matches, .statement_split_page, .statement_split_decision, .statement_split_delivery, .statement_split_matches, .statement_split_published => {
                     if (request.control.version != kernel_owner_abi.query_abi_version) break :blk .invalid_abi;
                     const budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget = .{
                         .deadline_ns = if (request.control.has_execution_deadline != 0) request.control.execution_deadline_ns else null,
@@ -2886,6 +2886,10 @@ pub fn metadataApplyStoreProjection(
                             const bytes = std.mem.concat(alloc, u8, &.{ &value.parent_key, value.decision }) catch |err| break :blk storageOwnerStatusFromError(err);
                             out_json.* = .{ .ptr = bytes.ptr, .len = @intCast(bytes.len) };
                             break :blk .ok;
+                        },
+                        .statement_split_matches => |input| {
+                            const matches = handle.store.statementSplitMatches(group_id, input, budget) catch |err| break :blk storageOwnerStatusFromError(err);
+                            break :blk metadataProjectionJson(alloc, out_json, matches);
                         },
                         .statement_split_published => |input| {
                             const published = handle.store.statementSplitPublished(group_id, input.table, input.decision, budget) catch |err| break :blk storageOwnerStatusFromError(err);

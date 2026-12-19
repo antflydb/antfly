@@ -1183,6 +1183,13 @@ Only catalog publication can finalize the split. The ordinary reconciler
 must stay gated until it can deliver these commands and the ordered
 freeze, copy and release operations end to end.
 
+For every step, verify the outcome with a single metadata read
+transaction. Compare the expected activation, resulting fence generation,
+active count and digest of the exact transition record. Refuse a step if
+a decision is already durable. Check leadership before and after this
+read. Duplicate delivery can acknowledge the same state without adding
+a new admission or consuming another attempt.
+
 The stored drain and installation commands retain decoder format 5.
 Negotiated data peer profile 8 requires atomic narrowing and binds the
 daughter checkpoint position. Profile 7 only knows the original
