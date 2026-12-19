@@ -128,7 +128,7 @@ pub fn checkAuthorized(alloc: std.mem.Allocator, observed: Observation, context:
     for (context.retained_entries[lower..]) |entry| {
         if (entry.entry_type != .normal) {
             pending_configuration = true;
-        } else if (@import("statement_entry.zig").sealAction(entry.data) != null) {
+        } else if (@import("statement_entry.zig").sealAction(entry.data) != null or @import("statement_entry.zig").sourceRollback(entry.data)) {
             changing_seal = true;
         } else if (drains(entry.data)) {
             draining = true;
@@ -184,7 +184,8 @@ pub fn checkAuthorized(alloc: std.mem.Allocator, observed: Observation, context:
             return error.MembershipChangeFenced;
         } else if (observed.installed()) {
             if (context.origin != .local or uncertain or pending_configuration or fenced) return error.MembershipChangeFenced;
-            if (@import("statement_entry.zig").sealAction(entry.data)) |action| {
+            const action = @import("statement_entry.zig").sealAction(entry.data);
+            if (action != null or @import("statement_entry.zig").sourceRollback(entry.data)) {
                 if (observed.isSealed() != (action == .release) or lower != context.retained_entries.len)
                     return error.MembershipChangeFenced;
                 if (comptime @hasField(raft.ProposalAdmission.Context, "request_id")) {

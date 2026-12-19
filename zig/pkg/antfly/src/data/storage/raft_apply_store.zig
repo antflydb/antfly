@@ -870,9 +870,16 @@ pub const RaftApplyStore = struct {
     // or accept ordinary data through this preflight.
     fn checkHandoffAtPrefix(prefix: StatementPrefix, a: std.mem.Allocator, entry: replication_apply.DecodedCommittedEntry) !void {
         const action = @import("../statement_entry.zig").sealAction(entry.data);
-        if (action == null and !statement_control.changesRoute(entry.data)) return error.InvalidTimelineRecord;
+        const rollback = @import("../statement_entry.zig").sourceRollback(entry.data);
+        if (!rollback and action == null and !statement_control.changesRoute(entry.data)) return error.InvalidTimelineRecord;
         const decoded = try describeDecodedEntries(prefix, a, &.{entry}, entry.index - 1, true, null);
         defer freeEntryMetadata(a, decoded);
+        if (rollback) {
+            const effect = decoded.statement_effect orelse return error.InvalidTimelinePosition;
+            if (effect.index != entry.index or effect.term != entry.term or decoded.statement_seal != null or
+                decoded.operations.len != 1 or decoded.operations[0] != .rollback_split) return error.InvalidTimelineRecord;
+            return;
+        }
         if (action) |requested| {
             const effect = decoded.statement_effect orelse return error.InvalidTimelinePosition;
             if (effect.index != entry.index or effect.term != entry.term or
@@ -2583,7 +2590,10 @@ pub const RaftApplyStore = struct {
         var start: usize = 0;
         if (row_outcome == null and receipt == null) {
             for (decoded_entries, 0..) |entry, i| {
-                if (i == start or entry.entry_type != .normal or @import("../statement_entry.zig").sealAction(entry.data) != .freeze) continue;
+                const ordered = @import("../statement_entry.zig");
+                if (i == start) continue;
+                const after_rollback = decoded_entries[i - 1].entry_type == .normal and ordered.sourceRollback(decoded_entries[i - 1].data);
+                if (!after_rollback and (entry.entry_type != .normal or (ordered.sealAction(entry.data) != .freeze and !ordered.sourceRollback(entry.data)))) continue;
                 const part = decoded_entries[start..i];
                 const encoded = try replication_apply.encodeDecodedEntries(self.alloc, part);
                 defer self.alloc.free(encoded);
@@ -3135,6 +3145,16 @@ pub const RaftApplyStore = struct {
                         const target = try record.forEntry(owner.group, .{ .term = entry.term, .index = entry.index });
                         var stamped = try @import("../statement_entry.zig").decode(alloc, target, entry.data);
                         defer stamped.deinit(alloc);
+                        if (stamped.rollback) |rollback| {
+                            if (!std.meta.eql(rollback.prior, record.logical_digest)) return error.InvalidTimelineOwner;
+                            if (operations.items.len != 0 or invalidate_projection) return error.SplitSourceProjectionNotReady;
+                            // The first delivery restores the original range. After
+                            // an election a repeated barrier must prove that this
+                            // exact attempt already rolled back before signing.
+                            try shard_state_store.checkStatementRollback(owner.store, alloc, owner.group, rollback, record.bounds, stamped.seal != null);
+                            try operations.ensureUnusedCapacity(alloc, 1);
+                            operations.appendAssumeCapacity(.{ .rollback_split = .{ .transition_id = rollback.transition, .attempt_epoch = rollback.attempt, .new_shard_id = rollback.destination, .split_key = try alloc.dupe(u8, rollback.boundary) } });
+                        }
                         if (stamped.seal) |cmd| {
                             if (!std.meta.eql(cmd.prior_cut, record.logical_digest) or !std.meta.eql(cmd.seal.bounds, record.bounds))
                                 return error.InvalidTimelineOwner;
@@ -4277,6 +4297,67 @@ pub fn checkStatementSuccessor(store: *docstore.DocStore, route: *const @import(
     try std.testing.expectEqualDeep(route.*, decoded.install.?.record);
     try std.testing.expect(decoded.install.?.replacement != null);
     try std.testing.expectEqualDeep(route.installed, decoded.statement_effect.?);
+}
+
+pub fn checkStatementRetirement(store: *docstore.DocStore, route: *const @import("../statement_route.zig").Record, request: shard_state_store.SplitSealRequest) !void {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const ordered = @import("../statement_entry.zig");
+    const prefix = RaftApplyStore.StatementPrefix{ .store = store, .group = 91 };
+    const head = blk: {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        break :blk try shard_state_store.statementHeadTxn(&read, 91);
+    };
+    const cmd = ordered.SealCommand{
+        .action = .release,
+        .prior_cut = request.prior_cut,
+        .predecessor = head.position,
+        .seal = head.seal.?,
+        .split = .{ .transition_id = request.ack.transition_id, .attempt_epoch = request.ack.attempt_epoch, .destination_group_id = request.ack.destination_group_id, .delta_sequence = request.ack.delta_sequence, .destination_bounds = request.destination_bounds },
+    };
+    const inner = try cmd.encode(a, route.target());
+    defer a.free(inner);
+    const rollback = ordered.SourceRollback{ .transition = request.ack.transition_id, .attempt = request.ack.attempt_epoch, .destination = request.ack.destination_group_id, .prior = request.prior_cut, .boundary = "doc:m" };
+    const bytes = try rollback.encode(a, inner);
+    defer a.free(bytes);
+    const entry = replication_apply.DecodedCommittedEntry{ .term = 3, .index = 32, .entry_type = .normal, .data = bytes };
+    try RaftApplyStore.checkHandoffAtPrefix(prefix, a, entry);
+    var wrong = rollback;
+    wrong.boundary = "doc:n";
+    const invalid = try wrong.encode(a, inner);
+    defer a.free(invalid);
+    var stale = entry;
+    stale.data = invalid;
+    try testing.expectError(error.ConflictingSplitTransition, RaftApplyStore.checkHandoffAtPrefix(prefix, a, stale));
+    const folded = try RaftApplyStore.describeDecodedEntries(prefix, a, &.{entry}, 31, true, null);
+    defer RaftApplyStore.freeEntryMetadata(a, folded);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var writes: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
+    var deletes: std.ArrayListUnmanaged([]u8) = .empty;
+    try shard_state_store.stageStatementHead(scratch, 91, folded.statement_effect.?, folded.statement_seal, &writes);
+    try shard_state_store.appendOperationEffects(store, scratch, 91, folded.operations, &writes, &deletes);
+    try testing.expectEqualStrings("doc:m", (try shard_state_store.currentRange(store, scratch, 91)).end);
+    try shard_state_store.putOwnedBatch(store, scratch, writes.items, deletes.items);
+    try testing.expectEqualStrings("", (try shard_state_store.currentRange(store, scratch, 91)).end);
+    try testing.expect(try shard_state_store.currentSplitState(store, scratch, 91) == null);
+    try testing.expect((try shard_state_store.currentSplitTerminal(store, scratch, 91)).?.outcome == .rolled_back);
+    // A lost reply uses a fresh ordered close on the terminal prefix.
+    const close = try ordered.encode(a, route.target(), .{ .close = @fromBackingInt(1 << 90) }, null);
+    defer a.free(close);
+    const retry = try rollback.encode(a, close);
+    defer a.free(retry);
+    const repeated = replication_apply.DecodedCommittedEntry{ .term = 4, .index = 33, .entry_type = .normal, .data = retry };
+    try RaftApplyStore.checkHandoffAtPrefix(prefix, a, repeated);
+    wrong = rollback;
+    wrong.attempt += 1;
+    const conflict = try wrong.encode(a, close);
+    defer a.free(conflict);
+    stale = repeated;
+    stale.data = conflict;
+    try testing.expectError(error.ConflictingSplitTransition, RaftApplyStore.checkHandoffAtPrefix(prefix, a, stale));
 }
 
 pub fn checkStatementSeal(store: *docstore.DocStore, route: *const @import("../statement_route.zig").Record, request: shard_state_store.SplitSealRequest) !void {

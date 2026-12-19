@@ -1268,10 +1268,23 @@ read. Duplicate delivery can acknowledge the same state without adding
 a new admission or consuming another attempt.
 
 The stored drain and installation commands retain decoder format 5.
-Negotiated data peer profile 8 requires atomic narrowing and binds the
-daughter checkpoint position. Profile 7 only knows the original
-successor command. Check every applying replica again before any
-transition. Only the qualification build advertises this capability.
+Peer profile 8 introduced atomic narrowing and bound the daughter
+checkpoint position. Profile 9 also restores the raw source range on
+rollback. Check every applying replica again before any transition.
+Only the qualification build advertises this capability.
+
+The metadata leader requests `restore_and_retire` so an older owner
+cannot acknowledge by releasing the seal alone. The source pairs the
+ordered release or unsealed close with the exact transition, attempt,
+destination, prior cut and binary boundary. Both proposal and replay
+check the original range digest against the installed route. Restore
+the raw range, remove delta and acknowledgment state and persist the
+terminal identity in the same raw batch as the new effect position.
+The native owner retained the original range throughout. Wait for its
+matching applied position before signing. A retry after a lost reply
+uses a new close and requires the matching rolled-back terminal plus
+full restored bounds. Other parent groups need only their ordinary
+release or close.
 
 A delivery request names a table, group and decision digest. The data
 leader resolves the committed SSD1 and historical parent key together

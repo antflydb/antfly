@@ -205,7 +205,9 @@ pub const StatementInstaller = struct {
 /// The request identifies durable metadata. It never supplies the
 /// placement, predecessor, signing key or a purported Raft position.
 const StatementInstallRequest = struct {
-    parent: ?enum { freeze, retire } = null,
+    // Older parents only release a seal. They must reject this request
+    // instead of signing before the source restores its raw range.
+    parent: ?enum { freeze, restore_and_retire } = null,
     successor: bool = false,
     drain: bool = false,
     inspect: bool = false,
@@ -233,11 +235,11 @@ pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator,
     _ = try remainingDeadlineTimeoutMs(deadline_ns);
     if (parsed.value.parent) |action| {
         const handle = installer.parent orelse return error.InvalidInstallRequest;
-        const reply = try handle(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns, action == .retire);
+        const reply = try handle(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns, action == .restore_and_retire);
         return switch (reply) {
             .frozen => |proof| if (action == .freeze) .{ .frozen = try FrozenWire.encode(proof) } else error.InvalidInstallRequest,
             .moved => |proof| if (action == .freeze) .{ .moved = proof } else error.InvalidInstallRequest,
-            .retired => |proof| if (action == .retire) .{ .retired = proof } else error.InvalidInstallRequest,
+            .retired => |proof| if (action == .restore_and_retire) .{ .retired = proof } else error.InvalidInstallRequest,
         };
     }
     if (parsed.value.successor) {
@@ -284,7 +286,7 @@ fn fetchInstallationReply(client: *http_client_mod.ApiHttpClient, base_uri: []co
     const request = StatementInstallRequest{
         .parent = switch (mode) {
             .freeze => .freeze,
-            .retire => .retire,
+            .retire => .restore_and_retire,
             else => null,
         },
         .inspect = mode == .inspect or mode == .drain,
@@ -6959,7 +6961,7 @@ fn implementationTests() type {
             enabled.parent = Receiver.receiveParent;
             for ([_]bool{ false, true }) |retire| {
                 var parent = command;
-                parent.parent = if (retire) .retire else .freeze;
+                parent.parent = if (retire) .restore_and_retire else .freeze;
                 const input = try std.json.Stringify.valueAlloc(a, parent, .{});
                 defer a.free(input);
                 const before = receiver.calls;

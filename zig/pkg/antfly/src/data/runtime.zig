@@ -15526,10 +15526,20 @@ pub const DataServer = struct {
         const sealing = !retire;
         const already_sealed = sealing and point.seal != null;
         const permit = SplitPermit{ .term = before.term, .index = before.applied_index + 1, .bytes = if (already_sealed) "" else blk: {
-            if (!sealing and point.seal == null) break :blk try entries.encode(a, target, .{ .close = point.closed }, null);
-            const seal = try entries.SealCommand.forMountedSplit(&plan, group, authorization.sequence, point, if (sealing) .freeze else .release, if (retire) binding.root else null);
-            const encoded = try seal.encode(a, target);
-            try store.checkStatementHandoff(group, before.term, before.applied_index + 1, encoded);
+            const inner = if (retire and point.seal == null)
+                try entries.encode(a, target, .{ .close = point.closed }, null)
+            else
+                try (try entries.SealCommand.forMountedSplit(&plan, group, authorization.sequence, point, if (sealing) .freeze else .release, if (retire) binding.root else null)).encode(a, target);
+            const source_abort = retire and group == authorization.split.source;
+            const encoded = if (source_abort) try (entries.SourceRollback{
+                .transition = authorization.split.transition,
+                .attempt = authorization.split.attempt,
+                .destination = authorization.split.destination.group,
+                .prior = prior.logicalDigest(),
+                .boundary = authorization.split.boundary,
+            }).encode(a, inner) else inner;
+            if (source_abort or point.seal != null or sealing)
+                try store.checkStatementHandoff(group, before.term, before.applied_index + 1, encoded);
             break :blk encoded;
         }, .previous = digest, .kind = if (sealing) .freeze else if (point.seal != null) .release else .close };
         const challenge = if (sealing) plan.plan else try Retirement.mountedChallenge(grant.retirement orelse return error.InvalidTableTransitionFence, route, mounted);

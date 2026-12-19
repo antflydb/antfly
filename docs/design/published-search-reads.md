@@ -77,6 +77,20 @@ validation as separate gates.
   the storage suite also round-tripped a legacy pending split after a
   V4 no-op. Use `zig build antfly-statement-frontier-test antfly-statement-frontier-worker-test antfly-data-runtime-test -Dtest-filter='protocol preflight' -Dstrip=true -j1`.
   For the compiled adapter run `zig build history-resolution-routed-test -Dstorage-owner-source-test-filter='compiled timeline owner' -Dstrip=true -j1`.
+- [x] Check main `e6d7692eae` against #2164 with enlistment checks.
+  Run the activated procedure with `-k distributed-120000` and
+  `ANTFLY_HOURLY_FORCE_SCAN=1 ANTFLY_HOURLY_BATCHES=120 ANTFLY_STATEMENT_PHASES=1 ANTFLY_HOURLY_RETIREMENT=1`.
+  Four readers, 16 shards, 120,000 rows. All 256 reads passed including
+  15 forced scans, with up to ten commits during a scan. All 144
+  transactions retired. No histogram errors or post-activation failures.
+  Six 503 probes during the 3.161 s activation. Throughput 2.96 reads/s,
+  read p99 6395 ms, write p99 1028 ms across 86.362 s. Sampling the data
+  process and its replica directory every four seconds (63 samples)
+  measured peak RSS of 1,542,688 KiB and disk usage of 458,452 KiB.
+  These process totals do not isolate retained generation costs.
+  `test_hourly_failover.py` passed in 23.81 s. The nine metadata worker
+  tests covered a binary split key and blocked enlistment until rollback.
+  Keep the separate backport timeout and online split gates open.
 - [x] Integrate upstream HBC (#2149). In the merge at `98b5e6d276`,
   `zig build statement-admission-test -Dstrip=true -j1` passed 20/20.
   A pending vote limits the old image to the half-open interval ending

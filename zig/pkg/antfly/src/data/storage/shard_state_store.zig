@@ -1975,6 +1975,39 @@ pub fn splitSealTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group
     return splitSealForRouteTxn(txn, alloc, group, &route.value, request);
 }
 
+pub fn checkStatementRollback(store: *docstore.DocStore, alloc: std.mem.Allocator, group: u64, rollback: @import("../statement_entry.zig").SourceRollback, bounds: [32]u8, sealed: bool) !void {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    try checkStatementRollbackTxn(&read, arena.allocator(), group, rollback, bounds, sealed);
+}
+
+fn checkStatementRollbackTxn(tx: *docstore.DocStore.Txn, a: std.mem.Allocator, group: u64, rollback: @import("../statement_entry.zig").SourceRollback, bounds: [32]u8, sealed: bool) !void {
+    const routed = try currentRangeTxn(tx, a, group);
+    const key = try groupSplitStateKeyAlloc(a, group);
+    const active = if (tx.get(key)) |bytes| try decodeSplitStateAlloc(a, bytes) else |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+    const terminal_key = try groupSplitTerminalKeyAlloc(a, group);
+    const terminal = if (tx.get(terminal_key)) |bytes| try decodeSplitTerminalAlloc(a, bytes) else |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+    if (active) |state| {
+        try validateSplitIdentity(state, rollback.transition, rollback.attempt, rollback.destination, rollback.boundary);
+        if (terminal) |prior| if (prior.attempt_epoch >= state.attempt_epoch) return error.ConflictingSplitTransition;
+    } else {
+        const done = terminal orelse return error.ConflictingSplitTransition;
+        try validateSplitTerminalIdentity(done, rollback.transition, rollback.attempt, rollback.destination, rollback.boundary);
+        if (done.outcome != .rolled_back or sealed) return error.ConflictingSplitTransition;
+    }
+    const original = try snapshotDocumentRange(group, routed, active);
+    const digest = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest;
+    if (!std.meta.eql(digest(original.start, original.end), bounds)) return error.InvalidTimelineOwner;
+}
+
 fn splitSealForRouteTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group: u64, record: *const statement_route.Record, request: SplitSealRequest) !statement_visibility.SourceSeal {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -5769,6 +5802,34 @@ test "shard state snapshot recovers the installed statement route after owner re
                 errdefer txn.abort();
                 _ = try receipts.stageSeal(&txn, .{ .owner = owner, .term = head.position.term, .index = head.position.index, .predecessor = 30 }, 1, .freeze, head.seal.?);
                 try txn.commit();
+            }
+            {
+                const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/abort-projection", .{target_tmp.sub_path}, 0);
+                defer a.free(path);
+                var aborted = try docstore.DocStore.open(a, path.ptr, .{});
+                defer aborted.close();
+                try installNativeSnapshotStreamIntoEmptyStore(&aborted, a, 91, incoming_split, &checkpoint, &.{});
+                var probe = std.heap.ArenaAllocator.init(a);
+                defer probe.deinit();
+                const scratch = probe.allocator();
+                const abort_id = @import("../statement_entry.zig").SourceRollback{ .transition = 7001, .attempt = 1, .destination = 92, .prior = request.prior_cut, .boundary = "doc:m" };
+                {
+                    var tx = try aborted.beginWriteTxn();
+                    defer tx.abort();
+                    try checkStatementRollbackTxn(&tx, scratch, 91, abort_id, recovered.value.bounds, false);
+                    const key = try groupSplitStateKeyAlloc(scratch, 91);
+                    var bad = try decodeSplitStateAlloc(scratch, try tx.get(key));
+                    bad.original_range_end = "doc:z";
+                    try tx.put(key, try encodeSplitStateAlloc(scratch, bad));
+                    try std.testing.expectError(error.InvalidTimelineOwner, checkStatementRollbackTxn(&tx, scratch, 91, abort_id, recovered.value.bounds, false));
+                }
+                try @import("raft_apply_store.zig").checkStatementRetirement(&aborted, &recovered.value, request);
+                {
+                    var tx = try aborted.beginWriteTxn();
+                    defer tx.abort();
+                    try tx.put(try groupRangeKeyAlloc(scratch, 91), try range_state.encodeRangeAlloc(scratch, .{ .start = "", .end = "doc:m" }));
+                    try std.testing.expectError(error.InvalidTimelineOwner, checkStatementRollbackTxn(&tx, scratch, 91, abort_id, recovered.value.bounds, false));
+                }
             }
             try installNativeSnapshotStreamIntoEmptyStore(&projection, a, 91, incoming_split, &checkpoint, &.{});
             {
