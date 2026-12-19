@@ -3346,23 +3346,18 @@ test "elementView is exempt from the borrowed-operand check and defers like any 
     try std.testing.expectEqual(Class.lazy, comptime classify(.elementView));
 }
 
-extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-extern fn unsetenv(name: [*:0]const u8) c_int;
-
-/// Metal's `fromFloat32Shape` keeps a tiny host array off the device unless
-/// asked, so `cb.elementView` (device-only on Metal and CUDA) has nothing
-/// to view. Force the upload for these synthetic fixtures; CUDA ignores
-/// the variable and always uploads.
-fn forceMetalFloat32Upload() void {
-    _ = setenv("ANTFLY_METAL_UPLOAD_FLOAT32_INPUTS", "1", 1);
-}
-fn restoreMetalFloat32Upload() void {
-    _ = unsetenv("ANTFLY_METAL_UPLOAD_FLOAT32_INPUTS");
+/// Metal's `fromFloat32Shape` keeps a host array off the device unless
+/// asked, so `elementView` would have nothing to view. The environment
+/// switch is cached per process, so set the backend's own flag.
+fn forceMetalFloat32Upload(cb: ops.ComputeBackend) void {
+    if (comptime !@import("build_options").enable_metal) return;
+    if (cb.kind() != .metal) return;
+    const compute: *@import("../ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
+    compute.upload_f32_inputs = true;
 }
 
 fn checkElementViewSurvivesParentFree(cb: ops.ComputeBackend, _: ops.ComputeBackend) !void {
-    forceMetalFloat32Upload();
-    defer restoreMetalFloat32Upload();
+    forceMetalFloat32Upload(cb);
     const a = std.testing.allocator;
     const plan = try PlanCompute.create(a, cb, .{});
     defer plan.destroy();
@@ -3415,8 +3410,7 @@ test "elementView survives its parent being freed within the same plan forward, 
 }
 
 fn checkElementViewOrdersAroundCopyElements(cb: ops.ComputeBackend, _: ops.ComputeBackend) !void {
-    forceMetalFloat32Upload();
-    defer restoreMetalFloat32Upload();
+    forceMetalFloat32Upload(cb);
     const a = std.testing.allocator;
     const parent = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &.{ 2, 4 });
     defer cb.free(parent);
