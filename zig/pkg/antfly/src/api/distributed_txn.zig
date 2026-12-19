@@ -3638,6 +3638,8 @@ fn executeMultiTableCommitOnce(
 
 const coordinator_resolution_timeout_ns: u64 = 5 * std.time.ns_per_s;
 const coordinator_resolution_retry_ns: u64 = 25 * std.time.ns_per_ms;
+const coordinator_first_probe_ns: u64 = std.time.ns_per_s;
+const coordinator_first_retry_ns: u64 = 2 * std.time.ns_per_s;
 
 /// Resolve an ambiguous coordinator submission without changing transaction
 /// identity. Status is probed after every failed submission; retries are
@@ -3672,12 +3674,20 @@ fn resolveCoordinatorDecisionAfterFailureUntil(
     var last_resolve_error = initial_resolve_error;
     var last_status_error: ?anyerror = null;
     while (true) {
+        // A stale leader can consume the entire recovery budget waiting for
+        // a read index. Leave time for one idempotent resolve and a fresh
+        // status read if that resolve also loses its reply. Neither a timeout
+        // nor an enrichment retry is evidence of a durable decision.
+        const probe_deadline = if (attempts == 1)
+            @min(deadline_ns, platform_time.monotonicNs() +| coordinator_first_probe_ns)
+        else
+            deadline_ns;
         const status: ?db_mod.types.TxnStatus = worker.statusGroupWithRequest(
             alloc,
             participant.group_id,
             participant.table_name,
             participant.statusRequest(decision.txn_id),
-            deadline_ns,
+            probe_deadline,
         ) catch |status_err| status_failure: {
             last_status_error = status_err;
             break :status_failure null;
@@ -3701,7 +3711,11 @@ fn resolveCoordinatorDecisionAfterFailureUntil(
         // cancellation cannot prove the first commit was not accepted. This
         // bounded recovery loop has its own deadline and repeats only the
         // exact same idempotent decision.
-        worker.resolveGroupUntil(alloc, participant.group_id, participant.table_name, decision, deadline_ns) catch |retry_err| {
+        const retry_deadline = if (attempts == 2)
+            @min(deadline_ns, platform_time.monotonicNs() +| coordinator_first_retry_ns)
+        else
+            deadline_ns;
+        worker.resolveGroupUntil(alloc, participant.group_id, participant.table_name, decision, retry_deadline) catch |retry_err| {
             last_resolve_error = retry_err;
             const now_ns = platform_time.monotonicNs();
             if (now_ns < deadline_ns) sleepNs(@min(coordinator_resolution_retry_ns, deadline_ns - now_ns));
@@ -7742,6 +7756,9 @@ fn consumerTests() type {
             const Recorder = struct {
                 resolve_calls: usize = 0,
                 status_calls: usize = 0,
+                probe_deadline: u64 = 0,
+                retry_deadline: u64 = 0,
+                lose_retry: bool = false,
 
                 fn worker(self: *@This()) ParticipantWorker {
                     return .{ .ptr = self, .vtable = &.{
@@ -7762,19 +7779,25 @@ fn consumerTests() type {
                     try std.testing.expectEqual(db_mod.types.TxnStatus.committed, req.status);
                     try std.testing.expectEqual(@as(u64, 0), req.topology_epoch);
                     try std.testing.expectEqual(@as(u64, 10_001), req.commit_version);
-                    try std.testing.expectEqual(db_mod.types.SyncLevel.write, req.sync_level);
+                    try std.testing.expectEqual(if (self.lose_retry) db_mod.types.SyncLevel.enrichments else db_mod.types.SyncLevel.write, req.sync_level);
+                    if (self.lose_retry) return error.EnrichmentRetryInProgress;
                 }
                 fn status(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId) !db_mod.types.TxnStatus {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.status_calls += 1;
+                    if (self.status_calls == 2) return .committed;
                     return error.InjectedStatusFailure;
                 }
                 fn resolveUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64) !void {
                     try ensureDecisionRecoveryDeadline(deadline_ns);
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.retry_deadline = deadline_ns;
                     return try resolve(ptr, alloc, group_id, table_name, req);
                 }
                 fn statusUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: db_mod.types.TxnId, deadline_ns: u64) !db_mod.types.TxnStatus {
                     try ensureDecisionRecoveryDeadline(deadline_ns);
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (self.status_calls == 0) self.probe_deadline = deadline_ns;
                     return try status(ptr, alloc, group_id, table_name, txn_id);
                 }
             };
@@ -7791,6 +7814,22 @@ fn consumerTests() type {
             try std.testing.expectEqual(db_mod.types.TxnStatus.committed, status);
             try std.testing.expectEqual(@as(usize, 1), recorder.status_calls);
             try std.testing.expectEqual(@as(usize, 1), recorder.resolve_calls);
+
+            recorder = .{ .lose_retry = true };
+            const deadline = platform_time.monotonicNs() + coordinator_resolution_timeout_ns;
+            const confirmed = try resolveCoordinatorDecisionAfterFailureUntil(
+                std.testing.allocator,
+                recorder.worker(),
+                .{ .table_name = "docs", .group_id = 7001, .topology_epoch = 9 },
+                .{ .txn_id = txn_id, .commit_version = 10_001, .status = .committed, .topology_epoch = 0, .sync_level = .enrichments },
+                error.EnrichmentRetryInProgress,
+                deadline,
+            );
+            try std.testing.expectEqual(db_mod.types.TxnStatus.committed, confirmed);
+            try std.testing.expectEqual(@as(usize, 2), recorder.status_calls);
+            try std.testing.expectEqual(@as(usize, 1), recorder.resolve_calls);
+            try std.testing.expect(recorder.probe_deadline < recorder.retry_deadline);
+            try std.testing.expect(recorder.retry_deadline < deadline);
         }
 
         test "distributed txn bounds unresolved coordinator decision retries" {
