@@ -16,6 +16,7 @@
 """Regression tests for the local packaged qualification inventory."""
 
 import hashlib
+import sys
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -47,8 +48,8 @@ def results(path, names):
 def test_exact_inventory(tmp_path):
     path = tmp_path / "report.xml"
     for matrix, size in (
-        (local.SERVER, 29),
-        (local.SIGNED_SERVER, 31),
+        (local.SERVER, 31),
+        (local.SIGNED_SERVER, 33),
         (local.ARCHIVE, 1),
         (local.SDK_RECOVERY, 15),
     ):
@@ -185,7 +186,7 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch):
     report = local.qualify(*tools)
     assert calls == [local.E2E, local.EMBEDDED]
     assert report["scope"] == "local-loopback"
-    assert len(report["passed"]) == 30
+    assert len(report["passed"]) == 32
     assert "signed_recovery" not in report
     assert report["sha256"]["released"] == tools[3]
 
@@ -240,7 +241,7 @@ def test_signed_matrix_requires_both_coordinators_and_stable_libcrypto(
         return
     report = local.qualify(*tools, openssl_library=library)
     assert report["sha256"]["libcrypto"] == hashlib.sha256(b"local library").hexdigest()
-    assert len(report["passed"]) == 32
+    assert len(report["passed"]) == 34
     assert report["signed_recovery"] == TIMINGS
     for coordinator in ("data", "metadata"):
         assert (
@@ -277,3 +278,69 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
     report = local.qualify(*tools, embedded_library=library)
     assert report["sha256"]["embedded"] == hashlib.sha256(b"embedded").hexdigest()
     assert set(local.expected_cases(local.SDK_RECOVERY)) <= set(report["passed"])
+
+
+@pytest.mark.parametrize(
+    "focus,count,expected_tools",
+    [
+        ("managed-grants", 5, {"antfly"}),
+        ("managed-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
+    ],
+)
+def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
+    monkeypatch.setenv("ANTFLY_PRE_FIELD_ROLES_BIN", "ambient")
+    monkeypatch.setenv("AWS_PROFILE", "ambient")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--collect-only")
+    matrix = local.FOCUSED[focus]
+    expected = local.expected_cases(matrix)
+    assert len(expected) == count
+    if focus == "managed-checkpoints":
+        assert expected <= local.expected_cases(local.SERVER)
+    calls = []
+
+    def run(command, *, cwd, env, **kwargs):
+        assert cwd == local.E2E
+        assert env["ANTFLY_BIN"] == str(tools[0])
+        assert not {
+            "ANTFLY_PRE_FIELD_ROLES_BIN",
+            "AWS_PROFILE",
+            "PYTEST_ADDOPTS",
+            "ANTFLY_RELEASED_LAKE_BIN",
+            "ANTFLY_S3_TEST_TLS_PROXY",
+        }.intersection(env)
+        assert ("ANTFLY_HAPROXY" in env) == ("haproxy" in expected_tools)
+        assert ("ANTFLY_PQ_OPENSSL" in env) == ("openssl" in expected_tools)
+        selectors = {arg for arg in command if ".py::" in arg}
+        assert selectors == {
+            name.split("[")[0] if "column_replacement" in name else name
+            for name in expected
+        }
+        path = next(
+            arg.split("=", 1)[1] for arg in command if arg.startswith("--junitxml=")
+        )
+        results(path, expected)
+        calls.append(command)
+
+    monkeypatch.setattr(local.subprocess, "run", run)
+    report = local.qualify_focused(tools[0], focus)
+    assert len(calls) == 1
+    assert report["scope"] == "local-loopback/" + focus
+    assert report["passed"] == sorted(expected)
+    assert set(report["sha256"]) == expected_tools
+    assert "signed_recovery" not in report
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],
+        ["--released", "old"],
+        ["--focus", "managed-grants", "--embedded-library", "sdk"],
+        ["--focus", "managed-checkpoints", "--released", "old"],
+    ],
+)
+def test_reject_incomplete_or_ambiguous_scope(monkeypatch, args):
+    monkeypatch.setattr(sys, "argv", ["local_transport", *args])
+    with pytest.raises(SystemExit) as error:
+        local.main()
+    assert error.value.code == 2

@@ -300,6 +300,22 @@ log the TLS group for each request that reaches HTTP.
 
 ### Packaged transport and recovery qualification
 
+For a targeted rerun against an existing CLI, select one scope from the
+repository root. Both commands reuse the executable and run cases serially.
+
+```sh
+uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --focus managed-grants
+uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --focus managed-checkpoints
+```
+
+The five grant cases cover projected HTTP and CLI lookups, revocation during
+remote reads, and SQL column selection across failover. The two checkpoint
+cases require HAProxy and OpenSSL with hybrid TLS support. They write enough
+document and relational rows to trigger compaction, recover a lagging voter
+and cold restart the cluster. Each focused report identifies its scope as
+`local-loopback/managed-grants` or `local-loopback/managed-checkpoints`.
+Only the combined check produces a `local-loopback` report.
+
 Run the combined check from the repository root with the Python environment
 for `zig/e2e/antfly`. Build the Go proxy as described above and install the
 tools listed below. Use the extracted released plaintext CLI for this platform
@@ -317,14 +333,15 @@ PYTHONPATH="$PWD/py/packages/embedded/src" uv run --project zig/e2e/antfly pytho
 Set `ANTFLY_PQ_OPENSSL_LIBRARY` to the absolute path of the OpenSSL 3.5+
 libcrypto matching `ANTFLY_PQ_OPENSSL`. The runner selects all 15 transport
 cases below, six cache key rotations, eight lake cold recovery cases
-including a released plaintext upgrade, one packaged archive restore
+including a released plaintext upgrade, two managed checkpoint transfers
+over strict hybrid TLS, one packaged archive restore
 and two signed native recovery cases. Each signed case runs a cold restore
 and reconciles the published generation with simulated GCS and ZIP copies.
 The runner launches the embedded tests separately and uses fresh local
 identities. It rejects skipped, repeated, missing and
 unexpected cases. Accept the report only when the command exits successfully.
-The JSON lists 32 passed cases, UTC timestamps and the executable and
-libcrypto digests. Omitting `--openssl-library` selects the original 30
+The JSON lists 34 passed cases, UTC timestamps and the executable and
+libcrypto digests. Omitting `--openssl-library` selects 32
 cases and omits signed native recovery from the reported coverage.
 With `--openssl-library`, the JSON includes `signed_recovery`. The
 metadata coordinator reports four elapsed times from a monotonic clock.
@@ -343,7 +360,7 @@ The full cutover includes intentional failure and recovery exercises.
 
 Add `--embedded-library "$ANTFLY_LIBRARY"` with the path to the stripped
 native library to require fourteen more SDK cases and record its digest.
-Expect 46 passes with signed recovery or 44 without. The fifteen embedded
+Expect 48 passes with signed recovery or 46 without. The fifteen embedded
 cases, including the CLI archive restore, share strict loopback KMS checks.
 The fixture compares every KMS request with the proxy's negotiated group
 after shutdown. Each downgrade control must reach ClientHello and send

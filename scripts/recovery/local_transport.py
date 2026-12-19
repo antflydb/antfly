@@ -35,8 +35,39 @@ E2E = ROOT / "zig/e2e/antfly"
 EMBEDDED = ROOT / "py/packages/embedded/tests"
 OUT = ROOT / "zig/zig-out"
 
-# Select whole functions so changes to their parametrization are visible.
+
+# Select individual enrollment cases so the checkpoint drill does not
+# also run unrelated SQL and upgrade scenarios.
+def managed_cases(*variants, columns=False):
+    tests = {
+        f"test_managed_enrollment_publishes_after_pgwire_client_disconnect[{case}]": (
+            None,
+        )
+        for case in variants
+    }
+    if columns:
+        tests["test_clustered_relational_column_replacement"] = (
+            "shared-role",
+            "separate-roles",
+        )
+    return {"test_managed_enrollment": tests}
+
+
+MANAGED_CHECKPOINTS = managed_cases(
+    "document-field-roles-strict-pq-catchup",
+    "relational-aes-strict-pq-compacted-catchup",
+)
+FOCUSED = {
+    "managed-checkpoints": MANAGED_CHECKPOINTS,
+    "managed-grants": managed_cases(
+        "document", "document-multiple-fields", "document-field-roles", columns=True
+    ),
+}
+TLS_TOOLS = (("haproxy", "ANTFLY_HAPROXY"), ("openssl", "ANTFLY_PQ_OPENSSL"))
+
+# Otherwise select whole functions so changes to their parametrization are visible.
 SERVER = {
+    **MANAGED_CHECKPOINTS,
     "test_post_quantum_ingress": {
         "test_hybrid_tls_proxy_for_http_and_pgwire": (
             "X25519MLKEM768-rsa:2048",
@@ -220,22 +251,7 @@ def run_suite(directory, matrix, env):
         return verify_results(report, matrix)
 
 
-def qualify(
-    binary,
-    released,
-    proxy,
-    released_sha256,
-    *,
-    openssl_library=None,
-    embedded_library=None,
-):
-    tools = {
-        "antfly": binary.resolve(),
-        "released": released.resolve(),
-        "proxy": proxy.resolve(),
-    }
-    if tools["antfly"].samefile(tools["released"]):
-        raise ValueError("released plaintext writer must differ from candidate")
+def local_environment(tools, required):
     env = {
         key: value
         for key, value in os.environ.items()
@@ -252,13 +268,7 @@ def qualify(
             )
         )
     }
-    for name, setting in (
-        ("haproxy", "ANTFLY_HAPROXY"),
-        ("openssl", "ANTFLY_PQ_OPENSSL"),
-        ("psql", "ANTFLY_PSQL"),
-        ("minio", None),
-        ("aws", None),
-    ):
+    for name, setting in required:
         executable = shutil.which(os.environ.get(setting, name) if setting else name)
         if not executable:
             raise ValueError(f"missing executable: {name}")
@@ -270,6 +280,55 @@ def qualify(
         no_proxy="localhost,127.0.0.1,::1",
         ANTFLY_BIN=str(tools["antfly"]),
         ANTFLY_BINARY=str(tools["antfly"]),
+    )
+    return env
+
+
+def report_run(scope, tools, builds, started, cases, timings):
+    for name, path in tools.items():
+        if file_generation(path.stat()) != builds[name][0]:
+            raise ValueError(f"executable changed during qualification: {name}")
+    return {
+        "version": 1,
+        "scope": scope,
+        "started_at": started.isoformat(),
+        "finished_at": datetime.now(UTC).isoformat(),
+        "sha256": {name: digest for name, (_, digest) in builds.items()},
+        "passed": cases,
+        **({"signed_recovery": timings} if timings else {}),
+    }
+
+
+def qualify_focused(binary, focus):
+    matrix = FOCUSED[focus]
+    tools = {"antfly": binary.resolve(strict=True)}
+    env = local_environment(tools, TLS_TOOLS if focus == "managed-checkpoints" else ())
+    builds = {name: fingerprint(path) for name, path in tools.items()}
+    started = datetime.now(UTC)
+    cases, timings = run_suite(E2E, matrix, env)
+    return report_run(f"local-loopback/{focus}", tools, builds, started, cases, timings)
+
+
+def qualify(
+    binary,
+    released,
+    proxy,
+    released_sha256,
+    *,
+    openssl_library=None,
+    embedded_library=None,
+):
+    tools = {
+        "antfly": binary.resolve(),
+        "released": released.resolve(),
+        "proxy": proxy.resolve(),
+    }
+    if tools["antfly"].samefile(tools["released"]):
+        raise ValueError("released plaintext writer must differ from candidate")
+    env = local_environment(
+        tools, (*TLS_TOOLS, ("psql", "ANTFLY_PSQL"), ("minio", None), ("aws", None))
+    )
+    env.update(
         ANTFLY_RELEASED_LAKE_BIN=str(tools["released"]),
         ANTFLY_E2E_QUEPAXA="1",
         ANTFLY_S3_TEST_TLS_PROXY=str(tools["proxy"]),
@@ -300,28 +359,21 @@ def qualify(
             PYTHONPATH=str(EMBEDDED.parent / "src"),
         )
     embedded_cases, _ = run_suite(EMBEDDED, embedded_matrix, embedded_env)
-    for name, path in tools.items():
-        if file_generation(path.stat()) != builds[name][0]:
-            raise ValueError(f"executable changed during qualification: {name}")
-    return {
-        "version": 1,
-        "scope": "local-loopback",
-        "started_at": started.isoformat(),
-        "finished_at": datetime.now(UTC).isoformat(),
-        "sha256": {name: digest for name, (_, digest) in builds.items()},
-        "passed": cases + embedded_cases,
-        **({"signed_recovery": timings} if timings else {}),
-    }
+    return report_run(
+        "local-loopback", tools, builds, started, cases + embedded_cases, timings
+    )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=OUT / "bin/antfly")
-    parser.add_argument("--proxy", type=Path, default=OUT / "s3-tls-proxy")
-    parser.add_argument("--released", type=Path, required=True)
+    parser.add_argument(
+        "--focus", choices=sorted(FOCUSED), help="Run a scoped local check only"
+    )
+    parser.add_argument("--proxy", type=Path)
+    parser.add_argument("--released", type=Path)
     parser.add_argument(
         "--released-sha256",
-        required=True,
         help="Trusted digest of the extracted plaintext writer",
     )
     parser.add_argument(
@@ -336,14 +388,33 @@ def main():
     )
     args = parser.parse_args()
     try:
-        report = qualify(
-            args.binary,
-            args.released,
-            args.proxy,
-            args.released_sha256,
-            openssl_library=args.openssl_library,
-            embedded_library=args.embedded_library,
-        )
+        if args.focus:
+            if any(
+                (
+                    args.released,
+                    args.released_sha256 is not None,
+                    args.proxy,
+                    args.openssl_library,
+                    args.embedded_library,
+                )
+            ):
+                parser.error(
+                    "--focus accepts only --binary and cannot qualify full-suite inputs"
+                )
+            report = qualify_focused(args.binary, args.focus)
+        else:
+            if not args.released or not args.released_sha256:
+                parser.error(
+                    "full qualification requires --released and --released-sha256"
+                )
+            report = qualify(
+                args.binary,
+                args.released,
+                args.proxy or OUT / "s3-tls-proxy",
+                args.released_sha256,
+                openssl_library=args.openssl_library,
+                embedded_library=args.embedded_library,
+            )
     except (OSError, ValueError, ET.ParseError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Local qualification failed: {exc}\n")
     print(json.dumps(report, indent=2))

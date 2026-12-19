@@ -25,19 +25,7 @@ from pathlib import Path
 
 import conftest as harness
 import pytest
-
-
-def assert_no_cleartext(root, markers):
-    overlap = max(map(len, markers)) - 1
-    for path in root.rglob("*"):
-        if path.is_symlink() or not path.is_file():
-            continue
-        with path.open("rb") as stream:
-            tail = b""
-            while block := stream.read(256 * 1024):
-                window = tail + block
-                assert all(marker not in window for marker in markers), path
-                tail = window[-overlap:]
+from recovery_files import assert_no_cleartext
 
 
 def assert_armor_interoperability(antfly, reference, psycopg, plaintext, password):

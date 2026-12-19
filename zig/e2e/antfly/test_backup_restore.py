@@ -63,6 +63,8 @@ from helpers import assert_created_index, wait_until
 from native_debug import debuggable_command, native_stack_dumps
 from port_reservations import LoopbackPortReservations
 from process_lifecycle import quepaxa_metadata_worker
+from recovery_files import assert_no_cleartext as _assert_markers_absent
+from recovery_files import contains_marker, file_sha256
 
 BACKUP_CONNECTION = "e2e-backups"
 
@@ -3525,19 +3527,6 @@ def test_quepaxa_initial_placement_spreads_shards(three_by_three_backup_cluster)
     assert set().union(*rosters.values()) == set(cluster.data_node_ids), rosters
 
 
-def _assert_markers_absent(root, markers):
-    overlap = max(map(len, markers)) - 1
-    for path in root.rglob("*"):
-        if path.is_symlink() or not path.is_file():
-            continue
-        with path.open("rb") as file:
-            tail = b""
-            while block := file.read(256 * 1024):
-                window = tail + block
-                assert all(marker not in window for marker in markers), path
-                tail = window[-overlap:]
-
-
 def _retained_row_markers(row, *, prefix_length=None):
     # A row can be embedded in a larger base64-encoded record. Match only
     # complete 3-byte groups, for all possible offsets of the private value.
@@ -3864,10 +3853,7 @@ def _exercise_graph_cold_restart(cluster):
                     )
                     assert report["lsm_scope"] == scope
                     assert report["index_name"] == "links"
-                    assert (
-                        report["sha256"]
-                        == hashlib.sha256(path.read_bytes()).hexdigest()
-                    )
+                    assert report["sha256"] == file_sha256(path).hex()
         cluster.restart_crashed_nodes(metadata=False, indices=range(3))
         for api in cluster.data_api_urls:
             assert wait_until(lambda: visible(api), timeout_s=45), cluster.debug_logs()
@@ -6076,7 +6062,9 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             )
             segments = list((projection / "wal").glob("*.log"))
             assert segments
-            assert all(table.encode() not in path.read_bytes() for path in segments)
+            assert all(
+                not contains_marker(path, (table.encode(),)) for path in segments
+            )
             retained_projection = projection.with_name("retained-projection")
             projection.rename(retained_projection)
             try:
@@ -6282,7 +6270,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 assert inspection["inventory"]["shards"] == 1, inspection
                 assert inspection["inventory"]["documents"] == 1, inspection
                 wrapping = inspection["source"]["archive_protection"]
-                ciphertext_sha256 = hashlib.sha256(exported.read_bytes()).hexdigest()
+                ciphertext_sha256 = file_sha256(exported).hex()
                 assert wrapping["ciphertext_sha256"] == ciphertext_sha256
                 assert wrapping["ciphertext_size_bytes"] == exported.stat().st_size
                 assert wrapping["wrapping_key_id"] == "inspection"
@@ -8615,10 +8603,7 @@ def _assert_released_recovery_refuses_wrong_keys(cluster, *, protect_data):
     from test_encrypted_volume_recovery import keyring
 
     def envelopes():
-        return {
-            path: hashlib.sha256(path.read_bytes()).digest()
-            for path in cluster.root.rglob("directory.key")
-        }
+        return {path: file_sha256(path) for path in cluster.root.rglob("directory.key")}
 
     before = envelopes()
     assert before
@@ -8835,11 +8820,10 @@ def _cross_backend_table_recovery(
             if plaintext_migration:
                 markers = [row["body"].encode() for row in documents.values()]
                 assert any(
-                    any(marker in data for marker in markers)
+                    contains_marker(path, markers)
                     for root in source_primaries
                     for path in root.rglob("*")
                     if path.is_file()
-                    for data in [path.read_bytes()]
                 )
             if encrypted_export:
                 writer = work / "archive-writer.json"
@@ -9279,7 +9263,7 @@ def _cross_backend_table_recovery(
             # The correct keys must reopen the same encrypted generations.
             # Allow new artifacts created by index repair during recovery.
             for path, digest in recovery_envelopes.items():
-                assert hashlib.sha256(path.read_bytes()).digest() == digest, path
+                assert file_sha256(path) == digest, path
         except requests.RequestException as exc:
             exc.add_note(target.debug_logs())
             raise

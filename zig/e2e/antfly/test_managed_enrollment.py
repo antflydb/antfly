@@ -52,9 +52,9 @@ from conftest import (
 )
 from e2e_scheduler import e2e_resource
 from helpers import wait_until
+from recovery_files import assert_no_cleartext, assert_same_contents, file_sha256
 from test_backup_restore import BACKUP_CONNECTION, ThreeByThreeBackupCluster
 from test_managed_raft_upgrade import record_traffic
-from test_pgcrypto import assert_no_cleartext
 from test_post_quantum_ingress import (
     _raft_tls_proxy,
     _require_tls_support,
@@ -1778,6 +1778,43 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     ).status_code
                     == 403
                 )
+                if diagnosis_roles:
+                    # The three coordinators authenticate independently. Route
+                    # the same selection through each after checkpoint transfer.
+                    selection = "notes,patient.diagnosis"
+                    endpoints = [
+                        document.replace(api, url, 1) for url in user_endpoints
+                    ]
+                    for destination, role in zip(
+                        memberships[1:], (decrypt_role, diagnosis_roles[0]), strict=True
+                    ):
+                        requests.post(
+                            destination, auth=admin, json={"role": role}, timeout=5
+                        ).raise_for_status()
+                    # The public patient object survives the nested selection.
+                    # Neither the unselected ward nor the denied diagnosis does.
+                    check_projection(
+                        selection, {"notes": notes, "patient": {}}, endpoints[1]
+                    )
+                    check_projection(
+                        selection, {"patient": {"diagnosis": diagnosis}}, endpoints[2]
+                    )
+                    for destination, role, endpoint in zip(
+                        memberships[1:],
+                        (decrypt_role, diagnosis_roles[0]),
+                        endpoints[1:],
+                        strict=True,
+                    ):
+                        requests.delete(
+                            destination, auth=admin, params={"role": role}, timeout=5
+                        ).raise_for_status()
+                        denied = session.get(
+                            endpoint,
+                            params={"decrypt": "true", "fields": selection},
+                            timeout=5,
+                        )
+                        assert denied.status_code == 403
+                        assert notes not in denied.text and diagnosis not in denied.text
                 for role in (decrypt_role, *diagnosis_roles):
                     requests.post(
                         membership, auth=admin, json={"role": role}, timeout=5
@@ -3400,6 +3437,16 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
         ),
         pytest.param(
             "protected_document",
+            False,
+            True,
+            True,
+            True,
+            "transfer",
+            "aes256-gcm",
+            id="document-field-roles-strict-pq-catchup",
+        ),
+        pytest.param(
+            "protected_document",
             True,
             False,
             False,
@@ -4341,6 +4388,13 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             ]
             if checkpoint_compaction:
                 endpoints.append(("/raft/v2/snapshot-managed-capability", 200, 2))
+            if multiple_fields:
+                endpoints.extend(
+                    [
+                        ("/internal/v1/managed/point-read-v1", 200, 1),
+                        ("/internal/v1/managed/grant-confirm-v1", 200, 1),
+                    ]
+                )
             if storage_mode == "protected_relational":
                 endpoints.extend(
                     [
@@ -4522,9 +4576,8 @@ def _audit_ordinary_checkpoint(cluster, route, artifact, donor, *, retain_copy=F
         path.relative_to(retained).as_posix()
         for path in sorted(retained_snapshots.glob("*.snap"))
     )
-    original_bytes = (retained / member).read_bytes()
     for snapshot in snapshot_members[1:]:
-        assert (retained / snapshot).read_bytes() == original_bytes, snapshot
+        assert_same_contents(retained / member, retained / snapshot)
     descriptor = {
         "group": int(binding["group_id"]),
         "wal_owner": _retained_record_key(
@@ -4864,7 +4917,7 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         descriptor["primary_binding"],
         descriptor["file_id"],
     )
-    assert old_primary["sha256"] == hashlib.sha256(original.read_bytes()).hexdigest()
+    assert old_primary["sha256"] == file_sha256(original).hex()
     file = old_primary["primary_file"]
     field = old_primary["primary_field"]
     assert file["wrapping_key_id"] == field["wrapping_key_id"] == "test"

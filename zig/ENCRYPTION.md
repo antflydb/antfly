@@ -3142,6 +3142,19 @@ handshake evidence on both sides of the proxy through process replacement.
 These results cover local fixtures. Hosted endpoints, identities and
 intermediate TLS termination points still need separate qualification.
 
+The [managed checkpoint cases](e2e/antfly/README.md#packaged-transport-and-recovery-qualification)
+passed together in 1,016 seconds on macOS arm64 with stripped Debug CLI
+`df8b4530ac28`. Each case wrote 4,160 rows to cross the compaction threshold,
+transferred a checkpoint to a lagging voter and cold restarted the data
+voters. Both used AES-256-GCM managed files and strict hybrid TLS on the
+internal routes through local HAProxy. The relational case checked reads
+and receipt retries on fresh pgwire sessions. The document case observed
+successful point reads and grant confirmations on the TLS proxy. Two
+coordinators with different roles returned only the authorized leaves
+for the same projection after restart. Revoking each grant denied the
+next projected read. These checks cover internal loopback traffic.
+The test clients used local HTTP and pgwire connections.
+
 The [packaged qualification runner](e2e/antfly/README.md#packaged-transport-and-recovery-qualification)
 checked all 30 required local cases in one run on macOS arm64. The
 candidate was stripped Debug CLI `56f5d3de6c19`. The plaintext lake
@@ -13518,6 +13531,17 @@ ZIP, and GCS soft deletion can retain them beyond application expiration.
 Record both copies, including retained object generations, in the recovery
 inventory. Run the [native copy and ZIP check](../docs/reference/backup-preflight.md#verify-a-colony-native-backup-and-its-downloadable-zip)
 against the retained inventory before an isolated native restore.
+[Recovery evidence hashing](../scripts/recovery/evidence.py) feeds canonical
+JSON to SHA-256 incrementally for Lite documents, managed probes and rolling
+receipts. In a local Python 3.12 check, a 16 MiB ASCII field took 16.1 MiB of
+peak traced allocations during hashing, down from 36 MiB. For 16,384 rows
+with 1 KiB text fields, peak traced allocations fell from 32.7 MiB to
+about 6 KiB and CPU time rose from 41 to 65 ms in one run. These measurements
+exclude the already decoded input. The encoder can still allocate a whole
+string and sort all keys of an object. They do not measure database restore
+RSS. The [fixture file checks](e2e/antfly/recovery_files.py) scan for markers,
+compare retained copies and hash archives in blocks.
+
 The [recovery spool](../scripts/recovery/spool.py) protects the local ZIP
 scratch file with independently authenticated blocks under a per-download
 key. Only a complete download matching the pinned length and SHA-256
