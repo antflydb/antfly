@@ -1465,6 +1465,11 @@ fn metadataStoreGroupRouter(svc: *service.MetadataHttpService) api_table_router.
     };
 }
 
+fn observeReadEndpointFailure(ptr: *anyopaque, uri: []const u8) void {
+    const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+    svc.read_endpoint_backoff.observe(uri, @import("antfly_platform").time.monotonicNs());
+}
+
 fn metadataDataBearingStoreGroupRouter(svc: *service.MetadataHttpService) api_table_router.HostedGroupRouter {
     return .{
         .ptr = svc,
@@ -1477,6 +1482,7 @@ fn metadataDataBearingStoreGroupRouter(svc: *service.MetadataHttpService) api_ta
             .node_base_uri = metadataStoreRouterNodeBaseUri,
             .node_base_uri_for_group = metadataStoreRouterNodeBaseUriForGroup,
             .resolve_group_routes = metadataDataBearingStoreRouterGroupRoutes,
+            .observe_read_endpoint_failure = observeReadEndpointFailure,
         },
     };
 }
@@ -1686,13 +1692,17 @@ fn metadataDataBearingStoreRouterGroupRoutes(ptr: *anyopaque, alloc: std.mem.All
     var best_by_group = std.AutoHashMapUnmanaged(u64, CandidateState).empty;
     defer best_by_group.deinit(alloc);
     try best_by_group.ensureTotalCapacity(alloc, @intCast(group_ids.len));
+    const now_ns = @import("antfly_platform").time.monotonicNs();
     var candidate_iterator = candidates.iterator();
     var candidate_visits: usize = 0;
     while (candidate_iterator.next()) |entry| {
         if (candidate_visits % 64 == 0) try budget.check();
         candidate_visits += 1;
-        const candidate = entry.value_ptr.*;
+        var candidate = entry.value_ptr.*;
         if (!candidate.has_data and !candidate.candidate.local_leader) continue;
+        // Only rank already readable placements. A stale leader report can
+        // outlive its endpoint, but a sole candidate must still be probed.
+        candidate.candidate.cooling_down = svc.read_endpoint_backoff.coolingDown(candidate.api_url, now_ns);
         const best = best_by_group.getOrPutAssumeCapacity(entry.key_ptr.group_id);
         if (!best.found_existing or dataBearingStoreCandidateLessThan(candidate.candidate, best.value_ptr.candidate))
             best.value_ptr.* = candidate;
@@ -1791,6 +1801,7 @@ fn storeHasGroupData(store: metadata_mod.StoreRecord, group_id: u64) bool {
 }
 
 const DataBearingStoreCandidate = struct {
+    cooling_down: bool = false,
     node_id: u64,
     store_id: u64,
     local_leader: bool = false,
@@ -1847,6 +1858,7 @@ fn dataBearingStoreCandidate(
 }
 
 fn dataBearingStoreCandidateLessThan(a: DataBearingStoreCandidate, b: DataBearingStoreCandidate) bool {
+    if (a.cooling_down != b.cooling_down) return !a.cooling_down;
     if (a.local_leader != b.local_leader) return a.local_leader;
     if (a.doc_count != b.doc_count) return a.doc_count > b.doc_count;
     if (a.disk_bytes != b.disk_bytes) return a.disk_bytes > b.disk_bytes;
@@ -2699,4 +2711,23 @@ test "metadata SQL session routing uses issuer IDs and orchestration endpoints" 
     const uri = (try session_router.nodeBaseUri(std.testing.allocator, 1)).?;
     defer std.testing.allocator.free(uri);
     try std.testing.expectEqualStrings("http://metadata-0:12377", uri);
+}
+
+test "metadata SQL session routing deprioritizes a failed read origin without replaying an RPC" {
+    var svc: service.MetadataHttpService = undefined;
+    svc.read_endpoint_backoff = .{};
+    const router = metadataDataBearingStoreGroupRouter(&svc);
+    const uri = "https://a:1234/internal/retained";
+    try std.testing.expect(!router.observeReadEndpointFailure(uri, error.Canceled));
+    try std.testing.expect(!router.observeReadEndpointFailure(uri, error.ReadIndexTimeout));
+    try std.testing.expect(!svc.read_endpoint_backoff.coolingDown(uri, 0));
+    try std.testing.expect(router.observeReadEndpointFailure(uri, error.ConnectionRefused));
+    const until = svc.read_endpoint_backoff.latest_until_ns.load(.acquire);
+    var leader: DataBearingStoreCandidate = .{ .node_id = 4, .store_id = 4, .local_leader = true };
+    const follower: DataBearingStoreCandidate = .{ .node_id = 5, .store_id = 5, .doc_count = 2 };
+    leader.cooling_down = svc.read_endpoint_backoff.coolingDown("https://a:1234", until - 1);
+    try std.testing.expect(dataBearingStoreCandidateLessThan(follower, leader));
+    try std.testing.expect(!svc.read_endpoint_backoff.coolingDown("https://a:1235", until - 1));
+    leader.cooling_down = svc.read_endpoint_backoff.coolingDown(uri, until);
+    try std.testing.expect(dataBearingStoreCandidateLessThan(leader, follower));
 }

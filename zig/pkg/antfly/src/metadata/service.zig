@@ -11654,6 +11654,7 @@ pub const MetadataService = struct {
 };
 
 pub const MetadataHttpService = struct {
+    read_endpoint_backoff: @import("../common/read_endpoint_backoff.zig").ReadEndpointBackoff = .{},
     agent_job_mount: ?@import("agent_placement.zig").Mount = null,
 
     query_population_jobs: ?@import("query_population_job.zig").Port = null,

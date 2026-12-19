@@ -3697,7 +3697,15 @@ pub const ProvisionedTableReadSource = struct {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         var client = http_client.ApiHttpClient.init(alloc, self.distributed_executor.?);
         _ = client.withInternalServiceAuth(self.internal_service_secret, self.internal_service_issuer);
-        return client.executeRequest(request);
+        return client.executeRequest(request) catch |err| {
+            // A retained capture or page may already have advanced. Only
+            // inform future routing decisions, never replay this request.
+            if (self.distributed_router) |router| {
+                if (router.observeReadEndpointFailure(request.uri, err) and @import("builtin").mode == .debug)
+                    std.log.warn("managed_read_failure stage=endpoint class={s}", .{@errorName(err)});
+            }
+            return err;
+        };
     }
 
     pub fn withIncomingGraphRoutes(
@@ -7208,13 +7216,6 @@ pub const HostedProvisionedTableReadSource = struct {
         return consistency == .read_index and @import("antfly_local_sources").api_table_read_source.PrivateLookup.isHandoff(key, opts);
     }
 
-    fn observeReadEndpointFailure(self: *const HostedProvisionedTableReadSource, uri: []const u8, err: anyerror) bool {
-        if (!read_operational_errors.isReadEndpointFailure(err)) return false;
-        const observe = self.router.vtable.observe_read_endpoint_failure orelse return false;
-        observe(self.router.ptr, uri);
-        return true;
-    }
-
     fn executeInternalRequestStream(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -7292,7 +7293,7 @@ pub const HostedProvisionedTableReadSource = struct {
         };
         var fence_writer = FenceWriter{ .downstream = writer, .require_ack = encoded_fence != null };
         return (client.executeRequestStream(routed_request, fence_writer.streamWriter()) catch |err| {
-            _ = self.observeReadEndpointFailure(request.uri, err);
+            _ = self.router.observeReadEndpointFailure(request.uri, err);
             return normalizeDistributedReadTransportError(err);
         }) orelse false;
     }
@@ -7344,7 +7345,7 @@ pub const HostedProvisionedTableReadSource = struct {
             }
         }
         var response = client.executeRequest(routed_request) catch |err| {
-            if (self.observeReadEndpointFailure(request.uri, err) and self.retry_failed_endpoint)
+            if (self.router.observeReadEndpointFailure(request.uri, err) and self.retry_failed_endpoint)
                 return error.ReadPeerEndpointUnavailable;
             // Primary prefetch can drain its siblings before retrying an
             // unsent request when the local transport lane is saturated.

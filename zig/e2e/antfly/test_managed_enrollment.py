@@ -7674,9 +7674,14 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         # Only retry whole read-only statements explicitly marked retryable.
         def read_after_election(query):
             last_error = None
+            attempts = 0
+            paths = (*cluster.metadata_log_paths, *cluster.data_log_paths)
+            offsets = {path: path.stat().st_size for path in paths}
+            started = time.monotonic()
 
             def attempt():
-                nonlocal last_error
+                nonlocal last_error, attempts
+                attempts += 1
                 try:
                     return query()
                 except psycopg.errors.TooManyConnections as exc:
@@ -7694,6 +7699,23 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 timeout_s=30,
             )
             if result is None and last_error is not None:
+                # Keep raw server logs out of the exception. The debug build
+                # records only a fixed operation stage and a Zig error name.
+                failures = set()
+                for path, offset in offsets.items():
+                    with path.open("rb") as log:
+                        log.seek(offset)
+                        for line in log:
+                            match = re.search(
+                                rb"managed_read_failure stage=(capture|confirm|native|owner|page|admission|endpoint) class=([A-Za-z0-9_]+)",
+                                line,
+                            )
+                            if match:
+                                failures.add(match.group(0).decode("ascii"))
+                last_error.add_note(
+                    f"{query.__name__} failed after {attempts} attempts in "
+                    f"{time.monotonic() - started:.1f}s, diagnostics={sorted(failures)}"
+                )
                 raise last_error
             return result
 

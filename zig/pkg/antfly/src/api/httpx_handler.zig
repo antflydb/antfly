@@ -5785,6 +5785,8 @@ pub const AntflyApiHandler = struct {
             .start_fn = Output.start,
             .write_fn = Output.write,
         }) catch |err| {
+            if (@import("builtin").mode == .debug)
+                std.log.warn("managed_read_failure stage=owner class={s}", .{@errorName(err)});
             if (output.writer != null) return err;
             return managedPointFailure(ctx, err);
         };

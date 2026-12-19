@@ -4224,6 +4224,8 @@ pub const Adapter = struct {
         errdefer alloc.free(cursors);
         self.statistics_reads_started = true;
         const native = read_source.openRelationalStatement(alloc, scans, .read_index) catch |err| blk: {
+            if (@import("builtin").mode == .debug and err != error.SqlRangeTrackingRequired)
+                std.log.warn("managed_read_failure stage=admission class={s}", .{@errorName(err)});
             if (err != error.SqlRangeTrackingRequired or self.range_reads == null) return physicalReadAdmissionError(self.context, err);
             const writes = self.server.table_writes orelse return error.SqlRangeTrackingRequired;
             // Activation is a replicated, idempotent capability transition.

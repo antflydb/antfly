@@ -6668,13 +6668,32 @@ writes. A separate run using current grant revisions for the election
 probes passed the post-election protected self-join and revocation
 checks through the mixed predicate sort. A prepared Boolean filter
 joining native scores to protected labels exhausted the 30-second
-retry window for consistent reads. This workload remains unqualified.
+retry window for consistent reads on this build.
 The fixture retries a fresh reader connection only for the explicitly
 retryable consistency error before starting the query.
 With 256 extra rows per side, the same binary, dense joins and the
 same reader pause, the full encrypted APFS run passed. It streamed
 15 MiB, observed spill and checked cleanup, grant changes and prepared
 reads after the election.
+
+The 512-row drill reproduced a native snapshot admission failure on
+stripped Debug CLI `a464fd6a9e48`. All 24 attempts over 30 seconds
+failed while opening the native side of the mixed join. The retained
+read client now reports endpoint transport failures to the router.
+Metadata and data servers share a two-second backoff keyed by endpoint
+origin. Metadata ranks a failed origin after other readable candidates
+while retaining the same eligibility and read-index checks. A retained
+request that might have advanced a cursor is never replayed by the client.
+
+Stripped Debug CLI `f7f68e5e98cb` passed two consecutive fresh six-process
+runs on encrypted APFS with `ANTFLY_MANAGED_WIDE_JOIN=1`,
+`ANTFLY_MANAGED_JOIN_DENSE=1`, `ANTFLY_MANAGED_RANGE_LOAD_ROWS=512`
+and `ANTFLY_MANAGED_RANGE_PAUSE_SECONDS=8`. Both streamed 30 MiB,
+observed spill and completed cleanup, revocation, leader replacement
+and the post-election mixed reads within the unchanged retry limits.
+These runs do not establish the original endpoint error or resolve the
+two earlier write acknowledgement failures. One reported a committed
+mutation with no acknowledgement and the other an unknown outcome.
 
 Stripped Debug CLI `cc4c2f26818b` passed the prepared six-process test
 on encrypted APFS, including 256 additional 60 KiB values on each side.

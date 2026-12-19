@@ -1146,14 +1146,17 @@ const Range = struct {
         errdefer erasePrivateCopies(page.copies.items);
 
         while (self.shard < self.initialized) {
-            const more = try self.admitted.readPage(
+            const more = self.admitted.readPage(
                 self.shard,
                 self.captures[self.shard],
                 self.sequence,
                 page_rows,
                 .{ .ptr = &page, .row = PageBuilder.append },
                 self.context,
-            );
+            ) catch |err| {
+                traceManagedReadFailure("page", err);
+                return err;
+            };
             if (more) {
                 self.sequence += 1;
             } else {
@@ -1196,6 +1199,13 @@ fn encodePrimaryBound(a: A, maybe: ?catalog.Scan.ManagedPrimaryBounds.Bound) !?b
         else => return err,
     };
     return .{ .key_hex = hex, .inclusive = bound.inclusive };
+}
+
+// Keep stage and error class local. The SQL diagnostic intentionally combines
+// multiple consistency errors and must not expose grants, keys or predicates.
+fn traceManagedReadFailure(comptime stage: []const u8, err: anyerror) void {
+    if (@import("builtin").mode == .debug)
+        std.log.warn("managed_read_failure stage={s} class={s}", .{ stage, @errorName(err) });
 }
 
 fn captureRange(root: *Adapter, a: A, identity: *const @import("../../http_server.zig").AuthenticatedIdentity, entry: catalog.StatementScan, expected_revision: ?u64) !*Range {
@@ -1363,7 +1373,10 @@ pub fn openStatement(root: *Adapter, a: A, entries: []const catalog.StatementSca
             continue;
         }
         const scan = try asRange(entry);
-        const range = try captureRange(root, a, identity, scan, revision);
+        const range = captureRange(root, a, identity, scan, revision) catch |err| {
+            traceManagedReadFailure("capture", err);
+            return err;
+        };
         cursor.* = range.cursor;
         set.managed[set.initialized] = range;
         set.initialized += 1;
@@ -1372,7 +1385,10 @@ pub fn openStatement(root: *Adapter, a: A, entries: []const catalog.StatementSca
     // overlap of all managed retention intervals. Keep its cursors borrowed
     // until both confirmation and consumption have finished.
     if (natives.len != 0) {
-        set.native = try Adapter.openStatement(root, a, natives);
+        set.native = Adapter.openStatement(root, a, natives) catch |err| {
+            traceManagedReadFailure("native", err);
+            return err;
+        };
         const borrowed = set.native.?.cursors;
         if (borrowed.len != natives.len) return error.InvalidSqlBackendResponse;
         n = 0;
@@ -1388,7 +1404,10 @@ pub fn openStatement(root: *Adapter, a: A, entries: []const catalog.StatementSca
             n += 1;
         }
     }
-    for (set.managed[0..set.initialized]) |range| try confirmRange(range);
+    for (set.managed[0..set.initialized]) |range| confirmRange(range) catch |err| {
+        traceManagedReadFailure("confirm", err);
+        return err;
+    };
     return .{ .ptr = set, .cursors = set.cursors, .close = RangeSet.close };
 }
 

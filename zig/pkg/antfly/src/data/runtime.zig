@@ -20363,43 +20363,7 @@ pub const DataServer = struct {
         };
     }
 
-    /// Short-lived, process-local routing hints. The endpoint, rather than
-    /// the node ID, identifies a failure so a new address can serve immediately.
-    /// Keep the cache bounded even when a process sees many retired stores.
-    const ReadEndpointBackoff = struct {
-        const Entry = struct { key: u64 = 0, until_ns: u64 = 0 };
-        const cooldown_ns = 2 * std.time.ns_per_s;
-
-        mutex: std.atomic.Mutex = .unlocked,
-        latest_until_ns: std.atomic.Value(u64) = .init(0),
-        entries: [64]Entry = @splat(.{}),
-
-        fn keyForUri(uri: []const u8) ?u64 {
-            const scheme_end = std.mem.indexOf(u8, uri, "://") orelse return null;
-            const authority_start = scheme_end + 3;
-            const origin_end = std.mem.indexOfAnyPos(u8, uri, authority_start, "/?#") orelse uri.len;
-            if (origin_end == authority_start) return null;
-            return std.hash.Wyhash.hash(0, uri[0..origin_end]);
-        }
-
-        fn observe(self: *@This(), uri: []const u8, now_ns: u64) void {
-            const key = keyForUri(uri) orelse return;
-            lockAtomic(&self.mutex);
-            defer self.mutex.unlock();
-            const until_ns = now_ns +| cooldown_ns;
-            self.entries[key % self.entries.len] = .{ .key = key, .until_ns = until_ns };
-            _ = self.latest_until_ns.fetchMax(until_ns, .release);
-        }
-
-        fn coolingDown(self: *@This(), uri: []const u8, now_ns: u64) bool {
-            if (self.latest_until_ns.load(.acquire) <= now_ns) return false;
-            const key = keyForUri(uri) orelse return false;
-            lockAtomic(&self.mutex);
-            defer self.mutex.unlock();
-            const entry = self.entries[key % self.entries.len];
-            return entry.key == key and now_ns < entry.until_ns;
-        }
-    };
+    const ReadEndpointBackoff = @import("../common/read_endpoint_backoff.zig").ReadEndpointBackoff;
 
     fn observeReadEndpointFailure(ptr: *anyopaque, uri: []const u8) void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));

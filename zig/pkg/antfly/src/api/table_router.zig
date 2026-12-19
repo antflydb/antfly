@@ -57,6 +57,13 @@ pub const HostedGroupRouter = struct {
         observe_read_endpoint_failure: ?*const fn (ptr: *anyopaque, uri: []const u8) void = null,
     };
 
+    pub fn observeReadEndpointFailure(self: HostedGroupRouter, uri: []const u8, err: anyerror) bool {
+        if (!@import("read_operational_errors.zig").isReadEndpointFailure(err)) return false;
+        const observe = self.vtable.observe_read_endpoint_failure orelse return false;
+        observe(self.ptr, uri);
+        return true;
+    }
+
     pub fn withBudget(self: HostedGroupRouter, budget: RouteBudget) HostedGroupRouter {
         var result = self;
         result.budget = budget;
