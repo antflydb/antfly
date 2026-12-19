@@ -600,6 +600,8 @@ def test_generator_repairs_only_corroborated_completed_crops(
     )
     assert "INVENTED" not in unit["text"]
     if partial:
+        # A terminal error on one crop must not suppress or replay its sibling.
+        assert len(server.generator_calls) == 2
         assert "region_recovery=partial" in unit["provenance"]["extraction_warning"]
         assert any(
             unit["text"].encode()[slice(*r["span"])] == b"PRINT"

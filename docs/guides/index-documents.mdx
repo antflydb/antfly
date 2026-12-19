@@ -269,6 +269,10 @@ Choose `ocr.caption_format` according to the model's output capabilities.
   `NONE` for abstention. The full-page box identifies the source page.
   It conveys no object location.
 
+Upgrade every replica before staging visual descriptions. The first
+caption catalog raises the replicated artifact protocol for that group.
+Removing the caption producer does not lower the protocol.
+
 This mode sets the prompt and requires a single explicit PDF route.
 Set `execution.batch_items`
 and `execution.max_output_tokens_per_item` on the new artifact to bound

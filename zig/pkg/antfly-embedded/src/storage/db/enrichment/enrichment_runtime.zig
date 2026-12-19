@@ -25742,8 +25742,14 @@ fn produceRuntimeOcrCrop(
         break :blk try assetProducerProduceBatchReportedGuarded(runtime, producer, alloc, requests);
     };
     defer batch.deinit(alloc);
-    // Both reported entry points validate the envelope before returning it.
+    // A crop has exactly one result. Normalize a terminal incomplete
+    // completion to the same signal as a singleton invocation so that the
+    // recovery loop can still corroborate later crops. Preserve all retry
+    // metadata on other provider errors.
     const result = batch.items[0].result;
+    if (request.require_complete_generation and result == .item_error and
+        !result.item_error.retryable and result.item_error.cause == error.InferenceOutputIncomplete)
+        return error.InferenceOutputIncomplete;
     batch.items[0].result = .{ .value = &.{} };
     return result;
 }

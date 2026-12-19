@@ -4246,4 +4246,20 @@ test "OCR recovery catalog requires every replica to decode duf11" {
     try std.testing.expect((try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request)) < protocol.batch_ocr_recovery_protocol_version);
     request.artifact_catalog.?.binding.effect_protocol = inventory.ocr_recovery_protocol;
     try std.testing.expectEqual(protocol.batch_ocr_recovery_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+    const a = std.testing.allocator;
+    const catalog = @import("antfly_local_sources").storage_db_catalog_enrichment_catalog;
+    const recipe =
+        \\{"type":"document_extraction","config":{"ocr":{"mode":"visual_descriptions"}}}
+    ;
+    const raw = try catalog.serializeCatalog(a, &.{.{ .name = "pictures", .kind = .asset, .source_field = "pdf", .producer_json = recipe }});
+    defer a.free(raw);
+    const catalogs: inventory.Catalogs = .{ .enrichments = raw };
+    var cache = inventory.SemanticDigestCache{};
+    const previous = request.artifact_catalog.?.binding;
+    try std.testing.expectEqual(inventory.visual_description_protocol, try catalogs.effectProtocolFor(a, previous, 15));
+    try std.testing.expectEqual(inventory.visual_description_protocol, try cache.effectProtocolFor(a, catalogs, previous, 15));
+    try std.testing.expectEqual(inventory.visual_description_protocol, try cache.effectProtocolFor(std.testing.failing_allocator, catalogs, previous, 15));
+    request.artifact_catalog.?.binding.effect_protocol = inventory.visual_description_protocol;
+    try std.testing.expect(request.artifact_catalog.?.binding.valid());
+    try std.testing.expectEqual(protocol.batch_visual_description_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
 }
