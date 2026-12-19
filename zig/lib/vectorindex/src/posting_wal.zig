@@ -79,10 +79,56 @@ pub fn encodeReplacementPatchAlloc(
     base: []const u8,
     replacement: []const u8,
 ) ![]u8 {
+    return (try encodeReplacementPatchImpl(alloc, target, base, replacement, false, false)).?;
+}
+
+/// Skip negative hash-table probes on large, fragmented replacements. A
+/// positive still requires the original full anchor lookup and run match.
+pub fn encodeFilteredReplacementPatchAlloc(
+    alloc: Allocator,
+    target: RecordKind,
+    base: []const u8,
+    replacement: []const u8,
+) ![]u8 {
+    if (base.len < 4096 or replacement.len < 4096 or base.len > 512 * 1024)
+        return encodeReplacementPatchAlloc(alloc, target, base, replacement);
+    return (try encodeReplacementPatchImpl(alloc, target, base, replacement, true, false)).?;
+}
+
+/// Returns the same patch as the full encoder when smaller than the raw
+/// value. An unprofitable patch is never persisted, so avoid materializing
+/// its trailing literals and computing both checksums.
+pub fn smallerReplacementPatchAlloc(
+    alloc: Allocator,
+    target: RecordKind,
+    base: []const u8,
+    replacement: []const u8,
+    filter: bool,
+) !?[]u8 {
+    if (filter and base.len >= 4096 and replacement.len >= 4096 and base.len <= 512 * 1024)
+        return encodeReplacementPatchImpl(alloc, target, base, replacement, true, true);
+    return encodeReplacementPatchImpl(alloc, target, base, replacement, false, true);
+}
+
+fn anchorBit(anchor: u64) u15 {
+    return @truncate((anchor *% 0x9e3779b97f4a7c15) >> 49);
+}
+
+fn encodeReplacementPatchImpl(
+    alloc: Allocator,
+    target: RecordKind,
+    base: []const u8,
+    replacement: []const u8,
+    comptime filter: bool,
+    comptime smaller_only: bool,
+) !?[]u8 {
     if (!isLookupValueKind(target)) return error.InvalidPostingPatchTarget;
     if (base.len > std.math.maxInt(u32) or replacement.len > std.math.maxInt(u32)) {
         return error.PostingWalRecordTooLarge;
     }
+
+    // At least one nine-byte copy must fit. Literal-only patches grow.
+    if (smaller_only and (replacement.len <= replacement_patch_header_len + 9 or base.len < replacement_patch_min_copy_len)) return null;
 
     // A point insertion or deletion in a packed posting preserves one long
     // prefix and suffix. This is the overwhelmingly common mutation shape,
@@ -94,13 +140,15 @@ pub fn encodeReplacementPatchAlloc(
     }
 
     var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(alloc);
+    defer out.deinit(alloc);
     try out.resize(alloc, replacement_patch_header_len);
 
     // Index sparse base anchors. Replacement scanning remains byte-aligned, so
     // shifted runs still find the next aligned anchor while the per-mutation
     // hash table is four times smaller than the original four-byte sampling.
     // Runs too short to contain an aligned anchor are cheaper as literals.
+    // One 4 KiB bitmap per encoder invocation. Collisions only add probes.
+    var present: [if (filter) 512 else 0]u64 = @splat(0);
     var anchors = std.AutoHashMapUnmanaged(u64, u32).empty;
     defer anchors.deinit(alloc);
     if (base.len >= replacement_patch_anchor_len) {
@@ -109,6 +157,10 @@ pub fn encodeReplacementPatchAlloc(
         var base_offset: usize = 0;
         while (base_offset + replacement_patch_anchor_len <= base.len) : (base_offset += replacement_patch_anchor_stride) {
             const anchor = std.mem.readInt(u64, base[base_offset..][0..replacement_patch_anchor_len], .little);
+            if (filter) {
+                const bit = anchorBit(anchor);
+                present[bit >> 6] |= @as(u64, 1) << @truncate(bit);
+            }
             const gop = anchors.getOrPutAssumeCapacity(anchor);
             if (!gop.found_existing) gop.value_ptr.* = @intCast(base_offset);
         }
@@ -122,6 +174,13 @@ pub fn encodeReplacementPatchAlloc(
         var copy_len: usize = 0;
         if (replacement_offset + replacement_patch_anchor_len <= replacement.len) {
             const anchor = std.mem.readInt(u64, replacement[replacement_offset..][0..replacement_patch_anchor_len], .little);
+            if (filter) {
+                const bit = anchorBit(anchor);
+                if (present[bit >> 6] & (@as(u64, 1) << @truncate(bit)) == 0) {
+                    replacement_offset += 1;
+                    continue;
+                }
+            }
             if (anchors.get(anchor)) |candidate_u32| {
                 const candidate: usize = @intCast(candidate_u32);
                 // The anchor already proves the first bytes equal. Use the
@@ -148,6 +207,13 @@ pub fn encodeReplacementPatchAlloc(
             continue;
         }
 
+        // Operations are append-only. The pending literal and this copy
+        // are irrevocable even if the remaining suffix compresses perfectly.
+        if (smaller_only) {
+            const pending = replacement_offset - literal_start;
+            const literal_cost = if (pending == 0) 0 else pending +| 5;
+            if (out.items.len +| literal_cost +| 9 >= replacement.len) return null;
+        }
         if (literal_start < replacement_offset) {
             try appendReplacementPatchLiteral(alloc, &out, replacement[literal_start..replacement_offset]);
             op_count += 1;
@@ -158,6 +224,7 @@ pub fn encodeReplacementPatchAlloc(
         literal_start = replacement_offset;
     }
     if (literal_start < replacement.len) {
+        if (smaller_only and out.items.len +| 5 +| (replacement.len - literal_start) >= replacement.len) return null;
         try appendReplacementPatchLiteral(alloc, &out, replacement[literal_start..]);
         op_count += 1;
     }
@@ -353,6 +420,67 @@ pub const Record = struct {
     payload: []const u8,
 };
 
+pub const BatchRecord = struct {
+    kind: RecordKind,
+    posting_id: PostingId,
+    source_sequence: u64,
+    payload: []const u8,
+};
+
+fn validateDataRecord(kind: RecordKind, posting_id: PostingId, payload_len: usize) !void {
+    if (kind == .commit) return error.InvalidPostingWalRecord;
+    if ((isTombstone(kind) or kind == .coverage) and payload_len != 0) return error.InvalidPostingWalRecord;
+    if (kind == .coverage and posting_id != 0) return error.InvalidPostingWalRecord;
+}
+
+/// Encode one store append, including its commit frame. Validate headers
+/// before checking headroom so malformed batches never trigger compaction.
+/// No payload is copied or checksummed until the entire batch fits.
+pub fn encodeBatchAlloc(
+    alloc: Allocator,
+    last_committed_batch: ?u64,
+    previous_sequence: u64,
+    batch_id: u64,
+    records: []const BatchRecord,
+    covered_source_sequence: u64,
+    remaining_bytes: u64,
+) ![]u8 {
+    if (records.len == 0) return error.EmptyPostingWalBatch;
+    var size: usize = frame_header_len;
+    var sequence = previous_sequence;
+    for (records, 0..) |record, i| {
+        if (record.source_sequence < previous_sequence) return error.PostingWalOverlapsCheckpoint;
+        if (record.source_sequence > covered_source_sequence) return error.InvalidPostingWalCommit;
+        try validateDataRecord(record.kind, record.posting_id, record.payload.len);
+        if (i == 0 and last_committed_batch != null and batch_id <= last_committed_batch.?) return error.OutOfOrderPostingWalBatch;
+        if (record.source_sequence < sequence) return error.OutOfOrderPostingWalSequence;
+        sequence = record.source_sequence;
+        size = std.math.add(usize, size, try frameLength(record.payload.len)) catch return error.PostingWalTooLarge;
+    }
+    if (size > remaining_bytes) return error.PostingWalTooLarge;
+    const bytes = try alloc.alloc(u8, size);
+    var cursor: usize = 0;
+    for (records) |record| {
+        const end = cursor + frame_header_len + record.payload.len;
+        encodeFrame(bytes[cursor..end], .{
+            .kind = record.kind,
+            .batch_id = batch_id,
+            .posting_id = record.posting_id,
+            .source_sequence = record.source_sequence,
+            .payload = record.payload,
+        });
+        cursor = end;
+    }
+    encodeFrame(bytes[cursor..], .{
+        .kind = .commit,
+        .batch_id = batch_id,
+        .posting_id = 0,
+        .source_sequence = covered_source_sequence,
+        .payload = &.{},
+    });
+    return bytes;
+}
+
 pub const Writer = struct {
     alloc: Allocator,
     out: std.ArrayListUnmanaged(u8) = .empty,
@@ -394,9 +522,7 @@ pub const Writer = struct {
         source_sequence: u64,
         payload: []const u8,
     ) !void {
-        if (kind == .commit) return error.InvalidPostingWalRecord;
-        if ((isTombstone(kind) or kind == .coverage) and payload.len != 0) return error.InvalidPostingWalRecord;
-        if (kind == .coverage and posting_id != 0) return error.InvalidPostingWalRecord;
+        try validateDataRecord(kind, posting_id, payload.len);
         const starts_batch = self.open_batch == null;
         if (self.open_batch) |open_batch| {
             if (batch_id != open_batch) return error.InterleavedPostingWalBatch;
@@ -461,7 +587,7 @@ pub const Replay = struct {
     covered_source_sequence: u64 = 0,
 
     pub fn parse(alloc: Allocator, bytes: []const u8) !Replay {
-        return parseFromBoundary(alloc, bytes, null, 0);
+        return parseFromBoundary(alloc, bytes, null, 0, false);
     }
 
     pub const commit_frame_len = frame_header_len;
@@ -479,13 +605,13 @@ pub const Replay = struct {
     /// Parse the bytes following an already verified commit boundary.
     /// Byte counts in the result are relative to the supplied suffix.
     pub fn parseCommittedSuffix(alloc: Allocator, bytes: []const u8, last_batch: ?u64, covered_sequence: u64) !Replay {
-        var replay = try parseFromBoundary(alloc, bytes, last_batch, covered_sequence);
+        var replay = try parseFromBoundary(alloc, bytes, last_batch, covered_sequence, false);
         errdefer replay.deinit();
         if (replay.committed_bytes != bytes.len) return error.PostingWalUncommittedTail;
         return replay;
     }
 
-    fn parseFromBoundary(alloc: Allocator, bytes: []const u8, last_batch: ?u64, covered_sequence: u64) !Replay {
+    fn parseFromBoundary(alloc: Allocator, bytes: []const u8, last_batch: ?u64, covered_sequence: u64, comptime patches_only: bool) !Replay {
         var replay: Replay = .{
             .alloc = alloc,
             .last_committed_batch = last_batch,
@@ -493,7 +619,34 @@ pub const Replay = struct {
         };
         errdefer replay.deinit();
 
-        var offset: usize = 0;
+        try replay.consumeExtent(bytes, patches_only);
+        try replay.buildPostingIndex();
+        return replay;
+    }
+
+    /// The input holds all immutable WAL extents followed by the active
+    /// file. Decode each frame once, keeping the ordering cursor across
+    /// extents. Never complete a sealed record or batch with later bytes.
+    pub fn parseWithSealedPrefix(alloc: Allocator, bytes: []const u8, sealed: []const Checkpoint.SealedWal) !Replay {
+        var replay: Replay = .{ .alloc = alloc };
+        errdefer replay.deinit();
+        for (sealed) |extent| {
+            if (extent.committed_bytes == 0 or extent.committed_bytes > bytes.len - replay.committed_bytes)
+                return error.InvalidPostingWalBoundary;
+            const end = replay.committed_bytes + @as(usize, @intCast(extent.committed_bytes));
+            try replay.consumeExtent(bytes[0..end], false);
+            if (replay.committed_bytes != end or replay.last_committed_batch != extent.last_batch or
+                replay.covered_source_sequence != extent.covered_source_sequence)
+                return error.InvalidPostingWalBoundary;
+        }
+        // Only the active suffix may contain an unfinished final batch.
+        try replay.consumeExtent(bytes, false);
+        try replay.buildPostingIndex();
+        return replay;
+    }
+
+    fn consumeExtent(replay: *Replay, bytes: []const u8, comptime patches_only: bool) !void {
+        var offset = replay.committed_bytes;
         var open_batch: ?u64 = null;
         var open_batch_start: usize = 0;
         var open_batch_records: usize = 0;
@@ -530,7 +683,12 @@ pub const Replay = struct {
                     open_batch = record.batch_id;
                     open_batch_start = replay.records.items.len;
                 }
-                try replay.records.append(alloc, record);
+                // Validate framing, CRC, ordering and commit coverage even for
+                // rows that the checkpoint experiment won't look up.
+                if (!patches_only or switch (record.kind) {
+                    .base, .quantized_checkpoint, .mutation, .tombstone, .base_tombstone, .quantized_checkpoint_tombstone => true,
+                    else => false,
+                }) try replay.records.append(replay.alloc, record);
                 open_batch_records += 1;
                 open_batch_max_sequence = @max(open_batch_max_sequence, record.source_sequence);
             }
@@ -540,8 +698,6 @@ pub const Replay = struct {
         }
 
         if (open_batch != null) replay.records.shrinkRetainingCapacity(open_batch_start);
-        try replay.buildPostingIndex();
-        return replay;
     }
 
     pub fn deinit(self: *Replay) void {
@@ -684,12 +840,22 @@ const DecodedFrame = struct {
     frame_len: usize,
 };
 
-fn appendFrame(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), record: Record) !void {
-    const total_len = std.math.add(usize, frame_header_len, record.payload.len) catch return error.PostingWalRecordTooLarge;
+fn frameLength(payload_len: usize) !usize {
+    const total_len = std.math.add(usize, frame_header_len, payload_len) catch return error.PostingWalRecordTooLarge;
     if (total_len > max_frame_len or total_len > std.math.maxInt(u32)) return error.PostingWalRecordTooLarge;
+    return total_len;
+}
+
+fn appendFrame(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), record: Record) !void {
+    const total_len = try frameLength(record.payload.len);
     const start = out.items.len;
     try out.resize(alloc, start + total_len);
-    const frame = out.items[start .. start + total_len];
+    encodeFrame(out.items[start..], record);
+}
+
+fn encodeFrame(frame: []u8, record: Record) void {
+    const total_len = frame.len;
+    std.debug.assert(total_len == frame_header_len + record.payload.len);
     std.mem.writeInt(u32, frame[0..4], magic, .big);
     std.mem.writeInt(u16, frame[4..6], version, .big);
     std.mem.writeInt(u16, frame[6..8], frame_header_len, .big);
@@ -945,6 +1111,65 @@ test "posting WAL validates a committed suffix against its retained boundary" {
     try std.testing.expectError(error.OutOfOrderPostingWalBatch, Replay.parseCommittedSuffix(alloc, bytes, 11, 100));
     try std.testing.expectError(error.OutOfOrderPostingWalSequence, Replay.parseCommittedSuffix(alloc, bytes, 10, 102));
     try std.testing.expectError(error.PostingWalUncommittedTail, Replay.parseCommittedSuffix(alloc, bytes[0 .. bytes.len - 1], 10, 100));
+}
+
+test "sealed WAL replay respects each extent and only discards active tails" {
+    const alloc = std.testing.allocator;
+    var writer = Writer.init(alloc);
+    defer writer.deinit();
+    try writer.append(.base, 1, 9, 100, "first");
+    try writer.commit(1, 100);
+    const a = writer.bytes().len;
+    try writer.append(.base_tombstone, 2, 9, 100, "");
+    try writer.append(.base, 2, 3, 100, "second");
+    try writer.commit(2, 100);
+    const b = writer.bytes().len;
+    try writer.append(.base, 3, 9, 101, "active");
+    try writer.commit(3, 101);
+    const bytes = writer.bytes();
+    const sealed = [_]Checkpoint.SealedWal{
+        .{ .generation = 10, .committed_bytes = a, .last_batch = 1, .covered_source_sequence = 100 },
+        .{ .generation = 11, .committed_bytes = b - a, .last_batch = 2, .covered_source_sequence = 100 },
+    };
+    for (b..bytes.len + 1) |n| {
+        var replay = try Replay.parseWithSealedPrefix(alloc, bytes[0..n], &sealed);
+        defer replay.deinit();
+        var control = try Replay.parse(alloc, bytes[0..n]);
+        defer control.deinit();
+        try std.testing.expectEqual(control.valid_bytes, replay.valid_bytes);
+        try std.testing.expectEqual(control.committed_bytes, replay.committed_bytes);
+        try std.testing.expectEqual(control.last_committed_batch, replay.last_committed_batch);
+        try std.testing.expectEqual(control.covered_source_sequence, replay.covered_source_sequence);
+        try std.testing.expectEqualDeep(control.records.items, replay.records.items);
+        try std.testing.expectEqualDeep(control.posting_order.items, replay.posting_order.items);
+        try std.testing.expectEqualDeep(control.resolve(9, .base), replay.resolve(9, .base));
+    }
+    // The combined bytes still decode if the first boundary moves inside
+    // a frame. Every such prefix must fail independent of the suffix.
+    for (0..a) |cut| {
+        var invalid = sealed;
+        invalid[0].committed_bytes = cut;
+        invalid[1].committed_bytes = b - cut;
+        try std.testing.expectError(error.InvalidPostingWalBoundary, Replay.parseWithSealedPrefix(alloc, bytes, &invalid));
+    }
+    for (0..2) |i| {
+        var invalid = sealed;
+        invalid[i].last_batch += 1;
+        try std.testing.expectError(error.InvalidPostingWalBoundary, Replay.parseWithSealedPrefix(alloc, bytes, &invalid));
+        invalid = sealed;
+        invalid[i].covered_source_sequence += 1;
+        try std.testing.expectError(error.InvalidPostingWalBoundary, Replay.parseWithSealedPrefix(alloc, bytes, &invalid));
+        invalid = sealed;
+        invalid[i].committed_bytes = std.math.maxInt(u64);
+        try std.testing.expectError(error.InvalidPostingWalBoundary, Replay.parseWithSealedPrefix(alloc, bytes, &invalid));
+    }
+    const damaged = try alloc.dupe(u8, bytes);
+    defer alloc.free(damaged);
+    damaged[a + checksum_body_offset] ^= 1;
+    try std.testing.expectError(error.PostingWalChecksumMismatch, Replay.parseWithSealedPrefix(alloc, damaged, &sealed));
+    damaged[a + checksum_body_offset] ^= 1;
+    @memcpy(damaged[b..][0..a], bytes[0..a]);
+    try std.testing.expectError(error.OutOfOrderPostingWalBatch, Replay.parseWithSealedPrefix(alloc, damaged[0 .. b + a], &sealed));
 }
 
 pub fn testCommittedBatchesReplayInOrder() !void {
@@ -1232,6 +1457,34 @@ test "posting WAL replacement patches preserve fragmented unaligned long runs" {
     }
 }
 
+test "posting WAL anchor filter preserves exact patch bytes through collisions and shifts" {
+    const alloc = std.testing.allocator;
+    const base = try alloc.alloc(u8, 96 * 1024);
+    defer alloc.free(base);
+    const next = try alloc.alloc(u8, base.len);
+    defer alloc.free(next);
+    var random = std.Random.DefaultPrng.init(414);
+    random.random().bytes(base);
+    // Distinct aligned anchors sharing a bit must retain separate offsets.
+    const first = std.mem.readInt(u64, base[0..8], .little);
+    var collision = first +% 1;
+    while (anchorBit(collision) != anchorBit(first)) collision +%= 1;
+    std.mem.writeInt(u64, base[32..40], collision, .little);
+    for ([_]usize{ 4096, 4097, 16385, base.len }) |len| {
+        random.random().bytes(next);
+        @memcpy(next[13..77], base[0..64]);
+        @memcpy(next[len / 2 ..][0 .. len / 4], base[128..][0 .. len / 4]);
+        const original = try encodeReplacementPatchAlloc(alloc, .quantized_checkpoint, base[0..len], next[0..len]);
+        defer alloc.free(original);
+        const filtered = try encodeFilteredReplacementPatchAlloc(alloc, .quantized_checkpoint, base[0..len], next[0..len]);
+        defer alloc.free(filtered);
+        try std.testing.expectEqualSlices(u8, original, filtered);
+        const decoded = try applyReplacementPatchAlloc(alloc, filtered, base[0..len]);
+        defer alloc.free(decoded.replacement);
+        try std.testing.expectEqualSlices(u8, next[0..len], decoded.replacement);
+    }
+}
+
 test "posting WAL replacement patches fast path a point insertion" {
     const alloc = std.testing.allocator;
     var base: [4096]u8 = undefined;
@@ -1263,4 +1516,306 @@ test "posting WAL coverage records advance a committed source sequence" {
     try std.testing.expectEqual(@as(u64, 42), replay.covered_source_sequence);
     try std.testing.expectEqual(@as(usize, 1), replay.records.items.len);
     try std.testing.expectEqual(@as(usize, 0), replay.posting_order.items.len);
+}
+
+/// Benchmark only. Compose committed replacement operations in memory without
+/// consulting the immutable base. Only the ordinary decoder can verify that
+/// base. Always decode against it and compare the complete result after timing.
+pub const CheckpointPatchExperiment = if (!@import("builtin").is_test) void else struct {
+    /// For patch construction only. Never use this partial index to recover a store.
+    pub fn indexSealed(alloc: Allocator, bytes: []const u8) !Replay {
+        var replay = try Replay.parseFromBoundary(alloc, bytes, null, 0, true);
+        errdefer replay.deinit();
+        if (replay.committed_bytes != bytes.len) return error.PostingWalUncommittedTail;
+        return replay;
+    }
+
+    const Span = struct { end: usize, source: union(enum) { base: usize, literal: []const u8 } };
+    const Spans = std.ArrayListUnmanaged(Span);
+
+    fn copy(alloc: Allocator, spans: []const Span, out: *Spans, from: usize, len: usize, at: usize) !void {
+        var i: usize = 0;
+        var hi = spans.len;
+        while (i < hi) {
+            const m = i + (hi - i) / 2;
+            if (spans[m].end <= from) i = m + 1 else hi = m;
+        }
+        var pos = from;
+        while (pos < from + len) : (i += 1) {
+            if (out.items.len >= 4096) return error.FragmentBudget;
+            const delta = pos - (if (i == 0) 0 else spans[i - 1].end);
+            const stop = @min(from + len, spans[i].end);
+            try out.append(alloc, .{ .end = at + (stop - from), .source = switch (spans[i].source) {
+                .base => |b| .{ .base = b + delta },
+                .literal => |l| .{ .literal = l[delta..][0 .. stop - pos] },
+            } });
+            pos = stop;
+        }
+    }
+
+    pub fn compose(alloc: Allocator, replay: *const Replay, id: PostingId, kind: RecordKind, current: []const u8) !?[]u8 {
+        if (kind != .base and kind != .quantized_checkpoint) return null;
+        var prev = Spans.empty;
+        defer prev.deinit(alloc);
+        var next = Spans.empty;
+        defer next.deinit(alloc);
+        var first: ?[]const u8 = null;
+        var crc: u32 = 0;
+        var size: usize = 0;
+        var depth: usize = 0;
+        var it = replay.recordsFor(id);
+        while (it.next()) |rec| {
+            if (rec.kind == kind or rec.kind == .tombstone or
+                (rec.kind == .base_tombstone and kind == .base) or
+                (rec.kind == .quantized_checkpoint_tombstone and kind == .quantized_checkpoint)) return null;
+            if (rec.kind != .mutation) continue;
+            const p = rec.payload;
+            if (p.len < replacement_patch_header_len or !std.mem.eql(u8, p[0..4], &replacement_patch_magic) or
+                p[4] != replacement_patch_version or std.mem.readInt(u16, p[6..8], .big) != 0 or
+                std.mem.readInt(u32, p[20..24], .big) != 0) return error.CorruptedPostingPatch;
+            if (p[5] != @backingInt(kind)) continue;
+            depth += 1;
+            if (depth > 64) return null;
+            const base_size = std.mem.readInt(u32, p[8..12], .big);
+            const base_crc = std.mem.readInt(u32, p[24..28], .big);
+            if (first == null) {
+                first = p[0..replacement_patch_header_len];
+                try prev.append(alloc, .{ .end = base_size, .source = .{ .base = 0 } });
+            } else if (size != base_size or crc != base_crc) return error.PostingPatchBaseMismatch;
+            size = std.mem.readInt(u32, p[12..16], .big);
+            crc = std.mem.readInt(u32, p[28..32], .big);
+            next.clearRetainingCapacity();
+            var rest = p[replacement_patch_header_len..];
+            var at: usize = 0;
+            for (0..std.mem.readInt(u32, p[16..20], .big)) |_| {
+                if (rest.len < 5) return error.CorruptedPostingPatch;
+                if (next.items.len >= 4096) return null;
+                const arg: usize = std.mem.readInt(u32, rest[1..5], .big);
+                switch (rest[0]) {
+                    replacement_patch_copy_op => {
+                        if (rest.len < 9) return error.CorruptedPostingPatch;
+                        const n: usize = std.mem.readInt(u32, rest[5..9], .big);
+                        if (arg > base_size or n > base_size - arg or n > size - at) return error.CorruptedPostingPatch;
+                        copy(alloc, prev.items, &next, arg, n, at) catch |err| switch (err) {
+                            error.FragmentBudget => return null,
+                            else => return err,
+                        };
+                        at += n;
+                        rest = rest[9..];
+                    },
+                    replacement_patch_literal_op => {
+                        if (arg > rest.len - 5 or arg > size - at) return error.CorruptedPostingPatch;
+                        at += arg;
+                        if (arg != 0) try next.append(alloc, .{ .end = at, .source = .{ .literal = rest[5..][0..arg] } });
+                        rest = rest[5 + arg ..];
+                    },
+                    else => return error.CorruptedPostingPatch,
+                }
+            }
+            if (rest.len != 0 or at != size) return error.CorruptedPostingPatch;
+            std.mem.swap(Spans, &prev, &next);
+        }
+        const header = first orelse return null;
+        if (size != current.len or crc != Crc32.hash(current)) return error.PostingPatchResultMismatch;
+        var out = std.ArrayListUnmanaged(u8).empty;
+        defer out.deinit(alloc);
+        try out.appendSlice(alloc, header);
+        var at: usize = 0;
+        var ops: u32 = 0;
+        var i: usize = 0;
+        while (i < prev.items.len) {
+            const start = at;
+            const source = prev.items[i].source;
+            // One copy can span many old operation boundaries. Adjacent
+            // literals can use one header after checking their final bytes.
+            while (i < prev.items.len) : (i += 1) {
+                const span = prev.items[i];
+                switch (span.source) {
+                    .base => |b| if (source != .base or b != source.base + (at - start)) break,
+                    .literal => |l| {
+                        if (source != .literal) break;
+                        if (!std.mem.eql(u8, l, current[at..span.end])) return error.PostingPatchResultMismatch;
+                    },
+                }
+                at = span.end;
+            }
+            switch (source) {
+                .base => |b| try appendReplacementPatchCopy(alloc, &out, b, at - start),
+                .literal => try appendReplacementPatchLiteral(alloc, &out, current[start..at]),
+            }
+            ops += 1;
+            if (out.items.len >= size) return null;
+        }
+        std.mem.writeInt(u32, out.items[12..16], @intCast(size), .big);
+        std.mem.writeInt(u32, out.items[16..20], ops, .big);
+        std.mem.writeInt(u32, out.items[28..32], crc, .big);
+        return try out.toOwnedSlice(alloc);
+    }
+};
+
+test "composed checkpoint applies committed shifted copies and respects resets" {
+    const a = std.testing.allocator;
+    const exp = CheckpointPatchExperiment;
+    const x = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    const y = "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy";
+    const original = x ++ y;
+    const middle = x ++ "replace me" ++ y;
+    const final = x ++ "replaced" ++ y;
+    var w = Writer.init(a);
+    defer w.deinit();
+    const patch1 = try encodeReplacementPatchAlloc(a, .quantized_checkpoint, original, middle);
+    defer a.free(patch1);
+    const patch2 = try encodeReplacementPatchAlloc(a, .quantized_checkpoint, middle, final);
+    defer a.free(patch2);
+    try w.append(.mutation, 1, 7, 1, patch1);
+    try w.commit(1, 1);
+    try w.append(.base, 2, 7, 2, "independent");
+    try w.append(.mutation, 2, 7, 2, patch2);
+    try w.commit(2, 2);
+    {
+        var replay = try Replay.parse(a, w.bytes());
+        defer replay.deinit();
+        const patch = (try exp.compose(a, &replay, 7, .quantized_checkpoint, final)).?;
+        defer a.free(patch);
+        const result = try applyReplacementPatchAlloc(a, patch, original);
+        defer a.free(result.replacement);
+        try std.testing.expectEqualSlices(u8, final, result.replacement);
+        try std.testing.expectError(error.PostingPatchBaseMismatch, applyReplacementPatchAlloc(a, patch, y ++ x));
+        try std.testing.expectError(error.PostingPatchResultMismatch, exp.compose(a, &replay, 7, .quantized_checkpoint, middle));
+        try std.testing.expect(try exp.compose(a, &replay, 7, .base, final) == null);
+    }
+    try w.append(.quantized_checkpoint_tombstone, 3, 7, 3, &.{});
+    try w.commit(3, 3);
+    var replay = try Replay.parse(a, w.bytes());
+    defer replay.deinit();
+    try std.testing.expect(try exp.compose(a, &replay, 7, .quantized_checkpoint, final) == null);
+}
+
+test "composed checkpoint compares fragmented WAL chains with direct encoding" {
+    const a = std.testing.allocator;
+    var rng = std.Random.DefaultPrng.init(473);
+    var original: [128 * 1024]u8 = undefined;
+    rng.random().bytes(&original);
+    var live = original;
+    var w = Writer.init(a);
+    defer w.deinit();
+    var total_composed: usize = 0;
+    var total_direct: usize = 0;
+    for (1..66) |step| {
+        const before = live;
+        // Swap distant ranges, overwrite an earlier literal and move bytes
+        // across both operation types. Preserve the overall length.
+        const pos = (step * 719) % 64000;
+        @memcpy(live[pos..][0..256], before[pos + 65536 ..][0..256]);
+        @memcpy(live[pos + 65536 ..][0..256], before[pos..][0..256]);
+        @memmove(live[17..125], live[16..124]);
+        live[16] = @intCast(step);
+        const patch = try encodeReplacementPatchAlloc(a, .base, &before, &live);
+        defer a.free(patch);
+        try w.append(.mutation, step, 5, step, patch);
+        try w.commit(step, step);
+        if (!std.math.isPowerOfTwo(step) and step != 65) continue;
+        var replay = try Replay.parse(a, w.bytes());
+        defer replay.deinit();
+        const maybe = try CheckpointPatchExperiment.compose(a, &replay, 5, .base, &live);
+        if (step == 65) {
+            try std.testing.expect(maybe == null);
+            break;
+        }
+        const composed = maybe orelse return error.UnexpectedFallback;
+        defer a.free(composed);
+        const direct = try encodeReplacementPatchAlloc(a, .base, &original, &live);
+        defer a.free(direct);
+        total_composed += composed.len;
+        total_direct += direct.len;
+        for ([_][]const u8{ direct, composed }) |payload| {
+            const result = try applyReplacementPatchAlloc(a, payload, &original);
+            defer a.free(result.replacement);
+            try std.testing.expectEqualSlices(u8, &live, result.replacement);
+        }
+    }
+    // This chain used to generate an extra literal header for each edit.
+    try std.testing.expect(total_composed <= total_direct);
+}
+
+test "composed checkpoint refuses a missing intermediate update" {
+    const a = std.testing.allocator;
+    var w = Writer.init(a);
+    defer w.deinit();
+    const first = try encodeReplacementPatchAlloc(a, .base, "first", "value");
+    defer a.free(first);
+    const last = try encodeReplacementPatchAlloc(a, .base, "other", "final");
+    defer a.free(last);
+    try w.append(.mutation, 1, 9, 1, first);
+    try w.commit(1, 1);
+    try w.append(.mutation, 2, 9, 2, last);
+    try w.commit(2, 2);
+    var replay = try Replay.parse(a, w.bytes());
+    defer replay.deinit();
+    try std.testing.expectError(error.PostingPatchBaseMismatch, CheckpointPatchExperiment.compose(a, &replay, 9, .base, "final"));
+}
+
+test "composed checkpoint indexes only posting history but authenticates skipped records" {
+    const alloc = std.testing.allocator;
+    var w = Writer.init(alloc);
+    defer w.deinit();
+    for (0..4096) |i| try w.append(.vector_metadata, 1, i + 1, 1, "meta");
+    try w.commit(1, 1);
+    const history_start = w.bytes().len;
+    try w.append(.base, 2, 9, 1, "before");
+    try w.append(.quantized_checkpoint, 2, 9, 1, "codes");
+    try w.commit(2, 1);
+    try w.append(.base_tombstone, 3, 9, 1, &.{});
+    try w.commit(3, 1);
+    var scratch: [8192]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    try std.testing.expectError(error.OutOfMemory, Replay.parse(fixed.allocator(), w.bytes()));
+    fixed.reset();
+    var indexed = try CheckpointPatchExperiment.indexSealed(fixed.allocator(), w.bytes());
+    defer indexed.deinit();
+    try std.testing.expectEqual(@as(usize, 3), indexed.records.items.len);
+    try std.testing.expectEqual(w.bytes().len, indexed.committed_bytes);
+    try std.testing.expect(indexed.resolve(9, .base) == .tombstone);
+    try std.testing.expectEqualSlices(u8, "codes", indexed.latest(9, .quantized_checkpoint).?.payload);
+    try std.testing.expectError(error.PostingWalUncommittedTail, CheckpointPatchExperiment.indexSealed(alloc, w.bytes()[0 .. history_start + frame_header_len + 6]));
+    const damaged = try alloc.dupe(u8, w.bytes());
+    defer alloc.free(damaged);
+    damaged[frame_header_len] ^= 1;
+    try std.testing.expectError(error.PostingWalChecksumMismatch, CheckpointPatchExperiment.indexSealed(alloc, damaged));
+}
+
+test "smaller posting patches preserve exact encoding and skip unprofitable literals" {
+    const a = std.testing.allocator;
+    var base: [8192]u8 = undefined;
+    var random = std.Random.DefaultPrng.init(83);
+    random.random().bytes(&base);
+    var next: [8192]u8 = undefined;
+    for ([_]usize{ 0, 16, 41, 42, 46, 47, 128, 4096, 8192 }) |len| {
+        for ([_]usize{ 0, 16, 41, 46, 47, len / 2, len }) |common| {
+            random.random().bytes(&next);
+            const copied = @min(common, len);
+            @memcpy(next[0..copied], base[0..copied]);
+            for ([_]bool{ false, true }) |filter| {
+                const expected = try encodeReplacementPatchAlloc(a, .base, base[0..len], next[0..len]);
+                defer a.free(expected);
+                const patch = try smallerReplacementPatchAlloc(a, .base, base[0..len], next[0..len], filter);
+                defer if (patch) |bytes| a.free(bytes);
+                try std.testing.expectEqual(expected.len < len, patch != null);
+                if (patch) |bytes| try std.testing.expectEqualSlices(u8, expected, bytes);
+            }
+        }
+    }
+    // Force literal-only output and prevent in-place growth so a discarded
+    // payload would be visible in the total allocation count.
+    @memset(&next, 0);
+    var full = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+    var trimmed = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+    const literal = try encodeReplacementPatchAlloc(full.allocator(), .base, &base, &next);
+    defer full.allocator().free(literal);
+    try std.testing.expect(literal.len > next.len);
+    try std.testing.expect(try smallerReplacementPatchAlloc(trimmed.allocator(), .base, &base, &next, false) == null);
+    try std.testing.expect(full.allocated_bytes >= trimmed.allocated_bytes + next.len);
+    var deny = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expect(try smallerReplacementPatchAlloc(deny.allocator(), .base, &base, next[0..41], false) == null);
+    try std.testing.expectError(error.InvalidPostingPatchTarget, smallerReplacementPatchAlloc(deny.allocator(), .commit, "", "", false));
 }

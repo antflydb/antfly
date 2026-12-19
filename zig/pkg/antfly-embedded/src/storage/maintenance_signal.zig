@@ -22,6 +22,50 @@ pub const Signal = struct {
     epoch: @import("antfly_platform").atomic.Value(u64) = .init(0),
     ready: std.Io.Event = .unset,
     io: ?std.Io = null,
+    relays: ?*Relay = null,
+
+    // A linked storage kernel owns a different ResourceManager from its
+    // control plane. Only forward an edge to the consumer's local event.
+    // A borrowed context may have multiple independent consumers.
+    const Relay = struct {
+        target: *anyopaque,
+        wake: *const fn (*anyopaque) callconv(.c) void,
+        next: ?*Relay,
+    };
+
+    /// The callback runs under the producer fence and may only notify a
+    /// distinct terminal signal. Never call back into storage or wait for work.
+    pub fn attachRelay(self: *Signal, alloc: std.mem.Allocator, target: *anyopaque, wake: *const fn (*anyopaque) callconv(.c) void) !void {
+        const relay = try alloc.create(Relay);
+        errdefer alloc.destroy(relay);
+        self.lock();
+        defer self.mutex.unlock();
+        var next = self.relays;
+        while (next) |item| : (next = item.next) {
+            if (item.target == target) return error.MaintenanceConsumerAlreadyBound;
+        }
+        relay.* = .{ .target = target, .wake = wake, .next = self.relays };
+        self.relays = relay;
+        // Replay an edge if the build completed before worker startup.
+        if (self.snapshot() != 0) wake(target);
+    }
+
+    /// Returning fences every callback, including a concurrent notify.
+    pub fn detachRelay(self: *Signal, alloc: std.mem.Allocator, target: *anyopaque) bool {
+        self.lock();
+        var link = &self.relays;
+        while (link.*) |item| {
+            if (item.target == target) {
+                link.* = item.next;
+                self.mutex.unlock();
+                alloc.destroy(item);
+                return true;
+            }
+            link = &item.next;
+        }
+        self.mutex.unlock();
+        return false;
+    }
 
     fn lock(self: *Signal) void {
         while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
@@ -49,7 +93,7 @@ pub const Signal = struct {
     pub fn assertUnbound(self: *Signal) void {
         self.lock();
         defer self.mutex.unlock();
-        std.debug.assert(self.io == null);
+        std.debug.assert(self.io == null and self.relays == null);
     }
 
     pub fn notify(self: *Signal) void {
@@ -58,6 +102,8 @@ pub const Signal = struct {
         if (self.epoch.fetchAdd(1, .release) == std.math.maxInt(u64))
             @panic("maintenance completion epoch exhausted");
         if (self.io) |io| self.ready.set(io);
+        var next = self.relays;
+        while (next) |relay| : (next = relay.next) relay.wake(relay.target);
     }
 
     /// Only the bound consumer waits/resets. Reset before rechecking the
@@ -108,4 +154,76 @@ test "maintenance completion wakes an Io consumer and detaches before runtime sh
     // No callback or std.Io reference from the destroyed consumer survives.
     signal.notify();
     try std.testing.expectEqual(@as(u64, 2), signal.snapshot());
+}
+
+test "checkpoint completion crosses distinct managers and detaches independently" {
+    const alloc = std.testing.allocator;
+    const Sink = struct {
+        fn wake(ptr: *anyopaque) callconv(.c) void {
+            const target: *Signal = @ptrCast(@alignCast(ptr));
+            target.notify();
+        }
+    };
+    var kernel: Signal = .{};
+    var a: Signal = .{};
+    var b: Signal = .{};
+    kernel.notify();
+    try std.testing.expectEqual(@as(u64, 0), a.snapshot());
+    try kernel.attachRelay(alloc, &a, Sink.wake);
+    try std.testing.expectEqual(@as(u64, 1), a.snapshot());
+    try std.testing.expectError(error.MaintenanceConsumerAlreadyBound, kernel.attachRelay(alloc, &a, Sink.wake));
+    try kernel.attachRelay(alloc, &b, Sink.wake);
+    kernel.notify();
+    try std.testing.expectEqual(@as(u64, 2), a.snapshot());
+    try std.testing.expectEqual(@as(u64, 2), b.snapshot());
+    try std.testing.expect(kernel.detachRelay(alloc, &a));
+    try std.testing.expect(!kernel.detachRelay(alloc, &a));
+    kernel.notify();
+    try std.testing.expectEqual(@as(u64, 2), a.snapshot());
+    try std.testing.expectEqual(@as(u64, 3), b.snapshot());
+    try std.testing.expect(kernel.detachRelay(alloc, &b));
+    kernel.assertUnbound();
+}
+
+test "checkpoint relay cannot outlive its consumer during concurrent notifications" {
+    const Fixture = struct {
+        producer: Signal = .{},
+        sink: Signal = .{},
+        stop: std.atomic.Value(bool) = .init(false),
+
+        fn wake(ptr: *anyopaque) callconv(.c) void {
+            const sink: *Signal = @ptrCast(@alignCast(ptr));
+            sink.notify();
+        }
+
+        fn send(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                self.producer.notify();
+                std.Thread.yield() catch {};
+            }
+        }
+    };
+    var f: Fixture = .{};
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    try f.sink.bind(io);
+    var attached = false;
+    defer {
+        if (attached) _ = f.producer.detachRelay(alloc, &f.sink);
+        f.sink.unbind();
+    }
+    try f.producer.attachRelay(alloc, &f.sink, Fixture.wake);
+    attached = true;
+    var task = try io.concurrent(Fixture.send, .{&f});
+    defer {
+        f.stop.store(true, .release);
+        task.await(io);
+    }
+    try f.sink.waitSince(io, 0, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    try std.testing.expect(f.sink.snapshot() > 0);
+    try std.testing.expect(f.producer.detachRelay(alloc, &f.sink));
+    attached = false;
+    const observed = f.sink.snapshot();
+    for (0..64) |_| f.producer.notify();
+    try std.testing.expectEqual(observed, f.sink.snapshot());
 }
