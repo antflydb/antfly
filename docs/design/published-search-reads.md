@@ -142,6 +142,10 @@ validation as separate gates.
   rejected a stale rollback and completed rollback from the right phase.
   A point read compares activation, fence and encoded transition after
   apply. A committed no-op cannot authorize the next phase.
+- [x] Main passed 137 storage and two compiled owner checks with
+  `zig build antfly-data-storage-test history-resolution-routed-test -Dstorage-owner-source-test-filter="compiled timeline owner" -Dstrip=true -j1`.
+  Freeze and release preflight share follower decoding and reject a
+  changed copy or an invalid predecessor before proposal.
 - [ ] Exercise local and remote delivery against fresh leaders. Include
   a copied daughter, a shortened source and an unchanged neighbor.
   Verify preflight, replay and lost replies at each real Raft owner.

@@ -581,7 +581,7 @@ pub const Split = struct {
         progress: visibility.Progress,
         signature: [64]u8,
 
-        fn expectedSeal(prepared: *const Prepared, range: Range, sequence: u64) !visibility.SourceSeal {
+        pub fn expectedSeal(prepared: *const Prepared, range: Range, sequence: u64) !visibility.SourceSeal {
             const copy = if (range.group == prepared.source)
                 try visibility.SourceSeal.splitCopy(prepared.destination_bounds, .{
                     .marker = .{ .transition_id = prepared.transition, .attempt_epoch = prepared.attempt, .source_group_id = range.group, .destination_group_id = prepared.destination, .bootstrap_complete = true },

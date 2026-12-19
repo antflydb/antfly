@@ -502,6 +502,38 @@ pub const SealCommand = struct {
         destination_bounds: [32]u8,
     } = null,
 
+    /// The signed proof and the proposed control must cover the same
+    /// original interval, even on the owner whose raw range has shrunk.
+    /// The caller supplies the drained native head under a metadata fence.
+    pub fn forSplit(plan: *const @import("../metadata/storage/statement_activation.zig").Split.Prepared, group: u64, sequence: u64, point: visibility.Progress, action: visibility.SealAction) !SealCommand {
+        const split = @import("../metadata/storage/statement_activation.zig").Split;
+        const parent = for (plan.prior.ranges) |r| {
+            if (r.group == group) break r;
+        } else return error.InvalidTimelineOwner;
+        if (!std.meta.eql(point.owner.lineage, (try plan.prior.timeline()).lineage) or
+            !std.meta.eql(point.owner.incarnation, try parent.domain(plan.prior.table))) return error.InvalidTimelineOwner;
+        const expected = try split.Frozen.expectedSeal(plan, parent, sequence);
+        switch (action) {
+            .freeze => if (point.seal != null) return error.TimelineSealed,
+            .release => if (!std.meta.eql(point.seal orelse return error.InvalidTimelineOwner, expected)) return error.InvalidTimelineOwner,
+        }
+        const command = SealCommand{
+            .prior_cut = plan.prior_cut,
+            .predecessor = point.position,
+            .action = action,
+            .seal = expected,
+            .split = if (group == plan.source) .{
+                .transition_id = plan.transition,
+                .attempt_epoch = plan.attempt,
+                .destination_group_id = plan.destination,
+                .delta_sequence = sequence,
+                .destination_bounds = plan.destination_bounds,
+            } else null,
+        };
+        try command.validate(group);
+        return command;
+    }
+
     fn validate(self: SealCommand, group: u64) !void {
         try self.seal.validate();
         if (self.predecessor.term == 0 or self.predecessor.index == 0 or std.mem.allEqual(u8, &self.prior_cut, 0))

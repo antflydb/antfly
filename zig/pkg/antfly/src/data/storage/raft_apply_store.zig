@@ -848,22 +848,43 @@ pub const RaftApplyStore = struct {
 
     pub fn checkStatementHandoff(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, term: u64, index: u64, bytes: []const u8) !void {
         if (!self.native_source_delegate or group == 0 or index <= 1 or term == 0) return error.InvalidTimelinePosition;
-        const install = try statement_control.decodeInstall(a, group, .{ .term = term, .index = index }, bytes);
-        defer install.deinit();
-        const cut = install.replacement orelse return error.InvalidTimelineRecord;
-        var scratch: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
-        defer shard_state_store.freeOwnedWrites(a, &scratch);
+        if (bytes.len == 0 or bytes.len > @import("../statement_entry.zig").max_bytes) return error.InvalidTimelineRecord;
         const io = self.runtimeIo();
         const shard = self.batchShard(group);
         shard.mutex.lockUncancelable(io);
         defer shard.mutex.unlock(io);
         try self.requireTransitionReadyLocked(shard, group);
         const mounted = (try self.readableGroupStoreLocked(shard, group)) orelse return error.MissingTimelineBaseline;
-        var tx = try mounted.store.beginReadTxn();
+        {
+            var tx = try mounted.store.beginReadTxn();
+            defer tx.abort();
+            var key: [160]u8 = undefined;
+            const mark = try tx.get(try keyForGroup(&key, group));
+            if (mark.len < 8 or std.mem.readInt(u64, mark[0..8], .little) != index - 1) return error.InvalidTimelinePosition;
+        }
+        try checkHandoffAtPrefix(.{ .store = &mounted.store, .group = group }, a, .{ .term = term, .index = index, .entry_type = .normal, .data = bytes });
+    }
+
+    // Use the follower's decoder and fold, including the exact split
+    // acknowledgment and delta sequence. Never stage a durable write
+    // or accept ordinary data through this preflight.
+    fn checkHandoffAtPrefix(prefix: StatementPrefix, a: std.mem.Allocator, entry: replication_apply.DecodedCommittedEntry) !void {
+        const action = @import("../statement_entry.zig").sealAction(entry.data);
+        if (action == null and !statement_control.changesRoute(entry.data)) return error.InvalidTimelineRecord;
+        const decoded = try describeDecodedEntries(prefix, a, &.{entry}, entry.index - 1, true, null);
+        defer freeEntryMetadata(a, decoded);
+        if (action) |requested| {
+            const effect = decoded.statement_effect orelse return error.InvalidTimelinePosition;
+            if (effect.index != entry.index or effect.term != entry.term or
+                (decoded.statement_seal != null) != (requested == .freeze)) return error.InvalidTimelineRecord;
+            return;
+        }
+        const install = decoded.install orelse return error.InvalidTimelineRecord;
+        const cut = install.replacement orelse return error.InvalidTimelineRecord;
+        var scratch: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
+        defer shard_state_store.freeOwnedWrites(a, &scratch);
+        var tx = try prefix.store.beginReadTxn();
         defer tx.abort();
-        var key: [160]u8 = undefined;
-        const mark = try tx.get(try keyForGroup(&key, group));
-        if (mark.len < 8 or std.mem.readInt(u64, mark[0..8], .little) != index - 1) return error.InvalidTimelinePosition;
         try shard_state_store.stageOrderedSuccessor(&tx, a, &cut.plan, cut.proof, cut.parent_key, cut.sequence, &install.record, &scratch);
     }
 
@@ -4250,6 +4271,7 @@ pub fn checkStatementSuccessor(store: *docstore.DocStore, route: *const @import(
     try std.testing.expectError(error.InvalidTimelinePosition, RaftApplyStore.describeDecodedEntries(prefix, a, &.{ entry, entry }, previous, true, null));
     const decoded = try RaftApplyStore.describeDecodedEntries(prefix, a, &.{entry}, previous, true, null);
     defer RaftApplyStore.freeEntryMetadata(a, decoded);
+    try RaftApplyStore.checkHandoffAtPrefix(prefix, a, entry);
     try std.testing.expectEqualDeep(route.*, decoded.install.?.record);
     try std.testing.expect(decoded.install.?.replacement != null);
     try std.testing.expectEqualDeep(route.installed, decoded.statement_effect.?);
@@ -4294,6 +4316,9 @@ pub fn checkStatementSeal(store: *docstore.DocStore, route: *const @import("../s
     var invalid = batch[0];
     invalid.data = incomplete;
     try std.testing.expectError(error.ConflictingSplitTransition, RaftApplyStore.describeDecodedEntries(prefix, a, &.{invalid}, 30, true, null));
+    try RaftApplyStore.checkHandoffAtPrefix(prefix, a, batch[0]);
+    try std.testing.expectError(error.ConflictingSplitTransition, RaftApplyStore.checkHandoffAtPrefix(prefix, a, invalid));
+    try std.testing.expectError(error.InvalidTimelineRecord, RaftApplyStore.checkHandoffAtPrefix(prefix, a, batch[2]));
     const frozen = try RaftApplyStore.describeDecodedEntries(prefix, a, batch[0..1], 30, true, null);
     defer RaftApplyStore.freeEntryMetadata(a, frozen);
     try std.testing.expectEqualDeep(seal, frozen.statement_seal.?);
@@ -4307,6 +4332,7 @@ pub fn checkStatementSeal(store: *docstore.DocStore, route: *const @import("../s
     try shard_state_store.stageStatementHead(a, 91, frozen.statement_effect.?, frozen.statement_seal, &head);
     try shard_state_store.putOwnedBatch(store, a, head.items, &.{});
     try std.testing.expectError(error.TimelineSealed, RaftApplyStore.describeDecodedEntries(prefix, a, batch[2..], 31, true, null));
+    try RaftApplyStore.checkHandoffAtPrefix(prefix, a, batch[1]);
     const resumed = try RaftApplyStore.describeDecodedEntries(prefix, a, batch[1..], 31, true, null);
     defer RaftApplyStore.freeEntryMetadata(a, resumed);
     try std.testing.expectEqualDeep(released.statement_effect, resumed.statement_effect);

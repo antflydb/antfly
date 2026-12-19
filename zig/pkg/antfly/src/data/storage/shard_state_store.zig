@@ -5787,6 +5787,17 @@ test "shard state snapshot recovers the installed statement route after owner re
                     .public_key = pair.public_key.toBytes(),
                 };
                 const Frozen = activation.Split.Frozen;
+                const Seal = @import("../statement_entry.zig").SealCommand;
+                const release_cmd = try Seal.forSplit(&prepared, 91, 0, point, .release);
+                try std.testing.expectEqualDeep(head.seal.?, release_cmd.seal);
+                try std.testing.expectError(error.InvalidTimelineOwner, Seal.forSplit(&prepared, 91, 1, point, .release));
+                try std.testing.expectError(error.TimelineSealed, Seal.forSplit(&prepared, 91, 0, point, .freeze));
+                var drained_point = point;
+                drained_point.seal = null;
+                drained_point.position = request.predecessor;
+                const freeze_cmd = try Seal.forSplit(&prepared, 91, 0, drained_point, .freeze);
+                try std.testing.expectEqualDeep(head.seal.?, freeze_cmd.seal);
+                try std.testing.expectError(error.InvalidTimelineOwner, Seal.forSplit(&prepared, 92, 0, drained_point, .freeze));
                 const proof = try Frozen.sign(&prepared, 0, intent.ranges[0].placement, point, head, 0, key);
                 const successor = activation.Split.successor;
                 const left = try successor(&prepared, prepared.next.ranges[0], proof, key.public_key, 0, 0, .{ .term = 3, .index = 32 });
