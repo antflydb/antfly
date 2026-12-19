@@ -595,6 +595,21 @@ const Step = struct {
         }
     }
 
+    /// `seq.page_tables[group]`'s plan identity: stable most steps (reused
+    /// in place while the page assignment is unchanged), but `uploadPageIds`
+    /// above replaces it with a fresh tensor whenever the KV page table
+    /// grows (observed every ~16 tokens here, one page's worth) — the same
+    /// changing-address hazard `historyRole` guards against, just rarer.
+    fn pageIdsRole(group_index: usize) u64 {
+        return plan_mod.key("inkling2-page-ids", &.{group_index});
+    }
+
+    fn adoptedPageIds(self: *Step, group_index: usize) !CT {
+        const tensor = self.page_ids[group_index].?;
+        const plan = plan_mod.PlanCompute.fromBackend(self.cb) orelse return tensor;
+        return try self.keep(try plan.adoptAs(tensor, pageIdsRole(group_index)));
+    }
+
     fn advance(self: *Step, visit: checkpoint.Visit) !void {
         switch (visit.preludeAction(self.model.text.loop_config.core_start)) {
             .none => {},
@@ -677,7 +692,7 @@ const Step = struct {
             .value_history = try self.history(ordinal, 1),
             .key_pages = pair[0],
             .value_pages = pair[1],
-            .page_ids = self.page_ids[group_index].?,
+            .page_ids = try self.adoptedPageIds(group_index),
             .range = try self.append.stagedRange(visit.group),
             .attention = .{
                 .rows = 1,
