@@ -110,7 +110,7 @@ pub fn detectFile(file: *const gguf_format.File) Kind {
 pub fn inspectFileContract(file: *const gguf_format.File) !Contract {
     return switch (detectFile(file)) {
         .antfly_gemma3 => inspectAntflyGemma3Contract(file),
-        .clip_qwen3vl_image => inspectQwen3VlClipContract(file, true, null),
+        .clip_qwen3vl_image => inspectQwen3VlClipContract(file, null, null),
         .clip_inkling2v_image => inspectInkling2VisionClipContract(file),
         .clip_gemma4_image => inspectGemma4ClipContract(file, true, false),
         .clip_gemma4_audio => inspectGemma4ClipContract(file, false, true),
@@ -175,7 +175,14 @@ pub fn inspectQwen35ClipContract(file: *const gguf_format.File, sidecar: ?*const
     return inspectQwen3VlClipContract(file, false, sidecar);
 }
 
-fn inspectQwen3VlClipContract(file: *const gguf_format.File, has_deepstack: bool, sidecar: ?*const GptConfig) !Contract {
+/// `has_deepstack`: `null` accepts whatever the file's own
+/// `clip.vision.is_deepstack_layers` declares (and `validateQwen3VlTensorShapes`
+/// already requires that array to be internally consistent with the deepstack
+/// tensors actually present). A concrete `true`/`false` additionally rejects a
+/// file whose declared deepstack layout doesn't match the caller's own
+/// architecture lineage (`inspectQwen35ClipContract` requires `false`: that
+/// lineage never carries deepstack layers).
+fn inspectQwen3VlClipContract(file: *const gguf_format.File, has_deepstack: ?bool, sidecar: ?*const GptConfig) !Contract {
     const view = gguf_metadata.View.init(file);
     if (!(view.getBool("clip.has_vision_encoder") orelse false) or
         !(view.getBool("clip.use_gelu") orelse false))
@@ -218,7 +225,7 @@ fn inspectQwen3VlClipContract(file: *const gguf_format.File, has_deepstack: bool
         grid,
         spatial_merge,
     );
-    if ((deepstack_count > 0) != has_deepstack) return error.InvalidProjectorContract;
+    if (has_deepstack) |expected| if ((deepstack_count > 0) != expected) return error.InvalidProjectorContract;
     return .{
         .kind = .clip_qwen3vl_image,
         .text_hidden_size = projection_dim,

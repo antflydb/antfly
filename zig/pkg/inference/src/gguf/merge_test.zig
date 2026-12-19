@@ -114,7 +114,7 @@ test "mergeSplitGguf combines tensors from every shard and strips split.* metada
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try tmp.dir.realPath(io, &path_buf);
+    const tmp_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
 
     const shared_metadata = [_]MetaFixture{
         .{ .key = "general.architecture", .value = .{ .string = "qwen4exp" } },
@@ -171,7 +171,7 @@ test "mergeSplitGguf spreads tensors across three shards in shard order" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try tmp.dir.realPath(io, &path_buf);
+    const tmp_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
 
     const metadata = [_]MetaFixture{
         .{ .key = "general.architecture", .value = .{ .string = "qwen4exp" } },
@@ -210,7 +210,7 @@ test "mergeSplitGguf rejects a declared split.tensors.count that does not match 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try tmp.dir.realPath(io, &path_buf);
+    const tmp_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
 
     const metadata = [_]MetaFixture{
         .{ .key = "general.architecture", .value = .{ .string = "qwen4exp" } },
