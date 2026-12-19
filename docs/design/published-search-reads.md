@@ -69,6 +69,26 @@ validation as separate gates.
 
 ### Main qualification checkpoints
 
+- [x] Qualify the activated hourly workload at `843df2d732` (December 19).
+  Use the activated procedure above with `ANTFLY_STATEMENT_PHASES=1`,
+  `ANTFLY_HOURLY_RETIREMENT=1`, `ANTFLY_HOURLY_FORCE_SCAN=1` and
+  `ANTFLY_HOURLY_BATCHES=120`. Select `-k distributed-120000`. During
+  2.191 s of activation five probes returned 503 and one returned a
+  legacy response. After activation all 243 reads passed across four
+  readers, 16 shards and 120 batches, including 14 exact scans spanning
+  up to 12 commits. The mixed phase took 89.113 s at 2.73 reads/s,
+  with read and batch p99 of 7232 and 1524 ms. All 144 decisions retired.
+  The owner replacement test passed in 27.81 s including setup.
+- [x] On the same binary select `-k 'tagged or restart_indexed or distributed_fallback'`.
+  Both whole-table version cases passed with 182 reads on four shards
+  and 71 on 16 shards. No mixed batch versions were observed. Indexed
+  restart passed with 121 reads and distributed fallback with 88.
+  No retirements remained pending in any case.
+- [x] Run `test_hourly_split.py` on the same binary. All five cold
+  clusters passed together in 138.19 s, including the blocked participant
+  and the metadata election after decision. The earlier individual-seed
+  timeout below remains unexplained. This pass does not close that gate.
+
 - [x] On `e6d7692eae`, run the activated hourly procedure with
   `ANTFLY_STATEMENT_PHASES=1 ANTFLY_HOURLY_RETIREMENT=1` and `-k tagged`.
   Set `ANTFLY_HOURLY_CRASH_DECISION` to `prepare`, `commit` and `seal`
