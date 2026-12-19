@@ -142,8 +142,17 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
         (tmp_path / name).write_text("test")
 
     order = []
+    observed = []
+    emit_mode = False
 
     def run(command, *, env, **kwargs):
+        diagnostics = profile()
+        if emit_mode:
+            mode = env["ANTFLY_LITE_RESTORE_LOW_MEMORY"]
+            observed.append(mode)
+            diagnostics = diagnostics.replace(
+                "open_generation ", f"open_generation low_memory={mode} "
+            )
         order.append(env["ANTFLY_LIBRARY"])
         assert env["ANTFLY_LITE_RESTORE_PROFILE"] == "1"
         if len(order) > 4:
@@ -165,10 +174,20 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
                     len(order),
                 )
             ),
-            profile(),
+            diagnostics,
         )
 
     monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(ValueError, match="same library"):
+        compare(tmp_path, baseline, candidate, 1, low_memory_candidate=True)
+    with pytest.raises(ValueError, match="mode missing"):
+        compare(tmp_path, baseline, baseline, 1, low_memory_candidate=True)
+    order.clear()
+    emit_mode = True
+    compare(tmp_path, baseline, baseline, 2, low_memory_candidate=True)
+    assert observed == ["0", "1", "1", "0"]
+    emit_mode = False
+    order.clear()
     with pytest.raises(ValueError, match="distinct"):
         compare(tmp_path, baseline, baseline, 1)
     result = compare(tmp_path, baseline, candidate, 2)
@@ -180,6 +199,15 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
         assert metrics["stage_primary_ns"] == 1
         assert metrics["peak_through_primary_bytes"] == 9
         assert metrics["staged_primary_file_bytes"] == 4096
+    assert result["run_order"] == ["baseline", "candidate", "candidate", "baseline"]
+    order.clear()
+    reverse = compare(tmp_path, baseline, candidate, 2, candidate_first=True)
+    assert reverse["run_order"] == ["candidate", "baseline", "baseline", "candidate"]
+    assert order == [
+        str(p.resolve()) for p in (candidate, baseline, baseline, candidate)
+    ]
+    assert reverse["trials"]["candidate"][0]["peak_rss_bytes"] == 1
+    assert reverse["trials"]["candidate"][1]["peak_rss_bytes"] == 4
     with pytest.raises(ValueError, match="fixture changed"):
         compare(tmp_path, baseline, candidate, 1)
 
@@ -552,3 +580,13 @@ def test_profile_keeps_manager_reservations_separate_from_rss():
     ):
         with pytest.raises(ValueError, match="reservation counter"):
             parse_profile(sample.replace("dense_apply_working_set_peak=10", broken))
+
+
+@pytest.mark.parametrize(
+    "phase,mode", [("open_generation", "2"), ("stage_primary", "1")]
+)
+def test_invalid_allocator_sample(phase, mode):
+    with pytest.raises(ValueError, match="allocator mode"):
+        parse_profile(
+            profile().replace(f"phase={phase} ", f"phase={phase} low_memory={mode} ")
+        )

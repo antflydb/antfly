@@ -1991,7 +1991,11 @@ test "lite portable restore preserves quota and fault injection allocators" {
     try std.testing.expectError(error.OutOfMemory, selected.alloc(u8, 64 * 1024));
     const target = @import("builtin");
     if (comptime target.link_libc and !target.single_threaded and target.os.tag != .freestanding) {
-        try std.testing.expect(select(std.heap.c_allocator).vtable == std.heap.smp_allocator.vtable);
+        const expected = if (@import("antfly_platform").env.getenvBool("ANTFLY_LITE_RESTORE_LOW_MEMORY"))
+            @import("restore_allocator.zig").allocator
+        else
+            std.heap.smp_allocator;
+        try std.testing.expect(select(std.heap.c_allocator).vtable == expected.vtable);
     }
 }
 

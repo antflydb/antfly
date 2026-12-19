@@ -1325,7 +1325,7 @@ three runs exceeded 2 GiB. Neither change is enabled. A macOS memory
 sample during a baseline restore showed 610 MiB resident in empty large
 malloc regions and 492 MiB in empty small regions.
 
-For multithreaded native builds the private generation now selects
+For multithreaded native builds the private generation defaults to
 Zig's SMP allocator when given the unwrapped C allocator. Large buffers
 are mapped directly and released as merges finish. The file owner and
 published runtime retain their original allocators. The private
@@ -1543,6 +1543,53 @@ The reservation counters therefore explain little of the RSS growth
 during vector rebuild. Further measurements need to distinguish live
 allocations, allocator retention and resident file mappings before
 setting production memory limits.
+
+### Trading restore time for lower peak memory
+
+Set `ANTFLY_LITE_RESTORE_LOW_MEMORY=1` before starting a native restore
+worker to route allocations up to 32 KiB through libc and larger buffers
+through the page allocator. This applies to disposable stream entries and
+the private Lite generation on multithreaded native builds that supply the
+unwrapped C allocator. Caller-supplied wrappers retain control. The option
+sets no hard memory limit. Leave it unset to retain the existing SMP allocator.
+
+With `ANTFLY_LITE_RESTORE_PROFILE=1`, the `open_generation` event reports
+`low_memory=1` when the private generation actually uses the split allocator.
+To compare modes, use the same stripped SDK for both library arguments
+on an existing mixed-index fixture. Every generation must report the
+expected allocator, including retries. Add `--candidate-first` to reverse
+the starting order.
+
+```sh
+python scripts/bench/embedded_archive_restore.py compare "$fixture" \
+  --baseline "$ANTFLY_LIBRARY" --candidate "$ANTFLY_LIBRARY" \
+  --low-memory-candidate --trials 2 --cold-reopen --timeout-seconds 900
+```
+
+The initial stripped ReleaseFast comparison used default SDK
+`45b2316d4da7` and split-allocator prototype `6d94d07f98ec` on encrypted
+APFS on macOS arm64. Each row reports medians for two fresh processes
+per build, reversing order in the second pair. The encrypted source used
+512-byte values, text, dense and sparse indexes, 128 vector dimensions
+and 128 index searches. All 12 restores passed row and index checks
+and a separate cold reopen. Memory and elapsed time cover restore
+through close, excluding the isolated reader.
+
+| Rows | Archive SHA-256 prefix | First mode | Default MiB | Split MiB | Default seconds | Split seconds |
+|---:|---|---|---:|---:|---:|---:|
+| 32,768 | `8d9047345659` | Default | 930.9 | 648.7 | 68.89 | 93.80 |
+| 65,536 | `b251abba062b` | Default | 1454.6 | 957.9 | 197.01 | 260.52 |
+| 32,768 | `497dc3faf382` | Split | 922.1 | 676.1 | 78.25 | 113.29 |
+
+The same-build comparison on stripped ReleaseFast SDK `36d1ed223d49`
+used 32,768 rows (archive `b911ebd786de`). The observed allocator matched
+the requested mode in all four processes. Median peak RSS through close
+fell from 840.8 to 650.1 MiB (23%). Both low-memory runs passed the 2 GiB
+restore and 1 GiB isolated reader gates. All four cold readers verified
+the data and indexes. Median elapsed time fell from 88.37 to 57.22 seconds
+in this run, reversing the earlier timing results. Default runs ranged
+from 66.01 to 110.73 seconds. Measure elapsed time on the target storage
+before enabling this option for scheduled recovery.
 
 ### Vector rebuild payload limits
 

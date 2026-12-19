@@ -348,7 +348,14 @@ def test_encrypted_restore_reopens_mixed_size_rows_without_archive(require_nativ
         assert db.check()["valid"]
 
 
-def test_lite_restore_profile_is_opt_in_and_reports_only_completed_phases(require_native, tmp_path, monkeypatch, capfd):
+@pytest.mark.parametrize("low_memory", [False, True], ids=["default", "low-memory"])
+def test_lite_restore_profile_is_opt_in_and_reports_only_completed_phases(
+    require_native, tmp_path, monkeypatch, capfd, low_memory
+):
+    if low_memory:
+        monkeypatch.setenv("ANTFLY_LITE_RESTORE_LOW_MEMORY", "1")
+    else:
+        monkeypatch.delenv("ANTFLY_LITE_RESTORE_LOW_MEMORY", raising=False)
     transfer = write_ring(tmp_path / "transfer")
     recovery = write_ring(tmp_path / "recovery")
     archive = tmp_path / "backup.afe"
@@ -383,10 +390,14 @@ def test_lite_restore_profile_is_opt_in_and_reports_only_completed_phases(requir
         assert "phase=adopt_file " in report[-2]
         assert "phase=publish_generation " in report[-1]
         assert any("phase=runUntilIdle " in line for line in report)
+        assert any("phase=open_generation " in line for line in report)
         for line in report:
             assert marker not in line and str(tmp_path) not in line
             fields = dict(pair.split("=", 1) for pair in line.split()[1:])
             counters = {"ns", "rss_bytes", "peak_rss_bytes"}
+            if fields["phase"] == "open_generation":
+                counters.add("low_memory")
+                assert fields["low_memory"] == str(int(low_memory))
             if fields["phase"] in {
                 "activate_image",
                 "rebuildDenseIndexesForTargetCoverage",

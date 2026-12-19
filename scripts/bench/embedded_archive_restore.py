@@ -381,6 +381,13 @@ def parse_profile(stderr):
             continue
         fields = dict(item.split("=", 1) for item in line.split()[1:])
         event = {"phase": fields["phase"]}
+        if "low_memory" in fields:
+            if fields["phase"] != "open_generation" or fields["low_memory"] not in (
+                "0",
+                "1",
+            ):
+                raise ValueError("invalid restore allocator mode")
+            event["low_memory"] = fields["low_memory"] == "1"
         for key in ("ns", "rss_bytes", "peak_rss_bytes", "file_bytes"):
             value = fields[key]
             if value == "null" and key == "file_bytes":
@@ -476,6 +483,7 @@ def profiled_restore(
     library=None,
     timeout=None,
     cold_reopen=False,
+    low_memory=None,
 ):
     # Use a separate process so native diagnostics and RSS belong to one
     # restore. Its internal timer still excludes startup and verification.
@@ -485,6 +493,8 @@ def profiled_restore(
     if file_keyring is not None:
         command.extend(["--file-keyring", str(file_keyring)])
     env = {**os.environ, "ANTFLY_LITE_RESTORE_PROFILE": "1"}
+    if low_memory is not None:
+        env["ANTFLY_LITE_RESTORE_LOW_MEMORY"] = "1" if low_memory else "0"
     if library is not None:
         env.update(ANTFLY_LIBRARY=str(library), ANTFLY_LITE_REQUIRE_LIBRARY="1")
     with ExitStack() as cleanup:
@@ -535,6 +545,10 @@ def profiled_restore(
         result.check_returncode()
     report = json.loads(result.stdout)
     phases = parse_profile(result.stderr)
+    if low_memory is not None:
+        modes = [p.get("low_memory") for p in phases if p["phase"] == "open_generation"]
+        if not modes or any(mode is not low_memory for mode in modes):
+            raise ValueError("restore allocator mode missing or unexpected")
     report["restore_phases"] = phases
     primary = phases[1]  # parse_profile requires stage_primary here.
     report["stage_primary_ns"] = primary["ns"]
@@ -567,7 +581,17 @@ def _digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def compare(root, baseline, candidate, trials, *, timeout=None, cold_reopen=False):
+def compare(
+    root,
+    baseline,
+    candidate,
+    trials,
+    *,
+    timeout=None,
+    cold_reopen=False,
+    candidate_first=False,
+    low_memory_candidate=False,
+):
     """Alternate fresh processes over the same immutable archive and keyrings."""
     if trials < 1:
         raise ValueError("expected a positive trial count")
@@ -586,16 +610,26 @@ def compare(root, baseline, candidate, trials, *, timeout=None, cold_reopen=Fals
         "candidate": candidate.resolve(strict=True),
     }
     digests = {name: _digest(path) for name, path in libraries.items()}
-    if digests["baseline"] == digests["candidate"]:
+    if low_memory_candidate:
+        if digests["baseline"] != digests["candidate"]:
+            raise ValueError("allocator comparison requires the same library build")
+    elif digests["baseline"] == digests["candidate"]:
         raise ValueError("expected two distinct library builds")
     runs = {name: [] for name in libraries}
+    order = []
+    pair = ("candidate", "baseline") if candidate_first else ("baseline", "candidate")
     for trial in range(trials):
-        for name in list(libraries) if trial % 2 == 0 else reversed(libraries):
+        for name in pair if trial % 2 == 0 else reversed(pair):
+            order.append(name)
             library = libraries[name]
             if _digest(library) != digests[name]:
                 raise ValueError("library changed during comparison")
             report = profiled_restore(
-                root, library=library, timeout=timeout, cold_reopen=cold_reopen
+                root,
+                library=library,
+                timeout=timeout,
+                cold_reopen=cold_reopen,
+                low_memory=(name == "candidate") if low_memory_candidate else None,
             )
             if _digest(library) != digests[name]:
                 raise ValueError("library changed during restore")
@@ -605,6 +639,7 @@ def compare(root, baseline, candidate, trials, *, timeout=None, cold_reopen=Fals
     return {
         "archive_sha256": original[0],
         "library_sha256": digests,
+        "run_order": order,
         "median": {
             name: {
                 key: statistics.median(row[key] for row in rows)
@@ -709,6 +744,16 @@ def main():
     paired.add_argument("directory", type=Path)
     paired.add_argument("--baseline", type=Path, required=True)
     paired.add_argument("--candidate", type=Path, required=True)
+    paired.add_argument(
+        "--low-memory-candidate",
+        action="store_true",
+        help="use the same library for both modes and require observed allocator selection",
+    )
+    paired.add_argument(
+        "--candidate-first",
+        action="store_true",
+        help="start with the candidate, then reverse order each pair without changing memory gates",
+    )
     paired.add_argument(
         "--trials", type=int, default=4, help="fresh processes per build"
     )
@@ -815,6 +860,10 @@ def main():
                 )
             worker_options["timeout"] = args.timeout_seconds
         if paired:
+            if args.low_memory_candidate:
+                worker_options["low_memory_candidate"] = True
+            if args.candidate_first:
+                worker_options["candidate_first"] = True
             report = compare(
                 args.directory,
                 args.baseline,

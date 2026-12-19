@@ -178,13 +178,18 @@ pub fn importPreparedIntoLiteDb(
 }
 
 /// Large merge buffers allocated through libc can stay resident after
-/// release and accumulate across the idle drain. The SMP allocator maps
-/// large allocations directly. Only substitute the stateless libc root in
-/// the disposable runtime. The file owner, resource manager and published
-/// runtime keep their original allocators. Never bypass a caller's wrapper.
+/// release and accumulate across the idle drain. Map large allocations
+/// directly for disposable stream entries and private index runtimes.
+/// Preserve caller wrappers and the allocators used by the file owner,
+/// resource manager and published runtime.
 pub fn unpublishedRuntimeAllocator(allocator: Allocator) Allocator {
     if (comptime builtin.link_libc and !builtin.single_threaded and builtin.os.tag != .freestanding) {
-        if (allocator.vtable == std.heap.c_allocator.vtable) return std.heap.smp_allocator;
+        if (allocator.vtable == std.heap.c_allocator.vtable) {
+            return if (@import("antfly_platform").env.getenvBool("ANTFLY_LITE_RESTORE_LOW_MEMORY"))
+                @import("restore_allocator.zig").allocator
+            else
+                std.heap.smp_allocator;
+        }
     }
     return allocator;
 }
@@ -296,7 +301,7 @@ pub fn importStagedIntoLiteDb(
             .backend = staged_backend,
             .open_mode = .writer,
         };
-        profile.markTime("open_generation");
+        profile.markOpen(runtime_allocator);
         const failure: ?anyerror = if (populate(context, runtime_allocator, &candidate)) |_| null else |err| err;
         const overflow = store.file.page_payload_overflow.load(.acquire);
         if (failure != null or (can_reactivate and overflow)) {
@@ -483,11 +488,11 @@ pub const RestoreWorkProfile = struct {
 
     // Emit only static labels and process counters. Generation phases include
     // nested index work. Peak RSS is cumulative for the entire process.
-    fn sample(self: *RestoreWorkProfile, comptime label: []const u8, file_bytes: ?u64) void {
+    fn sample(self: *RestoreWorkProfile, comptime label: []const u8, file_bytes: ?u64, extra: []const u8) void {
         const elapsed = platform_time.monotonicNs() -| self.started;
         const memory = @import("antfly_platform").process_memory.pressureSnapshot();
-        std.debug.print("antfly_lite_restore phase={s} ns={d} rss_bytes={d} peak_rss_bytes={d} file_bytes={?d}\n", .{
-            label, elapsed, memory.resident_bytes, memory.peak_resident_bytes, file_bytes,
+        std.debug.print("antfly_lite_restore phase={s} ns={d} rss_bytes={d} peak_rss_bytes={d} file_bytes={?d}{s}\n", .{
+            label, elapsed, memory.resident_bytes, memory.peak_resident_bytes, file_bytes, extra,
         });
         self.started = platform_time.monotonicNs();
     }
@@ -500,12 +505,21 @@ pub const RestoreWorkProfile = struct {
         const old = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(old);
         const size = if (file.file.stat(io)) |stat| stat.size else |_| null;
-        self.sample(label, size);
+        self.sample(label, size, "");
+    }
+
+    fn markOpen(self: *RestoreWorkProfile, runtime_allocator: Allocator) void {
+        if (!self.phases) return self.markTime("open_generation");
+        const low_memory = if (comptime builtin.link_libc and !builtin.single_threaded and builtin.os.tag != .freestanding)
+            runtime_allocator.vtable == @import("restore_allocator.zig").allocator.vtable
+        else
+            false;
+        self.sample("open_generation", null, if (low_memory) " low_memory=1" else " low_memory=0");
     }
 
     pub fn markTime(self: *RestoreWorkProfile, comptime label: []const u8) void {
         if (self.started == 0) return;
-        if (self.phases) return self.sample(label, null);
+        if (self.phases) return self.sample(label, null, "");
         const now = platform_time.monotonicNs();
         std.debug.print("\nWORK restore {s} ns={d}\n", .{ label, now - self.started });
         self.started = now;
