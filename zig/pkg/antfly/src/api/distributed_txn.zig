@@ -130,7 +130,8 @@ const OwnerProof = @import("../metadata/storage/statement_activation.zig").Owner
 const StatementSuccessorAck = @import("../metadata/storage/statement_activation.zig").Split.Installed;
 const SplitFrozen = @import("../metadata/storage/statement_activation.zig").Split.Frozen;
 const SplitRetired = @import("../metadata/storage/statement_activation.zig").Split.Retirement.Reply;
-pub const ParentReply = union(enum) { frozen: SplitFrozen, moved: OwnerProof, retired: SplitRetired };
+const CopyProof = @import("../metadata/storage/statement_activation.zig").Split.CopyProof;
+pub const ParentReply = union(enum) { frozen: SplitFrozen, moved: OwnerProof, advanced: CopyProof, retired: SplitRetired };
 
 // Logical times are non-exhaustive enums. Encode their integer values
 // explicitly and keep the largest signed proof within the 1 KiB RPC cap.
@@ -182,12 +183,14 @@ pub const InstallationReply = union(enum) {
     owner: OwnerProof,
     successor: StatementSuccessorAck,
     frozen: FrozenWire,
+    advanced: CopyProof,
     moved: OwnerProof,
     retired: SplitRetired,
 
     fn parentReply(self: @This(), retire: bool) !ParentReply {
         return switch (self) {
             .frozen => |wire| if (!retire) .{ .frozen = try wire.decode() } else error.InvalidInstallRequest,
+            .advanced => |proof| if (!retire) .{ .advanced = proof } else error.InvalidInstallRequest,
             .moved => |proof| if (!retire) .{ .moved = proof } else error.InvalidInstallRequest,
             .retired => |proof| if (retire) .{ .retired = proof } else error.InvalidInstallRequest,
             else => error.InvalidInstallRequest,
@@ -238,6 +241,7 @@ pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator,
         const reply = try handle(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns, action == .restore_and_retire);
         return switch (reply) {
             .frozen => |proof| if (action == .freeze) .{ .frozen = try FrozenWire.encode(proof) } else error.InvalidInstallRequest,
+            .advanced => |proof| if (action == .freeze) .{ .advanced = proof } else error.InvalidInstallRequest,
             .moved => |proof| if (action == .freeze) .{ .moved = proof } else error.InvalidInstallRequest,
             .retired => |proof| if (action == .restore_and_retire) .{ .retired = proof } else error.InvalidInstallRequest,
         };
@@ -7009,6 +7013,14 @@ fn implementationTests() type {
                     defer decoded.deinit();
                     try std.testing.expectEqualDeep(moved.moved, (try decoded.value.parentReply(false)).moved);
                     try std.testing.expectError(error.InvalidInstallRequest, decoded.value.parentReply(true));
+                    const advanced = InstallationReply{ .advanced = .{ .owner = moved.moved, .sequence = std.math.maxInt(u64) } };
+                    const raw = try std.json.Stringify.valueAlloc(a, advanced, .{});
+                    defer a.free(raw);
+                    try std.testing.expect(raw.len <= 1024);
+                    const back = try std.json.parseFromSlice(InstallationReply, a, raw, .{});
+                    defer back.deinit();
+                    try std.testing.expectEqualDeep(advanced.advanced, (try back.value.parentReply(false)).advanced);
+                    try std.testing.expectError(error.InvalidInstallRequest, back.value.parentReply(true));
                     const inspection = InstallationReply{ .owner = moved.moved };
                     try std.testing.expectError(error.InvalidInstallRequest, inspection.parentReply(false));
                     try std.testing.expectError(error.InvalidInstallRequest, inspection.parentReply(true));

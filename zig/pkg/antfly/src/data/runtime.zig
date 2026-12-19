@@ -15635,6 +15635,24 @@ pub const DataServer = struct {
         const sealing = !retire;
         // An early abort has no authority to release any seal.
         if (early and point.seal != null) return error.InvalidTableTransitionFence;
+        if (sealing and point.seal == null and group == authorization.frozen.split.source) {
+            const cut = authorization.frozen.split;
+            var copy = try store.observeSplitControl(a, group);
+            defer copy.deinit(a);
+            const state = copy.state orelse return error.InvalidTableTransitionFence;
+            try SplitSourcePolicy.validateObservation(state, cut.transition, cut.attempt, cut.destination.group);
+            if (!std.mem.eql(u8, state.split_key, cut.boundary) or !std.mem.eql(u8, state.original_range_end, cut.end))
+                return error.InvalidTableTransitionFence;
+            // Catch-up ACKs never pause writers. A later sparse position
+            // makes the selected copy impossible to seal. If the writer
+            // races this check, exact-slot admission forces a fresh probe.
+            if (copy.delta_sequence > authorization.frozen.sequence) {
+                if (!std.meta.eql(placement, try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner))
+                    return error.InvalidTimelineOwner;
+                try request.ensureActive();
+                return .{ .advanced = try ActivationControl.Split.CopyProof.sign(.advanced, copy.delta_sequence, request_id, table_id, group, placement, binding.root, before.term, signer) };
+            }
+        }
         const already_sealed = sealing and point.seal != null;
         const permit = SplitPermit{ .term = before.term, .index = before.applied_index + 1, .bytes = if (already_sealed) "" else blk: {
             const inner = if (retire and point.seal == null)

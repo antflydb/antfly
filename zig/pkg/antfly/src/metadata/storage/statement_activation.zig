@@ -406,6 +406,48 @@ pub const Split = struct {
         }
     };
 
+    /// The source can advance between copy selection and the ordered
+    /// seal. Only a signed, strictly later cursor authorizes cancellation.
+    /// A generic owner inspection cannot mint either copy assertion.
+    pub const CopyProof = struct {
+        sequence: u64,
+        owner: OwnerProof,
+
+        pub const Role = enum { advanced, destination };
+
+        fn message(self: @This(), role: Role, challenge: [32]u8, table: u64, group: u64) ![32]u8 {
+            if (self.owner.drained or std.mem.allEqual(u8, &challenge, 0)) return error.InvalidTimelineOwner;
+            var hash = std.crypto.hash.Blake3.init(.{});
+            hash.update(&challenge);
+            number(&hash, self.sequence);
+            var digest: [32]u8 = undefined;
+            hash.final(&digest);
+            return self.owner.domainMessage(digest, table, group, switch (role) {
+                .advanced => "antfly/statement-copy-advanced/v1",
+                .destination => "antfly/statement-copy-destination/v1",
+            });
+        }
+
+        pub fn sign(role: Role, sequence: u64, challenge: [32]u8, table: u64, group: u64, placement: Placement, primary_root: u128, term: u64, signer: root_signing.State) !@This() {
+            if (signer.root_incarnation != placement.root) return error.InvalidTimelineOwner;
+            var proof = @This(){ .sequence = sequence, .owner = .{ .placement = placement, .primary_root = primary_root, .term = term, .signature = @splat(0) } };
+            const payload = try proof.message(role, challenge, table, group);
+            proof.owner.signature = try signer.sign(&payload);
+            return proof;
+        }
+
+        pub fn verify(self: @This(), role: Role, challenge: [32]u8, table: u64, group: u64, key: [32]u8) !void {
+            const payload = try self.message(role, challenge, table, group);
+            root_signing.verify(key, &payload, self.owner.signature) catch return error.InvalidTimelineOwner;
+        }
+
+        pub fn verifyAdvance(self: @This(), id: [32]u8, table: u64, route: Range, selected: u64, key: [32]u8) !void {
+            if (self.sequence <= selected or self.owner.primary_root != route.primary_root or
+                !std.meta.eql(self.owner.placement, route.placement)) return error.InvalidTimelineOwner;
+            try self.verify(.advanced, id, table, route.group, key);
+        }
+    };
+
     pub const Freeze = struct {
         prior: Intent,
         split: Split,
@@ -947,8 +989,12 @@ pub const OwnerProof = struct {
     signature: [64]u8,
 
     fn message(self: @This(), challenge: [32]u8, table: u64, group: u64) ![32]u8 {
+        return self.domainMessage(challenge, table, group, if (self.drained) "antfly/statement-drained/v1" else "antfly/statement-owner/v1");
+    }
+
+    fn domainMessage(self: @This(), challenge: [32]u8, table: u64, group: u64, domain: []const u8) ![32]u8 {
         var hash = std.crypto.hash.Blake3.init(.{});
-        hash.update(if (self.drained) "antfly/statement-drained/v1" else "antfly/statement-owner/v1");
+        hash.update(domain);
         hash.update(&challenge);
         const p = self.placement;
         for ([_]u64{ table, group, self.term, p.node, p.store, p.replica, p.version }) |n| {

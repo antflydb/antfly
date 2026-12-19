@@ -3017,11 +3017,8 @@ pub fn reconcileAuthoritativeGroupDocumentsTxn(
     {
         return error.InvalidAppliedDataRange;
     }
-    if (!try sourceContainsProjectedDocuments(projected, source_txn, alloc, group_id, byte_range)) {
-        if (!exact_repair) return error.SplitSourceProjectionNotReady;
-        // The raw projection cannot know which prepared keys COMMIT deleted.
-        // Rebuild only after the native receipt and owner have been verified.
-        // No handoff may observe the intermediate pages.
+    // Revalidate even when retrying after the stale rows were deleted.
+    if (exact_repair) {
         if (try currentSplitState(projected, alloc, group_id)) |state| {
             defer freeSplitState(alloc, state);
             // A follower can receive PREPARE and START immediately
@@ -3034,6 +3031,12 @@ pub fn reconcileAuthoritativeGroupDocumentsTxn(
             if (!std.mem.eql(u8, original.start, byte_range.start) or
                 !std.mem.eql(u8, original.end, byte_range.end)) return error.SplitSourceProjectionNotReady;
         }
+    }
+    if (!try sourceContainsProjectedDocuments(projected, source_txn, alloc, group_id, byte_range)) {
+        if (!exact_repair) return error.SplitSourceProjectionNotReady;
+        // The raw projection cannot know which prepared keys COMMIT deleted.
+        // Rebuild only after the native receipt and owner have been verified.
+        // No handoff may observe the intermediate pages.
         const logical_prefix = try groupDocumentPrefixAlloc(alloc, group_id);
         defer alloc.free(logical_prefix);
         const lower = try internal_keys.documentRangeLowerAlloc(alloc, logical_prefix);

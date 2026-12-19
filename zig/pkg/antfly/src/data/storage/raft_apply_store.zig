@@ -1737,14 +1737,7 @@ pub const RaftApplyStore = struct {
         if (!batchIdentityEqual(current.*, expected)) return false;
         const group_store = try self.writableGroupStoreLocked(shard, group_id);
         // Caller-provided rows carry no native ordered receipt.
-        {
-            var read = try group_store.store.beginReadTxn();
-            defer read.abort();
-            if (try shard_state_store.statementRouteTxn(&read, alloc, group_id)) |route| {
-                route.deinit();
-                return error.SplitSourceProjectionNotReady;
-            }
-        }
+        try requireLegacyProjection(&group_store.store, alloc, group_id);
         const active_split = try shard_state_store.currentSplitState(&group_store.store, alloc, group_id);
         defer if (active_split) |state| shard_state_store.freeSplitState(alloc, state);
         const current_range = try shard_state_store.currentRange(&group_store.store, alloc, group_id);
@@ -1980,6 +1973,19 @@ pub const RaftApplyStore = struct {
         return try shard_state_store.currentSplitTerminal(&group_store.store, alloc, group_id);
     }
 
+    // An interrupted paged rebuild can leave a partial projection without
+    // a root marker. Installed routes require a verified capture.
+    fn requireLegacyProjection(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !void {
+        {
+            var read = try store.beginReadTxn();
+            defer read.abort();
+            if (try shard_state_store.statementRouteTxn(&read, alloc, group_id)) |route| {
+                route.deinit();
+                return error.SplitSourceProjectionNotReady;
+            }
+        }
+    }
+
     pub fn captureSplitHandoff(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !SplitHandoff {
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
@@ -1987,6 +1993,7 @@ pub const RaftApplyStore = struct {
         defer shard.mutex.unlock(io);
         try self.waitForGenerationPreparationLocked(shard, group_id);
         const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.AppliedDataRangeNotFound;
+        try requireLegacyProjection(&group_store.store, alloc, group_id);
         return try shard_state_store.captureSplitHandoff(&group_store.store, alloc, group_id);
     }
 
@@ -4694,7 +4701,7 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
         defer alloc.free(source_close);
         // Source steps, like seals, must see the exact preceding raw
         // prefix even if Raft delivers the entire suffix together.
-        var control = ordered.SourceControl{ .transition = 77, .attempt = 1, .destination = 92, .prior = route.logical_digest, .boundary = "doc:m\x00\xff", .kind = .prepare };
+        var control = ordered.SourceControl{ .transition = 77, .attempt = 1, .destination = 92, .prior = route.logical_digest, .boundary = "A\x00\xff", .kind = .prepare };
         const begin_copy = try control.encode(alloc, source_close);
         defer alloc.free(begin_copy);
         try reopened.checkStatementHandoff(alloc, 91, 3, 36, begin_copy);
@@ -4715,6 +4722,8 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
         try reopened.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = 38, .entries_bytes = steps });
         const raw_after = (try reopened.latestBatchForTransition(91)).?;
         try std.testing.expectError(error.SplitSourceProjectionNotReady, reopened.reconcileGroupSnapshotFromAuthoritativeStoreAtRootIncarnation(alloc, 91, raw_after, binding.root, full, native, 1, 1));
+        try std.testing.expectError(error.SplitSourceProjectionNotReady, reopened.captureSplitHandoff(alloc, 91));
+        try std.testing.expect(try reopened.captureVerifiedSplitHandoffAtRootIncarnation(alloc, 91, raw_after, binding.root) == null);
         for (36..39) |n| {
             var txn = try native.beginWriteTxn();
             errdefer txn.abort();
@@ -4722,6 +4731,10 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
             try txn.commit();
         }
         try std.testing.expect(try reopened.reconcileGroupSnapshotFromAuthoritativeStoreAtRootIncarnation(alloc, 91, raw_after, binding.root, full, native, 1, 1));
+        const verified_copy = (try reopened.captureVerifiedSplitHandoffAtRootIncarnation(alloc, 91, raw_after, binding.root)).?;
+        defer shard_state_store.freeHandoff(alloc, verified_copy);
+        try std.testing.expectEqualStrings(control.boundary, verified_copy.byte_range.start);
+        try std.testing.expectEqual(0, verified_copy.entries.len);
         const repaired_rows = try reopened.groupState(alloc, 91);
         defer shard_state_store.freeGroupStateEntries(alloc, repaired_rows);
         try std.testing.expectEqual(0, repaired_rows.len);

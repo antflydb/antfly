@@ -2,9 +2,9 @@
 
 ## Release acceptance checklist (both main and v0.3.x)
 
-Implement and diagnose on main first. Backport the working change once
-main passes the failing workload, then qualify the backport. Use one
-candidate per branch. Check a release gate only after **both** branches
+Build and diagnose on main only until the main candidate passes the
+architecture and workload gates. Then backport the qualified changes
+together and independently qualify the release branch. Check a release gate only after **both** branches
 pass, with commands and revisions in the evidence below. Historical
 results apply only to the tested revision. **Activation is disabled.**
 
@@ -89,12 +89,25 @@ validation as separate gates.
   released the delivery buffer and rebuilt the round from the active
   row. The 137 storage tests covered a PREPARE snapshot before START,
   stale ACK cleanup, delayed PREPARE after cancellation and restore.
-- [ ] Qualify profile 11 split source controls. Require the metadata
-  leader to refuse stale steps and the data leader to bind one next slot.
-  Replay a combined suffix, reject sparse ACK holes and repair a stale
-  follower after START without widening its routing boundary. Before
-  automatic admission, exercise destination copy and freeze selection
-  under traffic and rollback on failed drain.
+- [x] Repeated the activated procedure at `a17e440375` with
+  `ANTFLY_HOURLY_BATCHES=120 ANTFLY_HOURLY_FORCE_SCAN=1`,
+  `ANTFLY_STATEMENT_PHASES=1 ANTFLY_HOURLY_RETIREMENT=1` and
+  `-k distributed-120000`. On 16 shards all 352 reads passed, including
+  17 scans spanning up to 10 commits. All 144 retirements completed.
+  Six startup probes returned 503 before activation at 3.299 s.
+  The owner replacement test passed in 23.39 s. No live splits ran.
+- [ ] Repeat in isolation. Mixed reads took 168.236 s (2.09/s), with
+  p99 reads at 15,167 ms and batches at 4,174 ms. These exceed the
+  earlier run. Another compilation and database suite overlapped this
+  sample, so the cause and performance gate remain open.
+- [x] Main profile 11 source controls at `a17e440375`. The 137 storage
+  checks covered combined suffix replay, sparse ACK holes and follower
+  repair after START without widening routing. The nine worker tests
+  covered stale grants and binary keys. The server built in 86 steps.
+- [ ] Verify the source and hidden destination attest the same sequence
+  and attempt before freeze. Race a right-side mutation against sealing.
+  Require ordered rollback, resumed writes and no partial handoff.
+  Exercise failed drain and retry before enabling automatic admission.
 - [ ] Qualify rollback before freeze. Require cold owner discovery,
   refusal of stale terms and remounted signers, replay after cancellation
   before PREPARE and a restorable snapshot before START. Exercise an

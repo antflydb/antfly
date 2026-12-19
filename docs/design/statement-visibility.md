@@ -1309,7 +1309,17 @@ After a transactional delete, a follower may reach START without having
 rebuilt its document projection. The native owner can then repair the
 whole original range at the matching effect position while preserving
 the narrowed routing range and delta log. The root marker stays absent
-until the last repair page commits.
+until the last repair page commits. A statement route rejects legacy
+unverified captures even after a failed repair releases its mutex.
+Verified capture requires both the root marker and the current watermark.
+
+A catch-up acknowledgment leaves writes enabled. If the source advances
+beyond the selected cursor before the ordered seal, the current voter
+can sign the higher cursor against the exact freeze request. Metadata
+checks the source group, mount, signer and strictly increasing sequence
+before ordering rollback. Delayed replies for other cuts and inspection
+signatures have no authority to cancel. A timeout leaves the attempt
+retryable. If a write wins the next log slot, the seal must resample.
 
 The metadata leader requests `restore_and_retire` so an older owner
 cannot acknowledge by releasing the seal alone. The source pairs the

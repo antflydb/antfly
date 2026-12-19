@@ -11426,6 +11426,7 @@ pub const MetadataHttpService = struct {
                 };
                 const actual = switch (reply) {
                     .retired => |receipt| receipt.placement,
+                    .advanced => |proof| proof.owner.placement,
                     .moved => |proof| proof.placement,
                     .frozen => route.placement,
                 };
@@ -11443,12 +11444,17 @@ pub const MetadataHttpService = struct {
                     try reply.retired.ack.verify(try Split.Retirement.mountedChallenge(digest, route, mounted), mounted, key);
                     mounts[ordinal] = mounted;
                     replies[ordinal] = reply.retired.ack;
-                } else if (reply == .moved) {
-                    // Physical replacement invalidates the old signer. Only
-                    // an authenticated current voter can trigger rollback,
-                    // never an RPC timeout or a transient missing route.
-                    if (reply.moved.drained or std.meta.eql(actual, route.placement)) return error.InvalidTimelineOwner;
-                    try reply.moved.verify(id, table, route.group, key);
+                } else if (reply == .moved or reply == .advanced) {
+                    // Only an authenticated current voter can cancel SSF1.
+                    // A changed signer or a later source cursor invalidates
+                    // this cut. A missing reply leaves the round retryable.
+                    if (reply == .advanced) {
+                        if (route.group != descriptor.frozen.split.source) return error.InvalidTimelineOwner;
+                        try reply.advanced.verifyAdvance(id, table, route, descriptor.frozen.sequence, key);
+                    } else {
+                        if (reply.moved.drained or std.meta.eql(actual, route.placement)) return error.InvalidTimelineOwner;
+                        try reply.moved.verify(id, table, route.group, key);
+                    }
                     var aborting = row;
                     aborting.phase = .rolling_back;
                     return self.advanceStatementSplit(term, .{ .activation = prior.logicalDigest(), .generation = descriptor.generation(), .previous = row.phase, .record = aborting }, request);
@@ -23586,6 +23592,18 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         // allocate another attempt. A stale phase cannot start rollback.
         const definition = try store.getTable(a, group, 99) orelse return error.MissingStatementRoute;
         defer metadata_table_manager.freeTable(a, definition);
+        {
+            const Copy = migration.Split.CopyProof;
+            const cut_id = prior_cover.logicalDigest();
+            const later = try Copy.sign(.advanced, 41, cut_id, 99, owner.group, owner.placement, owner.primary_root, 3, receiver.signer);
+            try later.verifyAdvance(cut_id, 99, owner, 39, key);
+            try std.testing.expectError(error.InvalidTimelineOwner, later.verifyAdvance(cut_id, 99, owner, 41, key));
+            try std.testing.expectError(error.InvalidTimelineOwner, later.verifyAdvance(@splat(7), 99, owner, 39, key));
+            try std.testing.expectError(error.InvalidTimelineOwner, later.verify(.destination, cut_id, 99, owner.group, key));
+            var altered = later;
+            altered.sequence += 1;
+            try std.testing.expectError(error.InvalidTimelineOwner, altered.verifyAdvance(cut_id, 99, owner, 39, key));
+        }
         const starting = try store.getTableTransitionFence(group, 99);
         const namespace = transition_state.TransitionIdentity{ .shard_id = owner.shard, .range_id = owner.range };
         var step: @FieldType(metadata_storage.TransitionCommand, "advance_statement_split") = .{
