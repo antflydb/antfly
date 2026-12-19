@@ -174,4 +174,5 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         std.debug.print("{s}", .{piece});
     }
     std.debug.print("\n", .{});
+    if (plan) |p| if (plan_mod.stats_requested()) plan_mod.logStats(p);
 }
