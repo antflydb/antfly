@@ -25,6 +25,7 @@ from verify_retained_backup_keys import recovery_generation, unique_fields
 
 from .drills import document_digest
 from .evidence import string_set, timestamp
+from .key_dependency import valid_source_pin
 
 
 def generation_digest(members):
@@ -98,9 +99,18 @@ def read_observations(base, probe, observed):
     return json.loads(raw, object_pairs_hook=unique_fields)
 
 
-def verify_native(report, probe, *, identity, scope_id, inventory_sha256, copy):
+def verify_native(
+    report,
+    probe,
+    *,
+    identity,
+    scope_id,
+    inventory_sha256,
+    copy,
+    require_generation=True,
+):
     """Replay the controller's pinned observations without refreshing their time."""
-    if set(probe) != {
+    fields = {
         "report",
         "report_sha256",
         "table_name",
@@ -110,7 +120,15 @@ def verify_native(report, probe, *, identity, scope_id, inventory_sha256, copy):
         "document_key",
         "document_sha256",
         "voters",
-    } or any(
+    }
+    if require_generation or "generation_sha256" in probe:
+        fields.add("generation_sha256")
+        if (
+            not valid_source_pin(probe.get("generation_sha256"))
+            or report["staged"]["generation_sha256"] != probe["generation_sha256"]
+        ):
+            raise ValueError("native restore differs from pinned publication")
+    if set(probe) != fields or any(
         not isinstance(probe[key], str) or not probe[key].strip()
         for key in probe.keys() - {"voters", "manifest_policy_generation"}
     ):
@@ -210,7 +228,22 @@ def native_probes(recovery):
     return pins
 
 
-def replay_native(probe, row, manifest, completed, identity, observed):
+def match_signed_publications(recovery, scopes):
+    """Bind each independently verified provider publication to its cold drill."""
+    probes = native_probes(recovery)
+    for scope in scopes:
+        for publication in scope.get("signed_repositories", ()):
+            locator = publication["scope_id"], publication["ref"]
+            pin = probes.get(locator, {}).get("generation_sha256")
+            if not valid_source_pin(pin) or pin != publication["generation_sha256"]:
+                raise ValueError(
+                    "native cold recovery differs from signed provider publication"
+                )
+
+
+def replay_native(
+    probe, row, manifest, completed, identity, observed, *, require_generation
+):
     """Recheck the operator's observations against the independent retention audit."""
     if probe is None or row["native_report_sha256"] != probe["report_sha256"]:
         raise ValueError("missing or mismatched native recovery pin")
@@ -222,6 +255,7 @@ def replay_native(probe, row, manifest, completed, identity, observed):
         scope_id=row["scope_id"],
         inventory_sha256=row["inventory_sha256"],
         copy={"ref": manifest["ref"], "sha256": manifest["expected_sha256"]},
+        require_generation=require_generation,
     )
     staged = report["staged"]
     job = report["job"]
@@ -244,6 +278,11 @@ def replay_native(probe, row, manifest, completed, identity, observed):
     # Only link the job and policy identities, never the document or process IDs.
     return {
         "report_sha256": probe["report_sha256"],
+        **(
+            {"generation_sha256": probe["generation_sha256"]}
+            if "generation_sha256" in probe
+            else {}
+        ),
         "job_id": job["job_id"],
         "manifest_policy_generation": job["manifest_policy_generation"],
         "destination_primary_key_policy_id": job["destination_primary_key_policy_id"],

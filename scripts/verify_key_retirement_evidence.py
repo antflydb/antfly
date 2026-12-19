@@ -76,7 +76,7 @@ from recovery.evidence import (
     voter_key_index,
 )
 from recovery.ebs import ebs_retirement_inventory, validate_default_key
-from recovery.native import native_probes, replay_native
+from recovery.native import match_signed_publications, native_probes, replay_native
 from recovery.snapshots import (
     EBS,
     VAULTS,
@@ -2516,6 +2516,7 @@ def match_backup_recovery(
                 completed,
                 recovery["recovery_identity"],
                 observed,
+                require_generation=version == 2,
             )
         if (
             row["inventory_sha256"] != inventory_digest
@@ -2817,6 +2818,7 @@ def reconcile(
                     results,
                     rolling="rolling" in recoveries.get("voter_recovery", {}),
                 )
+                match_signed_publications(recovery, results.values())
                 outcome = match_backup_recovery(
                     recovery,
                     evidence,

@@ -1153,6 +1153,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 }
             ]
             staged_copies = {}
+            generation_pins = {}
             for name in generations:
                 scratch = tmp_path / f"restore-{name}"
                 (staged_report,) = stage_generations(scratch, [name])
@@ -1175,6 +1176,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                         json.dumps(value, separators=(",", ":")).encode("ascii") + b"\n"
                     )
                 assert commitment.hexdigest() == staged_report["generation_sha256"]
+                generation_pins[name] = commitment.hexdigest()
                 # Prove the recovery target needs only the keys reported for
                 # this generation, even while the fleet retains both.
                 required = {
@@ -1299,6 +1301,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 report = tmp_path / f"native-{backup_id}.json"
                 report.write_text(json.dumps(evidence))
                 probes[backup_id] = {
+                    "generation_sha256": generation_pins[backup_id],
                     "report": report.name,
                     "report_sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
                     "table_name": "restored",
@@ -1380,6 +1383,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                         "path": receipt_file.name,
                         "recovery_identity": "disposable",
                         "sha256": hashlib.sha256(receipt.stdout).hexdigest(),
+                        "report_version": 2,
                         "native_probes": {"local": probes},
                     },
                 }
@@ -1411,6 +1415,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
         assert links.keys() == probes.keys()
         for name, link in links.items():
             assert link["report_sha256"] == probes[name]["report_sha256"]
+            assert link["generation_sha256"] == generation_pins[name]
             assert (
                 link["destination_primary_key_policy_id"]
                 == probes[name]["destination_primary_key_policy_id"]

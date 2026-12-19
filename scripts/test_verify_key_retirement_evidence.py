@@ -7759,6 +7759,10 @@ def test_packaged_local_receipts_reconcile_with_fleet(voter_plan, tmp_path, caps
         "extra",
         "scope",
         "generation",
+        "missing_publication_pin",
+        "different_publication",
+        "missing_publication",
+        "zero_publication",
         "object_count",
         "backup_id",
         "cold_read",
@@ -7778,6 +7782,17 @@ def test_fleet_replays_signed_native_recovery(
     from recovery.native import drill
 
     plan, reports, voters, summary, _, publish, now = backup_plan
+    plan["backup_recovery"]["report_version"] = summary["version"] = 2
+    for index, receipt in enumerate(summary["copies"][:2], 1):
+        receipt["lite_scan"] = dict(
+            file_id=f"{index:032x}",
+            sha256=f"{index:064x}",
+            documents=1,
+            cipher="aes256-gcm",
+            envelope_cipher="xchacha20-poly1305",
+            wrapping_key_id="disposable",
+        )
+    publication = "0" * 64 if fault == "zero_publication" else "c7" * 32
     scope = next(s for s in plan["scopes"] if s["id"] == "local")
     inventory = tmp_path / scope["inventory"]
     contents = json.loads(inventory.read_bytes())
@@ -7850,6 +7865,7 @@ def test_fleet_replays_signed_native_recovery(
             ref="saved",
             inventory_sha256=digest,
             manifest_sha256=manifest,
+            generation_sha256=publication,
             backup_id="signed",
             manifest_policy_generation=3,
             verified_object_count=2,
@@ -7880,8 +7896,13 @@ def test_fleet_replays_signed_native_recovery(
         report["after"]["document_version"] += 1
     if fault == "roster":
         report["after"]["processes"]["data"] = "p2"
+    if fault == "different_publication":
+        report["staged"]["generation_sha256"] = "cf" * 32
+    if fault == "missing_publication":
+        del report["staged"]["generation_sha256"]
     path.write_text(json.dumps(report))
     pin = dict(
+        generation_sha256=publication,
         **destination,
         report=path.name,
         report_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
@@ -7889,6 +7910,8 @@ def test_fleet_replays_signed_native_recovery(
         document_key="row",
         document_sha256=document_digest({"value": 7}),
     )
+    if fault == "missing_publication_pin":
+        del pin["generation_sha256"]
     pins = plan["backup_recovery"]["native_probes"] = {"local": {"saved": pin}}
     row = dict(
         scope_id="local",
@@ -7954,9 +7977,47 @@ def test_fleet_replays_signed_native_recovery(
         assert link == {
             "report_sha256": pin["report_sha256"],
             "job_id": "123",
+            "generation_sha256": publication,
             "manifest_policy_generation": 3,
             "destination_primary_key_policy_id": "ab" * 16,
         }
+        # Existing v1 observations can be replayed without a publication pin.
+        del plan["backup_recovery"]["report_version"], pin["generation_sha256"]
+        summary["version"] = 1
+        for receipt in summary["copies"][:2]:
+            del receipt["lite_scan"]
+        assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.CLEAR
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "missing", "different", "scope", "ref", "duplicate"]
+)
+def test_native_cold_read_matches_each_signed_provider_copy(fault):
+    from recovery.native import match_signed_publications
+
+    pin = {"generation_sha256": "1a" * 32}
+    recovery = {"native_probes": {"local": {"daily": pin}}}
+    link = dict(
+        scope_id="local", ref="daily", generation_sha256=pin["generation_sha256"]
+    )
+    scopes = [{}, {"signed_repositories": [link]}]
+    if fault == "missing":
+        del pin["generation_sha256"]
+    elif fault == "different":
+        link["generation_sha256"] = "1b" * 32
+    elif fault == "scope":
+        link["scope_id"] = "other"
+    elif fault == "ref":
+        link["ref"] = "offline"
+    elif fault == "duplicate":
+        scopes.append(
+            {"signed_repositories": [dict(link, generation_sha256="ab" * 32)]}
+        )
+    if fault:
+        with pytest.raises(ValueError, match="signed provider publication"):
+            match_signed_publications(recovery, scopes)
+    else:
+        match_signed_publications(recovery, scopes)
 
 
 @pytest.mark.parametrize("version", [1, 2])

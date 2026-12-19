@@ -960,6 +960,7 @@ plan. The following example shows the additional field inside
       "signed:1": {
         "report": "observations/signed-1.json",
         "report_sha256": "<SHA-256 of the exact controller report bytes>",
+        "generation_sha256": "<independent digest of the staged publication>",
         "table_name": "recovered",
         "idempotency_key": "restore-20261216-01",
         "destination_primary_key_policy_id": "<32 lowercase hex digits>",
@@ -974,6 +975,13 @@ plan. The following example shows the additional field inside
 ```
 
 The local receipt includes `native_report_sha256` for each such reference.
+Version 2 requires the independent `generation_sha256` pin in the local
+and fleet probes. The digest covers the entire staged publication, including
+its seal and attestation. Fleet manifests preserve it in `native_restore`.
+When a plan combines a signed provider comparison and backup recovery,
+the same scope and reference must have a matching generation pin even for
+a version 1 receipt. Older version 1 receipts without provider comparisons
+can still be replayed without this pin.
 Fleet reconciliation replays the controller report, compares the signed
 backup ID, policy generation and object count with the retention audit,
 and checks the server job timestamps against the audit and cold read.

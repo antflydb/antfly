@@ -139,6 +139,9 @@ def test_incomplete_local_recovery_never_publishes(files, fault, capsys, monkeyp
         ("report", "recovered_at", "2999-01-01T00:00:00Z"),
         ("staged", "inventory_sha256", "a" * 64),
         ("staged", "ref", "duplicate"),
+        ("staged", "generation_sha256", "ce" * 32),
+        ("probe", "generation_sha256", "0" * 64),
+        ("probe", "generation_sha256", None),
         ("staged", "manifest_policy_generation", True),
         ("job", "manifest_policy_generation", 2),
         ("job", "destination_primary_key_policy_id", "a" * 32),
@@ -195,6 +198,7 @@ def test_native_recovery_requires_pinned_cold_observations(
             status="staged",
             inventory_sha256=pin,
             manifest_sha256=row["sha256"],
+            generation_sha256="ed" * 32,
             ref="one",
             backup_id="signed",
             manifest_policy_generation=1,
@@ -230,6 +234,7 @@ def test_native_recovery_requires_pinned_cold_observations(
         **document,
         voters=["metadata", "data"],
         report="native.json",
+        generation_sha256="ed" * 32,
         report_sha256=write(inventory.parent / "native.json", report),
     )
     if section == "probe":

@@ -48,7 +48,18 @@ key descriptors. The fleet verifier compares them with independently
 audited copies before publishing the dependency manifest. Local, S3 and GCS
 archives use the same [recovery checks](../scripts/recovery/drills.py).
 The verifier still requires a separate restore for each retained native
-repository or native primary archive.
+repository or native primary archive. For signed native repositories,
+version 2 binds the cold read to the [complete publication digest](../docs/reference/backup-preflight.md#record-native-recovery-evidence).
+A signed provider comparison for the same scope and reference must match
+the digest approved for that cold restore.
+
+The [local dual-signer drill](e2e/antfly/test_hosted_backup_signers.py)
+passed on stripped macOS arm64 CLI `24e714692540` for the data and
+metadata coordinators in 247.40 seconds combined. It computed the
+generation pins directly from the published files before opening the
+repository, checked them in the fleet manifest after cold recovery,
+and compared both generations with simulated GCS copies. The signers
+and storage endpoints were local.
 
 For a machine-readable inventory, pass `--dependency-manifest` to the
 [fleet verifier](../scripts/verify_key_retirement_evidence.py) with a

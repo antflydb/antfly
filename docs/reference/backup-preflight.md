@@ -543,6 +543,14 @@ Only exit 0 and a JSON status of `staged` qualify the copy for a restore
 attempt. A multi-generation response includes a distinct `blob_count`
 and a `generations` array in request order. Pass each array element to
 its own recovery drill and keep one observation per inventory reference.
+Before opening the repository, independently verify the selected publication
+and record its `generation_sha256`. Use
+[`generation_digest`](../../scripts/recovery/native.py) on the exact map
+of relative POSIX paths to `size_bytes` and `sha256` computed from the
+published files. Include the reference, manifest, seal, attestation and
+all selected blobs once. For multiple generations, use each generation's
+members separately. Compare with the staging output before approving
+the pin. Runtime files created by an opener are outside that publication.
 Discard an interrupted staging directory and start with a new one.
 The command leaves keyrings and verifier policy outside the repository.
 
@@ -572,7 +580,8 @@ controller supplies four callbacks.
 
 Protect the resulting JSON and pin its exact file digest in the
 [local recovery plan](s3-storage.md). Each native probe supplies
-`report` (path relative to the plan), `report_sha256`, `table_name`,
+`report` (path relative to the plan), `report_sha256`, `generation_sha256`,
+`table_name`,
 `idempotency_key`, `destination_primary_key_policy_id`,
 `manifest_policy_generation`, `voters` (the expected voter names),
 `document_key` and `document_sha256`. Choose the expected values
@@ -580,7 +589,8 @@ independently before recovery. Compute the document digest with
 `recovery.drills.document_digest`. Pin the historical verifier generation
 that signed the selected manifest.
 
-The verifier compares the job's admitted manifest digest with the staging
+The verifier matches the staged publication to the independent generation
+pin. It compares the job's admitted manifest digest with the staging
 report and inventory, checks durable publication and requires the same
 document digest and version across disjoint process incarnations. The
 controller remains responsible for isolation, identity, key detachment
