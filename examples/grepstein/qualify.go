@@ -24,6 +24,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -375,7 +376,12 @@ func qualifyRecordExport(ctx context.Context, client *http.Client, tableURL stri
 	if profile.Evidence == pdfPageEvidence && (!okFirst || !okLast || first < 1 || last < first || first != float64(int(first)) || last != float64(int(last))) {
 		return q, fmt.Errorf("%s: invalid PDF page inventory", record.ID)
 	}
-	current, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"?fields=url,version", nil)
+	sourceURL := tableURL + "/documents/" + url.PathEscape(record.ID) + "?fields=url,version"
+	checkReviews := export != nil && profile.Evidence == pdfPageEvidence
+	if checkReviews {
+		sourceURL += ",metadata.page_start,metadata.page_end,ocr_reviews.v" + reviewHash([]byte(version))
+	}
+	current, err := corpusRequestWithContext(ctx, client, "GET", sourceURL, nil)
 	if err != nil {
 		return q, fmt.Errorf("%s: %w", record.ID, err)
 	}
@@ -388,6 +394,13 @@ func qualifyRecordExport(ctx context.Context, client *http.Client, tableURL stri
 	}
 	if doc["url"] != source || doc["version"] != version {
 		return q, fmt.Errorf("%s: current source differs from the sealed publication", record.ID)
+	}
+	if checkReviews {
+		export.first = int(first)
+		export.corrections, err = publishedCorrections(doc, version, int(first), int(last))
+		if err != nil {
+			return q, err
+		}
 	}
 	raw, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"/artifacts/"+unitsArtifact+"?detail=raw", nil)
 	if err != nil {
@@ -512,7 +525,7 @@ func qualifyRecordExport(ctx context.Context, client *http.Client, tableURL stri
 	if after.Units == nil || *after.Units != *artifact.Units || after.Manifest != artifact.Manifest || after.Generation != artifact.Generation || after.Source != source || after.Merge != "converged" || after.LastError != "" {
 		return q, fmt.Errorf("%s: native extraction changed during qualification", record.ID)
 	}
-	current, err = corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"?fields=url,version", nil)
+	current, err = corpusRequestWithContext(ctx, client, "GET", sourceURL, nil)
 	if err != nil {
 		return q, err
 	}
@@ -525,6 +538,15 @@ func qualifyRecordExport(ctx context.Context, client *http.Client, tableURL stri
 	}
 	if finalDoc["url"] != source || finalDoc["version"] != version {
 		return q, fmt.Errorf("%s: source changed during native unit qualification", record.ID)
+	}
+	if checkReviews {
+		latest, err := publishedCorrections(finalDoc, version, int(first), int(last))
+		if err != nil {
+			return q, err
+		}
+		if !maps.Equal(export.corrections, latest) {
+			return q, fmt.Errorf("%s: published reviews changed during export", record.ID)
+		}
 	}
 	if profile.Evidence == pdfPageEvidence {
 		q.Pages = *artifact.Units

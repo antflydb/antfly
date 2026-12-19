@@ -5267,7 +5267,7 @@ grepaf source remove grepstein
 
 The skill installation is optional. Restart the agent session after installing
 it. Keep table credentials and private table configuration out of public
-commands. Use a shell without GREPAF_TABLE_TOKEN. Check the scan summary for
+commands. Named public scans ignore GREPAF_TABLE_TOKEN. Check the scan summary for
 errors and incomplete coverage before drawing conclusions. If a snapshot or
 collection changes during a scan, restart it. Use a versioned download for a
 reproducible count.

@@ -551,3 +551,28 @@ test("public evidence preserves native Unicode byte offsets and verifiable agent
   assert.ok(copied.includes('"page": 11'));
   assert.ok(copied.includes("version=pinned#page=11"));
 });
+
+test("release partitions render a bounded page with navigable checksums", async () => {
+  const main = new Element(), notice = new Element();
+  const document = {querySelector: id => id === "#research" ? main : notice,
+    createElement: tag => Object.assign(new Element(tag), {dataset:{}})};
+  const files = Array.from({length: 101}, (_, i) => ({name:"docs-"+i+".parquet", bytes:i, sha256:"digest"+i}));
+  const id = "2026-12-18.1";
+  const fetch = async url => reply(url.endsWith("/releases.json") ? {latest:id,releases:[id]} :
+    {notes:"Snapshot",coverage:{collections:[]},files});
+  vm.runInNewContext(readFileSync(new URL("./public.js", import.meta.url),"utf8"),
+    {document,location:{pathname:"/datasets"},fetch});
+  await flush();
+  const panel = main.children.find(n => n.tagName === "details");
+  await panel.ontoggle();
+  const rows = () => descendants(panel).filter(n => n.tagName === "li");
+  const [prev,next] = panel.children.filter(n => n.tagName === "button");
+  assert.equal(rows().length,50);
+  next.onclick();
+  next.onclick();
+  assert.equal(rows().length,1);
+  assert.match(text(panel),/digest100/);
+  assert.equal(next.disabled,true);
+  prev.onclick();
+  assert.match(text(rows()[0]),/digest50/);
+});

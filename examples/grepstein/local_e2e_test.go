@@ -342,6 +342,20 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 	if last != nil || !qualification.Complete || (profile == "pdf" && int(qualification.Pages) != count) || (speech && (qualification.AudioRecords != 1 || qualification.TranscriptSegments != 2)) || (pictures && (qualification.ImageRecords != 1 || qualification.GroundedBlocks != 2)) {
 		t.Fatalf("native GCS qualification: %+v %v", qualification, last)
 	}
+	if !options.PolicyRetry && !options.Search && !options.Migration {
+		output := t.TempDir()
+		if err := exportCmd([]string{"--state", root, "--url", endpoint, "--table", "gcs_e2e", "--output", output}); err != nil {
+			t.Fatal("native export", err)
+		}
+		files, _ := filepath.Glob(filepath.Join(output, "*", reviewHash([]byte("evidence"))+".jsonl"))
+		if len(files) != 1 {
+			t.Fatal("missing unit export")
+		}
+		data, err := os.ReadFile(files[0])
+		if err != nil || !bytes.Contains(data, []byte("Native GCS extraction evidence")) || bytes.Contains(data, []byte("gs://")) {
+			t.Fatalf("invalid export %v %.400s", err, data)
+		}
+	}
 	if options.Search {
 		checkPassageSearch(t, client, tableURL)
 		return
@@ -521,6 +535,23 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 			config["page_size"] = 1
 			if err := atomicCorpusJSON(filepath.Join(root, "grep.json"), config); err != nil {
 				t.Fatal(err)
+			}
+			// Exercise the public adapter against actual stored provenance and
+			// readiness metadata as well as the direct table configuration.
+			mux := http.NewServeMux()
+			registerTraversal(mux, client, profile, explorerCollection{ID: profile, Profile: profile, tableURL: tableURL}, originalPipeline)
+			proxy := httptest.NewServer(mux)
+			defer proxy.Close()
+			publicConfig := nativeGrepConfigForProfile(proxy.URL+"/v1", profile, mustNativeProfile(t, profile))
+			publicConfig["page_size"] = 1
+			path := filepath.Join(root, "public.json")
+			if err := atomicCorpusJSON(path, publicConfig); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(ctx, grepBinary, "--table-config", path, "--json", "Native GCS extraction")
+			out, err := cmd.CombinedOutput()
+			if err != nil || !bytes.Contains(out, []byte("platform.grepstein.io")) || (speech && !bytes.Contains(out, []byte("start_time_ms"))) || bytes.Contains(out, []byte("gs://")) {
+				t.Fatalf("public traversal failed: %v %.800s", err, out)
 			}
 			before := reads.Load()
 			if profile == "pdf" && !ocr {

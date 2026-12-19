@@ -27,11 +27,12 @@ from unittest.mock import Mock, patch
 
 try:
     import pyarrow.parquet as pq
+    from google.api_core.exceptions import NotFound
 except ModuleNotFoundError as exc:
     raise unittest.SkipTest(
         "Run uv run test_release_data.py with inline dependencies"
     ) from exc
-from release_data import audit, build, publish, sha, withdraw, write
+from release_data import audit, build, copy_inventory, publish, sha, withdraw, write
 
 
 class TestRelease(unittest.TestCase):
@@ -60,7 +61,7 @@ class TestRelease(unittest.TestCase):
                     "inventory": sha(spool / "inventory.jsonl"),
                     "records": 1,
                     "profile": media,
-                    "artifact": "units",
+                    "artifact": "document_units_v1",
                     "at": "2026-12-18",
                 },
             )
@@ -121,6 +122,62 @@ class TestRelease(unittest.TestCase):
         with self.assertRaises(ValueError):
             build(self.config, self.root)
 
+    def test_interrupted_catalog_commit_and_resume(self):
+        digest = build(self.config, self.root)
+        release = self.config["release"]
+        root = self.root / release
+        objects = {}
+        interrupted = True
+
+        class Blob:
+            generation = 0
+
+            def __init__(self, name):
+                self.name = name
+
+            def exists(self):
+                return self.generation != 0
+
+            def reload(self):
+                if not self.exists():
+                    raise NotFound(self.name)
+
+            def download_as_bytes(self, if_generation_match=None):
+                if if_generation_match not in (None, self.generation):
+                    raise AssertionError("wrong generation")
+                return self.body
+
+            def upload_from_string(self, body, if_generation_match, **kwargs):
+                if if_generation_match != self.generation:
+                    raise AssertionError("unconditional overwrite")
+                if self.name == "releases.json" and interrupted:
+                    raise InterruptedError()
+                self.body = body if isinstance(body, bytes) else body.encode()
+                self.size = len(self.body)
+                self.generation += 1
+
+        with (
+            patch("google.cloud.storage.Client") as client,
+            patch("release_data.copy_inventory"),
+        ):
+            bucket = client.return_value.bucket.return_value
+            bucket.blob.side_effect = lambda name: objects.setdefault(name, Blob(name))
+            bucket.get_blob.side_effect = objects.get
+            with self.assertRaises(InterruptedError):
+                publish(root, "release", digest)
+            catalog = objects["releases.json"]
+            self.assertFalse(catalog.exists())
+            for path in (root / "files").iterdir():
+                obj = objects[f"releases/{release}/{path.name}"]
+                self.assertEqual(obj.body, path.read_bytes())
+                self.assertEqual(obj.metadata["sha256"], sha(path))
+            interrupted = False
+            publish(root, "release", digest)
+            self.assertEqual(json.loads(catalog.body)["latest"], release)
+            withdraw(bucket, release, catalog.generation)
+            with self.assertRaisesRegex(ValueError, "stale or duplicate"):
+                publish(root, "release", digest)
+
     def test_resume_rejects_other_approval(self):
         digest = build(self.config, self.root)
         with patch("google.cloud.storage.Client") as client:
@@ -162,6 +219,41 @@ class TestRelease(unittest.TestCase):
         write(path, report)
         with self.assertRaises(ValueError):
             audit(dest, path, sha(path), 6)
+
+    def test_busy_spool(self):
+        (self.root / "pdf" / ".lock").mkdir()
+        with self.assertRaises(FileExistsError):
+            build(self.config, self.root)
+        self.assertTrue((self.root / "pdf" / ".lock").exists())
+
+    def test_pinned_rewrite(self):
+        client, dest = Mock(), Mock()
+        source = client.bucket.return_value.blob.return_value
+        source.size = 9
+        source.crc32c = "CRC"
+        dest.get_blob.return_value = None
+        copy, marker = Mock(size=9, crc32c="CRC"), Mock()
+        copy.rewrite.side_effect = [("next", 4, 9), (None, 9, 9)]
+        dest.blob.side_effect = [copy, marker]
+        url = json.dumps(
+            "gs://private/objects/sha256/" + "a" * 64 + ".pdf?generation=45"
+        )
+        copy_inventory(client, dest, "2026-12-18.1", [url, url])
+        copy.rewrite.assert_called_with(
+            source, token="next", if_generation_match=0, if_source_generation_match=45
+        )
+        marker.upload_from_string.assert_called_once_with(b"", if_generation_match=0)
+
+    def test_tampered_partition_stops_before_copy(self):
+        digest = build(self.config, self.root)
+        root = self.root / self.config["release"]
+        next((root / "files").glob("*.parquet")).write_bytes(b"changed")
+        with (
+            patch("google.cloud.storage.Client") as client,
+            self.assertRaisesRegex(ValueError, "changed file"),
+        ):
+            publish(root, "release", digest)
+        client.assert_not_called()
 
     def test_incomplete(self):
         next((self.root / "pdf").glob("*.jsonl")).write_text("")

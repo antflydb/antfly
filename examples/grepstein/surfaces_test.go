@@ -175,6 +175,9 @@ func TestGrepAFPublicClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Error("ambient credential reached public service")
+		}
 		if r.URL.Path == "/v1/grep.json" {
 			rec := callSurface(h, "GET", r.URL.String(), "")
 			fmt.Fprint(w, strings.ReplaceAll(rec.Body.String(), platformURL, "http://"+r.Host))
@@ -192,6 +195,11 @@ func TestGrepAFPublicClient(t *testing.T) {
 		t.Fatal(e)
 	}
 	cmd := exec.CommandContext(ctx, binary, "--table-config", file, "rare")
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "GREPAF_TABLE_TOKEN=") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
 	output, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(output), "rare phrase") {
 		t.Fatalf("%v: %s", err, output)
@@ -199,7 +207,7 @@ func TestGrepAFPublicClient(t *testing.T) {
 	dir := t.TempDir()
 	for _, args := range [][]string{{"source", "add", "fixture", s.URL + "/v1/grep.json?collection=all"}, {"--source", "fixture", "--json", "-F", "rare"}} {
 		cmd := exec.CommandContext(ctx, binary, args...)
-		cmd.Env = append(os.Environ(), "XDG_CONFIG_HOME="+dir)
+		cmd.Env = append(os.Environ(), "XDG_CONFIG_HOME="+dir, "GREPAF_TABLE_TOKEN=private")
 		output, err := cmd.CombinedOutput()
 		if err != nil || args[0] == "--source" && (!strings.Contains(string(output), "rare phrase") || !strings.Contains(string(output), `"files_with_matches":3`) || !strings.Contains(string(output), `"scan_complete":true`) || !strings.Contains(string(output), `"start_time_ms":3456`) || strings.Contains(string(output), "hidden_span")) {
 			t.Fatalf("%v: %v %s", args, err, output)
@@ -654,6 +662,9 @@ func TestPublicSourceRegistry(t *testing.T) {
 	}
 	run(true, "source", "add", "archive", origin+"/v1/grep.json?collection=all")
 	run(false, "source", "add", "archive", origin+"/v1/grep.json")
+	bounce := httptest.NewServer(http.RedirectHandler(origin+"/v1/grep.json", http.StatusFound))
+	defer bounce.Close()
+	run(false, "source", "add", "redirected", bounce.URL+"/v1/grep.json")
 	redirect := httptest.NewServer(m)
 	defer redirect.Close()
 	run(false, "source", "add", "foreign", redirect.URL+"/v1/grep.json")
@@ -678,6 +689,9 @@ func TestReleaseAccess(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/releases.json"):
 			result = `{"releases":["2026-12-18.1"],"latest":"2026-12-18.1"}`
 		case r.Method == "HEAD" && strings.HasSuffix(r.URL.Path, path):
+			if r.URL.Path != "/example"+path {
+				t.Errorf("wrong membership endpoint %s", r.URL)
+			}
 			if !enabled {
 				status = 404
 			}
@@ -704,5 +718,53 @@ func TestReleaseAccess(t *testing.T) {
 	h.ServeHTTP(w, r)
 	if w.Code != 206 || w.Body.String() != "ok" {
 		t.Fatal(w.Code)
+	}
+}
+
+func TestPublicAudioAndPartialScans(t *testing.T) {
+	got, err := publicHits([]byte(`{"hits":[{"_id":"d","hierarchy":{"matches":[{"hierarchy":{"ancestors":{"unit":{"provenance":{"transcript_spans":[{"start_ms":0,"end_ms":5200,"private":"secret"},{"start_ms":2100,"end_ms":3800}]}}}}}]}}]}`), 1)
+	if err != nil || strings.Contains(string(got), "secret") || !strings.Contains(string(got), `"end_time_ms":5200`) || !strings.Contains(string(got), `"start_time_ms":0`) {
+		t.Fatal(err, string(got))
+	}
+	h := platformFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"responses":[{"status":200,"remote_snapshot":"live","errors":["failed shard"],"hits":{"hits":[]}}]}`)
+	})
+	if w := callSurface(h, "POST", "/v1/tables/pdf/query", `{"limit":1,"query":{"match_all":{}},"order_by":[{"field":"_id"}]}`); w.Code != 502 {
+		t.Fatal(w.Code, w.Body)
+	}
+}
+func TestPublicPDFSelector(t *testing.T) {
+	m := http.NewServeMux()
+	if err := registerGrep(m, nil, []explorerCollection{{ID: "records", Profile: "pdf"}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"pdf", "records"} {
+		if w := callSurface(m, "GET", "/v1/grep.json?collection="+id, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"table":"pdf"`) {
+			t.Fatal(w.Body)
+		}
+	}
+}
+func TestReleaseHTTP2(t *testing.T) {
+	transport := nativeBrowserTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method != "HEAD" || r.URL.Path != "/example/coverage.json" {
+			t.Error(r.URL, r.Method)
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Length": {"45000000"}}, Body: http.NoBody}, nil
+	})
+	srv := httptest.NewUnstartedServer(nil)
+	srv.Config = dataServer("", distribution(&http.Client{Transport: transport}, "example"))
+	srv.Start()
+	defer srv.Close()
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	client := http.Client{Transport: &http.Transport{Protocols: protocols}, Timeout: 5 * time.Second}
+	defer client.CloseIdleConnections()
+	resp, err := client.Head(srv.URL + "/coverage.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.ProtoMajor != 2 || resp.StatusCode != 200 || resp.ContentLength != 45000000 {
+		t.Fatal(resp)
 	}
 }

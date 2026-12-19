@@ -44,6 +44,7 @@ function connect() {
 const dataOrigin = "https://data.grepstein.io";
 async function read(path) {
   const response = await fetch(dataOrigin + path, {redirect:"error"});
+  if (path === "/releases.json" && response.status === 404) return { releases: [] };
   if (!response.ok) throw Error();
   return response.json();
 }
@@ -75,13 +76,28 @@ async function datasets() {
         renderCoverage(data.coverage,panel);
         if (coverage) return;
         const list = add(panel,"ul","");
-        for (const file of data.files) {
-          if (!/^[a-z0-9_-]+[.a-z0-9_-]*$/.test(file.name)) continue;
-          const row = add(list,"li","");
-          add(row,"a",file.name).href = dataOrigin + root + file.name;
-          add(row,"small"," · " + file.bytes.toLocaleString() + " bytes");
-          add(row,"pre","SHA-256  " + file.sha256);
+        const size = 50;
+        const previous = add(panel, "button", "Previous files");
+        const range = add(panel, "span", "");
+        const next = add(panel, "button", "Next files");
+        previous.hidden = next.hidden = data.files.length <= size;
+        function show(start) {
+          const end = Math.min(start + size, data.files.length);
+          list.replaceChildren();
+          for (const file of data.files.slice(start, end)) {
+            if (!/^[a-z0-9_-]+[.a-z0-9_-]*$/.test(file.name)) continue;
+            const row = add(list,"li","");
+            add(row,"a",file.name).href = dataOrigin + root + file.name;
+            add(row,"small"," · " + file.bytes.toLocaleString() + " bytes");
+            add(row,"pre","SHA-256  " + file.sha256);
+          }
+          range.textContent = end ? ` Files ${start+1}–${end} of ${data.files.length} ` : "No files";
+          previous.disabled = start === 0;
+          next.disabled = end === data.files.length;
+          previous.onclick = () => show(start - size);
+          next.onclick = () => show(end);
         }
+        show(0);
       } catch { delete panel.dataset.loaded; notice.textContent = "Release unavailable. Reopen to retry."; }
     };
     panel.open = id===catalog.latest;

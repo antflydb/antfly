@@ -18,6 +18,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,10 +33,24 @@ import (
 var releasePath = regexp.MustCompile(`^/releases/([0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9]{1,8})/(manifest\.json|coverage\.json|schema\.json|checksums\.sha256|[a-z][a-z0-9_-]{0,31}-(documents|units|corrections)-[0-9]{6}\.(parquet|jsonl\.gz))$`)
 var releaseObject = regexp.MustCompile(`^/releases/([0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9]{1,8})/objects/sha256/[a-f0-9]{64}\.[a-z0-9]{1,8}$`)
 
+func dataServer(addr string, handler http.Handler) *http.Server {
+	// Keep HTTP/1 for local use. Cloud Run connects to this origin with h2c
+	// so large objects can retain Content-Length and stream beyond 32 MiB.
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	return &http.Server{Addr: addr, Handler: handler, Protocols: protocols, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 125 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 64 << 10}
+}
+
 func serveData(addr string) error {
 	bucket := os.Getenv("GREPSTEIN_RELEASE_BUCKET")
-	if !regexp.MustCompile(`^[a-z0-9][a-z0-9-]{2,62}$`).MatchString(bucket) || bucket == os.Getenv("GREPSTEIN_BUCKET") || os.Getenv("ANTFLY_API_KEY") != "" {
+	if !regexp.MustCompile(`^[a-z0-9][a-z0-9-]{2,62}$`).MatchString(bucket) || os.Getenv("GREPSTEIN_BUCKET") != "" {
 		return fmt.Errorf("require dedicated data bucket and identity")
+	}
+	for _, key := range []string{"ANTFLY_API_KEY", "GREPSTEIN_OPERATOR_KEY", "GREPSTEIN_REVIEW_API_KEY", "GREPSTEIN_CLOUD_TOKEN"} {
+		if os.Getenv(key) != "" {
+			return fmt.Errorf("unexpected credential on data service")
+		}
 	}
 	client, err := gcsReadClient(context.Background())
 	if err != nil {
@@ -43,7 +58,7 @@ func serveData(addr string) error {
 	}
 	client.Timeout = 110 * time.Second
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return serveSurface(addr, distribution(client, bucket))
+	return dataServer(addr, distribution(client, bucket)).ListenAndServe()
 }
 
 func distribution(client *http.Client, bucket string) http.Handler {
@@ -62,7 +77,13 @@ func distribution(client *http.Client, bucket string) http.Handler {
 			return
 		}
 		get := func(method, key, span string) (*http.Response, error) {
-			req, err := http.NewRequestWithContext(r.Context(), method, "https://storage.googleapis.com/storage/v1/b/"+bucket+"/o/"+url.PathEscape(strings.TrimPrefix(key, "/"))+"?alt=media", nil)
+			endpoint := "https://storage.googleapis.com/storage/v1/b/" + bucket + "/o/" + url.PathEscape(strings.TrimPrefix(key, "/")) + "?alt=media"
+			if method == http.MethodHead {
+				// Cloud Storage exposes object HEAD via its XML API. All keys
+				// reaching this branch have already passed the ASCII allowlist.
+				endpoint = "https://storage.googleapis.com/" + bucket + key
+			}
+			req, err := http.NewRequestWithContext(r.Context(), method, endpoint, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -86,12 +107,13 @@ func distribution(client *http.Client, bucket string) http.Handler {
 				http.Error(w, "Catalog unavailable", 503)
 				return
 			}
-			defer resp.Body.Close()
+			raw, readErr := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+			resp.Body.Close()
 			var index struct {
 				Releases []string
 				Latest   string
 			}
-			if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&index) != nil {
+			if resp.StatusCode != 200 || readErr != nil || len(raw) > 1<<20 || json.Unmarshal(raw, &index) != nil {
 				http.Error(w, "Catalog unavailable", 503)
 				return
 			}
@@ -114,6 +136,10 @@ func distribution(client *http.Client, bucket string) http.Handler {
 					return
 				}
 				marker.Body.Close()
+				if marker.StatusCode != 200 && marker.StatusCode != 404 {
+					http.Error(w, "Membership unavailable", 503)
+					return
+				}
 				if marker.StatusCode != 200 {
 					http.NotFound(w, r)
 					return
@@ -136,6 +162,9 @@ func distribution(client *http.Client, bucket string) http.Handler {
 			return
 		}
 		defer resp.Body.Close()
+		if resp.StatusCode == 416 {
+			w.Header().Set("Content-Range", resp.Header.Get("Content-Range"))
+		}
 		if resp.StatusCode == 404 || resp.StatusCode == 416 {
 			w.WriteHeader(resp.StatusCode)
 			return
@@ -160,7 +189,9 @@ func distribution(client *http.Client, bucket string) http.Handler {
 		}
 		w.WriteHeader(resp.StatusCode)
 		if r.Method == "GET" {
-			io.Copy(w, resp.Body)
+			if _, err := io.Copy(w, resp.Body); err != nil && !errors.Is(err, context.Canceled) {
+				panic(http.ErrAbortHandler)
+			}
 		}
 	})
 }

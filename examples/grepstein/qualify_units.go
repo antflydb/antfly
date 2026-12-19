@@ -59,7 +59,7 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 	return walkProducerUnits(ctx, client, tableURL, id, source, expected, profile, unitsArtifact, nil)
 }
 func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, export *recordExport) (int, error) {
-	const pageSize = 100
+	pageSize := 100
 	units, evidence := 0, 0
 	var cursor []string
 	snapshot := ""
@@ -76,8 +76,13 @@ func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, s
 		if snapshot != "" {
 			body["remote_snapshot"] = snapshot
 		}
-		raw, err := corpusRequestWithContext(ctx, client, "POST", tableURL+"/query", body)
+		raw, err := corpusRequestHeaders(ctx, client, "POST", tableURL+"/query", body, http.Header{"Prefer": {"retained-snapshot"}}, nil)
 		if err != nil {
+			var upstream *corpusHTTPError
+			if pageSize > 1 && (errors.Is(err, errCorpusResponseTooLarge) || errors.As(err, &upstream) && upstream.StatusCode == 413) {
+				pageSize /= 2
+				continue
+			}
 			if publicationFailed(err) {
 				return 0, fmt.Errorf("%s: %w for %s. Inspect repair issues and retry the affected producer", id, errPublicationFailed, unitsArtifact)
 			}
@@ -95,7 +100,7 @@ func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, s
 						ID     string   `json:"_id"`
 						Sort   []string `json:"_sort"`
 						Source struct {
-							Text       string `json:"text"`
+							Text       *string `json:"text"`
 							Provenance struct {
 								Quality struct {
 									Status   string `json:"status"`
@@ -137,12 +142,18 @@ func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, s
 		hits := page.Hits.Hits
 		for _, hit := range hits {
 			unit := hit.Source
-			if units >= expected || hit.ID == "" || unit.Provenance.Source != source || (profile.Evidence != pdfPageEvidence && strings.TrimSpace(unit.Text) == "") {
+			text := ""
+			if unit.Text != nil {
+				text = *unit.Text
+			} else if export != nil {
+				return 0, fmt.Errorf("%s: missing unit text projection", id)
+			}
+			if units >= expected || hit.ID == "" || unit.Provenance.Source != source || (profile.Evidence != pdfPageEvidence && strings.TrimSpace(text) == "") {
 				return 0, fmt.Errorf("%s: missing native unit text/source evidence", id)
 			}
 			if export != nil {
 				p := unit.Provenance
-				row := datasetUnit{ID: id, Ordinal: units + 1, Generation: export.generation, Text: unit.Text, Model: p.Model, Revision: p.Revision, Quality: p.Quality.Status, Verified: p.Quality.Verified}
+				row := datasetUnit{ID: id, Ordinal: units + 1, Generation: export.generation, Text: text, Model: p.Model, Revision: p.Revision, Quality: p.Quality.Status, Verified: p.Quality.Verified}
 				if profile.Evidence == pdfPageEvidence {
 					row.Page = p.Page + export.first - 1
 					row.Correction = export.corrections[row.Page]
@@ -175,7 +186,7 @@ func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, s
 				continue
 			}
 			if profile.Evidence == groundedImageEvidence {
-				blocks, err := validateGroundedImage(unit.Text)
+				blocks, err := validateGroundedImage(text)
 				if err != nil || !unit.Provenance.OCRUsed {
 					return 0, fmt.Errorf("%s: missing grounded image evidence: %v", id, err)
 				}
@@ -191,7 +202,7 @@ func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, s
 			}
 			var previous uint64
 			for _, span := range unit.Provenance.TranscriptSpans {
-				if span.Start == nil || span.End == nil || span.CharStart == nil || span.CharEnd == nil || *span.End <= *span.Start || *span.Start < previous || *span.CharEnd <= *span.CharStart || *span.CharEnd > uint64(len(unit.Text)) {
+				if span.Start == nil || span.End == nil || span.CharStart == nil || span.CharEnd == nil || *span.End <= *span.Start || *span.Start < previous || *span.CharEnd <= *span.CharStart || *span.CharEnd > uint64(len(text)) {
 					return 0, fmt.Errorf("%s: invalid transcript timestamp/span evidence", id)
 				}
 				previous = *span.Start
@@ -203,7 +214,7 @@ func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, s
 			break
 		}
 		next := hits[len(hits)-1].Sort
-		if len(next) != 2 || (len(cursor) == 2 && cursor[0] == next[0] && cursor[1] == next[1]) {
+		if snapshot == "" || len(next) != 2 || (len(cursor) == 2 && cursor[0] == next[0] && cursor[1] == next[1]) {
 			return 0, fmt.Errorf("%s: native unit traversal has no stable continuation", id)
 		}
 		cursor = next

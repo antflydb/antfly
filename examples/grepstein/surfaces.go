@@ -200,6 +200,7 @@ func publicHits(raw json.RawMessage, limit int) (json.RawMessage, error) {
 			evidence := publicFields(p, "page_number", "page_bbox", "reader_model", "reader_revision", "method", "start_time_ms", "end_time_ms", "speaker")
 			evidence["quality"] = publicFields(object(p["quality"]), "version", "status", "human_verified", "reasons")
 			if spans, ok := p["transcript_spans"].([]any); ok && len(spans) > 0 {
+				addPublicTiming(evidence, p)
 				evidence["transcript_spans"] = []any{publicFields(object(spans[0]), "start_ms", "end_ms")}
 			}
 			match := map[string]any{"_source": map[string]string{"text": m.Source.Text}, "hierarchy": map[string]any{"ancestors": map[string]any{"unit": map[string]any{"artifact_name": u.Artifact, "provenance": evidence}}}}

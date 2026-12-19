@@ -250,7 +250,14 @@ fn fetchPublic(a: std.mem.Allocator, io: std.Io, url: []const u8) ![]const u8 {
     try providers.validateCustom(config.endpoint);
     const base = manifest[0 .. manifest.len - "/grep.json".len];
     if (!std.mem.eql(u8, base, config.endpoint) or config.version != 1 or config.tables.len == 0 or config.tables.len > 64 or config.page_size == 0 or config.page_size > 1000) return error.InvalidPublicManifest;
-    for (config.tables) |t| {
+    if (config.max_response_bytes < 1024 or config.max_response_bytes > 32 * 1024 * 1024 or config.max_page_memory < 4096 or config.max_page_memory > 64 * 1024 * 1024) return error.InvalidPublicManifest;
+    for (config.tables, 0..) |t, i| {
+        if (!publicName(t.name) or t.source_id != null or t.access_id != null or t.selected_stream != null or t.expected_source_revision != null or t.search_version != 1) return error.InvalidPublicManifest;
+        if (t.alias) |alias| if (!publicName(alias)) return error.InvalidPublicManifest;
+        for (config.tables[0..i]) |previous| {
+            if (std.mem.eql(u8, previous.alias orelse previous.name, t.alias orelse t.name)) return error.DuplicateTableAlias;
+        }
+        for (t.streams) |stream| if (stream.retrieval != null or stream.resource_field != null) return error.InvalidPublicManifest;
         if (!publicName(t.table orelse t.name) or t.fields == null or t.streams.len == 0) return error.InvalidPublicManifest;
         try @import("record_view.zig").validate(t.fields.?, t.streams);
     }
@@ -286,7 +293,7 @@ pub fn publicCommand(a: std.mem.Allocator, io: std.Io, env: PublicEnv, args: []c
 }
 
 pub fn resolvePublic(a: std.mem.Allocator, io: std.Io, env: PublicEnv, o: *Options) !void {
-    if (!o.use_profile or o.source_profile != null or o.sources.items.len == 0 or o.help or o.version) return;
+    if (!o.use_profile or o.source_profile != null or o.sources.items.len == 0 or o.help or o.version or o.generate != null or o.pcre2_version) return;
     const root = registry(a, env) catch |err| switch (err) {
         error.MissingHome => return,
         else => return err,

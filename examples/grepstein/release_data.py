@@ -26,7 +26,8 @@ import json
 import re
 import subprocess
 import tempfile
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -119,11 +120,24 @@ def package_collection(root, item, originals, release):
     name = item["collection"]
     require(re.fullmatch("[a-z][a-z0-9_-]{0,31}", name), "invalid collection")
     src = Path(item["spool"])
+    lock = src / ".lock"
+    lock.mkdir(mode=0o700)
+    try:
+        return package_locked(root, item, originals, release, name, src)
+    finally:
+        lock.rmdir()
+
+
+def package_locked(root, item, originals, release, name, src):
     meta = json.loads((src / "complete.json").read_text())
     require(
         meta["publication"] == item["publication"]
         and HEX.fullmatch(meta["publication"]),
         "inventory changed",
+    )
+    require(
+        re.fullmatch("document_units_[a-z0-9_]{1,48}", meta["artifact"]),
+        "invalid artifact",
     )
     require(meta["profile"] in ("pdf", "images", "transcription"), "unknown media")
     require(sha(src / "inventory.jsonl") == meta["inventory"], "inventory checksum")
@@ -223,6 +237,12 @@ def describe(path):
 def build(config, out):
     release = config["release"]
     require(RELEASE.fullmatch(release) and config["collections"], "invalid release")
+    require(
+        len(config["collections"]) <= 4
+        and isinstance(config["notes"], str)
+        and (config.get("previous") is None or RELEASE.fullmatch(config["previous"])),
+        "invalid manifest",
+    )
     names = [item["collection"] for item in config["collections"]]
     require(len(set(names)) == len(names), "duplicate collection")
     out.mkdir(parents=True, exist_ok=True)
@@ -262,6 +282,10 @@ def build(config, out):
                 "coverage": coverage,
             },
         )
+        require(
+            (root / "manifest.json").stat().st_size <= 8 << 20,
+            "manifest exceeds public API limit",
+        )
         write(
             private / "approval.json",
             {
@@ -273,23 +297,113 @@ def build(config, out):
     return sha(target / "approval.json")
 
 
+def copy_original(client, destination, release, locator):
+    from google.api_core.exceptions import PreconditionFailed
+
+    u = urlsplit(locator)
+    require(u.netloc != destination.name, "release and original bucket must differ")
+    key = u.path.lstrip("/")
+    gen = int(u.query.split("=")[1])
+    blob = client.bucket(u.netloc).blob(key, generation=gen)
+    blob.reload()
+    existing = destination.get_blob(key)
+    if existing is None:
+        existing = destination.blob(key)
+        token = None
+        try:
+            while True:
+                token, _, _ = existing.rewrite(
+                    blob,
+                    token=token,
+                    if_generation_match=0,
+                    if_source_generation_match=gen,
+                )
+                if token is None:
+                    break
+        except PreconditionFailed:
+            # Another release or page window may have finished the same copy.
+            existing.reload()
+    require(
+        blob.crc32c
+        and existing.crc32c == blob.crc32c
+        and existing.size == blob.size
+        and blob.size > 0,
+        "original mismatch",
+    )
+    marker = destination.blob(f"releases/{release}/{key}")
+    try:
+        marker.upload_from_string(b"", if_generation_match=0)
+    except PreconditionFailed:
+        # The immutable release lock binds prior markers to this approval.
+        require(marker.exists(), "membership conflict")
+
+
+def copy_inventory(client, destination, release, source):
+    # Adjacent page windows usually share an original. Bound both queued
+    # work and duplicate tracking independently of the number of records.
+    previous = None
+    pending = deque()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for line in source:
+            if line == previous:
+                continue
+            previous = line
+            if len(pending) == 16:
+                pending.popleft().result()
+            pending.append(
+                pool.submit(
+                    copy_original, client, destination, release, json.loads(line)
+                )
+            )
+        for task in pending:
+            task.result()
+
+
 def publish(root, bucket, approval):
+    # Capture the reviewed locator stream before any writes. A changed
+    # original must never create a public membership marker, even on retry.
+    with tempfile.TemporaryFile(dir=root) as inventory:
+        with (root / "originals.jsonl").open("rb") as src:
+            digest = hashlib.sha256()
+            while block := src.read(1 << 20):
+                inventory.write(block)
+                digest.update(block)
+        inventory.seek(0)
+        publish_verified(root, bucket, approval, inventory, digest.hexdigest())
+
+
+def publish_verified(root, bucket, approval, inventory, inventory_digest):
     from google.api_core.exceptions import NotFound
     from google.cloud import storage
 
+    raw = (root / "approval.json").read_bytes()
     require(
-        RELEASE.fullmatch(root.name) and sha(root / "approval.json") == approval,
+        RELEASE.fullmatch(root.name) and hashlib.sha256(raw).hexdigest() == approval,
         "approval mismatch",
     )
-    data = json.loads((root / "approval.json").read_text())
+    data = json.loads(raw)
     files = root / "files"
+    manifest_bytes = (files / "manifest.json").read_bytes()
     require(
-        sha(files / "manifest.json") == data["manifest"]
-        and sha(root / "originals.jsonl") == data["originals"],
+        hashlib.sha256(manifest_bytes).hexdigest() == data["manifest"]
+        and inventory_digest == data["originals"],
         "changed export",
     )
-    manifest = json.loads((files / "manifest.json").read_text())
+    manifest = json.loads(manifest_bytes)
     require(manifest["release"] == root.name, "release mismatch")
+    entries = [
+        *manifest["files"],
+        {
+            "name": "manifest.json",
+            "bytes": len(manifest_bytes),
+            "sha256": data["manifest"],
+        },
+    ]
+    for entry in entries:
+        name = entry["name"]
+        require(
+            Path(name).name == name and describe(files / name) == entry, "changed file"
+        )
     client = storage.Client()
     destination = client.bucket(bucket)
     catalog = destination.blob("releases.json")
@@ -311,37 +425,24 @@ def publish(root, bucket, approval):
     if not lock.exists():
         lock.upload_from_string(approval, if_generation_match=0)
     require(lock.download_as_bytes() == approval.encode(), "release approval changed")
-    with (root / "originals.jsonl").open() as originals:
-        for line in originals:
-            u = urlsplit(json.loads(line))
-            require(u.netloc != bucket, "release and original bucket must differ")
-            key = u.path.lstrip("/")
-            gen = int(u.query.split("=")[1])
-            src = client.bucket(u.netloc)
-            blob = src.blob(key, generation=gen)
-            blob.reload()
-            existing = destination.get_blob(key)
-            if existing is None:
-                existing = src.copy_blob(
-                    blob, destination, key, source_generation=gen, if_generation_match=0
-                )
-            require(
-                existing.crc32c == blob.crc32c and existing.size == blob.size,
-                "original mismatch",
-            )
-            marker = destination.blob(f"releases/{root.name}/{key}")
-            if not marker.exists():
-                marker.upload_from_string(b"", if_generation_match=0)
-    for entry in manifest["files"] + [describe(files / "manifest.json")]:
+    copy_inventory(client, destination, root.name, inventory)
+    for entry in entries:
         path = files / entry["name"]
-        require(describe(path) == entry, "changed file")
         key = f"releases/{root.name}/{path.name}"
         obj = destination.get_blob(key)
         if obj is None:
+            # Upload precisely the bytes hashed, one bounded partition at a time.
+            content = path.read_bytes()
+            require(
+                hashlib.sha256(content).hexdigest() == entry["sha256"], "changed file"
+            )
             obj = destination.blob(key)
             obj.metadata = {"sha256": entry["sha256"]}
-            obj.upload_from_filename(
-                str(path), if_generation_match=0, checksum="crc32c"
+            obj.upload_from_string(
+                content,
+                content_type="application/octet-stream",
+                if_generation_match=0,
+                checksum="crc32c",
             )
             obj.reload()
         require(
@@ -351,8 +452,10 @@ def publish(root, bucket, approval):
         )
     index["releases"].insert(0, root.name)
     index["latest"] = root.name
+    payload = json.dumps(index)
+    require(len(payload) <= 1 << 20, "catalog exceeds origin limit")
     catalog.upload_from_string(
-        json.dumps(index),
+        payload,
         content_type="application/json",
         if_generation_match=generation,
     )
@@ -366,8 +469,10 @@ def withdraw(destination, release, generation):
     index["releases"].remove(release)
     index.setdefault("withdrawn", []).append(release)
     index["latest"] = next(iter(index["releases"]), None)
+    payload = json.dumps(index)
+    require(len(payload) <= 1 << 20, "catalog exceeds origin limit")
     catalog.upload_from_string(
-        json.dumps(index),
+        payload,
         content_type="application/json",
         if_generation_match=generation,
     )
@@ -385,7 +490,31 @@ def audit(destination, path, approval, generation):
         "invalid audit",
     )
     datetime.fromisoformat(data["at"])
+    seen = set()
+    counters = {
+        "inventory_files",
+        "prepared_files",
+        "source_bytes",
+        "published_records",
+        "qualified_records",
+        "unverified_records",
+        "qualified_units",
+        "pending_records",
+        "observed_ocr_failures",
+        "needs_review",
+        "unknown_quality",
+        "qualified_pages",
+        "transcript_segments",
+        "grounded_blocks",
+    }
     for row in data["collections"]:
+        require(row["collection"] not in seen, "duplicate collection")
+        seen.add(row["collection"])
+        indexes = {
+            row["artifact"] + "_index_complete",
+            row["artifact"].replace("document_units_", "document_chunks_", 1)
+            + "_index_complete",
+        }
         require(
             re.fullmatch("[a-z][a-z0-9_-]{0,31}", row["collection"])
             and HEX.fullmatch(row["publication"])
@@ -396,9 +525,8 @@ def audit(destination, path, approval, generation):
             all(
                 k in {"collection", "publication", "artifact"}
                 or (
-                    isinstance(v, int)
-                    and v >= 0
-                    and re.fullmatch("[a-z0-9_]{1,100}", k)
+                    (k in counters and type(v) is int and v >= 0)
+                    or (k in indexes and type(v) is bool)
                 )
                 for k, v in row.items()
             ),

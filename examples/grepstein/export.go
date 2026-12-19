@@ -123,6 +123,11 @@ func exportCmd(args []string) error {
 		return err
 	}
 	defer release()
+	// The packager takes the same spool lock. An interrupted revalidation
+	// must not leave a previous successful completion visible.
+	if err = os.Remove(filepath.Join(root, "complete.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	input, err := os.Open(filepath.Join(*state, "published.ndjson"))
 	if err != nil {
 		return err
@@ -184,6 +189,9 @@ func exportCmd(args []string) error {
 			return fmt.Errorf("unqualified index %s", index)
 		}
 	}
+	if err = file.Sync(); err != nil {
+		return err
+	}
 	if err = file.Close(); err != nil {
 		return err
 	}
@@ -197,6 +205,31 @@ func exportCmd(args []string) error {
 	return nil
 }
 
+// Compare only published text and its binding, independently of response
+// metadata or serialization order. Both reads share the qualifier's source cut.
+func publishedCorrections(doc map[string]any, version string, first, last int) (map[int]string, error) {
+	raw, err := json.Marshal(doc)
+	var source reviewSource
+	if err != nil || json.Unmarshal(raw, &source) != nil || source.Version != version || first < 1 || source.Metadata.First != first || source.Metadata.Last != last {
+		return nil, errors.New("invalid review source or page window")
+	}
+	result := map[int]string{}
+	for member, raw := range source.Reviews["v"+reviewHash([]byte(version))] {
+		var correction struct {
+			Text     *string
+			Location struct {
+				Version string `json:"source_version"`
+				Page    int    `json:"original_page"`
+			}
+		}
+		if json.Unmarshal(raw, &correction) != nil || correction.Text == nil || correction.Location.Version != version || correction.Location.Page < first || correction.Location.Page > last || member != "p"+strconv.Itoa(correction.Location.Page) {
+			return nil, errors.New("inconsistent published correction")
+		}
+		result[correction.Location.Page] = *correction.Text
+	}
+	return result, nil
+}
+
 func exportRecord(ctx context.Context, client *http.Client, tableURL string, profile corpusProfile, p corpusPipeline, record corpusRecord, path string) error {
 	version, _ := record.Document["version"].(string)
 	original, _ := record.Document["original_url"].(string)
@@ -204,12 +237,36 @@ func exportRecord(ctx context.Context, client *http.Client, tableURL string, pro
 	if err != nil || !validProcessingLocator(u) || profileOriginalContentType(u, u.Host, profile.Name) == "" {
 		return errors.New("expected pinned original")
 	}
+	if expected, present := object(record.Document["metadata"])["original_version"]; present && expected != strings.TrimSuffix(filepath.Base(u.Path), filepath.Ext(u.Path))+":"+u.Query().Get("generation") {
+		return errors.New("original version differs from pinned locator")
+	}
 	var receipt exportReceipt
 	if err = readCorpusJSON(path+".json", &receipt); err == nil {
 		if receipt.ID != record.ID || receipt.Version != version || receipt.Original != original {
 			return errors.New("stale spool record")
 		}
-		return nil
+		// Reuse only intact units. A crash can leave a receipt whose data
+		// was never made durable, and operators can resume after disk loss.
+		units, openErr := os.Open(path + ".jsonl")
+		if openErr == nil {
+			hash := sha256.New()
+			_, copyErr := io.Copy(hash, units)
+			closeErr := units.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			if fmt.Sprintf("%x", hash.Sum(nil)) == receipt.Digest && receipt.Generation > 0 && receipt.Qualification.Records == 1 {
+				return nil
+			}
+		} else if !errors.Is(openErr, os.ErrNotExist) {
+			return openErr
+		}
+		if err = os.Remove(path + ".json"); err != nil {
+			return err
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -222,40 +279,14 @@ func exportRecord(ctx context.Context, client *http.Client, tableURL string, pro
 	digest := sha256.New()
 	writer := bufio.NewWriter(io.MultiWriter(file, digest))
 	out := recordExport{enc: json.NewEncoder(writer), corrections: map[int]string{}}
-	if profile.Name == "pdf" {
-		key := "v" + reviewHash([]byte(version))
-		raw, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"?fields=version,metadata.page_start,metadata.page_end,ocr_reviews."+key, nil)
-		if err != nil {
-			return err
-		}
-		var doc reviewSource
-		if json.Unmarshal(raw, &doc) != nil || doc.Version != version || doc.Metadata.First < 1 {
-			return errors.New("invalid review source")
-		}
-		out.first = doc.Metadata.First
-		first, _ := corpusMetadataNumber(object(record.Document["metadata"])["page_start"])
-		if float64(out.first) != first {
-			return errors.New("page window changed")
-		}
-		for member, raw := range doc.Reviews[key] {
-			var correction struct {
-				Text     string
-				Location struct {
-					Version string `json:"source_version"`
-					Page    int    `json:"original_page"`
-				}
-			}
-			if json.Unmarshal(raw, &correction) != nil || correction.Location.Version != version || member != "p"+strconv.Itoa(correction.Location.Page) {
-				return errors.New("inconsistent published correction")
-			}
-			out.corrections[correction.Location.Page] = correction.Text
-		}
-	}
 	q, err := qualifyRecordExport(ctx, client, tableURL, record, profile, p.units, &out)
 	if err != nil {
 		return err
 	}
 	if err = writer.Flush(); err != nil {
+		return err
+	}
+	if err = file.Sync(); err != nil {
 		return err
 	}
 	if err = file.Close(); err != nil {
@@ -326,9 +357,15 @@ func coverageCmd(args []string) error {
 			}
 			known++
 		}
+		if !prepared.Complete || prepared.Files < 1 || prepared.Files > known || prepared.SourceBytes < 0 {
+			return errors.New("invalid prepared inventory")
+		}
 		q, err := inspectPipeline(ctx, client, table, item.State, *concurrency, pipeline, false, true)
 		if err != nil {
 			return err
+		}
+		if q.Checked != prepared.Records {
+			return errors.New("prepared and published record counts differ")
 		}
 		row := map[string]any{"collection": item.Collection, "artifact": pipeline.units, "publication": q.PublicationSHA256, "inventory_files": known, "prepared_files": prepared.Files, "source_bytes": prepared.SourceBytes, "published_records": q.Checked, "qualified_records": q.Records, "unverified_records": q.Unverified, "qualified_units": q.Units, "pending_records": q.PendingRecords, "observed_ocr_failures": q.OCRFailed, "needs_review": q.Quality.NeedsReview, "unknown_quality": q.Quality.Unknown, "qualified_pages": q.Pages, "transcript_segments": q.TranscriptSegments, "grounded_blocks": q.GroundedBlocks}
 		for index, artifact := range map[string]string{pipeline.text: pipeline.chunks, pipeline.pages: pipeline.units} {

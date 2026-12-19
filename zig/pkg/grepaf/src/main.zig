@@ -18,6 +18,8 @@ const grep = @import("grepaf");
 const help =
     \\Usage: grepaf [OPTIONS] PATTERN [PATH ...]
     \\       grepaf --ask QUESTION --model MODEL [OPTIONS] [PATH ...]
+    \\       grepaf source add NAME URL | source list | source remove NAME
+    \\       grepaf --source NAME [--json] PATTERN
     \\       grepaf --source NAME --ask QUESTION [--answer] [--allow-live]
     \\       grepaf workspace serve [DISCOVERY OPTIONS] [PATH ...]
     \\
@@ -201,7 +203,7 @@ fn run(init: std.process.Init) !u8 {
     var o = grep.Options{};
     defer o.deinit(a);
     try setup.load(persistent, init.io, init.environ_map, &o);
-    o.table_token = init.environ_map.get("GREPAF_TABLE_TOKEN");
+    const table_token = init.environ_map.get("GREPAF_TABLE_TOKEN");
     if (init.environ_map.get("GREPAF_TABLE_CONFIG")) |path| o.table_config = path;
     if (init.environ_map.get("GREPAF_PROVIDER")) |provider| try o.selectProvider(provider);
     if (init.environ_map.get("GREPAF_MODEL")) |model| o.model = model;
@@ -237,7 +239,12 @@ fn run(init: std.process.Init) !u8 {
     } else try configured.appendSlice(a, args.items);
     try o.parse(a, configured.items);
     if (workspace_service and o.indexed()) return error.UnsupportedIndexedWorkspace;
+    // Resolve credential-free public sources before applying ambient table auth.
     try setup.resolvePublic(persistent, init.io, init.environ_map, &o);
+    if (o.table_config_json == null) {
+        if (o.use_profile and table_token != null) return error.ConflictingSourceOptions;
+        o.table_token = table_token;
+    }
     var source_session: ?grep.connection.Session = null;
     defer if (source_session) |*session| session.deinit();
     const catalog_output = grep.catalog.Output.fromOptions(&o);

@@ -46,6 +46,7 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 			digest := fmt.Sprintf("%x", sha256.Sum256(raw))
 			atomicCorpusJSON(filepath.Join(state, "publication.json"), map[string]any{"sha256": digest, "records": 1})
 			atomicCorpusJSON(filepath.Join(state, "sources.json"), corpusConfig{Profile: "pdf"})
+			var changed atomic.Bool
 			var manifests atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
@@ -61,7 +62,7 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 						return
 					}
 					if problem == "failed_child" {
-						fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"1","_source":{"provenance":{"source_url":"%s","page_number":1}}},{"_id":"2","_source":{"provenance":{"source_url":"%s","page_number":2,"extraction_status":"failed_ocr"}}}]}}]}`, source, source)
+						fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"1","_source":{"text":"","provenance":{"source_url":"%s","page_number":1}}},{"_id":"2","_source":{"text":"","provenance":{"source_url":"%s","page_number":2,"extraction_status":"failed_ocr"}}}]}}]}`, source, source)
 						return
 					}
 					pages := []int{1, 2}
@@ -138,6 +139,9 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 					json.NewEncoder(w).Encode(artifact)
 				default:
 					doc := map[string]any{"url": source, "version": version, "metadata": record.Document["metadata"]}
+					if changed.Load() && strings.Contains(r.URL.Query().Get("fields"), "ocr_reviews.") && changed.CompareAndSwap(true, false) {
+						doc["ocr_reviews"] = map[string]any{"v" + reviewHash([]byte(version)): map[string]any{"p1": map[string]any{"text": "reviewed", "location": map[string]any{"source_version": version, "original_page": 1}}}}
+					}
 					if problem == "stale_source" {
 						doc["version"] = "new-version"
 					}
@@ -155,6 +159,16 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 					t.Fatal(err, stat)
 				}
 				if problem == "" {
+					if err := os.WriteFile(base+".jsonl", []byte("truncated"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					if err := exportRecord(t.Context(), server.Client(), server.URL+"/tables/corpus", profile, originalPipeline, record, base); err != nil {
+						t.Fatal(err)
+					}
+					changed.Store(true)
+					if err := exportRecord(t.Context(), server.Client(), server.URL+"/tables/corpus", profile, originalPipeline, record, base+"-changing"); err == nil || !strings.Contains(err.Error(), "published reviews changed") {
+						t.Fatal(err)
+					}
 					raw, err := os.ReadFile(base + ".jsonl")
 					if err != nil || strings.Contains(string(raw), "gs://") || !strings.Contains(string(raw), `"page":2`) {
 						t.Fatal(err, string(raw))
@@ -216,7 +230,7 @@ func TestOCRFailureGuidance(t *testing.T) {
 func servePDFUnits(w http.ResponseWriter, source string, pages []int) {
 	hits := []any{}
 	for _, n := range pages {
-		hits = append(hits, map[string]any{"_id": fmt.Sprint("page:", n), "_source": map[string]any{"provenance": map[string]any{"source_url": source, "page_number": n}}})
+		hits = append(hits, map[string]any{"_id": fmt.Sprint("page:", n), "_source": map[string]any{"text": "", "provenance": map[string]any{"source_url": source, "page_number": n}}})
 	}
 	json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "hits": map[string]any{"hits": hits}}}})
 }
@@ -236,7 +250,7 @@ func TestPublicationConflict(t *testing.T) {
 }
 
 func TestPDFUnitContinuation(t *testing.T) {
-	for _, tc := range []string{"exact", "extra", "changed", "missing", "partial"} {
+	for _, tc := range []string{"exact", "extra", "changed", "missing", "partial", "unretained"} {
 		t.Run(tc, func(t *testing.T) {
 			expected := 100
 			if tc == "extra" {
@@ -250,6 +264,9 @@ func TestPDFUnitContinuation(t *testing.T) {
 				}
 				hits := []any{}
 				snapshot := "a"
+				if tc == "unretained" {
+					snapshot = ""
+				}
 				group := map[string]any{"status": 200}
 				first, last := 1, 100
 				if body["search_after"] != nil {

@@ -139,12 +139,14 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 		collection explorerCollection
 		fallback   corpusPipeline
 	}
+	var pdfID string
 	entries := map[string]entry{}
 	var order []string
 	for _, c := range cs {
 		name := c.ID
 		p := originalPipeline
 		if c.Profile == "pdf" {
+			pdfID = c.ID
 			name = "pdf"
 			p = fallback
 		}
@@ -172,7 +174,7 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 	}
 	m.HandleFunc("GET /v1/grep.json", func(w http.ResponseWriter, r *http.Request) {
 		id := r.URL.Query().Get("collection")
-		if id == "" {
+		if id == "" || id == pdfID {
 			id = "pdf"
 		}
 		names := order
@@ -230,6 +232,49 @@ func publicPipeline(w http.ResponseWriter, r *http.Request, client *http.Client,
 	http.Error(w, "Serving generation unavailable", 503)
 	return corpusPipeline{}, false
 }
+
+// Nested transcript spans may overlap. Publish the timing envelope only,
+// preserving canonical unit timestamps and never forwarding raw span objects.
+func addPublicTiming(out, provenance map[string]any) {
+	delete(out, "transcript_spans")
+	spans, _ := provenance["transcript_spans"].([]any)
+	var first, last int64
+	first = -1
+	parse := func(v any) int64 {
+		switch n := v.(type) {
+		case json.Number:
+			if i, err := n.Int64(); err == nil {
+				return i
+			}
+		case float64:
+			if n == float64(int64(n)) {
+				return int64(n)
+			}
+		}
+		return -1
+	}
+	for _, v := range spans {
+		span := object(v)
+		a, b := parse(span["start_ms"]), parse(span["end_ms"])
+		if a < 0 || b <= a {
+			continue
+		}
+		if first < 0 || a < first {
+			first = a
+		}
+		last = max(last, b)
+	}
+	if first < 0 {
+		return
+	}
+	if out["start_time_ms"] == nil {
+		out["start_time_ms"] = first
+	}
+	if out["end_time_ms"] == nil {
+		out["end_time_ms"] = last
+	}
+}
+
 func registerTraversal(m *http.ServeMux, client *http.Client, name string, c explorerCollection, fallback corpusPipeline) {
 	binding := func(w http.ResponseWriter, r *http.Request) (corpusPipeline, bool) {
 		return publicPipeline(w, r, client, c, fallback)
@@ -315,6 +360,7 @@ func registerTraversal(m *http.ServeMux, client *http.Client, name string, c exp
 			Errors    json.RawMessage
 			Responses []struct {
 				Status   int
+				Errors   json.RawMessage
 				Error    json.RawMessage
 				Live     bool   `json:"live_read"`
 				Snapshot string `json:"remote_snapshot"`
@@ -330,7 +376,7 @@ func registerTraversal(m *http.ServeMux, client *http.Client, name string, c exp
 			http.Error(w, "Traversal rejected", group.Status)
 			return
 		}
-		if group.Status != 200 || hasQueryErrors(batch.Errors) || hasQueryErrors(group.Error) || group.Hits.Hits == nil || len(group.Hits.Hits) > q.Limit {
+		if group.Status != 200 || hasQueryErrors(batch.Errors) || hasQueryErrors(group.Errors) || hasQueryErrors(group.Error) || group.Hits.Hits == nil || len(group.Hits.Hits) > q.Limit {
 			http.Error(w, "Incomplete traversal", 502)
 			return
 		}
@@ -374,18 +420,7 @@ func registerTraversal(m *http.ServeMux, client *http.Client, name string, c exp
 					provenance := object(s["provenance"])
 					location := publicFields(provenance, fields...)
 					if c.Profile == "transcription" {
-						// A unit can span multiple speakers. Export its timing envelope
-						// without forwarding the private nested span objects.
-						spans, _ := provenance["transcript_spans"].([]any)
-						if len(spans) > 0 {
-							for key, v := range map[string]any{"start_time_ms": object(spans[0])["start_ms"], "end_time_ms": object(spans[len(spans)-1])["end_ms"]} {
-								if n, ok := v.(json.Number); ok && location[key] == nil {
-									if ms, err := n.Int64(); err == nil && ms >= 0 {
-										location[key] = ms
-									}
-								}
-							}
-						}
+						addPublicTiming(location, provenance)
 					}
 					item["_source"] = map[string]any{"text": text, "provenance": location}
 				}
