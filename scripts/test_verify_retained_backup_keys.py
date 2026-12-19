@@ -797,6 +797,7 @@ def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_forma
         if command[3] == "inspect":
             report = {
                 "completeness": {"scan_complete": True},
+                "inventory": {"documents": 3},
                 "source": {
                     "format": "lite",
                     "sha256": digest,
@@ -2146,6 +2147,7 @@ def test_per_copy_keyring_profile_checks_only_its_selected_keyring(
         "afe": dict(format=fmt, stream_id=identity, payload_format="other", **common),
         "aflite": dict(
             completeness=dict(scan_complete=True),
+            inventory=dict(documents=0),
             source=dict(
                 format="lite",
                 sha256=sha,
@@ -2189,6 +2191,8 @@ def test_per_copy_keyring_profile_checks_only_its_selected_keyring(
     )
     if fmt in ("aflite", "afe"):
         assert verified["size_bytes"] == source.stat().st_size
+    if fmt == "aflite":
+        assert verified["documents"] == 0
     if fmt == "afe":
         assert verified["payload_format"] == "other"
     assert missing["reason"] == "missing_recovery_configuration"
@@ -2326,6 +2330,7 @@ def test_native_result_cannot_certify_replaced_inputs(
         },
         "aflite": {
             "completeness": {"scan_complete": True},
+            "inventory": {"documents": 3},
             "source": {
                 "format": "lite",
                 "sha256": digest,

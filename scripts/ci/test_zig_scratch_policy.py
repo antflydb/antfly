@@ -1578,6 +1578,34 @@ class StorageKeyPolicy(unittest.TestCase):
             },
         )
 
+    def test_complete_image_admission_cannot_use_metadata_only_scans(self):
+        storage = ROOT / "antfly-embedded/src/storage"
+        coverage = function_flow(
+            (storage / "db/doc_identity.zig").read_text(),
+            "validatePrimaryDocumentCanonicalCoverageAlloc",
+        )
+        self.assertIn(
+            "cursor.setVerifiedKeys()",
+            coverage[: coverage.index("cursor.seekAtOrAfter(")],
+        )
+        for unsafe in ("setKeysOnly", "setLengthOnly", "openPhysicalKeyCursorAdapter"):
+            self.assertNotIn(unsafe, coverage)
+        # New verifying adapters need payload corruption tests. An absent
+        # optional method keeps the normal resolving cursor and its full reads.
+        adapters = {}
+        for path in storage.rglob("*.zig"):
+            source = path.read_text()
+            if "fn setVerifiedKeys" in source:
+                adapters[path.relative_to(storage).as_posix()] = source.count(
+                    "fn setVerifiedKeys"
+                )
+        self.assertEqual(adapters, {"backend_erased.zig": 2, "lite/docstore.zig": 1})
+        lite = (storage / "lite/docstore.zig").read_text()
+        self.assertIn("verifyDocumentValue(", function_flow(lite, "readValue"))
+        self.assertIn(
+            "verifyValuePagesAtCheckpoint(", function_flow(lite, "resolveMerged")
+        )
+
     def test_retained_scans_consume_authenticated_dependencies(self):
         storage = ROOT / "antfly/src/raft/storage"
         physical = (storage / "retained_physical_generation.zig").read_text()

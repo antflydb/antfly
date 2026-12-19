@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from recovery.archives import managed_table_inventory
+from recovery.archives import managed_table_inventory, valid_lite_recovery
 from recovery.drills import (
     ArchiveRecovery,
     VerificationError,
@@ -77,6 +77,7 @@ def restore_snapshot(args, source, work, observed):
     proof = inspect_destination(cli, target, args.file_keyring)
     if proof["sha256"] != args.archive_sha256 or not current_generations([generation]):
         raise VerificationError("snapshot changed during recovery")
+    return proof
 
 
 def recover_copy(options, copy, source, probe, observed):
@@ -124,7 +125,7 @@ def recover_copy(options, copy, source, probe, observed):
     ) as tmp:
         work = Path(tmp).absolute()
         if fmt == "aflite":
-            restore_snapshot(args, source, work, observed)
+            scan = restore_snapshot(args, source, work, observed)
         else:
             recovery = ArchiveRecovery(args, managed=fmt == "managed_afe")
             if recovery.checks is not None and managed_table_inventory(
@@ -136,7 +137,8 @@ def recover_copy(options, copy, source, probe, observed):
                 if not current_generations([source_generation]):
                     raise VerificationError("local archive changed during recovery")
 
-            recovery.restore(source, confirm_source, work=work)
+            evidence = recovery.restore(source, confirm_source, work=work)
+            scan = evidence["lite_restore"]["file_protection"] if fmt == "afe" else None
             # The disposable destination was checked before cleanup. Preserve
             # the external input generations until the last copy completes.
             observed.extend(
@@ -145,6 +147,7 @@ def recover_copy(options, copy, source, probe, observed):
                 if item[0] != work / "recovered.aflite"
             )
     remaining_seconds(args.deadline)
+    return scan
 
 
 def verify(options):
@@ -178,6 +181,7 @@ def verify(options):
         require_fields(scope["probes"], copies)
         for ref, copy in copies.items():
             probe = scope["probes"][ref]
+            scan = None
             if copy["format"] == "native_repository":
                 recovered_at = verify_native(
                     read_observations(options.plan.absolute().parent, probe, observed),
@@ -188,7 +192,13 @@ def verify(options):
                     copy=copy,
                 )
             else:
-                recover_copy(options, copy, path.parent / copy["path"], probe, observed)
+                scan = recover_copy(
+                    options, copy, path.parent / copy["path"], probe, observed
+                )
+                if copy["format"] in ("afe", "aflite") and not valid_lite_recovery(
+                    scan
+                ):
+                    raise VerificationError("missing or invalid Lite recovery scan")
                 recovered_at = audit_timestamp()
             rows.append(
                 {
@@ -202,6 +212,7 @@ def verify(options):
                         if copy["format"] == "native_repository"
                         else {}
                     ),
+                    **({"lite_scan": scan} if scan is not None else {}),
                     "restored": True,
                     "cold_reopen": True,
                     "data_verified": True,
@@ -209,7 +220,7 @@ def verify(options):
             )
     if not rows or not current_generations(observed):
         raise VerificationError("empty recovery or inputs changed during verification")
-    return {"version": 1, "recovery_identity": identity, "copies": rows}
+    return {"version": 2, "recovery_identity": identity, "copies": rows}
 
 
 def main(argv=None):

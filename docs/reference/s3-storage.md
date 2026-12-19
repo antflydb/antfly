@@ -909,7 +909,10 @@ into an isolated target using the designated recovery identity. Restart
 the target from its restored storage and read known data. Record success
 only after checking the data against an independent expectation. Pin the
 completed report separately from the voter report. Its path is relative
-to the plan. A report for one local backup looks like this.
+to the plan. For new local drills, add `"report_version": 2` inside
+`backup_recovery` to require the full Lite scan observations described
+below. The following older version 1 receipt remains readable when the
+plan omits that pin.
 
 ```json
 {
@@ -1039,6 +1042,18 @@ instead of the Lite probe. Use the same checks file as for
 [managed S3 recovery](#recovering-managed-rows-from-a-retained-s3-archive).
 The drill checks the table inventory and a protected read per managed
 table after reopening.
+
+The local drill reads a version 1 **plan** and emits a version 2 **report**.
+Keep each local `afe` and `aflite` row's `lite_scan` intact. It contains
+the destination file digest, file identity, page and envelope ciphers,
+wrapping key ID, document count and the inspector's key descriptor when
+available. A scope pinned to `key_dependency_version: 1` requires the
+descriptor. For a physical snapshot the scanned digest must match the
+retained file. Restores of identical archives can use different destination
+keys but must agree on the document count. The verifier also reconciles
+identical destination bytes across scopes and provider receipts. A conflict
+blocks retirement and suppresses the dependency manifest. The disposable
+destination does not add a retained key dependency.
 
 Only exit 0 produces a complete local report. Exit 2 withholds all
 receipts, including earlier successes. The timeout applies per copy.

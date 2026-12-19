@@ -3208,6 +3208,15 @@ pub const RecordPageReader = struct {
         return if (entry.external_value_root_page != 0) entry.external_value_len else entry.value.len;
     }
 
+    pub fn verifyDocumentValue(self: *RecordPageReader, file: *NativeFile, allocator: Allocator, checkpoint: CheckpointSlot, indexed: DocumentIndexEntry) !bool {
+        const entry = try decodeDocumentEntry(try self.read(file, allocator, checkpoint, indexed.document_page_id, .document));
+        if (!std.mem.eql(u8, entry.key, indexed.key)) return error.InvalidDocumentIndex;
+        if (entry.is_delete) return false;
+        if (entry.external_value_root_page != 0)
+            try file.verifyValuePagesAtCheckpoint(entry.external_value_root_page, entry.external_value_len, checkpoint);
+        return true;
+    }
+
     pub fn documentValueAlloc(self: *RecordPageReader, file: *NativeFile, allocator: Allocator, checkpoint: CheckpointSlot, indexed: DocumentIndexEntry) !?[]u8 {
         const entry = try decodeDocumentEntry(try self.read(file, allocator, checkpoint, indexed.document_page_id, .document));
         if (!std.mem.eql(u8, entry.key, indexed.key)) return error.InvalidDocumentIndex;
@@ -18558,7 +18567,7 @@ pub const NativeFile = struct {
     /// the bound the way a cross-process refresh does), so bound the read by
     /// what the overlay holds through this view's mark. Only computed when
     /// the value lies past the slot.
-    fn overlayValueCheckpoint(self: *NativeFile, checkpoint: CheckpointSlot, mark: u64, entry: CatalogEntry) CheckpointSlot {
+    pub fn overlayValueCheckpoint(self: *NativeFile, checkpoint: CheckpointSlot, mark: u64, entry: CatalogEntry) CheckpointSlot {
         if (entry.external_value_root_page < checkpoint.page_count) return checkpoint;
         const redo = if (self.redo) |*r| r else return checkpoint;
         var bounded = checkpoint;
@@ -22209,6 +22218,15 @@ pub const NativeFile = struct {
 
     fn readValuePagesAlloc(self: *NativeFile, allocator: Allocator, root_page_id: u64, value_len: usize) ![]u8 {
         return try self.readValuePagesAtCheckpointAlloc(allocator, root_page_id, value_len, self.activeCheckpoint());
+    }
+
+    /// Drain the same validated chain/extent traversal as a full read,
+    /// without allocating the logical value or warming the payload cache.
+    pub fn verifyValuePagesAtCheckpoint(self: *NativeFile, root_page_id: u64, value_len: usize, checkpoint: CheckpointSlot) !void {
+        var cursor: ValueChunkCursor = undefined;
+        try cursor.initInto(self, root_page_id, value_len, checkpoint, false);
+        defer cursor.deinit();
+        while (try cursor.next(null) != null) {}
     }
 
     pub fn readValuePagesAtCheckpointAlloc(self: *NativeFile, allocator: Allocator, root_page_id: u64, value_len: usize, checkpoint: CheckpointSlot) ![]u8 {
@@ -30629,6 +30647,71 @@ test "lite native document store detects corrupted root page" {
     var reopened = try NativeFile.open(allocator, path, true);
     defer reopened.close();
     try std.testing.expectError(error.NativePageChecksumMismatch, reopened.getDocumentAlloc(allocator, "doc:1"));
+}
+
+test "lite docstore cursor verifies the final encrypted value page within a bounded reader budget" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "verified-cursor.aflite");
+    defer a.free(path);
+    const key_path = try testPath(a, tmp, "keyring");
+    defer a.free(key_path);
+    var ring = try handoffTestKeyring(key_path, true);
+    var key = "row".*;
+    var last_offset: ?u64 = null;
+    {
+        var file = try NativeFile.createWithIo(a, io, path, .{ .file_key_provider = ring.provider() });
+        defer file.close();
+        const data = try a.alloc(u8, 2 * 1024 * 1024 + 57);
+        defer a.free(data);
+        @memset(data, 'x');
+        data[data.len - 1] = 'z';
+        try file.putDocument(&key, data);
+        const cp = file.activeCheckpoint();
+        var scratch: [65536]u8 = undefined;
+        for (reserved_header_pages..cp.page_count) |id| {
+            const page = try file.readPageInto(id, cp, &scratch);
+            if (page[4] != @backingInt(PageKind.value)) continue;
+            const value = try decodeValuePage(try decodePagePayload(page, .value));
+            if (std.mem.endsWith(u8, value.chunk, "z")) {
+                last_offset = id * @as(u64, file.header.page_size);
+                break;
+            }
+        }
+        try std.testing.expect(last_offset != null);
+    }
+    for ([_]bool{ false, true }) |damaged| {
+        var file = try NativeFile.openWithIo(a, io, path, .{ .read_only = true, .file_key_provider = ring.provider() });
+        defer file.close();
+        const cp = file.activeCheckpoint();
+        const indexed = DocumentIndexEntry{ .key = &key, .document_page_id = (try file.lookupDocumentIndexPage(cp, &key)) orelse return error.MissingFixtureDocument };
+        // Pin the populated checkpoint before damage. Opening a damaged
+        // file can recover the older empty checkpoint instead.
+        file.page_cache_enabled.store(false, .monotonic);
+        file.page_cache.clear(a);
+        if (damaged) {
+            const raw = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+            defer raw.close(io);
+            var byte: [1]u8 = undefined;
+            try std.testing.expectEqual(@as(usize, 1), try raw.readPositionalAll(io, &byte, last_offset.?));
+            byte[0] ^= 1;
+            try raw.writePositionalAll(io, &byte, last_offset.?);
+        }
+        var bounded = @import("../test_allocator.zig").BoundedAllocator.init(a, 128 * 1024);
+        defer std.testing.expectEqual(@as(usize, 0), bounded.deinit()) catch unreachable;
+        const alloc = bounded.allocator();
+        var reader: RecordPageReader = .{};
+        defer reader.deinit(alloc);
+        try std.testing.expect(try reader.documentIsLive(&file, alloc, cp, indexed));
+        if (damaged) {
+            try std.testing.expectError(error.AuthenticationFailed, reader.verifyDocumentValue(&file, alloc, cp, indexed));
+        } else {
+            try std.testing.expect(try reader.verifyDocumentValue(&file, alloc, cp, indexed));
+            try std.testing.expectError(error.OutOfMemory, reader.documentValueAlloc(&file, alloc, cp, indexed));
+        }
+    }
 }
 
 test "lite native document store detects corrupted external value page" {

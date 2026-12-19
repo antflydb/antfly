@@ -1450,27 +1450,28 @@ pub fn validatePrimaryDocumentCanonicalCoverageAlloc(alloc: Allocator, store: *d
     // The cardinality comes from verified states. Still check the encoding
     // of any persisted summary before publishing a complete image.
     _ = try readVisibilitySummaryTxn(&txn);
-    const Coverage = struct {
-        alloc: Allocator,
-        txn: *docstore_mod.DocStore.Txn,
-        live_documents: u64 = 0,
-
-        fn visit(ctx: ?*anyopaque, key: []const u8, _: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
-            const self: *@This() = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-            const doc_id = (try internal_keys.decodeStoredDocumentRowKeyAlloc(self.alloc, key)) orelse return .@"continue";
-            defer self.alloc.free(doc_id);
-            const ordinal = (try lookupOrdinalTxn(self.alloc, self.txn, doc_id)) orelse return error.InvalidDocIdentity;
-            const state = (try lookupStateTxn(self.txn, ordinal)) orelse return error.InvalidDocIdentity;
-            if (!state.isLive()) return error.InvalidDocIdentity;
-            self.live_documents = std.math.add(u64, self.live_documents, 1) catch return error.InvalidDocIdentity;
-            return .@"continue";
-        }
-    };
-    var coverage = Coverage{ .alloc = alloc, .txn = &txn };
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    var cursor = try read.openCursor();
+    defer cursor.close();
+    // Identity depends only on keys, but admission must still detect an
+    // unreadable payload. Logical resolvers retain their full read path.
+    cursor.setVerifiedKeys();
     const lower = [_]u8{internal_keys.user_namespace};
     const upper = [_]u8{internal_keys.user_namespace + 1};
-    try store.scanWithContext(lower[0..], upper[0..], .{}, &coverage, Coverage.visit);
-    if (coverage.live_documents != validation.live_ordinals) return error.InvalidDocIdentity;
+    cursor.setUpperBound(&upper);
+    var live_documents: u64 = 0;
+    var current = try cursor.seekAtOrAfter(&lower);
+    while (current) |row| : (current = try cursor.next()) {
+        if (std.mem.order(u8, row.key, &upper) != .lt) break;
+        const doc_id = (try internal_keys.decodeStoredDocumentRowKeyAlloc(alloc, row.key)) orelse continue;
+        defer alloc.free(doc_id);
+        const ordinal = (try lookupOrdinalTxn(alloc, &txn, doc_id)) orelse return error.InvalidDocIdentity;
+        const state = (try lookupStateTxn(&txn, ordinal)) orelse return error.InvalidDocIdentity;
+        if (!state.isLive()) return error.InvalidDocIdentity;
+        live_documents = std.math.add(u64, live_documents, 1) catch return error.InvalidDocIdentity;
+    }
+    if (live_documents != validation.live_ordinals) return error.InvalidDocIdentity;
     return validation.canonical_complete;
 }
 

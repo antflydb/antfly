@@ -44,11 +44,17 @@ hex characters), `source.file_protection.wrapping_key_id`, the page cipher
 in `source.file_protection.cipher` and the authenticated file-key envelope
 cipher in `source.file_protection.envelope_cipher`. The wrapping key ID identifies
 the key that opened this copy, even if the keyring now has a different active
-key. Record these fields, `source.sha256`, and the immutable
+key. Record these fields, `inventory.documents`, `source.sha256`, and the immutable
 storage location or object version for each retained copy. A physical rewrap
 preserves the file ID and changes the wrapping key and digest. A rekey also
 generates a new file ID. Incomplete scans and plaintext inputs have a null
 `source.file_protection`.
+
+A retained Lite audit records the scanned document count, including zero
+for an empty file. When a retained file and a recovery destination have
+the same SHA-256 digest, their observed counts must agree. A count
+conflict prevents retirement clearance. Different physical files may
+contain the same documents without having matching digests.
 
 ## Encrypted backup exports
 

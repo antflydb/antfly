@@ -59,6 +59,7 @@ from recovery import gcs_native
 from recovery.standby import validate_pin as validate_standby_pin, verify_standby
 from recovery.archives import (
     archive_bindings,
+    lite_scan_bindings,
     managed_table_inventory,
     match_archive_payload,
     reconcile_archive_restores,
@@ -515,6 +516,17 @@ def read_plan(raw, base):
             if recovery["verify_mounted_files"] is not True:
                 raise ValueError("mounted file verification must be explicitly enabled")
             fields.add("verify_mounted_files")
+        if (
+            name == "backup_recovery"
+            and isinstance(recovery, dict)
+            and "report_version" in recovery
+        ):
+            if (
+                type(recovery["report_version"]) is not int
+                or recovery["report_version"] != 2
+            ):
+                raise ValueError("invalid backup recovery report version")
+            fields.add("report_version")
         if (
             name == "backup_recovery"
             and isinstance(recovery, dict)
@@ -2197,7 +2209,7 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
         result.update(status=UNVERIFIED, reason=errors[0])
 
 
-def recovery_rows(recovery, raw):
+def recovery_document(recovery, raw, *, versions=(1,)):
     if hashlib.sha256(raw).hexdigest() != recovery["sha256"]:
         raise ValueError("copy recovery digest differs from plan")
     document = json.loads(raw, object_pairs_hook=unique_fields)
@@ -2205,11 +2217,15 @@ def recovery_rows(recovery, raw):
         not isinstance(document, dict)
         or document.keys() != {"version", "recovery_identity", "copies"}
         or type(document["version"]) is not int
-        or document["version"] != 1
+        or document["version"] not in versions
         or document["recovery_identity"] != recovery["recovery_identity"]
     ):
         raise ValueError("invalid copy recovery report or identity")
-    return evidence_rows(document["copies"])
+    return document["version"], evidence_rows(document["copies"])
+
+
+def recovery_rows(recovery, raw):
+    return recovery_document(recovery, raw)[1]
 
 
 def match_snapshot_recovery(recovery, raw, reports, retained, now, *, generations=None):
@@ -2401,7 +2417,9 @@ def match_backup_recovery(
     recovery, raw, reports, now, *, allow_empty=False, sources=None
 ):
     """Require a restore for every audited backup, even byte-identical copies."""
-    copies = recovery_rows(recovery, raw)
+    versions = (2,) if "report_version" in recovery else (1, 2)
+    version, copies = recovery_document(recovery, raw, versions=versions)
+    scans = {}
     native = native_probes(recovery)
     observed = sources if sources is not None else []
     # Derive the required set from the independently reconciled inventories.
@@ -2431,9 +2449,7 @@ def match_backup_recovery(
                 entry["inventory_sha256"],
                 digest,
                 completed,
-                copy
-                if entry["audit"] == LOCAL and copy["format"] == "native_repository"
-                else None,
+                copy if entry["audit"] == LOCAL else None,
             )
     if not required and not copies and not native and allow_empty:
         return {"status": "not_applicable", "copy_count": 0}
@@ -2454,8 +2470,38 @@ def match_backup_recovery(
         expected = required.pop(identity, None)
         if expected is None:
             raise ValueError("unexpected or duplicate recovered backup")
-        inventory_digest, digest, completed, manifest = expected
-        if row.keys() != (fields | {"native_report_sha256"} if manifest else fields):
+        inventory_digest, digest, completed, local = expected
+        fmt = local["format"] if local else None
+        manifest = local if fmt == "native_repository" else None
+        expected_fields = fields
+        if manifest:
+            expected_fields = fields | {"native_report_sha256"}
+        elif version == 2 and fmt in ("afe", "aflite"):
+            expected_fields = fields | {"lite_scan"}
+            proof = row.get("lite_scan")
+            scan_fields = {
+                "file_id",
+                "sha256",
+                "documents",
+                "cipher",
+                "envelope_cipher",
+                "wrapping_key_id",
+            }
+            if not isinstance(proof, dict) or proof.keys() not in (
+                scan_fields,
+                scan_fields | {"key_dependency"},
+            ):
+                raise ValueError("invalid local Lite recovery scan")
+            if fmt == "aflite" and proof["sha256"] != digest:
+                raise ValueError("snapshot recovery changed the retained file")
+            if reports[row["scope_id"]][0].get("key_dependency_version"):
+                EnvelopeDependency.read(proof, "aflite", required=True)
+            for key, value in lite_scan_bindings(
+                proof, digest if fmt == "afe" else None
+            ):
+                if scans.setdefault(key, value) != value:
+                    raise ValueError("conflicting local Lite recovery observations")
+        if row.keys() != expected_fields:
             raise ValueError("invalid backup recovery observation")
         native_restore = None
         if manifest:
@@ -2484,6 +2530,14 @@ def match_backup_recovery(
                 row["recovered_at"],
                 native_restore=native_restore,
             )
+    if scans:
+        # Recovery runs after fleet_status. Reconcile restored identities and
+        # counts against all local mirrors and pinned provider observations
+        # without treating an ephemeral destination as a retained key.
+        for scope in reports.values():
+            for key, value in retained_bindings(*scope):
+                if key in scans and scans[key] != value:
+                    raise ValueError("Lite recovery differs from retained evidence")
     if native:
         raise ValueError("unexpected native recovery pins")
     if sources is None and not current_generations(observed):

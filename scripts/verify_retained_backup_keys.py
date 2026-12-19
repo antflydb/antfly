@@ -2984,6 +2984,11 @@ def verify(copy, args, verified_sources, blob_reports=None):
     }
     if fmt in ("afe", "aflite", "managed_afe"):
         result["size_bytes"] = initial.st_size
+    if fmt == "aflite":
+        inventory = report.get("inventory")
+        if not isinstance(inventory, dict) or "documents" not in inventory:
+            return {"status": "unverified", "reason": "incomplete_scan"}
+        result["documents"] = inventory["documents"]
     if (fmt == "afe" or managed) and report.get("payload_format") is not None:
         result["payload_format"] = report["payload_format"]
     result.update(suites)

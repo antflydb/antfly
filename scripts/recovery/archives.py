@@ -26,6 +26,7 @@ from .key_dependency import (
     descriptor_fields,
     evidence_rows,
     require_descriptors,
+    valid_source_pin,
 )
 
 PLAIN_AFE_PAYLOADS = frozenset({"embedded", "other"})
@@ -42,8 +43,7 @@ def valid_lite_recovery(proof):
         isinstance(proof, dict)
         and type(proof.get("documents")) is int
         and proof["documents"] > 0
-        and isinstance(proof.get("sha256"), str)
-        and re.fullmatch("[0-9a-f]{64}", proof["sha256"]) is not None
+        and valid_source_pin(proof.get("sha256"))
         and isinstance(proof.get("file_id"), str)
         and re.fullmatch("[0-9a-f]{32}", proof["file_id"]) is not None
         and proof.get("cipher") in ARCHIVE_CIPHERS
@@ -78,6 +78,14 @@ def validate_archive_metadata(fmt, row):
         and (type(row["size_bytes"]) is not int or row["size_bytes"] <= 0)
     ):
         raise ValueError("invalid archive size")
+    # Older retained Lite audits omitted the authenticated full-scan count.
+    # Empty files are valid, even though a canary drill requires a document.
+    if (
+        fmt == "aflite"
+        and "documents" in row
+        and (type(row["documents"]) is not int or row["documents"] < 0)
+    ):
+        raise ValueError("invalid retained Lite document count")
     if "payload_format" not in row:
         return
     payload = row["payload_format"]
@@ -141,6 +149,9 @@ def archive_bindings(copy, fmt, *, local):
     # Only compare observations of identical ciphertext.
     if fmt != "aflite":
         yield ("stream", digest), copy["object_id"]
+    elif "documents" in copy:
+        # Use the same binding as a cold-reopened recovery destination.
+        yield ("lite_documents", digest), copy["documents"]
     cipher_field = "archive_cipher" if local else "cipher"
     if cipher_field in copy:
         yield ("cipher", digest), copy[cipher_field]
@@ -262,11 +273,18 @@ def recovery_bindings(receipt):
             ),
         )
         return
-    lite = receipt["lite_restore"]["file_protection"]
-    yield from (
+    yield from lite_scan_bindings(receipt["lite_restore"]["file_protection"], digest)
+
+
+def lite_scan_bindings(lite, archive_digest=None):
+    """Bind the scanned file independently of any source archive."""
+    if not valid_lite_recovery(lite):
+        raise ValueError("invalid Lite recovery scan")
+    if archive_digest is not None:
         # Repeated restores may use fresh destination keys and check
         # different canaries. The full scan must count the same rows.
-        (("restored_documents", digest), lite["documents"]),
+        yield ("restored_documents", archive_digest), lite["documents"]
+    yield from (
         # Reconcile identical Lite bytes with other drills and local
         # inventories. The drill deletes its temporary destination,
         # so its wrapping key is not itself a retained dependency.

@@ -195,6 +195,7 @@ pub const Cursor = struct {
         seek_at_or_before: *const fn (*anyopaque, []const u8) anyerror!?Entry,
         set_upper_bound: ?*const fn (*anyopaque, ?[]const u8) void = null,
         set_keys_only: ?*const fn (*anyopaque) void = null,
+        set_verified_keys: ?*const fn (*anyopaque) void = null,
         set_length_only: ?*const fn (*anyopaque) void = null,
         last_value_len: ?*const fn (*anyopaque) usize = null,
         bound_persisted_run_block_residency: ?*const fn (*anyopaque) void = null,
@@ -243,6 +244,12 @@ pub const Cursor = struct {
     /// Call before the first move. Unsupported adapters retain normal reads.
     pub fn setKeysOnly(self: *Cursor) void {
         if (self.vtable.set_keys_only) |set| set(self.ptr);
+    }
+
+    /// Validation consumes every value but does not need its bytes. Keep
+    /// normal full reads for adapters without a verifying traversal.
+    pub fn setVerifiedKeys(self: *Cursor) void {
+        if (self.vtable.set_verified_keys) |set| set(self.ptr);
     }
 
     /// Use lengths without loading external values when the backend can
@@ -1964,6 +1971,10 @@ fn cursorFromWithParent(allocator: Allocator, handle: anytype, parent: ?ParentRe
             unbox(ptr).handle.setKeysOnly();
         }
 
+        fn setVerifiedKeys(ptr: *anyopaque) void {
+            unbox(ptr).handle.setVerifiedKeys();
+        }
+
         fn setLengthOnly(ptr: *anyopaque) void {
             unbox(ptr).handle.setLengthOnly();
         }
@@ -1990,6 +2001,7 @@ fn cursorFromWithParent(allocator: Allocator, handle: anytype, parent: ?ParentRe
             .seek_at_or_before = vt.seekAtOrBefore,
             .set_upper_bound = if (@hasDecl(Handle, "setUpperBound")) vt.setUpperBound else null,
             .set_keys_only = if (@hasDecl(Handle, "setKeysOnly")) vt.setKeysOnly else null,
+            .set_verified_keys = if (@hasDecl(Handle, "setVerifiedKeys")) vt.setVerifiedKeys else null,
             .set_length_only = if (@hasDecl(Handle, "setLengthOnly") and @hasDecl(Handle, "lastValueLen")) vt.setLengthOnly else null,
             .last_value_len = if (@hasDecl(Handle, "setLengthOnly") and @hasDecl(Handle, "lastValueLen")) vt.lastValueLen else null,
             .bound_persisted_run_block_residency = if (@hasDecl(Handle, "boundPersistedRunBlockResidency")) vt.boundPersistedRunBlockResidency else null,

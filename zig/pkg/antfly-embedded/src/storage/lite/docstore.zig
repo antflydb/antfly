@@ -9881,7 +9881,7 @@ pub const Txn = struct {
 
     pub fn openKeyCursor(self: *Txn) !KeyCursor {
         var cursor = try self.openCursor();
-        cursor.load_values = false;
+        cursor.setKeysOnly();
         return .{ .inner = cursor };
     }
 
@@ -10040,7 +10040,7 @@ pub const Cursor = struct {
 
     txn: *Txn,
     records: native.RecordPageReader = .{},
-    load_values: bool = true,
+    value_mode: enum { full, keys, lengths, verified_keys } = .full,
     current_key: ?[]u8 = null,
     upper_bound: ?[]const u8 = null,
     owned_value: ?[]const u8 = null,
@@ -10067,24 +10067,22 @@ pub const Cursor = struct {
     /// own position has already advanced past it, so losing track of it
     /// here would silently skip it forever, not just defer it.
     merged_candidate: ?native.MergedCursor.Entry = null,
-    // WS5: a third mode alongside full/keys-only. Set by `setLengthOnly`.
-    // `readValue` then asks the native layer for the document's real
-    // logical size (one bounded page read; never the external value's own
-    // pages, same cost class as `documentIsLive`) and stashes it here for
-    // the caller to read back via `lastValueLen`.
-    length_only: bool = false,
     last_value_len: usize = 0,
 
     pub fn setKeysOnly(self: *Cursor) void {
-        self.load_values = false;
+        self.value_mode = .keys;
+    }
+
+    /// Only the key is returned, but every external page is still read.
+    pub fn setVerifiedKeys(self: *Cursor) void {
+        self.value_mode = .verified_keys;
     }
 
     /// Like `setKeysOnly`, but additionally records each visited entry's
     /// real value length (see `last_value_len`) via a page read that never
     /// touches external value pages. Call before the first move.
     pub fn setLengthOnly(self: *Cursor) void {
-        self.load_values = false;
-        self.length_only = true;
+        self.value_mode = .lengths;
     }
 
     /// The real value length of the entry last returned by this cursor,
@@ -10297,14 +10295,22 @@ pub const Cursor = struct {
                         const owned_key = try alloc.dupe(u8, overlay.key);
                         errdefer alloc.free(owned_key);
                         const external = entry.external_value_root_page != 0;
-                        const value = if (!self.load_values)
+                        // The redo record can reference pages beyond the tree's
+                        // physical checkpoint. Use the same bound as point reads.
+                        const checkpoint = if (external and (self.value_mode == .full or self.value_mode == .verified_keys))
+                            file.overlayValueCheckpoint(self.txn.checkpoint, if (self.merged) |*merged| merged.mark else (try self.txn.readView()).mark, entry)
+                        else
+                            self.txn.checkpoint;
+                        if (external and self.value_mode == .verified_keys)
+                            try file.verifyValuePagesAtCheckpoint(entry.external_value_root_page, entry.external_value_len, checkpoint);
+                        const value = if (self.value_mode != .full)
                             try alloc.alloc(u8, 0)
                         else if (external)
-                            try file.readValuePagesAtCheckpointAlloc(alloc, entry.external_value_root_page, entry.external_value_len, self.txn.checkpoint)
+                            try file.readValuePagesAtCheckpointAlloc(alloc, entry.external_value_root_page, entry.external_value_len, checkpoint)
                         else
                             entry.value;
-                        if (self.length_only) self.last_value_len = if (external) entry.external_value_len else entry.value.len;
-                        if (!self.load_values or external) alloc.free(entry.value);
+                        if (self.value_mode == .lengths) self.last_value_len = if (external) entry.external_value_len else entry.value.len;
+                        if (self.value_mode != .full or external) alloc.free(entry.value);
                         merged_entry = null;
                         self.clearCurrent();
                         self.current_key = owned_key;
@@ -10331,14 +10337,18 @@ pub const Cursor = struct {
     }
 
     fn readValue(self: *Cursor, file: *native.NativeFile, indexed: native.DocumentIndexEntry) !?[]u8 {
-        if (self.load_values)
+        if (self.value_mode == .full)
             return try self.records.documentValueAlloc(file, self.txn.allocator, self.txn.checkpoint, indexed);
-        if (self.length_only) {
+        if (self.value_mode == .lengths) {
             const len = (try self.records.documentValueLen(file, self.txn.allocator, self.txn.checkpoint, indexed)) orelse return null;
             self.last_value_len = len;
             return try self.txn.allocator.alloc(u8, 0);
         }
-        if (!try self.records.documentIsLive(file, self.txn.allocator, self.txn.checkpoint, indexed)) return null;
+        const live = if (self.value_mode == .verified_keys)
+            try self.records.verifyDocumentValue(file, self.txn.allocator, self.txn.checkpoint, indexed)
+        else
+            try self.records.documentIsLive(file, self.txn.allocator, self.txn.checkpoint, indexed);
+        if (!live) return null;
         return try self.txn.allocator.alloc(u8, 0);
     }
 
@@ -10394,10 +10404,10 @@ pub const Cursor = struct {
         errdefer if (merged_entry) |*entry| entry.deinit(self.txn.allocator);
         // Pending values are already in memory: no page read is needed to
         // know their length, unlike the disk path in `readValue`.
-        if (self.length_only) self.last_value_len = value.len;
+        if (self.value_mode == .lengths) self.last_value_len = value.len;
         const owned_key = try self.txn.allocator.dupe(u8, full_key);
         errdefer self.txn.allocator.free(owned_key);
-        const owned_value = try self.txn.allocator.dupe(u8, if (self.load_values) value else "");
+        const owned_value = try self.txn.allocator.dupe(u8, if (self.value_mode == .full) value else "");
         errdefer self.txn.allocator.free(owned_value);
         self.clearCurrent();
         self.current_key = owned_key;
@@ -15201,6 +15211,12 @@ test "lite docstore cursor reads encrypted external redo values and reports thei
     try std.testing.expectEqualStrings("b", row.key);
     try std.testing.expectEqual(@as(usize, 0), row.value.len);
     try std.testing.expectEqual(large.len, lengths.lastValueLen());
+    var verified = try backend_erased.cursorFrom(a, try read.openCursor());
+    defer verified.close();
+    verified.setVerifiedKeys();
+    const checked = (try verified.seekAtOrAfter("b")).?;
+    try std.testing.expectEqualStrings("b", checked.key);
+    try std.testing.expectEqual(@as(usize, 0), checked.value.len);
 }
 
 test "lite docstore cursor takes inline redo values and skips external payloads for metadata scans" {
@@ -15225,6 +15241,11 @@ test "lite docstore cursor takes inline redo values and skips external payloads 
     // Full reads must still propagate the page error and free the candidate.
     const external = native.CatalogEntry{ .previous_page = 0, .key = "b", .value = "", .external_value_root_page = 999999, .external_value_len = 16 * 1024 * 1024 };
     const candidate = native.MergedCursor.Entry{ .overlay = .{ .key = "b", .entry = external } };
+    if (cursor.resolveMerged(candidate, null, .forward)) |_| return error.ExpectedMissingPage else |err| {
+        if (err == error.OutOfMemory) return err;
+    }
+    try std.testing.expectEqualStrings("inline bytes", cursor.owned_value.?);
+    cursor.setVerifiedKeys();
     if (cursor.resolveMerged(candidate, null, .forward)) |_| return error.ExpectedMissingPage else |err| {
         if (err == error.OutOfMemory) return err;
     }

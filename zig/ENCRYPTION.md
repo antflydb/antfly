@@ -39,7 +39,10 @@ with the full fleet verifier before retiring a key.
 
 For local Lite snapshots and portable archives, the
 [local restore drill](../docs/reference/s3-storage.md#verifying-retained-backup-recovery)
-generates per-copy fleet receipts after a cold read. Local, S3 and GCS
+generates version 2 per-copy fleet receipts after a cold read. Set
+`backup_recovery.report_version` to 2 to require this format in the
+fleet plan. It preserves the full Lite scan for physical snapshots
+and restored portable archives. Local, S3 and GCS
 archives use the same [recovery checks](../scripts/recovery/drills.py).
 The verifier still requires a separate restore for each retained native
 repository or native primary archive.
@@ -1700,6 +1703,18 @@ workload are needed before drawing throughput conclusions.
 
 ### Document cursor memory during primary restore
 
+[Complete image validation](pkg/antfly-embedded/src/storage/db/doc_identity.zig)
+checks primary keys against the live identity map. On a native Lite
+cursor, this scan walks each external value chain or extent tree through
+the normal page reader without assembling a contiguous document. A
+malformed chain or failed page authentication aborts validation. This
+scan may use previously admitted cache entries. Logical payload and row
+heap adapters keep full reads, as do backends without a verifying cursor.
+A regression test verifies a value of 2 MiB plus 57 bytes with a 128 KiB
+record allocator, checks that a full read exhausts that allocator and
+detects a damaged final page with the cache cleared. The allocator limit
+excludes the file allocator, stack scratch and page cache.
+
 The [Lite cursor](pkg/antfly-embedded/src/storage/lite/docstore.zig)
 takes ownership of the redo overlay's resolved inline value or the
 external page reader's output. It copies the borrowed key. Key-only and
@@ -1707,7 +1722,31 @@ length-only scans use the external descriptor without loading its body.
 Such scans cannot establish payload integrity. A full read still opens
 the referenced pages and propagates read errors. Focused tests cover an
 encrypted multi-page value in both directions, inline buffer ownership,
-and a missing external page. The measurements below predate this change.
+and a missing external page.
+
+A stripped ReleaseFast macOS arm64 comparison on encrypted APFS used
+baseline CPU targeting and two tables without text indexes. Each encrypted
+archive held about 128 MiB of hex data. Run the [benchmark](../scripts/bench/embedded_archive_restore.py)
+with `prepare --encrypted-source --without-text`, the row count below and
+`--value-bytes` set to the random input size before hex encoding. Use
+`compare --trials 3 --cold-reopen`. All 12 restores passed cold row checks
+without native errors or retries. These are medians over alternating pairs.
+
+| Rows × input bytes | Archive SHA-256 prefix | Library | Peak RSS | Restore CPU | Restore elapsed |
+|---|---|---|---:|---:|---:|
+| 8 × 8388608 | `ef1d406f08ef` | Previous `2cd09c179df9` | 331 MiB | 1.84 s | 19.94 s |
+| 8 × 8388608 | `ef1d406f08ef` | Verified cursor `8381fd5f9241` | 268 MiB | 1.87 s | 23.34 s |
+| 32 × 2097152 | `6daee064f111` | Previous `2cd09c179df9` | 248 MiB | 1.53 s | 5.41 s |
+| 32 × 2097152 | `6daee064f111` | Verified cursor `8381fd5f9241` | 186 MiB | 1.55 s | 13.92 s |
+
+The comparison includes both redo ownership and identity verification
+changes. Peak RSS fell in every pair. Staging still needs a complete
+value. Elapsed time needs further investigation on a dedicated host.
+For example, the 32-row candidate ranged from 4.97 to 14.11 seconds
+on this shared machine. These fixtures do not establish a memory ceiling
+for large indexes or concurrent restores.
+
+The following small-row measurements predate both changes.
 
 Two local comparisons used stripped macOS arm64 ReleaseFast libraries
 with the baseline CPU target. Each [comparison](../scripts/bench/embedded_archive_restore.py)
@@ -5164,6 +5203,14 @@ traversal and the Cypher snapshot. A node update and a second relationship
 creation each rebuilt the live traversal on one and three shards. These tests
 cover graph transaction routing on an encrypted volume. They do not establish
 application-level encryption of the graph index.
+
+The [vector source tests](e2e/antfly/test_context_sources_auth.py)
+passed on stripped Debug CLI `24e714692540` with one and three shards
+on ordinary directories, encrypted Raft and encrypted APFS. Dense and
+sparse chunk searches and a mixed public and protected vector query
+produced parent ID buckets for an authorized reader. Output-only and
+source-filtered readers received no buckets. A filter change and removal
+during reranking blocked delivery, and a fresh request succeeded.
 
 Background SQL and Cypher context reads run with managed-field decryption
 disabled. Managed SQL rejects a protected projection during binding, and
@@ -11907,6 +11954,14 @@ or publish still checks live owner authority. A retained countersignature
 must verify if present. A snapshot carrying hybrid evidence requires
 decoder 350 or later, and a retained fenced plan requires 351.
 
+The [packaged schema test](e2e/antfly/test_pgwire_replication.py) on
+stripped Debug CLI `24e714692540` enforced constraints accepted before
+and after ML-DSA-87 enrollment following a crash and restart. A new
+validation on the older table failed with SQLSTATE `55000` while the
+signer was withheld. After restoring the signer and updating an existing
+null value, the new constraint took effect. This covers a native owner's
+local restart. It does not exercise an archived metadata import.
+
 The [shared historical verifier](pkg/antfly/src/metadata/hybrid_proof.zig)
 resolves the original store ID and root incarnation for schema receipts,
 managed replica cohorts and managed file installation and rotation records.
@@ -13146,7 +13201,12 @@ Hosted recovery still requires independent evidence.
 Rerun older S3 audits that lack the authenticated stream ID in `object_id` before
 using them in version 3 through 8 plans. Local native primary archives must
 also agree on each group's wrapping key. Identical retained Lite files must report the same file
-ID and wrapping key. In versions 3 through 8, AWS Backup inventories
+ID and wrapping key. New local audits also require a nonnegative integer
+document count from a complete scan. For matching file digests, the
+fleet verifier compares counts across local mirrors and restored Lite
+files from provider drills. Conflicts leave both scopes unverified and
+withhold the dependency manifest. Older audits without counts contribute
+no count evidence. In versions 3 through 8, AWS Backup inventories
 must agree on the key for each shared recovery point ARN. For EC2 snapshots
 the primary key must also agree with the EBS inventory for the same region,
 account and snapshot ID. When the ARN omits the account, the verifier uses

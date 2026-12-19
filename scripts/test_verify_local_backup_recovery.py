@@ -27,6 +27,17 @@ def write(path, data):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def valid_scan():
+    return dict(
+        file_id="ab" * 16,
+        wrapping_key_id="test",
+        cipher="aes256-gcm",
+        envelope_cipher="aes256-gcm",
+        documents=1,
+        sha256="12" * 32,
+    )
+
+
 @pytest.fixture
 def files(tmp_path):
     source = tmp_path / "copy.afe"
@@ -70,6 +81,15 @@ def files(tmp_path):
     return scope, inventory, row, run
 
 
+@pytest.mark.parametrize("scan", [None, {}, dict(valid_scan(), documents=0)])
+def test_missing_scan_never_publishes(files, scan, capsys, monkeypatch):
+    *_, run = files
+    monkeypatch.setattr(local, "recover_copy", lambda *args: scan)
+    assert run() == 2
+    result = capsys.readouterr()
+    assert not result.out and "unverified" in result.err
+
+
 @pytest.mark.parametrize(
     "fault",
     ["missing", "extra", "digest", "duplicate", "replaced", "native", "managed"],
@@ -94,6 +114,7 @@ def test_incomplete_local_recovery_never_publishes(files, fault, capsys, monkeyp
 
         def change(*args):
             inventory.write_text("{}")
+            return valid_scan()
 
         monkeypatch.setattr(local, "recover_copy", change)
     elif fault == "native":
@@ -153,6 +174,7 @@ def test_native_recovery_requires_pinned_cold_observations(
 
     def recover_portable(options, copy, source, probe, observed):
         recovered.append(copy["ref"])
+        return valid_scan()
 
     monkeypatch.setattr(local, "recover_copy", recover_portable)
     scope["inventory_sha256"] = pin

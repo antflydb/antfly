@@ -2051,7 +2051,15 @@ def test_artifact_vector_search_requires_source_access(
         "indexes": ["public_vectors", "lexical"],
         "limit": 5,
     }
+    # Parent buckets disclose membership in the protected chunk window,
+    # including when a public vector also contributes to the ranking.
+    facets = {"owners": {"type": "terms", "field": "_parent_doc_key", "size": 10}}
+    aggregated = tuple(
+        {**query, "aggregations": facets}
+        for query in (search, sparse, combined_vectors)
+    )
     reranked = {
+        "aggregations": facets,
         **sparse,
         "full_text_search": {"field": "body", "match": "public"},
         "reranker": {
@@ -2178,6 +2186,7 @@ def test_artifact_vector_search_requires_source_access(
             hybrid_count,
             similar,
             *nested,
+            *aggregated,
             reranked,
             *sparse_queries,
             *({**q, "count": True} for q in sparse_queries),
@@ -2187,6 +2196,8 @@ def test_artifact_vector_search_requires_source_access(
             assert '"generated"' not in response.text
             assert "Protected vector input" not in response.text
             assert '"hits"' not in response.text
+            assert '"aggregations"' not in response.text
+            assert '"buckets"' not in response.text
 
         assert inference_reranker_server.requests_received == before
 
@@ -2219,6 +2230,13 @@ def test_artifact_vector_search_requires_source_access(
                 "hits"
             ]
             assert total["hits"] == [] and total["total"]["value"] > 0, total
+        for query in aggregated:
+            result = api.post(query_path, query)["responses"][0]
+            buckets = result["aggregations"]["owners"].get("buckets", [])
+            assert len(buckets) == 1, (query, result["aggregations"])
+            assert buckets[0]["key"] == "generated" and buckets[0]["doc_count"] > 0, (
+                buckets
+            )
         before = inference_reranker_server.requests_received
         reranked_result = api.post(query_path, reranked)["responses"][0]
         assert reranked_result["profile"]["reranker"]["documents_reranked"] > 0, (
@@ -2257,15 +2275,16 @@ def test_artifact_vector_search_requires_source_access(
         assert_search_denied()
 
     filter_path = "/auth/v1/users/vector_reader/row-filters/vector_inputs"
-    _check_rerank_revision(
+    fresh = _check_rerank_revision(
         api,
         inference_reranker_server,
         query_path,
         reranked,
         "vector_reader",
         filter_path,
-        ("Protected vector input", '"generated"'),
+        ("Protected vector input", '"generated"', '"aggregations"', '"buckets"'),
     )
+    assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
 
     # A source filter that still admits the input row permits point projection
     # but must deny index-wide queries, including counts, on the warm index.

@@ -2667,7 +2667,9 @@ def test_same_scope_native_archive_requires_consistent_group_keys(
     assert result["fleet"]["unverified_scopes"] == ["local"]
 
 
-@pytest.mark.parametrize("field", ["wrapping_key_id", "object_id", "envelope_cipher"])
+@pytest.mark.parametrize(
+    "field", ["wrapping_key_id", "object_id", "envelope_cipher", "documents"]
+)
 def test_same_lite_file_requires_one_key_and_identity(inventories, tmp_path, field):
     plan, reports, write, now = inventories
     scope = next(s for s in plan["scopes"] if s["id"] == "local")
@@ -2685,6 +2687,7 @@ def test_same_lite_file_requires_one_key_and_identity(inventories, tmp_path, fie
                 status="verified_other_key",
                 wrapping_key_id="active",
                 object_id="ab" * 16,
+                documents=1,
                 envelope_cipher="aes256-gcm",
             )
         )
@@ -2696,6 +2699,7 @@ def test_same_lite_file_requires_one_key_and_identity(inventories, tmp_path, fie
     mirror = reports["local"]["copies"][-1]
     mirror[field] = {
         "object_id": "cd" * 16,
+        "documents": 2,
         "wrapping_key_id": "different",
         "envelope_cipher": "xchacha20-poly1305",
     }[field]
@@ -3563,6 +3567,67 @@ def backup_plan(voter_plan, tmp_path):
         return write()
 
     return plan, reports, voters, report, path, publish, now
+
+
+@pytest.mark.parametrize("pin", [1, 3, "2", True, 2.0, None])
+def test_lite_recovery_report_version_must_pin_integer_two(backup_plan, pin):
+    plan, _, _, _, _, publish, now = backup_plan
+    plan["backup_recovery"]["report_version"] = pin
+    with pytest.raises(ValueError, match="backup recovery report version"):
+        evidence.reconcile(publish(), lambda: now)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "count",
+        "missing",
+        "unknown_field",
+        "zero_digest",
+        "reused_file",
+        "bool_count",
+        "downgrade",
+    ],
+)
+def test_local_lite_scan_matches_mirrors_before_manifest(backup_plan, fault):
+    plan, _, _, report, _, publish, now = backup_plan
+    plan["backup_recovery"]["report_version"] = 2
+    report["version"] = 2
+    first, second, _ = report["copies"]
+    for index, row in enumerate((first, second), start=1):
+        row["lite_scan"] = dict(
+            file_id=f"{index:032x}",
+            sha256=f"{index:064x}",
+            documents=1,
+            cipher="aes256-gcm",
+            envelope_cipher="xchacha20-poly1305",
+            wrapping_key_id=f"disposable-{index}",
+        )
+    scan = second["lite_scan"]
+    if fault == "count":
+        scan["documents"] = 2
+    elif fault == "missing":
+        del second["lite_scan"]
+    elif fault == "unknown_field":
+        scan["extra"] = True
+    elif fault == "zero_digest":
+        scan["sha256"] = "0" * 64
+    elif fault == "reused_file":
+        scan["sha256"] = first["lite_scan"]["sha256"]
+    elif fault == "bool_count":
+        scan["documents"] = True
+    elif fault == "downgrade":
+        report["version"] = 1
+        del first["lite_scan"], second["lite_scan"]
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    if fault:
+        assert result["status"] == evidence.UNVERIFIED
+        assert result["fleet"]["backup_recovery"]["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in result
+    else:
+        assert result["status"] == evidence.CLEAR, result
+        assert "disposable-" not in json.dumps(result["dependency_manifest"])
 
 
 def test_complete_backup_receipts_cannot_cover_missing_voter_store(backup_plan):
@@ -7243,6 +7308,49 @@ def test_s3_identical_versions_require_consistent_recovery_evidence(pinned_s3_ve
     assert verify()["status"] == evidence.UNVERIFIED
 
 
+@pytest.mark.parametrize("count", [True, -1, 1.5, "1", None])
+def test_retained_lite_counts_require_nonnegative_integers(count):
+    with pytest.raises(ValueError, match="document count"):
+        evidence.local_components(dict(format="aflite", documents=count), False)
+
+
+def test_retained_lite_and_cloud_recovery_agree_on_identical_bytes(
+    pinned_s3_versions, tmp_path
+):
+    plan, reports, receipts, verify = pinned_s3_versions
+    lite = receipts[0]["lite_restore"]["file_protection"]
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = tmp_path / scope["inventory"]
+    document = json.loads(inventory.read_bytes())
+    document["copies"].append(
+        dict(ref="retained", format="aflite", path="copy.aflite", sha256=lite["sha256"])
+    )
+    inventory.write_text(json.dumps(document))
+    scope["inventory_sha256"] = reports["local"]["inventory_sha256"] = hashlib.sha256(
+        inventory.read_bytes()
+    ).hexdigest()
+    retained = dict(
+        ref="retained",
+        format="aflite",
+        status="verified_other_key",
+        expected_sha256=lite["sha256"],
+        object_id=lite["file_id"],
+        wrapping_key_id=lite["wrapping_key_id"],
+        archive_cipher=lite["cipher"],
+        envelope_cipher=lite["envelope_cipher"],
+        key_dependency=lite["key_dependency"],
+    )
+    reports["local"]["copies"].append(retained)
+    assert verify()["status"] == evidence.CLEAR
+    retained["documents"] = lite["documents"]
+    assert verify()["status"] == evidence.CLEAR
+    retained["documents"] += 1
+    result = verify()
+    assert result["status"] == evidence.UNVERIFIED
+    assert set(result["fleet"]["unverified_scopes"]) == {"local", "s3"}
+    assert "dependency_manifest" not in result
+
+
 def test_s3_and_gcs_recovery_agree_on_identical_bytes(pinned_s3_versions, tmp_path):
     plan, reports, receipts, verify = pinned_s3_versions
     archive = deepcopy(receipts[0]["archive"])
@@ -7337,6 +7445,7 @@ def test_packaged_local_receipts_reconcile_with_fleet(voter_plan, tmp_path, caps
     )
     audit = json.loads(capsys.readouterr().out)
     assert audit["inventory_sha256"] == pin
+    assert next(c for c in audit["copies"] if c["format"] == "aflite")["documents"] == 1
     probes = {}
     for row in copies:
         probe = {
@@ -7360,6 +7469,14 @@ def test_packaged_local_receipts_reconcile_with_fleet(voter_plan, tmp_path, caps
     args = [str(plan), "--antfly", str(cli), "--scratch-dir", str(scratch)]
     assert local.main(args) == 0
     raw = capsys.readouterr().out.encode()
+    restored = json.loads(raw)
+    assert restored["version"] == 2
+    scans = {row["source"]["ref"]: row["lite_scan"] for row in restored["copies"]}
+    assert (
+        scans[source.name]["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    )
+    assert all(proof["documents"] == 1 for proof in scans.values())
+    assert scans[backup.name]["sha256"] != scans[mirror.name]["sha256"]
     recovery = tmp_path / "receipts.json"
     recovery.write_bytes(raw)
     reports["archives"] = audit
@@ -7382,6 +7499,7 @@ def test_packaged_local_receipts_reconcile_with_fleet(voter_plan, tmp_path, caps
         ],
         fleet_retiring_keys=[*voters["retiring_keys"], "archive"],
         backup_recovery={
+            "report_version": 2,
             "path": "archives/receipts.json",
             "sha256": hashlib.sha256(raw).hexdigest(),
             "recovery_identity": "isolated",
@@ -7440,6 +7558,40 @@ def test_packaged_local_receipts_reconcile_with_fleet(voter_plan, tmp_path, caps
         )
     for resource in manifest_scopes(fleet)["archives"]["resources"]:
         assert resource["cipher_scope_complete"] is True
+    # An operator can pin a newly generated digest. The independent
+    # snapshot and mirror bindings must still agree across the fleet.
+    for fault in (
+        "missing",
+        "snapshot_count",
+        "mirror_count",
+        "identity",
+        "descriptor",
+        "downgrade",
+    ):
+        changed = deepcopy(restored)
+        rows = {r["source"]["ref"]: r for r in changed["copies"]}
+        if fault == "missing":
+            del rows[backup.name]["lite_scan"]
+        elif fault == "snapshot_count":
+            rows[source.name]["lite_scan"]["documents"] += 1
+        elif fault == "mirror_count":
+            rows[mirror.name]["lite_scan"]["documents"] += 1
+        elif fault == "identity":
+            rows[source.name]["lite_scan"]["sha256"] = "1" * 64
+        elif fault == "descriptor":
+            del rows[backup.name]["lite_scan"]["key_dependency"]
+        else:
+            changed["version"] = 1
+            for row in rows.values():
+                del row["lite_scan"]
+        approved["backup_recovery"]["sha256"] = write(recovery, changed)
+        denied = evidence.reconcile(
+            publish(), lambda: datetime.now(UTC), dependency_manifest=True
+        )
+        assert denied["status"] == evidence.UNVERIFIED, (fault, denied)
+        assert denied["fleet"]["backup_recovery"]["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in denied
+
     # Re-pinning a partial report cannot authorize retirement.
     partial = json.loads(raw)
     partial["copies"].pop()
