@@ -1829,7 +1829,7 @@ pub fn gemma4VisionNormRope(ctx: *anyopaque, input: CT, weight: CT, params: ops.
         72 => params.hidden == 1152 and sm121 and self.kernels.spatial_rms_rope_f32_hd72 != null and
             platform.env.getenvBoolDefault(
                 "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72",
-                params.rows == 4 * 567 and @as(u64, params.grid_x) * params.grid_y == 567 and residentA4bHd72VisionDefaults(self),
+                residentA4bHd72VisionDefaults(self),
             ),
         else => false,
     };

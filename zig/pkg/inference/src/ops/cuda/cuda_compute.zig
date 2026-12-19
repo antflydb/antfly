@@ -31508,7 +31508,14 @@ pub fn tryUnmaskedTiledF32Attention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct
     // The scalar token-major schedule used above 512 keys accumulates its
     // denominator and value products in increasing key order. Preserve that
     // association for 72-wide heads, including the final division.
-    if (dim == 72 and ((!single_image_hd72 and sequence <= 512) or sequence > 4096 or self.kernels.sdpa_f32_hd72_scores_q8k32 == null or self.kernels.sdpa_f32_hd72_values_ordered == null)) return null;
+    // One still image on the resident A4B tower takes the vendor GEMM: the
+    // ordered kernel is 270 launches for 2,430 patches (GB10: 406 against
+    // 314 ms over 27 layers). Video keeps its qualified ordered tiles.
+    const ordered_hd72 = dim == 72 and !platform.env.getenvBoolDefault(
+        "ANTFLY_INFERENCE_CUDA_HD72_GEMM_ATTENTION",
+        batch == 1 and !video_batch_after_first and gemma4_family.residentA4bHd72VisionDefaults(self),
+    );
+    if (ordered_hd72 and ((!single_image_hd72 and sequence <= 512) or sequence > 4096 or self.kernels.sdpa_f32_hd72_scores_q8k32 == null or self.kernels.sdpa_f32_hd72_values_ordered == null)) return null;
     const plan = kernel_geometry.UnmaskedAttentionTile.cudaF32(batch, sequence, heads, dim) catch return null;
     if (sequence >= 512 and plan.tile_rows < 32) return null;
     const q = tensorFromCt(q_ct);
@@ -31543,7 +31550,7 @@ pub fn tryUnmaskedTiledF32Attention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct
         var first: usize = 0;
         while (first < sequence) : (first += plan.tile_rows) {
             const rows = @min(plan.tile_rows, sequence - first);
-            if (dim == 72) {
+            if (ordered_hd72) {
                 const item_query = buffer_mod.DeviceBuffer{ .ptr = q.buffer.ptr + base, .len = q.buffer.len - base };
                 const item_output = buffer_mod.DeviceBuffer{ .ptr = output.buffer.ptr + base, .len = output.buffer.len - base };
                 try self.kernels.launchOrderedAttentionHd72(&self.ctx, item_output, item_query, key, value, scores, sequence, heads, first, rows, video_batch_after_first, exact_video_tiles);
