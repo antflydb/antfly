@@ -18,6 +18,29 @@
 const std = @import("std");
 const Probe = @import("statement_entry.zig").ParticipantProbe;
 
+// The bitset coalesces hints, but the number of hash buckets is not a
+// worker budget. Keep at least half of a shared lane available to other
+// jobs during recovery after an outage. Skipped hints remain durable.
+pub fn reserveHint(slots: *std.atomic.Value(u64), slot: u64, workers: u32) !void {
+    const capacity = @max(1, workers / 2);
+    var used = slots.load(.acquire);
+    while (true) {
+        if (used & slot != 0 or @popCount(used) >= capacity) return error.ResourceBudgetExceeded;
+        used = slots.cmpxchgWeak(used, used | slot, .acq_rel, .acquire) orelse return;
+    }
+}
+
+test "retained read client search cohort bounds recovery fanout independently of hint hash" {
+    var slots = std.atomic.Value(u64).init(0);
+    try reserveHint(&slots, 1, 4);
+    try std.testing.expectError(error.ResourceBudgetExceeded, reserveHint(&slots, 1, 4));
+    try reserveHint(&slots, 1 << 63, 4);
+    try std.testing.expectError(error.ResourceBudgetExceeded, reserveHint(&slots, 2, 4));
+    _ = slots.fetchAnd(~@as(u64, 1), .release);
+    try reserveHint(&slots, 2, 4);
+    try std.testing.expectEqual(@as(u64, 1 << 63 | 2), slots.load(.acquire));
+}
+
 // Recovery has at most three passes over a validated, fixed-size roster.
 // Bound each call independently so a completed prefix of slow, healthy
 // participants cannot consume every retry before the last participant.

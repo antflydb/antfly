@@ -16,6 +16,7 @@
 const std = @import("std");
 
 test {
+    _ = @import("../data/periodic_dispatch.zig");
     _ = @import("../data/statement_recovery.zig");
 }
 const db_mod = @import("antfly_source_root").antfly_sources.selected_db;

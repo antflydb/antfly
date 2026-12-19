@@ -18638,6 +18638,8 @@ fn scheduleReplicationBackfillJob(service: anytype) !void {
         .deinit = JobContext.deinit,
     }) catch |err| {
         JobContext.deinit(ctx);
+        // Keep the round due on worker saturation, just as in standalone.
+        if (err == error.ConcurrencyUnavailable) return;
         return err;
     };
     service.cdc_next_round_at_ms = now_ms + cdc_replication_round_interval_ms;

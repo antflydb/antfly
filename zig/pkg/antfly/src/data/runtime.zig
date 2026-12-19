@@ -7835,7 +7835,7 @@ pub const DataServer = struct {
         if (table.len == 0 or table.len > 1024 or decision.ordinal != 0 or (!pending and decision.phase != .committed and decision.phase != .aborted))
             return error.InvalidTimelineDecision;
         const slot = @as(u64, 1) << @as(u6, @truncate(std.hash.Wyhash.hash(decision.groups[0], &id)));
-        if (self.timeline_recovery_slots.fetchOr(slot, .acq_rel) & slot != 0) return error.ResourceBudgetExceeded;
+        try @import("statement_recovery.zig").reserveHint(&self.timeline_recovery_slots, slot, runtime.lane_limits.durable_background);
         errdefer _ = self.timeline_recovery_slots.fetchAnd(~slot, .release);
         const job = try self.alloc.create(TimelineRecoveryJob);
         errdefer self.alloc.destroy(job);
@@ -13493,6 +13493,7 @@ pub const DataServer = struct {
                         self.maybeRequestProvisionedRootRefresh() catch |err| switch (err) {
                             // Local split-runtime provisioning can race with active writes.
                             // Treat those as transient and retry on the next provision tick.
+                            error.ConcurrencyUnavailable,
                             error.LsmRootWriterAlreadyOpen,
                             error.WriterLocked,
                             error.PersistentDescriptorAdmissionExhausted,
@@ -13507,10 +13508,12 @@ pub const DataServer = struct {
                 }
             }
         }
-        try self.runNativeRelationRound();
-        try self.maybeRequestRuntimeStatusRefresh();
-        try self.maybeRequestProvisionedStartupCatchUp();
-        try self.maybeRequestProvisionedIndexRepair();
+        try @import("periodic_dispatch.zig").run(self, .{
+            runNativeRelationRound,
+            maybeRequestRuntimeStatusRefresh,
+            maybeRequestProvisionedStartupCatchUp,
+            maybeRequestProvisionedIndexRepair,
+        });
         // Session cleanup and lease renewal may touch durable storage. Keep
         // that work off HTTP request fibers; this runtime loop is the sole
         // opportunistic scheduler for the API server.

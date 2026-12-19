@@ -53,6 +53,40 @@ cannot qualify this gate.
 
 ## Release evidence and remaining cases
 
+- December 18, main based on `edfd6d38df` with periodic dispatch and
+  recovery admission changes. Activated 120k rows on 16 shards with
+  `ANTFLY_HOURLY_BATCHES=400 ANTFLY_STATEMENT_PHASES=1`. All 400 writes
+  completed. Four readers verified 1323 responses in 429.851 s (3.08/s)
+  with zero failures, read p99 3161 ms and batch p99 1999 ms. The trace
+  included setup and final checks. All 1347 acquisitions released, 1339
+  executed and 178 shard scans finished. Both failed rerank tests and
+  five Python oracle tests passed. No sampled worker capacity failures.
+  There were 38 background catalog timeouts and 79 maintenance read
+  failures. Investigate these and rising write latency separately.
+  This repeat alone cannot explain the original 180 s reader timeout.
+  Same binary passed restart (128 reads), tagged batches on four and
+  sixteen shards (147 and 44 reads) and forced missing-index fallback
+  (50 reads). Serial `antfly-server-db-test` and
+  `antfly-api-ranked-cohort-test` passed 92 and 60 cases respectively
+  with `-Dstrip=true -j1`, including worker pressure and retirement.
+
+- December 18, main qualification before the control-loop changes.
+  The pinned batched lookup build from the work leading to `cab4a9fd10`
+  completed 60 rotations and 141 reads on 120k rows with read p99 2204 ms.
+  With `ANTFLY_HOURLY_FORCE_SCAN=1` and 60 rotations, reader four forces
+  exact execution. All 139 reads passed, including eight exact scans.
+  Up to 12 commits finished during one scan. Read p99 was 6478 ms and
+  batch p99 1079 ms. All 241 acquisition attempts released their cohort.
+  These short runs do not resolve the earlier timeout.
+- The same build with `ANTFLY_HOURLY_BATCHES=400` and ordinary route
+  selection reset the connection after 129 writes. The data control
+  loop reported fatal `ConcurrencyUnavailable` after maintenance
+  admission failures. All 348 traced executions released their readers.
+  The logs do not identify the particular failed submission. Require a
+  full repeat after deferring periodic submissions under saturation,
+  skipping retained terminal probes and bounding recovery concurrency.
+  Never retry a submitted batch to hide a transport failure.
+
 - December 18, after changing seed verification only. The v0.3.x
   `73852518a5` 120k case passed 20 rotations with 47 reads, p99 3920 ms.
   Main `0108ec1157` passed restart, tagged and fallback (110, 48 and

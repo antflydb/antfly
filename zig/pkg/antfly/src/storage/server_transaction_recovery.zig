@@ -67,11 +67,16 @@ fn recoverTimeline(alloc: Allocator, manager: *transactions_mod.TxnManager, conf
     const recover = config.recover_timeline_fn orelse return false;
     const decision = try manager.readRecoveryDecision(alloc, txn);
     defer decision.deinit(alloc);
+    const retry_cut = @min(now_ns -| config.cutoff_ns, now_ns -| config.retained_terminal_ns);
+    // Retirement is certified by the local durable decision and all member
+    // acknowledgements. Until ordered purge is eligible, replay would only
+    // launch a redundant leader probe for every retained transaction. Leave
+    // the record in the normal scan so GC can resume after a restart.
+    if (decision.retired and decision.resolutionTimestamp() >= retry_cut) return true;
     const scope = RecordScope.open(config, decision.participants[0], summary) orelse return false;
     defer scope.deinit();
     const ctx = scope.config.resolver_ctx orelse return error.MissingParticipantResolver;
     summary.notification_attempts += 1;
-    const retry_cut = @min(now_ns -| config.cutoff_ns, now_ns -| config.retained_terminal_ns);
     const done = recover(ctx, owner, decision, retry_cut) catch |err| {
         summary.notification_failures += 1;
         return err;
@@ -548,6 +553,13 @@ test "transaction recovery never sends a timeline abort through a version-only r
         try write.commit();
     }
     cfg.retained_terminal_ns = 200;
+    for ([_]u64{ 201, 399, 400 }) |now| {
+        const retained = try runRecoveryPageWithConfig(a, store, cfg, now, null, 1);
+        try std.testing.expectEqual(1, retained.recovery.scanned_records);
+        try std.testing.expectEqual(0, retained.notification_attempts);
+        try std.testing.expectEqual(0, retained.recovery.deferred_unresolved);
+        try std.testing.expectEqual(1, recorder.delivered);
+    }
     const retired = try runRecoveryPageWithConfig(a, store, cfg, 500, null, 1);
     try std.testing.expectEqual(1, retired.notification_successes);
     try std.testing.expectEqual(2, recorder.delivered);
