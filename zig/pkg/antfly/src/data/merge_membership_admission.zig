@@ -31,17 +31,35 @@ pub const Receiver = struct {
     copy_attempt: types.MergeCopyAttempt,
 };
 
+const receipts = @import("antfly_local_sources").storage_db_apply_receipts;
+
+/// Preserve the exact effect even after Raft compacts the freeze entry.
+/// A later administrative entry can advance applied_index without moving it.
+pub const StatementHead = struct {
+    position: receipts.OrderedApplyReceipt,
+    seal: ?receipts.visibility.SourceSeal,
+};
+
 /// All fields must be read under the same apply-store lock. The raw projection
 /// can precede native delegate apply; check also requires Raft's acknowledged
 /// applied watermark before trusting its terminal release.
 pub const Observation = struct {
     applied_index: u64 = 0,
-    statement_sealed: bool = false,
-    statement_installed: bool = false,
+    statement_head: ?StatementHead = null,
+
     statement_drain: ?[32]u8 = null,
     statement_target: ?[32]u8 = null,
     source_scope: ?source.Scope = null,
     receiver: ?Receiver = null,
+
+    pub fn installed(self: Observation) bool {
+        return self.statement_head != null;
+    }
+
+    pub fn isSealed(self: Observation) bool {
+        const head = self.statement_head orelse return false;
+        return head.seal != null;
+    }
 };
 
 /// Until the decoder is enabled an ordinary proposal cannot follow
@@ -122,11 +140,11 @@ pub fn checkAuthorized(alloc: std.mem.Allocator, observed: Observation, context:
     }
     for (context.proposed_entries) |entry| {
         if (entry.entry_type != .normal) {
-            if (fenced or installing or draining or uncertain or changing_seal or observed.statement_sealed) return error.MembershipChangeFenced;
+            if (fenced or installing or draining or uncertain or changing_seal or observed.isSealed()) return error.MembershipChangeFenced;
             // The installation established decoder capability only for
             // the original members. Preserve removal and leaving joint
             // consensus, but never infer capability for an incoming node.
-            if (observed.statement_installed) switch (entry.entry_type) {
+            if (observed.installed()) switch (entry.entry_type) {
                 .normal => unreachable,
                 .conf_change => {
                     const change = raft.ConfChange.decode(entry.data) catch return error.MembershipChangeFenced;
@@ -144,10 +162,10 @@ pub fn checkAuthorized(alloc: std.mem.Allocator, observed: Observation, context:
             if (context.conf_state.voters_outgoing.len != 0) return error.MustLeaveJointFirst;
             if (installs(entry.data) or drains(entry.data)) {
                 // Only the ordered pair drain -> install is legal here.
-                if (observed.statement_installed or drains(entry.data) == draining) return error.MembershipChangeFenced;
+                if (observed.installed() or drains(entry.data) == draining) return error.MembershipChangeFenced;
             } else {
                 const retained = (successor orelse return error.MembershipChangeFenced) == .retained;
-                if (draining or retained != observed.statement_installed or retained != observed.statement_sealed or
+                if (draining or retained != observed.installed() or retained != observed.isSealed() or
                     retained != (observed.statement_target != null)) return error.MembershipChangeFenced;
             }
             // Each transition is its own append. A legacy row in the
@@ -162,17 +180,17 @@ pub fn checkAuthorized(alloc: std.mem.Allocator, observed: Observation, context:
         } else if (entry.data.len == 0) {
             // A new leader may need its no-op to commit the installation.
             continue;
-        } else if (installing or (observed.statement_installed != @import("statement_entry.zig").looksLikeEntry(entry.data))) {
+        } else if (installing or (observed.installed() != @import("statement_entry.zig").looksLikeEntry(entry.data))) {
             return error.MembershipChangeFenced;
-        } else if (observed.statement_installed) {
+        } else if (observed.installed()) {
             if (context.origin != .local or uncertain or pending_configuration or fenced) return error.MembershipChangeFenced;
             if (@import("statement_entry.zig").sealAction(entry.data)) |action| {
-                if (observed.statement_sealed != (action == .release) or lower != context.retained_entries.len)
+                if (observed.isSealed() != (action == .release) or lower != context.retained_entries.len)
                     return error.MembershipChangeFenced;
                 if (comptime @hasField(raft.ProposalAdmission.Context, "request_id")) {
                     if (context.request_id != null) return error.MembershipChangeFenced;
                 }
-            } else if (observed.statement_sealed) return error.MembershipChangeFenced;
+            } else if (observed.isSealed()) return error.MembershipChangeFenced;
             // Every stamped command was checked against the leader's
             // current route. Never inherit that authority for another
             // member of a batch or for a forwarded proposal.
@@ -267,7 +285,7 @@ test "statement successor protocol preflight requires a dedicated local permit a
         .proposed_entries = &.{entry},
     };
     try std.testing.expect(try needsObservation(std.testing.failing_allocator, context.proposed_entries));
-    const old = Observation{ .applied_index = 3, .statement_installed = true, .statement_sealed = true, .statement_target = @as([32]u8, @splat(1)) };
+    const old = Observation{ .applied_index = 3, .statement_head = .{ .position = .{ .term = 1, .index = 3 }, .seal = .{ .plan = @splat(1), .bounds = @splat(2) } }, .statement_target = @as([32]u8, @splat(1)) };
     const fresh = Observation{ .applied_index = 3 };
     for ([_]Observation{ old, fresh }, [_]Successor{ .retained, .destination }) |obs, kind| {
         try checkAuthorized(a, obs, context, bytes, kind);
@@ -275,7 +293,7 @@ test "statement successor protocol preflight requires a dedicated local permit a
         try std.testing.expectError(error.MembershipChangeFenced, checkAuthorized(a, obs, context, "other", kind));
         try std.testing.expectError(error.MembershipChangeFenced, checkAuthorized(a, obs, context, bytes, if (kind == .retained) .destination else .retained));
         var wrong = obs;
-        wrong.statement_sealed = !wrong.statement_sealed;
+        wrong.statement_head.?.seal = null;
         try std.testing.expectError(error.MembershipChangeFenced, checkAuthorized(a, wrong, context, bytes, kind));
         var pending = context;
         pending.retained_entries = &.{entry};
@@ -353,7 +371,7 @@ test "membership reducer rejects acquire plus configuration in either batch orde
     context.proposed_entries = &.{ merge, pending };
     try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, plain, context, install));
     context.proposed_entries = entries[0..1];
-    const installed: Observation = .{ .applied_index = 3, .statement_installed = true };
+    const installed: Observation = .{ .applied_index = 3, .statement_head = .{ .position = .{ .term = 1, .index = 3 }, .seal = null } };
     const stamped = "{\"table\":\"docs\",\"batch\":null,\"statement_v1\":{}}";
     const proposal = raft.Entry{ .index = 4, .data = @constCast(stamped) };
     context.proposed_entries = &.{proposal};
@@ -363,7 +381,7 @@ test "membership reducer rejects acquire plus configuration in either batch orde
     const freeze = raft.Entry{ .index = 4, .data = @constCast("{\"statement_freeze\":{}}") };
     const release = raft.Entry{ .index = 4, .data = @constCast("{\"statement_release\":{}}") };
     var sealed = installed;
-    sealed.statement_sealed = true;
+    sealed.statement_head.?.seal = .{ .plan = @splat(1), .bounds = @splat(2) };
     try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, sealed, context, stamped));
     for ([_]raft.Entry{ freeze, release }) |pending_cut| {
         context.retained_entries = &.{pending_cut};

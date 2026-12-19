@@ -14939,7 +14939,7 @@ pub const DataServer = struct {
             }
             const logical = intent.logicalDigest();
             var observed = try store.observeMergeMembership(a, group);
-            if (!observed.statement_installed and observed.statement_drain == null) {
+            if (!observed.installed() and observed.statement_drain == null) {
                 const bytes = try std.json.Stringify.valueAlloc(a, @import("statement_route.zig").Drain{
                     .group = group,
                     .table_id = table_id,
@@ -14959,7 +14959,7 @@ pub const DataServer = struct {
                 if (try self.readTransactionBarrier(group, deadline) != apply) return error.NotLeader;
                 observed = try store.observeMergeMembership(a, group);
             }
-            if (!observed.statement_installed and !std.meta.eql(observed.statement_drain orelse return error.ReadUnavailable, logical))
+            if (!observed.installed() and !std.meta.eql(observed.statement_drain orelse return error.ReadUnavailable, logical))
                 return error.InvalidTableTransitionFence;
         }
         if (store.installedStatementRoute(a, group)) |record| {

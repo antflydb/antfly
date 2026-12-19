@@ -1468,10 +1468,7 @@ fn decodeStatementEffect(value: []const u8) !StatementPosition {
     return .{ .term = term, .index = index };
 }
 
-pub const StatementHead = struct {
-    position: StatementPosition,
-    seal: ?statement_visibility.SourceSeal,
-};
+pub const StatementHead = @import("../merge_membership_admission.zig").StatementHead;
 
 pub fn statementEffectTxn(txn: *docstore.DocStore.Txn, group: u64) !StatementPosition {
     return (try statementHeadTxn(txn, group)).position;

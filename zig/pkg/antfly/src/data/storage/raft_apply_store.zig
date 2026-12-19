@@ -1870,8 +1870,10 @@ pub const RaftApplyStore = struct {
             result.statement_drain = null;
             var head_txn = try group_store.store.beginReadTxn();
             defer head_txn.abort();
-            result.statement_sealed = (try shard_state_store.statementHeadTxn(&head_txn, group_id)).seal != null;
-            result.statement_installed = true;
+            const head = try shard_state_store.statementHeadTxn(&head_txn, group_id);
+            if (head.position.index < route.value.installed.index or head.position.index > result.applied_index or
+                head.position.term < route.value.installed.term) return error.InvalidTimelinePosition;
+            result.statement_head = head;
             result.statement_target = try route.value.target().admissionDigest(alloc);
         }
         const reservation = group_store.store.get(alloc, try arbitration.reservationKey(&key_buf, group_id)) catch |err| switch (err) {
@@ -4456,7 +4458,8 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
     try std.testing.expectError(error.ConflictingDataApplyBatch, reopened.statementRouteBytesForEntry(alloc, 91, 3, 31, bytes));
     try std.testing.expectError(error.ConflictingDataApplyBatch, reopened.statementRouteBytesForEntry(alloc, 91, 2, 31, close));
     const admission = try reopened.observeMergeMembership(alloc, 91);
-    try std.testing.expect(admission.statement_installed);
+    try std.testing.expect(admission.installed());
+    try std.testing.expect(!admission.isSealed());
     try std.testing.expectEqual(32, admission.applied_index);
     const persisted = try reopened.statementRouteBytesForEntry(alloc, 91, 2, 31, bytes);
     defer alloc.free(persisted);
@@ -4493,7 +4496,10 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
             }
             try follower.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = 32, .entries_bytes = window });
             const frozen = try follower.observeMergeMembership(alloc, 91);
-            try std.testing.expect(frozen.statement_sealed);
+            try std.testing.expect(frozen.isSealed());
+            try std.testing.expectEqualDeep(cmd.seal, frozen.statement_head.?.seal.?);
+            try std.testing.expectEqual(3, frozen.statement_head.?.position.term);
+            try std.testing.expectEqual(32, frozen.statement_head.?.position.index);
             try std.testing.expectEqual(32, frozen.applied_index);
         }
     }
