@@ -161,3 +161,62 @@ def test_slow_peer_does_not_hide_an_earlier_coordinator_change(phase, scope):
         assert len(cluster.edits) == len(PEERS)
     else:
         assert not cluster.edits
+
+
+@pytest.mark.parametrize("revision", ["unchanged", "older"])
+@pytest.mark.parametrize("scope", [{"role": "reader"}, {"table": "orders"}])
+def test_removed_assignment_requires_revision_advance_even_on_retry(revision, scope):
+    class InconsistentCluster(Cluster):
+        def delete(self, url, **kwargs):
+            before = self.stamps[PEERS[0]]
+            reply = super().delete(url, **kwargs)
+            if url.startswith(PEERS[0] + "/"):
+                self.stamps[PEERS[0]] = (
+                    before if revision == "unchanged" else before[:64] + "0" * 16
+                )
+            return reply
+
+    cluster = InconsistentCluster()
+    if "table" in scope:
+        cluster.grants = {
+            peer: [{"resource_type": "table", "resource": "orders"}] for peer in PEERS
+        }
+    plan = reconcile(cluster, PEERS, USER, **scope)
+    with pytest.raises(ValueError, match="unverified revocation"):
+        reconcile(cluster, PEERS, USER, **scope, plan=plan)
+    assert all(not grants for grants in cluster.grants.values())
+    with pytest.raises(ValueError, match="stale policy"):
+        reconcile(cluster, PEERS, USER, **scope, plan=plan)
+    assert len(cluster.edits) == len(PEERS)
+
+
+def test_retry_accepts_already_absent_grants_with_unchanged_revision():
+    cluster = Cluster()
+    cluster.grants[PEERS[0]] = []
+    plan = reconcile(cluster, PEERS, USER, role="reader")
+    for _ in range(2):
+        assert reconcile(cluster, PEERS, USER, role="reader", plan=plan)["verified"]
+    assert [peer for peer, _ in cluster.edits] == [PEERS[1]]
+
+
+@pytest.mark.parametrize(
+    "change", ["revision", "present", "extra", "version", "result"]
+)
+def test_invalid_reviewed_plan_cannot_authorize_a_partial_write(change):
+    cluster = Cluster()
+    cluster.grants[PEERS[-1]] = []
+    plan = reconcile(cluster, PEERS, USER, role="reader")
+    absent = plan["coordinators"][PEERS[-1]]
+    if change == "revision":
+        absent["stamp"] = absent["stamp"][:64]
+    elif change == "present":
+        absent["present"] = 0
+    elif change == "extra":
+        absent["unknown"] = True
+    elif change == "version":
+        plan["version"] = True
+    else:
+        plan["verified"] = True
+    with pytest.raises(ValueError):
+        reconcile(cluster, PEERS, USER, role="reader", plan=plan)
+    assert not cluster.edits

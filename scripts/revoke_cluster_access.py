@@ -132,6 +132,19 @@ def inventory_snapshot(session, peers, user, role, table, database, namespace):
     return states, paths
 
 
+def consistent_revision(previous, current):
+    # Stamps end in a fixed-width big-endian u64 revision. A successful
+    # policy write advances it before releasing the mutation lock, which
+    # also invalidates outstanding document grants. Never infer that from
+    # an empty assignment list alone, including on a partial retry.
+    before, after = previous["stamp"], current["stamp"]
+    if before[:64] != after[:64]:
+        return True  # Revisions are local to one principal and process.
+    return after[64:] > before[64:] or (
+        after == before and current["present"] == previous["present"]
+    )
+
+
 def reconcile(
     session,
     peers,
@@ -160,8 +173,11 @@ def reconcile(
     scope = {"version": 1, "user": user, "selector": selector}
     if plan is not None and (
         not isinstance(plan, dict)
-        or any(plan.get(k) != v for k, v in scope.items())
-        or set(plan["coordinators"]) != set(peers)
+        or plan.keys() != {*scope, "coordinators"}
+        or type(plan["version"]) is not int
+        or any(plan[k] != v for k, v in scope.items())
+        or not isinstance(plan["coordinators"], dict)
+        or plan["coordinators"].keys() != set(peers)
     ):
         raise ValueError("plan does not match the requested operation or inventory")
     current, paths = inventory_snapshot(
@@ -170,8 +186,15 @@ def reconcile(
     for peer, state in current.items():
         if plan is not None:
             expected = plan["coordinators"][peer]
-            if state["stamp"][:32] != expected["stamp"][:32] or (
-                state["present"] and state != expected
+            if (
+                not isinstance(expected, dict)
+                or expected.keys() != {"stamp", "present"}
+                or not isinstance(expected["stamp"], str)
+                or not re.fullmatch("[a-f0-9]{80}", expected["stamp"])
+                or type(expected["present"]) is not bool
+                or state["stamp"][:32] != expected["stamp"][:32]
+                or not consistent_revision(expected, state)
+                or (state["present"] and state != expected)
             ):
                 raise ValueError(f"stale policy or replaced principal at {peer}")
     if plan is None:
@@ -197,7 +220,11 @@ def reconcile(
         session, peers, user, role, table, database, namespace
     )
     for peer, state in verified.items():
-        if state["present"] or state["stamp"][:64] != current[peer]["stamp"][:64]:
+        if (
+            state["present"]
+            or state["stamp"][:64] != current[peer]["stamp"][:64]
+            or not consistent_revision(current[peer], state)
+        ):
             raise ValueError(f"unverified revocation at {peer}")
     return {**scope, "verified": True, "coordinators": verified}
 

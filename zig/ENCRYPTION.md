@@ -3164,6 +3164,17 @@ from both inputs has no build attestation in the receipt. The offline
 verifier compares observations and cannot identify a running executable
 by itself.
 
+For per-replica qualification, pin `client_instance_id` and
+`server_instance_id` in both the plan and the independent observations.
+Use a printable identifier for a specific process incarnation, such as a
+pod UID paired with a process start ID. A deployment label shared by
+several replicas cannot distinguish them. Include the proxy's same
+instance ID on its incoming server leg and outgoing client leg. A second
+replica running the same binary cannot supply either missing leg. Within
+the run, a named instance cannot attest two different builds, even across
+channels. The receipt includes only instance IDs pinned and observed on
+that hop. Omitting these fields leaves the replica identity unverified.
+
 For the strict relay, set `cipher_suite` to `TLS_AES_256_GCM_SHA384`
 on each plan hop and supply the corresponding observation on that hop.
 The final two relay log fields record the frontend and backend ciphers,
@@ -7419,7 +7430,11 @@ assignments before rechecking any coordinator's stamp. This ordering
 establishes a common point during each pass when all the reported
 assignments held. A change on the first coordinator while the last is
 returning its grants invalidates the pass, even if access was restored.
-A failed verification leaves completed deletions in place.
+A failed verification leaves completed deletions in place. Within one
+coordinator process a removed assignment must have a newer policy revision,
+including on retry. An already absent assignment can retain its revision.
+Use the original reviewed plan for retries. A verification result cannot
+serve as a plan.
 
 A verified result covers the named direct assignment on the listed
 coordinators. It does not imply an atomic cluster-wide edit. Check inventory

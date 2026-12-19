@@ -47,7 +47,8 @@ _GROUPS = {
 }
 _IDENTITY = {"id", "channel", "client", "server", "endpoint"}
 _BUILDS = ("client_build_sha256", "server_build_sha256")
-_OPTIONAL_PINS = {"issuer_rotation", "cipher_suite", *_BUILDS}
+_INSTANCES = ("client_instance_id", "server_instance_id")
+_OPTIONAL_PINS = {"issuer_rotation", "cipher_suite", *_BUILDS, *_INSTANCES}
 _OBSERVATION = (
     _IDENTITY
     | _OPTIONAL_PINS
@@ -119,9 +120,9 @@ def _hops(data, plan=False):
     return result
 
 
-def _verified_builds(hop, row):
+def _verified_endpoints(hop, row, instances):
     """Do not credit a probe of a different binary at the same endpoint."""
-    builds = {}
+    pins = {}
     for field in _BUILDS:
         if field not in hop and field not in row:
             continue
@@ -132,8 +133,20 @@ def _verified_builds(hop, row):
             or row.get(field) != digest
         ):
             raise ValueError(f"unverified {field} for {hop['id']}")
-        builds[field] = digest
-    return builds
+        pins[field] = digest
+    for field in _INSTANCES:
+        if field not in hop and field not in row:
+            continue
+        instance = hop.get(field)
+        if not _text(instance) or row.get(field) != instance:
+            raise ValueError(f"unverified {field} for {hop['id']}")
+        pins[field] = instance
+        side = field.removesuffix("_instance_id")
+        build = pins.get(side + "_build_sha256")
+        key = hop[side], instance
+        if build and instances.setdefault(key, build) != build:
+            raise ValueError(f"conflicting builds for {field} on {hop['id']}")
+    return pins
 
 
 def _issuer_rotation(hop, row, observed):
@@ -182,8 +195,18 @@ def _check_paths(hops, proxies):
         # During rollout the same endpoint can serve several builds. A
         # successful upstream connection from the predecessor says nothing
         # about whether the replacement negotiates the required policy.
-        client = hop["channel"], hop["client"], hop.get("client_build_sha256")
-        server = hop["channel"], hop["server"], hop.get("server_build_sha256")
+        client = (
+            hop["channel"],
+            hop["client"],
+            hop.get("client_build_sha256"),
+            hop.get("client_instance_id"),
+        )
+        server = (
+            hop["channel"],
+            hop["server"],
+            hop.get("server_build_sha256"),
+            hop.get("server_instance_id"),
+        )
         incoming[server].append(client)
         outgoing[client].append(server)
     nodes = incoming.keys() | outgoing.keys()
@@ -192,7 +215,7 @@ def _check_paths(hops, proxies):
         for node in nodes
     ):
         raise ValueError(
-            "proxy needs ingress and upstream evidence for every channel and build"
+            "proxy needs ingress and upstream evidence for every channel and build on each instance"
         )
 
     # Walk both directions from non-proxy endpoints. A cycle with no
@@ -230,6 +253,7 @@ def verify(plan, evidence, now=None):
         raise ValueError("expected a positive maximum evidence age")
     now = datetime.now(UTC) if now is None else now
     connections = set()
+    instances = {}
     verified = []
     for name, hop in pinned.items():
         row = actual[name]
@@ -290,11 +314,11 @@ def verify(plan, evidence, now=None):
                 "observed_at": row["observed_at"],
                 "key_exchange": group,
                 **cipher,
-                **_verified_builds(hop, row),
+                **_verified_endpoints(hop, row, instances),
                 **_issuer_rotation(hop, row, observed),
             }
         )
-    # Build pins have now been validated on both plan and observation.
+    # Build and instance pins have now been validated on both plan and observation.
     _check_paths(pinned.values(), string_set(plan.get("proxies", [])))
     return {
         "version": 1,

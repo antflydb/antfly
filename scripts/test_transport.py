@@ -465,3 +465,65 @@ def test_rolling_proxy_needs_both_legs_for_each_build(inputs, missing):
                     hop["client_build_sha256"] = "c" * 64
     with pytest.raises(ValueError, match="channel and build"):
         verify(plan, data, NOW)
+
+
+@pytest.mark.parametrize("missing", ["client", "server", "different"])
+def test_proxy_replicas_require_independent_paths_even_with_same_binary(
+    inputs, missing
+):
+    for doc in inputs:
+        ingress, upstream = doc["hops"]
+        ingress["server_build_sha256"] = upstream["client_build_sha256"] = "a" * 64
+        ingress["server_instance_id"] = upstream["client_instance_id"] = "pod-1/boot-2"
+        for hop, side in ((ingress, "server"), (upstream, "client")):
+            replica = dict(hop, id=hop["id"] + "-replica")
+            replica[side + "_instance_id"] = "pod-2/boot-1"
+            if "connection_id" in hop:
+                replica["connection_id"] += "-replica"
+            doc["hops"].append(replica)
+    rows = verify(*inputs, NOW)["verified_hops"]
+    assert (
+        rows[0]["server_instance_id"] == rows[1]["client_instance_id"] == "pod-1/boot-2"
+    )
+    assert (
+        rows[2]["server_instance_id"] == rows[3]["client_instance_id"] == "pod-2/boot-1"
+    )
+    for doc in inputs:
+        if missing == "different":
+            doc["hops"][3]["client_instance_id"] = "pod-2/boot-2"
+        else:
+            del doc["hops"][2 if missing == "server" else 3][missing + "_instance_id"]
+    with pytest.raises(ValueError, match="each instance"):
+        verify(*inputs, NOW)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("bad", [None, False, "", "other", " padded", "a\nb"])
+def test_instance_identity_must_be_printable_and_pinned(inputs, side, bad):
+    field = "client_instance_id"
+    for doc in inputs:
+        doc["hops"][0][field] = "sdk-1"
+    inputs[side]["hops"][0][field] = bad
+    with pytest.raises(ValueError, match=field):
+        verify(*inputs, NOW)
+    del inputs[side]["hops"][0][field]
+    with pytest.raises(ValueError, match=field):
+        verify(*inputs, NOW)
+
+
+def test_instance_cannot_claim_two_builds_across_channels(inputs):
+    for doc in inputs:
+        ingress = doc["hops"][0]
+        ingress.update(client_instance_id="sdk-1", client_build_sha256="a" * 64)
+        other = dict(
+            ingress,
+            id="direct",
+            server="voter",
+            channel="pgwire",
+            client_build_sha256="b" * 64,
+        )
+        if "connection_id" in other:
+            other["connection_id"] = "direct-1"
+        doc["hops"].append(other)
+    with pytest.raises(ValueError, match="conflicting builds"):
+        verify(*inputs, NOW)
