@@ -25721,6 +25721,16 @@ test "CUDA immutable packed special leaves preserve integer oracle bounds and ca
     } else {
         _ = Env.unsetenv(row_flag);
     };
+    // The one-row q8_1 leaf (default on) precedes the packaged single-row
+    // leaves; it runs only for its own case so the others stay reachable.
+    const single_row_flag = "ANTFLY_INFERENCE_CUDA_Q4_0_Q8_1_ROW";
+    const old_single_row = if (platform.env.getenv(single_row_flag)) |value| try a.dupeSentinel(u8, value, 0) else null;
+    defer if (old_single_row) |value| a.free(value);
+    defer if (old_single_row) |value| {
+        _ = Env.setenv(single_row_flag, value.ptr, 1);
+    } else {
+        _ = Env.unsetenv(single_row_flag);
+    };
     // Exercise the packaged schedules on the available CUDA device without
     // broadening their separately qualified SM89 production admission.
     module.q4_q8_projection_k256_n2560 = loadOptionalFunction(&ctx, module.module, "antfly_gemma4_small_ple_projection_q8_1_f32") orelse return error.CudaKernelUnavailable;
@@ -25741,6 +25751,8 @@ test "CUDA immutable packed special leaves preserve integer oracle bounds and ca
         .{ .rows = 1, .width = 10240, .columns = 2560, .family = .tile4_w8, .leaf = .down },
         .{ .rows = 1, .width = 10240, .columns = 2560, .family = .tile4_w8, .leaf = .down_w10 },
         .{ .rows = 3, .width = 10240, .columns = 2560, .family = .tile4_w8, .leaf = .down_rows },
+        .{ .rows = 1, .width = 2048, .columns = 2560, .family = .tile4, .leaf = .row },
+        .{ .rows = 1, .width = 10240, .columns = 2560, .family = .tile4_w8, .leaf = .row },
     }) |case| {
         module.small_q4_q8_decode = switch (case.leaf) {
             .k256_n2560, .k2560_n256, .down_single => true,
@@ -25748,6 +25760,7 @@ test "CUDA immutable packed special leaves preserve integer oracle bounds and ca
         };
         try std.testing.expectEqual(@as(c_int, 0), Env.setenv(down_flag, if (case.leaf == .down_w10) "1" else "0", 1));
         try std.testing.expectEqual(@as(c_int, 0), Env.setenv(row_flag, if (case.leaf == .rows8) "1" else "0", 1));
+        try std.testing.expectEqual(@as(c_int, 0), Env.setenv(single_row_flag, if (case.leaf == .row) "1" else "0", 1));
         const row2 = module.linear_q4_0_q8_1_f32_tile4_w8_rows2;
         const row4 = module.linear_q4_0_q8_1_f32_tile4_w8_rows4;
         const row8 = module.linear_q4_0_q8_1_f32_tile4_w8_rows8_c4;
