@@ -350,9 +350,13 @@ test("admin hides selective retry on older servers", () => {
 
 test("a passage opens in steps and marks matched words without making HTML", async () => {
   const record = hit("Long", [{page_number:1}, {page_number:2}, {page_number:3}]);
-  const filler = "Earlier testimony about schedules and staffing. ".repeat(6);
+  const filler = "🦊 Éarlier testimony about schedules and staffing. ".repeat(6);
   const full = filler + "The pilot kept flight logs <b>daily</b> for years.";
   record.hierarchy.matches[0]._source.text = full;
+  record.hierarchy.matches[0]._highlights = {text:[{
+    text: full.slice(filler.length), offset: Buffer.byteLength(filler),
+    spans:[{start:4,end:9}]
+  }]};
   const f = fixture(async () => reply({ hits: [record] }));
   f.ids.get("#query").value = '"flight log" OR pilot*';
   await flush();
@@ -435,16 +439,15 @@ test("a failed search clears stale results and reports a busy service plainly", 
   assert.equal(f.results.attributes["aria-busy"], "false");
 });
 
-test("literal marks respect word boundaries, phrases, prefixes and excluded clauses", async () => {
+test("marks require native evidence and UTF-8 boundaries", async () => {
   const f = fixture(async () => reply({hits:[]}));
-  await flush();
-  const pattern = vm.runInContext("matchPattern", f.context);
-  const matches = (q, text) => Array.from(text.matchAll(pattern(q, "text")), m => m[0]);
-  assert.deepEqual(matches("flight OR (plane AND NOT log)", "flight log logger"), ["flight"]);
-  assert.deepEqual(matches('flight NOT ("pilot log" OR (jet AND plane)) -crew', "flight pilot log jet plane crew"), ["flight"]);
-  assert.deepEqual(matches('"flight log" OR pilot*', "flight logs flight log pilots"), ["flight log", "pilots"]);
-  assert.deepEqual(matches("log", "logger log logs"), ["log"]);
-  assert.equal(pattern("flight", "graph"), null);
+  const evidence = vm.runInContext("passageEvidence", f.context);
+  assert.equal(evidence("pilot", {}), null);
+  const fragment = {offset:0, text:"🦊pilot", spans:[{start:2,end:9}]};
+  const match = {_highlights:{text:[fragment]}};
+  assert.equal(evidence(fragment.text, match), null);
+  fragment.spans[0].start = 4;
+  assert.equal(evidence(fragment.text, match).spans[0][0], 2);
 });
 
 test("the last page honors the platform continuation even when it has results", async () => {
@@ -517,4 +520,59 @@ test("switching passages stops audio and invalidates delayed metadata callbacks"
   late();
   assert.equal(player.playCount, 0);
   assert.equal(player.paused, true);
+});
+
+test("local and admin paging honors submitted search and latest continuation", async () => {
+  for (const grepsteinAdmin of [false, true]) {
+    const f = fixture(async url => reply({has_more: url.includes("page=1"), hits: [hit("doc", [])]}), {grepsteinAdmin});
+    await flush();
+    await f.submit();
+    f.ids.get("#query").value = "draft";
+    await named(f.results, "Next").onclick();
+    const sent = new URL(f.calls.at(-1).url, "https://local.test").searchParams;
+    assert.equal(sent.get("page"), "2");
+    assert.equal(sent.get("q"), "records");
+    assert.equal(named(f.results, "Next"), undefined);
+    assert.ok(named(f.results, "Previous"));
+  }
+});
+
+test("public evidence preserves native Unicode byte offsets and verifiable agent citations", async () => {
+  const doc = hit("source", [{page_number:2}], {page_start:10});
+  doc._source.version="pinned";
+  doc.hierarchy.matches[0]._source.text="α flight";
+  doc.hierarchy.matches[0]._highlights={text:[{offset:0,text:"α flight",spans:[{start:3,end:9}]}]};
+  let copied;
+  const f=fixture(async()=>reply({hits:[doc]}),{grepsteinPlatform:"https://platform.grepstein.io",TextEncoder,TextDecoder,navigator:{clipboard:{writeText(value){copied=value;}}}});
+  await flush();
+  await f.submit();
+  assert.equal(descendants(f.results).find(x=>x.tagName==="mark").textContent,"flight");
+  await named(f.results,"Copy for agent").onclick();
+  assert.ok(copied.includes('"page": 11'));
+  assert.ok(copied.includes("version=pinned#page=11"));
+});
+
+test("release partitions render a bounded page with navigable checksums", async () => {
+  const main = new Element(), notice = new Element();
+  const document = {querySelector: id => id === "#research" ? main : notice,
+    createElement: tag => Object.assign(new Element(tag), {dataset:{}})};
+  const files = Array.from({length: 101}, (_, i) => ({name:"docs-"+i+".parquet", bytes:i, sha256:"digest"+i}));
+  const id = "2026-12-18.1";
+  const fetch = async url => reply(url.endsWith("/releases.json") ? {latest:id,releases:[id]} :
+    {notes:"Snapshot",coverage:{collections:[]},files});
+  vm.runInNewContext(readFileSync(new URL("./public.js", import.meta.url),"utf8"),
+    {document,location:{pathname:"/datasets"},fetch});
+  await flush();
+  const panel = main.children.find(n => n.tagName === "details");
+  await panel.ontoggle();
+  const rows = () => descendants(panel).filter(n => n.tagName === "li");
+  const [prev,next] = panel.children.filter(n => n.tagName === "button");
+  assert.equal(rows().length,50);
+  next.onclick();
+  next.onclick();
+  assert.equal(rows().length,1);
+  assert.match(text(panel),/digest100/);
+  assert.equal(next.disabled,true);
+  prev.onclick();
+  assert.match(text(rows()[0]),/digest50/);
 });
