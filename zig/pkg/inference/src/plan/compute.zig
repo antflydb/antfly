@@ -466,6 +466,11 @@ pub const PlanCompute = struct {
     static_keys: std.AutoHashMapUnmanaged(u64, StaticKey) = .empty,
     /// The call that last kept a segment from being offered for relaunch.
     relaunch_blocked: ?Op = null,
+    /// How many `ANTFLY_INFERENCE_PLAN_STATS=1` diagnostics `segmentStatic`
+    /// has printed for a segment declined before its node loop (no guide,
+    /// an unguided/diverged forward, or too few live nodes): capped so a
+    /// long decode does not flood the log.
+    relaunch_diag_logged: u8 = 0,
     /// Set by `guard` the instant a guide stops matching, under
     /// `ANTFLY_INFERENCE_PLAN_STATS=1`; the call site logs the op and args
     /// and clears it. False (and untouched) whenever that env var is unset,
@@ -1422,13 +1427,24 @@ pub const PlanCompute = struct {
         return !std.mem.eql(u8, value, "0");
     }
 
+    fn relaunchDiagEnabled() bool {
+        const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return false;
+        return std.mem.eql(u8, value, "1");
+    }
+
     /// A guided segment whose calls are the same in every run under its
     /// frame key (`staticKey`). A call that took one of the forward's
     /// dynamic scalars must be one the backend runs from device scalars in
     /// a decode step; uploads, which run before the frame, may take
     /// anything. A rewrite runs the same way each time its calls do.
     fn segmentStatic(self: *PlanCompute, nodes: []*Node) bool {
-        if (self.guide == null or !self.guide_ok or !relaunchEnabled()) return false;
+        if (self.guide == null or !self.guide_ok or !relaunchEnabled()) {
+            if (relaunchDiagEnabled() and self.relaunch_diag_logged < 8) {
+                self.relaunch_diag_logged += 1;
+                std.log.info("plan: segment not offered for relaunch: guide={s} guide_ok={} relaunch_enabled={}", .{ if (self.guide == null) "none" else "present", self.guide_ok, relaunchEnabled() });
+            }
+            return false;
+        }
         var live: usize = 0;
         for (nodes) |node| {
             if (node.done) continue;
@@ -1437,6 +1453,10 @@ pub const PlanCompute = struct {
                 return false;
             }
             live += 1;
+        }
+        if (live < 2 and relaunchDiagEnabled() and self.relaunch_diag_logged < 8) {
+            self.relaunch_diag_logged += 1;
+            std.log.info("plan: segment not offered for relaunch: only {d} live node(s) of {d}", .{ live, nodes.len });
         }
         return live >= 2;
     }
