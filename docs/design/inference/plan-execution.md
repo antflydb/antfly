@@ -1403,8 +1403,9 @@ qualification settings read from the environment (`ANTFLY_A4B_RESIDENCY`,
 `ANTFLY_A4B_LOAD_WORKERS`, `ANTFLY_A4B_LOAD_STAGING_MB`,
 `ANTFLY_A4B_PREPARED_PACK`, `ANTFLY_A4B_DROP_HOST_CACHE_AFTER_LOAD`, and the
 debugging split `ANTFLY_A4B_PIPELINE_STAGE`). The Metal long-prefill lane
-runs wherever it qualifies (eager, raw prompt, resident placement, which
-is the default on a 32 GB Mac) instead of behind `--a4b-metal-long-prefill`.
+runs wherever it qualifies (eager or unset `--mode`, raw prompt, resident
+placement, which is the default on a 32 GB Mac) instead of behind
+`--a4b-metal-long-prefill`.
 Mapping the generic `--backend-budget-mb` and `--kv-budget-mb` onto the A4B
 envelope is still to do: a non-null A4B request makes a non-A4B model fail
 to load, so the CLI must know the model first.
@@ -1449,8 +1450,15 @@ the pipeline lane uses) and debug timing remain.
   - 896-row chunks;
   - grouped device routes at any prompt length.
 
-  A 3000-token prompt prefills in 6.4 s warm, down from 13 s; llama.cpp
-  takes 2.3 s, and the long-prefill lane (now automatic where it qualifies) 3.4 s.
+  A 3000-token prompt prefilled in 6.4 s warm on that path, down from
+  13 s; llama.cpp takes 2.3 s. The long-prefill lane now also runs when
+  `--mode` is unset, which takes the same prompt from 5.3 to 4.3 s and a
+  2,460-token prose prompt from 4.3 to 3.6 s on a quiet M4 Max, with the
+  same ids and decode at 84 against 80 tok/s. Its fused split-head KV write
+  (`ANTFLY_METAL_PREFILL_SPLIT_HEADS_PAGES`) is off by default: on a prompt
+  of three or more 896-row chunks it gave a different continuation from the
+  separate head transforms, which match llama.cpp, and it measured no
+  faster. The cause is not found.
   Image TTFT fell from 1.92 s to 1.52 s (llama.cpp 0.76 s). Of that, the
   27-layer vision tower takes about 1.0 s warm.
 - E2B requests with media take the prepared whole-model runtime, as E4B's
@@ -1466,7 +1474,7 @@ Measured gaps that remain (M4 Max and GB10, warm):
 | Qwen3 0.6B Q4_K_M, Metal prefill 3k / 12k | 2.2 s / 11.3 s | 0.41 s / 3.1 s |
 | Qwen3 0.6B Q4_K_M, CUDA decode | 172 tok/s | 350 tok/s |
 | Qwen3 0.6B Q4_K_M, CUDA prefill 3.6k | 0.62 s | 0.2 s |
-| A4B, Metal prefill 3k | 6.4 s | 2.3 s |
+| A4B, Metal prefill 3k | 4.3 s | 2.3 s |
 | A4B, Metal image TTFT | 1.52 s | 0.76 s |
 | Qwen4, Metal decode | 46 tok/s | 68 tok/s |
 
