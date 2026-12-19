@@ -280,6 +280,13 @@ Restore encrypted data into an empty keyed handle with `db.importBackup()`
 or `db.importEncryptedFile()`. Use encrypted volumes for secondary indexes,
 artifacts, and scratch files. [Directory encryption](../../../zig/CAPI.md#encrypted-directory-primaries)
 
+`db.backup({ tables: ["orders"] })` and
+`db.backupToFile(path, { tables: ["orders"] })` include the default table and
+the requested named tables. Both produce **plaintext** even from a keyed
+database. Use `db.backupEncryptedFile(path, archiveKeyring, { tables: ["orders"] })`
+for streaming encrypted export. Keep import and restore buffers unchanged
+until the promise settles.
+
 A portable `.afb` backup (`backup()`) round-trips across storage kinds: it
 restores into either kind with the module-level `restore`/`restoreFile`, and
 imports into an *empty* database of either kind with `importBackup()`.

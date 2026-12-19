@@ -36,7 +36,8 @@ import enum
 import os
 import struct
 import threading
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -109,7 +110,7 @@ def _normalize_write(write: WriteLike) -> WriteIntent:
 
 
 def _coerce_value(value: Any) -> bytes:
-    if isinstance(value, (bytes, bytearray)):
+    if isinstance(value, bytes | bytearray):
         return bytes(value)
     if isinstance(value, str):
         return value.encode("utf-8")
@@ -156,7 +157,7 @@ def encode_batch_wire(writes: Sequence[WriteLike], sync_level: str = "write") ->
 
 
 def _validate_txn_id(txn_id: TxnID) -> bytes:
-    if not isinstance(txn_id, (bytes, bytearray)) or len(txn_id) != 16:
+    if not isinstance(txn_id, bytes | bytearray) or len(txn_id) != 16:
         raise TypeError("txn_id must be 16 bytes")
     return bytes(txn_id)
 
@@ -268,7 +269,7 @@ class Database:
     def _with_input(self, fn, data: bytes) -> None:
         handle = self._acquire()
         try:
-            sl, _keep = _ffi.make_slice(data)
+            sl = _ffi.borrow_slice(data)
             errors.raise_for_code(fn(ctypes.c_void_p(handle), sl))
         finally:
             self._release()
@@ -276,7 +277,7 @@ class Database:
     def _with_input_output(self, fn, data: bytes) -> bytes:
         handle = self._acquire()
         try:
-            sl, _keep = _ffi.make_slice(data)
+            sl = _ffi.borrow_slice(data)
             out = _ffi.AntflyBuffer()
             errors.raise_for_code(fn(ctypes.c_void_p(handle), sl, ctypes.byref(out)))
             return _ffi.take_buffer(out)
@@ -515,15 +516,30 @@ class Database:
 
     # -- backup / import ----------------------------------------------------
 
+    @contextmanager
+    def _backup_view(self, tables: list[str] | None) -> Iterator[memoryview]:
+        handle = self._acquire()
+        try:
+            out = _ffi.AntflyBuffer()
+            if tables is None:
+                code = self._lib.antfly_db_backup(ctypes.c_void_p(handle), ctypes.byref(out))
+            else:
+                scope = _ffi.borrow_slice(encode_json_input({"tables": tables}))
+                code = self._lib.antfly_db_backup_json(ctypes.c_void_p(handle), scope, ctypes.byref(out))
+            errors.raise_for_code(code)
+            with _ffi.sensitive_buffer(out) as view:
+                yield view
+        finally:
+            self._release()
+
     def backup(self, *, tables: list[str] | None = None) -> bytes:
         """Return a portable archive for either storage kind.
 
         ``tables`` explicitly scopes named tables; default is always included.
         Full backups fail if any table is unavailable, without omitting data.
         """
-        if tables is not None:
-            return self._with_input_output(self._lib.antfly_db_backup_json, encode_json_input({"tables": tables}))
-        return self._read_buffer(self._lib.antfly_db_backup)
+        with self._backup_view(tables) as view:
+            return bytes(view)
 
     def import_backup(self, backup: bytes) -> None:
         """Import a portable Antfly backup archive into this empty
@@ -546,7 +562,8 @@ class Database:
         if keyring is None:
             if not str(path).endswith(".afb"):
                 raise errors.InvalidArgumentError()
-            _write_file_atomically(os.fspath(path), self.backup(tables=tables))
+            with self._backup_view(tables) as view:
+                _write_file_atomically(os.fspath(path), view)
             return
         if not str(path).endswith(".afe"):
             raise errors.InvalidArgumentError()
@@ -1117,7 +1134,7 @@ def _archive_path(path: str | os.PathLike[str]) -> bytes:
     return encoded
 
 
-def _write_file_atomically(path: str, data: bytes) -> None:
+def _write_file_atomically(path: str, data: memoryview) -> None:
     import os
     import tempfile
 

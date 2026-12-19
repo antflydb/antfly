@@ -75,6 +75,19 @@ and `restore_file` take the destination's `storage=` too). `Storage.LITE`
 destinations still require a `.aflite` path client-side; `Storage.DIRECTORY`
 has no suffix requirement.
 
+`backup()` returns **plaintext** bytes even from a keyed database. The SDK
+borrows immutable archive bytes during `restore()` and `import_backup()`.
+For large backups, stream an encrypted `.afe` file with a separate keyring
+and import into a new keyed destination.
+
+```python
+db.backup_to_file("copy.afe", keyring=archive_keys, tables=["orders"])
+with antfly_embedded.create("restored.aflite", file_keyring=destination_keys) as restored:
+    restored.import_encrypted_file("copy.afe", keyring=archive_keys)
+```
+
+The default table is always included alongside the selected named tables.
+
 ## Embedded inference (no database)
 
 `antfly_embedded.Inference` runs the same embedded inference runtime as a

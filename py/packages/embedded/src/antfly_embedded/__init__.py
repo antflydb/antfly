@@ -538,7 +538,7 @@ def restore(
         raise errors.InvalidArgumentError()
     lib = _ffi.get_lib()
     c_opts = _restore_c_options(storage)
-    sl, _keep = _ffi.make_slice(bytes(backup))
+    sl = _ffi.borrow_slice(bytes(backup))
     out = _ffi.AntflyBuffer()
     code = lib.antfly_restore_backup_json(
         _ffi.path_to_bytes(path), _ctypes.byref(c_opts), sl, _ctypes.c_bool(replace), _ctypes.byref(out)

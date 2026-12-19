@@ -22,12 +22,15 @@
  * cases this complements).
  */
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import koffi from "koffi";
+import { expect, it, vi } from "vitest";
 import { createWithOptions, openWithOptions } from "../src/database.js";
 import { restore } from "../src/files.js";
+import { withArchive } from "../src/marshal.js";
+import { loadNative } from "../src/native.js";
 import { OpenMode, Storage } from "../src/types.js";
 import { describeWithLibrary } from "./helpers.js";
 
@@ -47,7 +50,7 @@ describeWithLibrary("restore into directory storage", () => {
       const first = await liteDb.artifactOriginCounts("", 1);
       expect(first.documents).toBe(1);
       expect(first.next).toBe("doc:b");
-      expect(await liteDb.artifactOriginCounts(first.next!, 1)).toEqual({
+      expect(await liteDb.artifactOriginCounts("doc:b", 1)).toEqual({
         documents: 1,
         next: null,
         enrichments: [],
@@ -139,6 +142,65 @@ describeWithLibrary("encrypted directory storage", () => {
 });
 
 describeWithLibrary("encrypted Lite storage", () => {
+  it("wipes a legacy archive after an asynchronous write fails", async () => {
+    const bytes = Buffer.from("private\0data");
+    const native = { ...loadNative(), bufferFreeZero: undefined };
+    const free = vi.spyOn(native, "bufferFree").mockImplementation(() => {
+      expect(bytes).toEqual(Buffer.alloc(bytes.length));
+    });
+    const out = { ptr: koffi.address(bytes), len: bytes.length };
+    await expect(
+      withArchive(native, out, async (data) => {
+        await Promise.resolve();
+        expect(Buffer.from(data).toString()).toEqual("private\0data");
+        throw new Error("failed write");
+      })
+    ).rejects.toThrow("failed write");
+    expect(free).toHaveBeenCalledOnce();
+  });
+
+  it("limits both in-memory and file exports to selected tables on an encrypted source", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "antfly-archive-scope-"));
+    try {
+      const fileKeyring = join(dir, "ring.json");
+      writeFileSync(
+        fileKeyring,
+        JSON.stringify({ active: "k", keys: [{ id: "k", key: randomBytes(32).toString("hex") }] }),
+        { mode: 0o600 }
+      );
+      const source = await createWithOptions(join(dir, "db.aflite"), { fileKeyring });
+      const selected = { tables: ["orders"] };
+      try {
+        await source.createTable("orders", {});
+        await source.createTable("private", {});
+        await source.batch([{ key: "default-key", value: { n: 1 } }], 1);
+        const file = join(dir, "selected.afb");
+        await source.backupToFile(file, selected);
+        const blocked = join(dir, "blocked.afb");
+        mkdirSync(blocked);
+        await expect(source.backupToFile(blocked, selected)).rejects.toThrow();
+        expect(readdirSync(dir).filter((name) => name.startsWith(".blocked.afb."))).toEqual([]);
+        for (const [i, bytes] of [await source.backup(selected), readFileSync(file)].entries()) {
+          const dest = await createWithOptions(join(dir, `copy-${i}.aflite`), { fileKeyring });
+          try {
+            await dest.importBackup(bytes);
+            expect(await dest.lookup("default-key")).toEqual({ n: 1 });
+            const tables = await dest.listTables();
+            expect(tables).toContain("orders");
+            expect(tables).not.toContain("private");
+          } finally {
+            await dest.close();
+          }
+        }
+        await expect(source.backup({ tables: ["missing"] })).rejects.toThrow();
+      } finally {
+        await source.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("requires a keyring for every connection to a mounted file", async () => {
     const dir = mkdtempSync(join(tmpdir(), "antfly-encrypted-"));
     const path = join(dir, "db.aflite");

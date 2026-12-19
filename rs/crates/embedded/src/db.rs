@@ -22,7 +22,7 @@ use antfly_embedded_sys::{self as sys, antfly_buffer, antfly_db, antfly_error_co
 use crate::error::{Error, Result};
 use crate::ffi::{
     HandleGate, borrow_slice, check, check_outcome, path_has_suffix, path_to_bytes,
-    path_to_cstring, take_buffer,
+    path_to_cstring, take_buffer, with_sensitive_buffer,
 };
 use crate::options::{GraphDirection, OpenOptions, WriteIntent};
 
@@ -408,14 +408,33 @@ impl Database {
     /// Returns a portable Antfly backup archive (`.afb`) of this database,
     /// which restores or imports into either storage kind.
     pub fn backup(&self) -> Result<Vec<u8>> {
-        self.read_buffer(|h, out| unsafe { sys::antfly_db_backup(h, out) })
+        self.with_backup(None, |data| Ok(data.to_vec()))
     }
 
     /// Export with optional {"tables":[...]} scope; default is always included.
     /// Full backups fail closed if any table is unavailable.
     pub fn backup_json(&self, options: impl AsRef<[u8]>) -> Result<Vec<u8>> {
-        self.with_input_output(options.as_ref(), |h, input, out| unsafe {
-            sys::antfly_db_backup_json(h, input, out)
+        self.with_backup(Some(options.as_ref()), |data| Ok(data.to_vec()))
+    }
+
+    pub(crate) fn with_backup<T>(
+        &self,
+        options: Option<&[u8]>,
+        consume: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        self.with_handle(|handle| {
+            let mut out = antfly_buffer::default();
+            let code = unsafe {
+                match options {
+                    Some(scope) => {
+                        sys::antfly_db_backup_json(handle, borrow_slice(scope), &mut out)
+                    }
+                    None => sys::antfly_db_backup(handle, &mut out),
+                }
+            };
+            check(code)?;
+            // The in-memory archive is plaintext even for an encrypted source.
+            unsafe { with_sensitive_buffer(out, consume) }
         })
     }
 

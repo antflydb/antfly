@@ -270,6 +270,10 @@ Closing a connection does not close another connection to the same file.
   `copy_stable_snapshot`, `pending_work_stats`, ...) parse those JSON
   payloads into typed structs, returning `TypedResult<T>` (an FFI error or a
   JSON decode error).
+- Portable `.afb` bytes are plaintext even from encrypted storage. For a
+  streaming encrypted copy, use `Database::backup_encrypted_file` with an
+  independent archive keyring and `Database::import_encrypted_file` on an
+  empty keyed destination.
 - `restore`/`restore_file` stage a portable `.afb` backup into a new
   database, of the storage kind `RestoreOptions::storage` selects (a
   backup of either kind restores into either kind); `Database::backup`/

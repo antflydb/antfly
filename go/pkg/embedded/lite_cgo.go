@@ -604,17 +604,39 @@ func (db *DB) ReplayGeneratedEnrichmentsJSON() ([]byte, error) {
 // Backup returns a portable Antfly backup archive (.afb) of this database,
 // which restores or imports into either storage kind.
 func (db *DB) Backup() ([]byte, error) {
-	return db.readBuffer(func(handle unsafe.Pointer, out *C.antfly_buffer) C.antfly_error_code {
-		return C.antfly_db_backup((*C.antfly_db)(handle), out)
-	})
+	return db.exportBackup(nil, false)
 }
 
 // BackupJSON exports a portable archive with an explicit optional table scope.
 // Default is always included. Full backups never silently omit unavailable tables.
 func (db *DB) BackupJSON(options []byte) ([]byte, error) {
-	return db.withInputOutput(options, func(handle unsafe.Pointer, input C.antfly_slice, out *C.antfly_buffer) C.antfly_error_code {
-		return C.antfly_db_backup_json((*C.antfly_db)(handle), input, out)
+	return db.exportBackup(options, true)
+}
+
+func (db *DB) exportBackup(options []byte, scoped bool) ([]byte, error) {
+	var archive []byte
+	err := db.withBackup(options, scoped, func(data []byte) error {
+		archive = append([]byte(nil), data...)
+		return nil
 	})
+	return archive, err
+}
+
+// consume must not retain the native view after it returns.
+func (db *DB) withBackup(options []byte, scoped bool, consume func([]byte) error) error {
+	var out C.antfly_buffer
+	err := db.withInput(options, func(handle unsafe.Pointer, input C.antfly_slice) C.antfly_error_code {
+		if scoped {
+			return C.antfly_db_backup_json((*C.antfly_db)(handle), input, &out)
+		}
+		return C.antfly_db_backup((*C.antfly_db)(handle), &out)
+	})
+	if err != nil {
+		return err
+	}
+	// Even encrypted storage produces plaintext .afb bytes.
+	defer C.antfly_buffer_free_zero(&out)
+	return consume(unsafe.Slice((*byte)(unsafe.Pointer(out.ptr)), int(out.len)))
 }
 
 // BackupEncryptedFile streams a database backup to a new .afe file. optionsJSON
@@ -694,8 +716,8 @@ func restoreBackupBytes(path string, backup []byte, opts RestoreOptions) error {
 	}
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
-	input, cleanup := makeCStringSlice(backup)
-	defer cleanup()
+	input := borrowInput(backup)
+	defer runtime.KeepAlive(backup)
 
 	var out C.antfly_buffer
 	if err := check(C.antfly_restore_backup_json(cPath, &cOpts, input, C.bool(opts.Replace), &out)); err != nil {
@@ -1401,9 +1423,8 @@ func (db *DB) withInput(input []byte, fn func(unsafe.Pointer, C.antfly_slice) C.
 	}
 	defer release()
 	defer runtime.KeepAlive(db)
-	cInput, cleanup := makeCStringSlice(input)
-	defer cleanup()
-	return check(fn(handle, cInput))
+	defer runtime.KeepAlive(input)
+	return check(fn(handle, borrowInput(input)))
 }
 
 func (db *DB) withInputOutput(input []byte, fn func(unsafe.Pointer, C.antfly_slice, *C.antfly_buffer) C.antfly_error_code) ([]byte, error) {
@@ -1450,6 +1471,15 @@ func (db *DB) graphLookup(indexName, key, edgeType string, direction uint8, fn f
 		return nil, err
 	}
 	return takeBuffer(out), nil
+}
+
+// borrowInput passes pointer-free bytes by value for one synchronous cgo
+// call. Never store this slice in a native array or retain it after return.
+func borrowInput(input []byte) C.antfly_slice {
+	if len(input) == 0 {
+		return C.antfly_slice{}
+	}
+	return C.antfly_slice{ptr: (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(input))), len: C.size_t(len(input))}
 }
 
 func makeCStringSlice(input []byte) (C.antfly_slice, func()) {

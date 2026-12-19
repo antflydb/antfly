@@ -154,6 +154,18 @@ use the CLI's authenticated AFE export with an independent archive keyring.
 
 ## Backup and Restore
 
+An in-memory `.afb` contains plaintext even when the database is encrypted.
+Release successful `antfly_db_backup` and `antfly_db_backup_json` outputs with
+`antfly_buffer_free_zero`. The Python, Go, Rust and Node bindings wipe the
+native allocation after copying the caller's result or completing the file
+write. The caller owns any returned plaintext copy. Keep input bytes unchanged
+until an import or restore returns, including until a Node promise settles.
+
+The file helpers write from the native archive buffer directly. That buffer
+still holds the full `.afb`. For large exports or an independently encrypted
+copy use `antfly_db_backup_encrypted_file` and `antfly_db_import_encrypted_file`
+with a separate archive keyring.
+
 Portable `.afb` backups are storage-neutral:
 
 - `antfly_db_backup` writes a backup of the entire embedded database.

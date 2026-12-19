@@ -239,6 +239,11 @@ or a normal Antfly directory (`StorageDirectory`); every method works on
 either. `CreateWithOptions` only creates `.aflite` files; open a missing
 directory path to create one.
 
+A portable `.afb` contains plaintext even from encrypted storage. Keep the
+input slice unchanged until `ImportBackup` or `Restore` returns. For a
+streaming encrypted copy, use `BackupEncryptedFile` with an independent
+archive keyring and `ImportEncryptedFile` on an empty keyed destination.
+
 Use `Backup` or `BackupToFile` to write a portable `.afb` archive of the entire
 database. Use `Restore` or `RestoreFile` to create a new database from one
 without publishing a partial target on failure; `RestoreOptions.Storage`

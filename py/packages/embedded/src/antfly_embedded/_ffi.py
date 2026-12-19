@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import ctypes
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 from ._library import LibraryNotFoundError, find_library
 
@@ -57,8 +59,10 @@ __all__ = [
     "load_library",
     "get_lib",
     "validate_abi",
+    "borrow_slice",
     "make_slice",
     "take_buffer",
+    "sensitive_buffer",
     "path_to_bytes",
     "slice_to_bytes",
 ]
@@ -582,8 +586,22 @@ def validate_abi() -> None:
         )
 
 
+def borrow_slice(data: bytes) -> AntflySlice:
+    """Pin immutable input for a synchronous, read-only antfly_slice call."""
+    if type(data) is not bytes:
+        data = memoryview(data).tobytes()
+    if not data:
+        return AntflySlice()
+    # View the pointer slot, not the payload. ctypes keeps the c_char_p
+    # and its bytes alive through the slice. The explicit length includes
+    # embedded NULs. Never pass this pointer to code that wipes its input.
+    owner = ctypes.c_char_p(data)
+    ptr = ctypes.POINTER(ctypes.c_uint8).from_buffer(owner)
+    return AntflySlice(ptr=ptr, len=len(data))
+
+
 def make_slice(data: bytes) -> tuple[AntflySlice, object]:
-    """Build an antfly_slice borrowing `data`.
+    """Copy `data` into a writable buffer for an antfly_slice.
 
     Returns the slice and a keep-alive object; the caller must keep the
     keep-alive object referenced for the duration of the call (it owns the
@@ -609,6 +627,27 @@ def take_buffer(buf: AntflyBuffer) -> bytes:
         return ctypes.string_at(buf.ptr, buf.len)
     finally:
         get_lib().antfly_buffer_free(ctypes.byref(buf))
+
+
+@contextmanager
+def sensitive_buffer(buf: AntflyBuffer) -> Iterator[memoryview]:
+    """Consume a successful native output and wipe it even on write failure."""
+    lib = get_lib()
+    try:
+        raw = (
+            (ctypes.c_uint8 * buf.len).from_address(ctypes.addressof(buf.ptr.contents)) if buf.ptr and buf.len else b""
+        )
+        with memoryview(raw).cast("B").toreadonly() as view:
+            yield view
+    finally:
+        wipe = getattr(lib, "antfly_buffer_free_zero", None)
+        if wipe is not None:
+            wipe(ctypes.byref(buf))
+        else:
+            # Older ABI-compatible libraries only provide the ordinary free.
+            if buf.ptr and buf.len:
+                ctypes.memset(buf.ptr, 0, buf.len)
+            lib.antfly_buffer_free(ctypes.byref(buf))
 
 
 def path_to_bytes(path: str | os.PathLike[str]) -> bytes:

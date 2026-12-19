@@ -938,6 +938,15 @@ the archive cipher. [Embedded database backup API](CAPI.md)
 | 512 | AFB | 33,735,474 | 3.48 s | 342.6 MiB |
 | 512 | AFE | 33,739,202 | 1.72 s | 108.0 MiB |
 
+For plaintext `.afb` exports the [embedded bindings](CAPI.md#backup-and-restore)
+write directly from the native archive buffer and wipe it on release.
+The C exporter still materializes the archive. The Go and Python import and
+restore bindings borrow the input for the synchronous call. In a local
+CPython 3.12 check, creating a borrowed slice of an existing 64 MiB
+`bytes` value used about 2 KiB of traced allocations. The previous ctypes
+copy allocated another 64 MiB. This measures input preparation only.
+[Buffer ownership tests](../py/packages/embedded/tests/test_archive_buffers.py)
+
 Embedded clients can restore an encrypted multi-table archive without a scratch
 directory. The importer writes authenticated records into the unpublished
 destination and verifies both the AFB digest and AFE terminator before activating

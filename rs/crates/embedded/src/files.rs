@@ -167,21 +167,21 @@ fn write_file_atomically(path: &Path, data: &[u8]) -> Result<()> {
             .unwrap_or_default()
     ));
 
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    // Only remove a temporary file after this call created it.
+    let mut file = options.open(&tmp_path).map_err(|_| Error::Internal)?;
     let write_result = (|| -> std::io::Result<()> {
         use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)?;
         file.write_all(data)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
         file.sync_all()
     })();
+    drop(file);
 
     if write_result.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
@@ -202,7 +202,6 @@ impl Database {
         if !path_has_suffix(path, ".afb") {
             return Err(Error::InvalidArgument);
         }
-        let backup = self.backup()?;
-        write_file_atomically(path, &backup)
+        self.with_backup(None, |data| write_file_atomically(path, data))
     }
 }

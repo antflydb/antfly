@@ -33,6 +33,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 )
 
 func TestBundledCABIHeaderMatchesSourceTree(t *testing.T) {
@@ -2896,6 +2897,58 @@ func TestResolverIdentityManagement(t *testing.T) {
 	}
 	if deleted, err := db.DropResolverIdentity("concepts"); err != nil || deleted {
 		t.Fatalf("repeat drop: %v %v", deleted, err)
+	}
+}
+
+func TestPortableArchiveBuffers(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Create(filepath.Join(dir, "source.aflite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.BatchJSON([]byte(`{"inserts":{"row":{"value":"roundtrip"}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "export.afb")
+	if err := db.BackupToFile(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := RestoreFile(filepath.Join(dir, "file.aflite"), file, RestoreOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, scoped := range []bool{false, true} {
+		var archive []byte
+		if scoped {
+			archive, err = db.BackupJSON([]byte(`{"tables":["default"]}`))
+		} else {
+			archive, err = db.Backup()
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		view := borrowInput(archive)
+		if len(archive) == 0 || unsafe.Pointer(view.ptr) != unsafe.Pointer(&archive[0]) || int(view.len) != len(archive) {
+			t.Fatal("archive input is not borrowed intact")
+		}
+		original := bytes.Clone(archive)
+		if err := Restore(filepath.Join(dir, fmt.Sprintf("restore-%t.aflite", scoped)), archive, RestoreOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		dest, err := Create(filepath.Join(dir, fmt.Sprintf("import-%t.aflite", scoped)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dest.Close()
+		if err := dest.ImportBackup(archive); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(archive, original) {
+			t.Fatal("modified archive input")
+		}
+		if row, err := dest.LookupJSON("row"); err != nil || !bytes.Contains(row, []byte("roundtrip")) {
+			t.Fatalf("unexpected recovery: %v", err)
+		}
 	}
 }
 

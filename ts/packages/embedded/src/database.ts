@@ -41,6 +41,7 @@ import {
   toRawBytes,
   txnIdBytes,
   type Uint64Like,
+  withArchive,
 } from "./marshal.js";
 import { loadNative, type NativeLibrary, storageKind } from "./native.js";
 import { SqlError } from "./sql-types.js";
@@ -427,8 +428,29 @@ export class Database implements AsyncDisposable {
   // --- Backup / import ---
 
   /** Returns a portable Antfly backup archive (.afb) of this database, which restores or imports into either storage kind. */
-  backup(): Promise<Buffer> {
-    return this.#invokeBuffer(this.#native.dbBackup);
+  backup(options: { tables?: string[] } = {}): Promise<Buffer> {
+    return this.#withBackup(options, (bytes) => Buffer.from(bytes));
+  }
+
+  async #withBackup<T>(
+    options: { tables?: string[] },
+    consume: (bytes: Uint8Array) => T | Promise<T>
+  ): Promise<T> {
+    const { tables } = options;
+    if (tables !== undefined && !Array.isArray(tables))
+      throw new InvalidArgumentError("Expected a table list");
+    const scope = tables === undefined ? undefined : jsonSlice({ tables });
+    return this.#run(async (handle) => {
+      const out = newBufferOut();
+      if (scope) {
+        const fn = this.#native.dbBackupJson;
+        if (!fn) throw new UnsupportedError("Loaded libantfly lacks scoped database backups");
+        checkCode(await callAsync(fn, handle, scope, out));
+      } else {
+        checkCode(await callAsync(this.#native.dbBackup, handle, out));
+      }
+      return withArchive(this.#native, out, consume);
+    });
   }
 
   /** Imports a portable Antfly backup archive into this empty database. OutcomeUnknown means the live handle adopted the imported generation, but crash durability could not be confirmed; inspect the handle and do not retry automatically. */
@@ -458,9 +480,9 @@ export class Database implements AsyncDisposable {
     await this.#invokeCode(fn, path, keyring, stagingDir);
   }
 
-  async backupToFile(path: string): Promise<void> {
+  async backupToFile(path: string, options: { tables?: string[] } = {}): Promise<void> {
     if (!path.endsWith(".afb")) throw new InvalidArgumentError("path must end with .afb");
-    await writeFileAtomically(path, await this.backup());
+    await this.#withBackup(options, (bytes) => writeFileAtomically(path, bytes));
   }
 
   // --- Documents ---
@@ -940,20 +962,25 @@ const finalizationRegistry = new FinalizationRegistry<{ native: NativeLibrary; h
   }
 );
 
-async function writeFileAtomically(path: string, data: Buffer, mode = 0o600): Promise<void> {
+async function writeFileAtomically(path: string, data: Uint8Array, mode = 0o600): Promise<void> {
   const dir = dirname(path);
   const tmpPath = join(
     dir,
     `.${basename(path)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
   );
-  const handle = await fsp.open(tmpPath, "w", mode);
+  const handle = await fsp.open(tmpPath, "wx", mode);
   try {
-    await handle.writeFile(data);
-    await handle.sync();
-  } finally {
-    await handle.close();
+    try {
+      await handle.writeFile(data);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await fsp.rename(tmpPath, path);
+  } catch (error) {
+    await fsp.rm(tmpPath, { force: true });
+    throw error;
   }
-  await fsp.rename(tmpPath, path);
 }
 
 async function openOrCreate(path: string, opts: OpenOptions, create: boolean): Promise<Database> {

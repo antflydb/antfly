@@ -31,11 +31,9 @@ func (db *DB) BackupToFile(path string) error {
 	if !strings.HasSuffix(path, ".afb") {
 		return InvalidArgument
 	}
-	backup, err := db.Backup()
-	if err != nil {
-		return err
-	}
-	return writeFileAtomically(path, backup, 0o600)
+	return db.withBackup(nil, false, func(data []byte) error {
+		return writeFileAtomically(path, data, 0o600)
+	})
 }
 
 // CopyStableSnapshotFile opens srcPath read-only, copies a stable physical

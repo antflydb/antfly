@@ -282,6 +282,42 @@ fn encrypted_lite_requires_credentials_for_each_connection() {
         drop(peer);
         db.batch_json(r#"{"inserts":{"record":{"title":"encrypted archive"}}}"#)
             .unwrap();
+        let portable = dir.join("portable.afb");
+        db.backup_to_file(&portable).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(portable.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+        let from_file = Database::create(dir.join("file.aflite"), &keyed).unwrap();
+        from_file
+            .import_backup(std::fs::read(portable).unwrap())
+            .unwrap();
+        assert!(
+            String::from_utf8(from_file.lookup_json("record").unwrap())
+                .unwrap()
+                .contains("encrypted archive")
+        );
+        drop(from_file);
+        for (name, bytes) in [
+            ("full", db.backup().unwrap()),
+            (
+                "scoped",
+                db.backup_json(r#"{"tables":["default"]}"#).unwrap(),
+            ),
+        ] {
+            let target = dir.join(format!("{name}.aflite"));
+            let imported = Database::create(&target, &keyed).unwrap();
+            imported.import_backup(&bytes).unwrap();
+            drop(imported);
+            drop(bytes);
+            let reopened = Database::open(&target, &keyed).unwrap();
+            assert!(
+                String::from_utf8(reopened.lookup_json("record").unwrap())
+                    .unwrap()
+                    .contains("encrypted archive")
+            );
+        }
         let archive = dir.join("logical.afe");
         db.backup_encrypted_file(&archive, &ring, []).unwrap();
         let recovered = Database::create(dir.join("restored.aflite"), &keyed).unwrap();

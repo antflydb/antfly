@@ -206,6 +206,7 @@ export interface NativeLibrary {
 
   dbClose: KoffiFunc<(handle: unknown) => void>;
   bufferFree: KoffiFunc<(buffer: object) => void>;
+  bufferFreeZero?: KoffiFunc<(buffer: object) => void>;
 
   dbSqlJson: KoffiFunc<(handle: unknown, request: object, out: object) => number>;
   dbGraphCatalogJson?: KoffiFunc<(handle: unknown, request: object, out: object) => number>;
@@ -232,6 +233,7 @@ export interface NativeLibrary {
   dbStatusJson: KoffiFunc<(handle: unknown, out: object) => number>;
   dbCapabilitiesJson: KoffiFunc<(handle: unknown, out: object) => number>;
   dbBackup: KoffiFunc<(handle: unknown, out: object) => number>;
+  dbBackupJson?: KoffiFunc<(handle: unknown, options: object, out: object) => number>;
   dbBackupEncryptedFile?: KoffiFunc<
     (handle: unknown, path: string, keyring: string, options: object) => number
   >;
@@ -533,6 +535,22 @@ function buildNative(): NativeLibrary {
     liteOpenWithKeyring = undefined;
     liteCreateWithKeyring = undefined;
   }
+  let bufferFreeZero: NativeLibrary["bufferFreeZero"];
+  try {
+    bufferFreeZero = f("antfly_buffer_free_zero", "void", [koffi.pointer(AntflyBuffer)]);
+  } catch {
+    bufferFreeZero = undefined;
+  }
+  let dbBackupJson: NativeLibrary["dbBackupJson"];
+  try {
+    dbBackupJson = f("antfly_db_backup_json", "uint32_t", [
+      PAntflyDb,
+      AntflySlice,
+      PAntflyBufferOut,
+    ]);
+  } catch {
+    dbBackupJson = undefined;
+  }
   let dbBackupEncryptedFile: NativeLibrary["dbBackupEncryptedFile"];
   let dbImportEncryptedFile: NativeLibrary["dbImportEncryptedFile"];
   try {
@@ -652,6 +670,8 @@ function buildNative(): NativeLibrary {
 
     dbStatusJson: f("antfly_db_status_json", "uint32_t", [PAntflyDb, PAntflyBufferOut]),
     dbCapabilitiesJson: f("antfly_db_capabilities_json", "uint32_t", [PAntflyDb, PAntflyBufferOut]),
+    bufferFreeZero,
+    dbBackupJson,
     dbBackupEncryptedFile,
     dbImportEncryptedFile,
     dbBackup: f("antfly_db_backup", "uint32_t", [PAntflyDb, PAntflyBufferOut]),
