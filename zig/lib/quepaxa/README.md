@@ -1290,16 +1290,30 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
-On December 18, 2026, the [extended public matrix](../../e2e/antfly/README.md#matched-public-route-observations)
-passed all 148 tests in one run on macOS arm64. The runner used 74 scenarios
+On December 19, 2026, the [extended public matrix](../../e2e/antfly/README.md#matched-public-route-observations)
+passed all 154 tests in one run on macOS arm64. The runner used 77 scenarios
 with both Raft and QuePaxa for data and metadata. Of 249 public database
 operations, 241 succeeded on both engines and eight returned the
 [expected rejections](../../e2e/antfly/replication_matrix.py) on both.
 The CLI, data servers and metadata servers used one ReleaseFast executable
 built with `-Dstrip=true` and SHA-256
-`24f14e2ae93284a7bb8ae052df75b8006db61c597fad0cb42c4dfe94bd243129`.
+`59b7a2a0edbf0316b39c68214e76873a38ac303415ddcc7ba001b2b8db9d9b35`.
 Run with `--include-recovery` and Wasmtime C API v45.0.2 to include the
-SQL extension and recovery cases. The passing run took 52 minutes 47 seconds.
+SQL extension and recovery cases. The passing run took 54 minutes 35 seconds.
+The [route report](../../bench/consensus/results/hosted-public-matrix-2026-12-19-macos-arm64.json)
+records the role and scenario for each observation. The same binary passed
+[16 matched performance and failover trials](../../bench/consensus/README.md#paired-releasefast-results-on-macos-arm64-december-19).
+The independent-document workload favored QuePaxa in both rounds. Shared
+document performance varied by round, and QuePaxa used more resident memory.
+
+The restore scenarios exercise two availability boundaries. A restore poll
+that loses its catalog proof can return HTTP 503 without authorizing a
+mutation retry. A backup freeze rejected before dispatch retries under the
+same fence and request deadline. An unknown commit outcome still stops the
+freeze attempt. After cold restart the truncate scenario reads both related
+tables before checking that a single parent delete fails with SQLSTATE 23503.
+A separate privacy check simulates a lost scan reply and verifies that the
+client finds the accepted scan ID without submitting a second request.
 
 The matrix checks outcomes within each workflow's deadline. Earlier runs
 observed read timeouts, temporary projection unavailability and delayed
