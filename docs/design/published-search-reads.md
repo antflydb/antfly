@@ -55,11 +55,35 @@ Run `test_hourly_failover.py` with the same binary and environment.
 Require a pre-election floor to work on the surviving majority, a new
 batch to advance logical time there, and the restarted node to honor
 that newer floor. Check each hourly histogram and every participant.
-Use no client retries after election. Keep online split and restore
-lineage validation as separate gates.
+Replace the metadata leader in the same cluster and require another
+successful at-least read, a new committed batch and a later logical
+instant. Repeat the read after the metadata process returns. Use no
+client retries after election. Keep online split and restore lineage
+validation as separate gates.
 
 
 ## Release evidence and remaining cases
+
+- December 18, main after `b57f293cd8`. A 503 TopologyChanged with a
+  catalog acknowledgment during admit now enters the existing bounded
+  route refresh path. No owner handle exists at that point. Rejections
+  without an acknowledgment or after execution do not authorize replay.
+  Run `zig build antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-api-owner-authorization-test -Dstrip=true -j1`.
+  All 112 tests passed with zero reported leaks. On a qualification
+  build, set `ANTFLY_STATEMENT_PHASES=1` to distinguish failure during
+  scan admission, routing and row retrieval without logging key bounds.
+  The 120k / 16-shard / 400-rotation run on this binary passed all 910
+  reads at 3.02 reads/s, read p99 3000 ms, batch p99 1582 ms. All 424
+  transactions retired with none pending. No scan failure recurred.
+  One fresh cluster returned 503 through the 90-second activation
+  deadline before testing elections. Three subsequent traced clusters
+  each passed both elections, including seven refused pins and one
+  topology change in total. No query 500 appeared in those logs.
+  Two more clusters with strict startup checks activated in 22.270 s
+  and 50.554 s, then passed both elections. The test now rejects startup
+  HTTP 500s immediately and reports bounded error categories on failure.
+  Keep the activation deadline failure open independently of elections.
+
 
 - December 18, main after `b47ab949ac`. Extended the election scenario
   to replace the metadata leader and require advancement under the

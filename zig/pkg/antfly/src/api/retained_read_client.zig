@@ -461,7 +461,13 @@ pub const Client = struct {
             } else "unclassified";
             std.log.warn("retained read rejected operation={s} status={} catalog_ack={} reason={s}", .{ @tagName(request.operation), response.status, std.mem.eql(u8, response.header(metadata.catalog_route_fence_ack_header) orelse "", metadata.catalog_route_fence_ack_value), reason });
             self.poisoned = true;
-            if (unpublishedAdmissionBusy(request.operation, response.status, std.mem.eql(u8, response.header(metadata.catalog_route_fence_ack_header) orelse "", metadata.catalog_route_fence_ack_value), response.body)) return error.ReadUnavailable;
+            const acknowledged = std.mem.eql(u8, response.header(metadata.catalog_route_fence_ack_header) orelse "", metadata.catalog_route_fence_ack_value);
+            // Admit creates no handle. Only a canonical refusal before
+            // capture may return to the coordinator's topology loop. A
+            // busy retry would keep using the same invalid route.
+            if (request.operation == .admit and response.status == 503 and acknowledged and std.mem.eql(u8, response.body, "TopologyChanged"))
+                return error.TopologyChanged;
+            if (unpublishedAdmissionBusy(request.operation, response.status, acknowledged, response.body)) return error.ReadUnavailable;
             return error.RetainedReadRestartRequired;
         }
         if (request.privacy_policy_version) |version| if (!std.mem.allEqual(u8, &version, 0)) {
@@ -949,6 +955,11 @@ fn consumerTests() type {
                 .{ .status = 409 },
                 .{ .body = "RelationalCheckViolation\n" },
                 .{ .body = "PrivateProviderSecret" },
+                .{ .operation = .admit, .status = 503, .body = "TopologyChanged", .expected = error.TopologyChanged },
+                .{ .operation = .admit, .status = 503, .body = "TopologyChanged", .ack = false },
+                .{ .operation = .admit, .status = 409, .body = "TopologyChanged" },
+                .{ .operation = .ranked_temporal, .status = 503, .body = "TopologyChanged" },
+
                 .{ .operation = .ranked_prepare, .status = 503, .body = "ReadUnavailable", .expected = error.ReadUnavailable },
                 .{ .operation = .ranked_pin, .status = 503, .body = "ReadUnavailable", .expected = error.ReadUnavailable },
                 .{ .operation = .ranked_pin, .status = 503, .body = "ReadUnavailable", .ack = false },

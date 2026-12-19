@@ -254,6 +254,26 @@ fn statementPhase(clock: anytype, start: u64, phase: []const u8, ordinal: usize)
     }
 }
 
+// Record only the failing phase. Never log the table or key bounds.
+const ScanTrace = struct {
+    started: u64 = 0,
+    phase: []const u8 = "scan_start",
+
+    fn start(clock: anytype) ScanTrace {
+        return if (comptime qualify_statement) .{ .started = clock.monotonicNs() } else .{};
+    }
+
+    fn enter(self: *ScanTrace, phase: []const u8) void {
+        if (comptime qualify_statement) self.phase = phase;
+    }
+
+    fn failed(self: ScanTrace, clock: anytype) void {
+        if (comptime qualify_statement) {
+            statementPhase(clock, self.started, self.phase, 0);
+        }
+    }
+};
+
 fn benchQueryApiPhaseProfileEnabled() bool {
     return std.c.getenv("ANTFLY_BENCH_QUERY_API_PHASES\x00") != null or
         std.c.getenv("ANTFLY_BENCH_QUERY_PROFILE_EVERY\x00") != null;
@@ -5467,6 +5487,8 @@ pub const ProvisionedTableReadSource = struct {
         sink: ScanStreamSink,
     ) !bool {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
+        var trace = ScanTrace.start(self);
+        errdefer trace.failed(self);
         try self.ensureHotStandbyReadAllowed(consistency);
         if (try ordered_rows.isIndexScan(alloc, opts)) {
             var result = (try scan(ptr, alloc, table_name, from_key, to_key, opts, consistency)) orelse return false;
@@ -5477,6 +5499,7 @@ pub const ProvisionedTableReadSource = struct {
         }
         var attempt: usize = 0;
         retry: while (attempt < topology_read_attempt_limit) : (attempt += 1) {
+            trace.enter("scan_prepare");
             var prepared = try self.prepareRoutedSpanRead(alloc, table_name, from_key, to_key, .{ .scan = .{ .from_key = from_key, .to_key = to_key, .opts = opts } }, consistency, .general);
             defer prepared.deinit();
             const group_ids = prepared.group_ids;
@@ -5490,7 +5513,9 @@ pub const ProvisionedTableReadSource = struct {
                     group_opts.limit = opts.limit - stream.lines;
                 }
                 _ = group_route;
+                trace.enter("scan_local_owner");
                 const local_source = try self.groupLocalSourceForGroup(alloc, group_id, table_name, .{}, null);
+                trace.enter("scan_rows");
                 const found = local_source.scanGroupLocalStream(alloc, group_id, table_name, from_key, to_key, group_opts, .stale, stream.sink()) catch |err| switch (err) {
                     error.ResidentDbRetryRequired => {
                         if (stream.started) return err;
@@ -7094,13 +7119,18 @@ pub const ProvisionedTableReadSource = struct {
         sink: ScanStreamSink,
     ) !bool {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
+        var trace = ScanTrace.start(self);
+        errdefer trace.failed(self);
         try self.ensureHotStandbyReadAllowed(consistency);
         var attempt: usize = 0;
         while (attempt < topology_read_attempt_limit) : (attempt += 1) {
+            trace.enter("scan_admission");
             var read_activity = try self.prepareKnownGroupRead(alloc, group_id, table_name, .{ .scan = .{ .from_key = from_key, .to_key = to_key, .opts = opts } }, consistency, .general, 0);
             defer if (read_activity) |*activity| activity.deinit();
             var stream = ScanStartOnce{ .downstream = sink };
+            trace.enter("scan_mount");
             const local_source = try self.groupLocalSourceForGroup(alloc, group_id, table_name, .{}, null);
+            trace.enter("scan_rows");
             const found = local_source.scanGroupLocalStream(alloc, group_id, table_name, from_key, to_key, opts, .stale, stream.sink()) catch |err| switch (err) {
                 error.ResidentDbRetryRequired => {
                     if (stream.started) return err;
@@ -8995,11 +9025,15 @@ pub const HostedProvisionedTableReadSource = struct {
         sink: ScanStreamSink,
     ) !bool {
         const hosted: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
+        var trace = ScanTrace.start(hosted);
+        errdefer trace.failed(hosted);
+        trace.enter("scan_catalog");
         var routing_session = try table_catalog.RoutingSession.initForRoute(alloc, hosted.catalog, table_name, .{ .span = .{ .from_key = from_key, .to_key = to_key } }, scanRoutingDeadline(hosted.catalog, opts));
         defer routing_session.deinit();
         var routed_source = hosted.*;
         routed_source.catalog = routing_session.catalog();
         const self = &routed_source;
+        trace.enter("scan_snapshot");
         var route_snapshot = try table_catalog.routedSpanSnapshotUntil(alloc, self.catalog, table_name, from_key, to_key, scanRoutingDeadline(self.catalog, opts));
         defer route_snapshot.deinit(alloc);
         const group_ids = route_snapshot.group_ids;
@@ -9019,14 +9053,17 @@ pub const HostedProvisionedTableReadSource = struct {
                 if (stream.lines >= opts.limit) break;
                 group_opts.limit = opts.limit - stream.lines;
             }
+            trace.enter("scan_route");
             var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(opts)), group_id, routePolicyForConsistency(consistency))) orelse return false;
             defer route.deinit(alloc);
             switch (route) {
                 .local => {
+                    trace.enter("scan_local_owner");
                     const local_source = try self.groupLocalSourceForGroup(alloc, group_id, table_name, .{}, null);
                     if (!(try local_source.scanGroupLocalStream(alloc, group_id, table_name, from_key, to_key, group_opts, consistency, group_sink))) return false;
                 },
                 .remote => |remote| {
+                    trace.enter("scan_remote_owner");
                     if (!(try scanRemoteToSink(
                         self.internalExecutor(),
                         alloc,

@@ -15,6 +15,8 @@
 
 """Run the activated histogram through a real Raft owner replacement."""
 
+from collections import Counter
+
 import os
 import re
 import time
@@ -25,6 +27,26 @@ import test_backup_restore as backup
 from test_hourly_statement import histogram_errors
 
 replicated_cluster = backup.three_by_three_backup_cluster
+
+
+def activation_errors(cluster):
+    # A pending migration and a completed migration with unavailable
+    # readers need different investigations. Keep only error classes.
+    counts = Counter()
+    for path in cluster.metadata_log_paths + cluster.data_log_paths:
+        with path.open("rb") as stream:
+            stream.seek(max(0, path.stat().st_size - 65536))
+            for line in stream:
+                for stage, marker in (
+                    ("activation", b"statement activation deferred"),
+                    ("read", b"public table query read failed"),
+                    ("execution", b"public table query execution failed"),
+                ):
+                    if marker in line:
+                        match = re.search(rb"\berr=(?:error\.)?([A-Za-z0-9_]+)", line)
+                        if match:
+                            counts[(stage, match[1].decode("ascii"))] += 1
+    return counts.most_common(12)
 
 
 @pytest.mark.skipif(
@@ -92,20 +114,31 @@ def test_hourly_owner_replacement(replicated_cluster):
         _, groups = topology
         print("hourly replicated", flush=True)
         urls = [u + table for u in cluster.data_api_urls]
-        deadline = time.monotonic() + 90
+        activation_started = time.monotonic()
+        deadline = activation_started + 90
         while True:
             response = s.post(urls[0] + "/query", json=query, timeout=10)
             payload = response.json() if response.ok else {}
             result = payload.get("responses", [payload])[0]
-            if result.get("profile", {}).get("statement_read_time"):
-                break
-            assert time.monotonic() < deadline, (
+            # A transient internal failure must not be hidden by setup polling.
+            assert (
+                response.status_code in (200, 409, 503)
+                and result.get("status", 200) in (200, 409, 503)
+                and time.monotonic() < deadline
+            ), (
                 "activation",
                 response.status_code,
                 result.get("status"),
+                activation_errors(cluster),
             )
+            if result.get("profile", {}).get("statement_read_time"):
+                assert result["status"] == 200
+                break
             time.sleep(0.5)
-        print("hourly activated", flush=True)
+        print(
+            f"hourly activated elapsed_s={time.monotonic() - activation_started:.3f}",
+            flush=True,
+        )
         keys = ["a", "m", "z", "愛", "\x07", "ѐ"]
 
         def write(node, hour):
