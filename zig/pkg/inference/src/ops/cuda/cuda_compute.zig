@@ -32152,7 +32152,22 @@ fn noteGqaAttentionLaunch(self: *CudaCompute, comptime compressed_paged: bool, l
     }
 }
 
-fn launchDenseGqaRequest(self: *CudaCompute, request: *const kernels_mod.GqaAttentionRequest) !kernels_mod.GqaAttentionLaunchKind {
+fn launchDenseGqaRequest(self: *CudaCompute, request: *const kernels_mod.GqaAttentionRequest, step_scalars: ?buffer_mod.DeviceBuffer) !kernels_mod.GqaAttentionLaunchKind {
+    // A planned decode step's dense attention reads its length and position
+    // from the step's words: the kernel ignores kv_seq_len/query_position_offset/
+    // total_sequence_len whenever decode_scalars is non-null, so pin them to
+    // one fixed value here. Otherwise the real, ever-growing lengths would be
+    // baked byte-for-byte into the captured graph node and no two decode
+    // steps' recordings would ever fingerprint the same, which is what kept
+    // this launch from ever reaching a relaunchable frame.
+    if (step_scalars) |bank| {
+        var scalar = request.*;
+        scalar.kv_seq_len = 1;
+        scalar.query_position_offset = 0;
+        scalar.total_sequence_len = 1;
+        scalar.decode_scalars = bank;
+        return self.kernels.launchGqaAttentionDecodeScalarsF32(&self.ctx, &scalar);
+    }
     if (cudaDebugDecodeScalarsReady(self)) {
         var scalar = request.*;
         scalar.decode_scalars = self.debug_cuda_decode_scalars;
@@ -32234,6 +32249,20 @@ fn gqaDenseAttention(
     var prefill_profile_scope = beginPrefillProfile(self, .attention, q_seq_len);
     defer if (prefill_profile_scope) |*scope| scope.end();
 
+    // Offer the step's words for a decode-shaped call; ineligible shapes
+    // (batch/mask/bias/sliding-window/kv_position_offset) fall back to the
+    // ordinary host-scalar launch and break the step instead of risking a
+    // kernel that would not actually read decode_scalars for this shape.
+    const step_scalars: ?buffer_mod.DeviceBuffer = if (plan_frame_mod.stepAttentionScalars(self, kv_seq_len, total_sequence_len)) |bank|
+        if (batch == 1 and q_seq_len == 1 and bias_mode == 0 and mask_len == 0 and sliding_window == 0 and kv_position_offset == 0)
+            bank
+        else step: {
+            plan_frame_mod.breakStep(self);
+            break :step null;
+        }
+    else
+        null;
+
     const attention_launch = launchDenseGqaRequest(self, &.{
         .dst = device,
         .q = q_tensor.buffer,
@@ -32253,7 +32282,7 @@ fn gqaDenseAttention(
         .total_sequence_len = mask_sequence_len,
         .mask_len = mask_len,
         .bias_mode = bias_mode,
-    }) catch |err| {
+    }, step_scalars) catch |err| {
         if (err == error.CudaKernelUnavailable and cudaAllowHostAttentionFallback()) {
             return gqaDenseAttentionHostFallback(
                 self,
@@ -33519,7 +33548,7 @@ fn tryPagedDenseInto(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, attention
         .head_dim = dim,
         .query_position_offset = attention.total_sequence_len - 1,
         .total_sequence_len = attention.total_sequence_len,
-    });
+    }, null);
     noteGqaAttentionLaunch(self, false, launch, dim, 1);
     self.stats.device_kv_reads += 1;
     self.stats.device_kv_successes += 1;
