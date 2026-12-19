@@ -506,12 +506,21 @@ pub const SealCommand = struct {
     /// original interval, even on the owner whose raw range has shrunk.
     /// The caller supplies the drained native head under a metadata fence.
     pub fn forSplit(plan: *const @import("../metadata/storage/statement_activation.zig").Split.Prepared, group: u64, sequence: u64, point: visibility.Progress, action: visibility.SealAction) !SealCommand {
+        return forMountedSplit(plan, group, sequence, point, action, null);
+    }
+
+    pub fn forMountedSplit(plan: *const @import("../metadata/storage/statement_activation.zig").Split.Prepared, group: u64, sequence: u64, point: visibility.Progress, action: visibility.SealAction, release_root: ?u128) !SealCommand {
         const split = @import("../metadata/storage/statement_activation.zig").Split;
         const parent = for (plan.prior.ranges) |r| {
             if (r.group == group) break r;
         } else return error.InvalidTimelineOwner;
+        var local_parent = parent;
+        if (release_root) |root| {
+            if (action != .release or root == 0) return error.InvalidTimelineOwner;
+            local_parent.primary_root = root;
+        }
         if (!std.meta.eql(point.owner.lineage, (try plan.prior.timeline()).lineage) or
-            !std.meta.eql(point.owner.incarnation, try parent.domain(plan.prior.table))) return error.InvalidTimelineOwner;
+            !std.meta.eql(point.owner.incarnation, try local_parent.domain(plan.prior.table))) return error.InvalidTimelineOwner;
         const expected = try split.Frozen.expectedSeal(plan, parent, sequence);
         switch (action) {
             .freeze => if (point.seal != null) return error.TimelineSealed,

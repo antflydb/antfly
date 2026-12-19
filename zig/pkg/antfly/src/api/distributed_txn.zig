@@ -129,7 +129,8 @@ const StatementInstallAck = @import("../metadata/storage/statement_activation.zi
 const OwnerProof = @import("../metadata/storage/statement_activation.zig").OwnerProof;
 const StatementSuccessorAck = @import("../metadata/storage/statement_activation.zig").Split.Installed;
 const SplitFrozen = @import("../metadata/storage/statement_activation.zig").Split.Frozen;
-pub const ParentReply = union(enum) { frozen: SplitFrozen, retired: StatementInstallAck };
+const SplitRetired = @import("../metadata/storage/statement_activation.zig").Split.Retirement.Reply;
+pub const ParentReply = union(enum) { frozen: SplitFrozen, moved: OwnerProof, retired: SplitRetired };
 
 // Logical times are non-exhaustive enums. Encode their integer values
 // explicitly and keep the largest signed proof within the 1 KiB RPC cap.
@@ -181,12 +182,14 @@ pub const InstallationReply = union(enum) {
     owner: OwnerProof,
     successor: StatementSuccessorAck,
     frozen: FrozenWire,
-    retired: StatementInstallAck,
+    moved: OwnerProof,
+    retired: SplitRetired,
 
     fn parentReply(self: @This(), retire: bool) !ParentReply {
         return switch (self) {
             .frozen => |wire| if (!retire) .{ .frozen = try wire.decode() } else error.InvalidInstallRequest,
-            .retired => |ack| if (retire) .{ .retired = ack } else error.InvalidInstallRequest,
+            .moved => |proof| if (!retire) .{ .moved = proof } else error.InvalidInstallRequest,
+            .retired => |proof| if (retire) .{ .retired = proof } else error.InvalidInstallRequest,
             else => error.InvalidInstallRequest,
         };
     }
@@ -233,7 +236,8 @@ pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator,
         const reply = try handle(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns, action == .retire);
         return switch (reply) {
             .frozen => |proof| if (action == .freeze) .{ .frozen = try FrozenWire.encode(proof) } else error.InvalidInstallRequest,
-            .retired => |ack| if (action == .retire) .{ .retired = ack } else error.InvalidInstallRequest,
+            .moved => |proof| if (action == .freeze) .{ .moved = proof } else error.InvalidInstallRequest,
+            .retired => |proof| if (action == .retire) .{ .retired = proof } else error.InvalidInstallRequest,
         };
     }
     if (parsed.value.successor) {
@@ -6865,11 +6869,29 @@ fn implementationTests() type {
             const Receiver = struct {
                 calls: usize = 0,
                 wrong_reply: bool = false,
+                moved: bool = false,
 
                 fn receiveParent(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, name: []const u8, table_id: u64, digest: [32]u8, until: u64, retire: bool) !ParentReply {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
-                    const result = try accept(ptr, alloc, group, name, table_id, digest, until);
-                    if (retire != self.wrong_reply) return .{ .retired = result };
+                    _ = try accept(ptr, alloc, group, name, table_id, digest, until);
+                    const proof = OwnerProof{
+                        .placement = .{
+                            .node = std.math.maxInt(u64),
+                            .store = std.math.maxInt(u64),
+                            .replica = std.math.maxInt(u64),
+                            .version = std.math.maxInt(u64),
+                            .root = std.math.maxInt(u128),
+                        },
+                        .primary_root = std.math.maxInt(u128) - 1,
+                        .term = std.math.maxInt(u64),
+                        .signature = @splat(255),
+                    };
+                    if (self.moved) return .{ .moved = proof };
+                    if (retire != self.wrong_reply) return .{ .retired = .{
+                        .placement = proof.placement,
+                        .primary_root = proof.primary_root,
+                        .ack = .{ .term = proof.term, .index = std.math.maxInt(u64), .signature = proof.signature },
+                    } };
                     return .{ .frozen = .{ .progress = .{
                         .owner = .{ .lineage = @splat(255), .incarnation = @splat(255) },
                         .position = .{ .term = std.math.maxInt(u64), .index = std.math.maxInt(u64) },
@@ -6961,7 +6983,7 @@ fn implementationTests() type {
                 defer response.deinit();
                 const received = try response.value.parentReply(retire);
                 if (retire) {
-                    try std.testing.expectEqualDeep(ack.installed, received.retired);
+                    try std.testing.expectEqualDeep(result.retired, received.retired);
                 } else {
                     try std.testing.expectEqual(std.math.maxInt(u128) - 1, @backingInt(received.frozen.progress.last));
                     try std.testing.expectEqualDeep(result.frozen, try FrozenWire.encode(received.frozen));
@@ -6972,6 +6994,23 @@ fn implementationTests() type {
                 receiver.wrong_reply = true;
                 try std.testing.expectError(error.InvalidInstallRequest, installStatement(enabled, a, 42, "docs", input, deadline));
                 receiver.wrong_reply = false;
+                receiver.moved = true;
+                defer receiver.moved = false;
+                if (retire) {
+                    try std.testing.expectError(error.InvalidInstallRequest, installStatement(enabled, a, 42, "docs", input, deadline));
+                } else {
+                    const moved = try installStatement(enabled, a, 42, "docs", input, deadline);
+                    const bytes = try std.json.Stringify.valueAlloc(a, moved, .{});
+                    defer a.free(bytes);
+                    try std.testing.expect(bytes.len <= 1024);
+                    const decoded = try std.json.parseFromSlice(InstallationReply, a, bytes, .{});
+                    defer decoded.deinit();
+                    try std.testing.expectEqualDeep(moved.moved, (try decoded.value.parentReply(false)).moved);
+                    try std.testing.expectError(error.InvalidInstallRequest, decoded.value.parentReply(true));
+                    const inspection = InstallationReply{ .owner = moved.moved };
+                    try std.testing.expectError(error.InvalidInstallRequest, inspection.parentReply(false));
+                    try std.testing.expectError(error.InvalidInstallRequest, inspection.parentReply(true));
+                }
             }
         }
 

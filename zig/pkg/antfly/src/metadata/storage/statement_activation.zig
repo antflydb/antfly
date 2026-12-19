@@ -681,6 +681,46 @@ pub const Split = struct {
         prior: Intent,
         acknowledgments: []const Ack,
 
+        pub const Reply = struct {
+            ack: Ack,
+            placement: Placement,
+            primary_root: u128,
+
+            pub fn mounted(self: @This(), original: Range) Range {
+                var actual = original;
+                actual.placement = self.placement;
+                actual.primary_root = self.primary_root;
+                return actual;
+            }
+        };
+
+        // Keep the seal authority immutable across a data election. Only
+        // a rollback acknowledgment may switch the physical signer. Bind
+        // that signature to the exact mounted root and voter version.
+        pub fn mountedChallenge(base: [32]u8, original: Range, actual: Range) ![32]u8 {
+            if (std.meta.eql(original, actual)) return base;
+            if (original.group != actual.group or original.shard != actual.shard or original.range != actual.range or
+                !std.meta.eql(original.bounds, actual.bounds) or std.meta.eql(original.placement, actual.placement))
+                return error.InvalidTimelineOwner;
+            var hash = std.crypto.hash.Blake3.init(.{});
+            hash.update("antfly/statement-retirement-mount/v1");
+            hash.update(&base);
+            const place = actual.placement;
+            for ([_]u64{ actual.group, place.node, place.store, place.replica, place.version }) |n| {
+                if (n == 0) return error.InvalidTimelineOwner;
+                number(&hash, n);
+            }
+            for ([_]u128{ place.root, actual.primary_root }) |root| {
+                if (root == 0) return error.InvalidTimelineOwner;
+                var bytes: [16]u8 = undefined;
+                std.mem.writeInt(u128, &bytes, root, .big);
+                hash.update(&bytes);
+            }
+            var out: [32]u8 = undefined;
+            hash.final(&out);
+            return out;
+        }
+
         pub fn challenge(physical: [32]u8, generation: u64, rolling_back: [32]u8, freeze: ?[]const u8) [32]u8 {
             var hash = std.crypto.hash.Blake3.init(.{});
             hash.update("antfly/statement-split-retirement/v1");

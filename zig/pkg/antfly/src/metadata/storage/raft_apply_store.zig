@@ -16507,6 +16507,54 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
             }
             var terminal = rolling;
             terminal.phase = .rolled_back;
+            // The election occurred after the first seal. A replacement
+            // voter can retire this attempt, never repurpose the old proof.
+            {
+                const directory = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/elected", .{tmp.sub_path});
+                defer a.free(directory);
+                const rollback_snapshot = try cold.snapshotBuilder().buildSnapshot(a, group);
+                defer a.free(rollback_snapshot);
+                var elected = try RaftApplyStore.init(a, .{ .root_dir = directory });
+                defer elected.deinit();
+                try std.testing.expect(try elected.snapshotBuilder().installSnapshot(a, group, 32, rollback_snapshot));
+                var mounted = [_]migration.Range{ owners[0], owners[1] };
+                mounted[0].placement.replica += 1;
+                mounted[0].placement.version += 1;
+                mounted[0].primary_root += 1000;
+                const place = mounted[0].placement;
+                const id = mounted[0].group;
+                {
+                    var change_tx = try elected.store.beginWriteTxn();
+                    errdefer change_tx.abort();
+                    var change_key: [192]u8 = undefined;
+                    const placement_bytes = try encodePlacementIntent(a, .{ .record = .{ .group_id = id, .local_node_id = place.node, .replica_id = place.replica, .metadata_version = place.version }, .store_id = place.store, .peer_node_ids = &.{place.node} });
+                    defer a.free(placement_bytes);
+                    try change_tx.put(try placementKeyForGroup(&change_key, group, id, place.node), placement_bytes);
+                    try elected.writePlacementVersionFenceTxn(&change_tx, group, id, place.node, place.version);
+                    try change_tx.commit();
+                }
+                var recovered_cover = activation_plan;
+                recovered_cover.ranges = &mounted;
+                const signed_mount = try Retirement.mountedChallenge(challenge, owners[0], mounted[0]);
+                var different = mounted[0];
+                different.bounds[0] ^= 1;
+                try std.testing.expectError(error.InvalidTimelineOwner, Retirement.mountedChallenge(challenge, owners[0], different));
+                var point = frozen[0].progress;
+                point.seal = null;
+                const prefix_index = point.position.index;
+                point.position.index += 1;
+                const applied = .{ .position = point.position, .seal = point.seal };
+                try std.testing.expectError(error.InvalidTimelineOwner, Retirement.sign(signed_mount, recovered_cover, 0, place, prefix_index, point, applied, signer));
+                point.owner.incarnation = try mounted[0].domain(recovered_cover.table);
+                var rebound_replies = replies;
+                for (0..3) |trial| {
+                    if (trial == 2) rebound_replies[0] = try Retirement.sign(signed_mount, recovered_cover, 0, place, prefix_index, point, applied, signer);
+                    const signatures = try std.json.Stringify.valueAlloc(a, Retirement{ .prior = if (trial == 0) activation_plan else recovered_cover, .acknowledgments = &rebound_replies }, .{});
+                    defer a.free(signatures);
+                    try elected.applyStandaloneCommand(group, .{ .advance_statement_split = .{ .activation = active_digest, .generation = split.fence_generation, .previous = .rolling_back, .record = terminal, .retirement = signatures } });
+                    try std.testing.expectEqual(trial != 2, (try elected.getTableTransitionFence(group, 9)).active());
+                }
+            }
             for (0..4) |attempt| {
                 var submitted = replies;
                 if (attempt == 2) {
@@ -56071,10 +56119,14 @@ pub const RaftApplyStore = struct {
         if (base.generation != generation) return false;
         var freeze_buf: [192]u8 = undefined;
         const frozen = try stagingGet(txn, try statementSplitFreezeKey(&freeze_buf, group, prior.table));
-        const digest = Retirement.challenge(physical, generation, row, frozen);
-        for (prior.ranges, proof.acknowledgments) |route, ack| {
+        const original = if (frozen) |saved| (try statement_activation.Split.Freeze.read(a, saved)).prior else prior;
+        if (!prior.sameCut(original) or prior.placement_epoch != original.placement_epoch or
+            !std.meta.eql(prior.previous, original.previous)) return false;
+        const digest = Retirement.challenge(if (frozen != null) try original.digest(a) else physical, generation, row, frozen);
+        for (prior.ranges, original.ranges, proof.acknowledgments) |route, before, ack| {
             const key = try self.statementPlacementKey(txn, group, prior.incarnation, route) orelse return false;
-            ack.verify(digest, route, key) catch return false;
+            const mounted = Retirement.mountedChallenge(digest, before, route) catch return false;
+            ack.verify(mounted, route, key) catch return false;
         }
         return true;
     }

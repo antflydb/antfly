@@ -1205,6 +1205,26 @@ pending cutover under a linearizable metadata read. A freeze proposal
 can consume only the next position on that unchanged prefix. Require
 an empty speculative suffix. Discard authorization on a retry.
 
+The coordinator sends the table, group, SSF1 digest and requested action
+over the authenticated installation RPC. Each recipient independently
+resolves that descriptor at the current metadata leader after capturing
+its own applied prefix. It verifies the table identity, phase, descriptor
+and active transition before acting. Requests cannot supply a seal,
+signing key or purported applied position. The owner checks authority
+again before replying. A lost response can be reconstructed from the
+exact seal under the same plan.
+
+A data election can replace the physical signer before SSD1. The new
+leader may attest the change against the request digest, table and group.
+The controller verifies its store root, voter placement, membership
+version and signature before requesting rollback. An unreachable peer
+alone does not establish replacement. Never transplant a seal into a new
+plan. Release checks the original seal and copy sequence with the current
+mount's native owner domain. Each changed signer's acknowledgment also
+binds the actual store, replica, placement version and primary root. The
+terminal metadata check verifies those mounts under the unchanged logical
+cut. A committed SSD1 continues through successor installation instead.
+
 After metadata enters rolling back, every original owner needs a new
 ordered barrier. Release a matching seal or append a close at the current
 floor if unsealed. Both consume a position. An earlier freeze either

@@ -11348,16 +11348,9 @@ pub const MetadataHttpService = struct {
         const plan = try descriptor.split.prepare(a, TimelineActivation.Receipt.from(descriptor.prior), descriptor.prior);
         const stores = try store.listStores(a, group);
         defer store.freeStores(a, stores);
-        const recipients = try a.alloc(usize, ranges.len);
-        // Verify every enrolled root before the first seal. The apply
-        // transaction independently rechecks the complete cover.
-        for (ranges, recipients) |route, *slot| {
-            const place = route.placement;
-            slot.* = for (stores, 0..) |item, index| {
-                if (item.node_id == place.node and item.store_id == place.store and item.live and
-                    item.replica_root_incarnation == place.root and (place.node == parents.node or item.api_url.len != 0)) break index;
-            } else return error.InvalidTimelineOwner;
-        }
+        const placements = try store.listPlacementIntents(a, group);
+        defer store.freePlacementIntents(a, placements);
+        const mounts = try a.dupe(TimelineActivation.Range, ranges);
         request.deadline_ns = deadline +| @as(u64, @intCast(ranges.len)) * 2 * std.time.ns_per_s;
         const rpc = @import("../api/distributed_txn.zig");
         var client = @import("../api/http_client.zig").ApiHttpClient.init(a, self.raft.host.http_host.request_executor);
@@ -11365,27 +11358,65 @@ pub const MetadataHttpService = struct {
         const proofs = try a.alloc(Split.Frozen, if (retire) 0 else ranges.len);
         const replies = try a.alloc(TimelineActivation.Ack, if (retire) ranges.len else 0);
         const name = row.table_contract.table_name;
-        for (ranges, recipients, 0..) |route, index, ordinal| {
-            try request.ensureActive();
-            if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
-            const candidate = stores[index];
-            const until = @min(request.deadline_ns.?, platform_time.monotonicNs() +| 2 * std.time.ns_per_s);
-            const reply = if (candidate.node_id == parents.node)
-                try parents.deliver(parents.ptr, a, route.group, name, table, id, until, retire)
-            else
-                try rpc.fetchStatementParent(&client, candidate.api_url, route.group, name, table, id, until, retire);
-            if (challenge) |digest| {
-                if (reply != .retired) return error.InvalidTimelineOwner;
-                try reply.retired.verify(digest, route, candidate.replica_root_public_key);
-                replies[ordinal] = reply.retired;
-            } else {
-                if (reply != .frozen) return error.InvalidTimelineOwner;
-                try reply.frozen.verify(&plan, ordinal, descriptor.sequence, candidate.replica_root_public_key);
-                proofs[ordinal] = reply.frozen;
-            }
+        for (ranges, 0..) |route, ordinal| {
+            var failure: anyerror = error.InvalidTimelineOwner;
+            for (placements) |member| {
+                if (member.record.group_id != route.group or member.serving_state != .serving or
+                    std.mem.indexOfScalar(u64, member.learner_node_ids, member.record.local_node_id) != null or
+                    std.mem.indexOfScalar(u64, member.peer_node_ids, member.record.local_node_id) == null) continue;
+                const candidate = for (stores) |item| {
+                    if (item.node_id == member.record.local_node_id and item.store_id == member.store_id and item.live and
+                        (item.node_id == parents.node or item.api_url.len != 0)) break item;
+                } else continue;
+                try request.ensureActive();
+                if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
+                const until = @min(request.deadline_ns.?, platform_time.monotonicNs() +| 2 * std.time.ns_per_s);
+                const reply = (if (candidate.node_id == parents.node)
+                    parents.deliver(parents.ptr, a, route.group, name, table, id, until, retire)
+                else
+                    rpc.fetchStatementParent(&client, candidate.api_url, route.group, name, table, id, until, retire)) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    failure = err;
+                    continue;
+                };
+                const actual = switch (reply) {
+                    .retired => |receipt| receipt.placement,
+                    .moved => |proof| proof.placement,
+                    .frozen => route.placement,
+                };
+                if (actual.node != candidate.node_id or actual.store != candidate.store_id or actual.root != candidate.replica_root_incarnation or
+                    actual.replica != member.record.replica_id or actual.version != member.record.metadata_version)
+                    return error.InvalidTimelineOwner;
+                const key = candidate.replica_root_public_key;
+                if (challenge) |digest| {
+                    if (reply != .retired) return error.InvalidTimelineOwner;
+                    const mounted = reply.retired.mounted(route);
+                    try reply.retired.ack.verify(try Split.Retirement.mountedChallenge(digest, route, mounted), mounted, key);
+                    mounts[ordinal] = mounted;
+                    replies[ordinal] = reply.retired.ack;
+                } else if (reply == .moved) {
+                    // Physical replacement invalidates the old signer. Only
+                    // an authenticated current voter can trigger rollback,
+                    // never an RPC timeout or a transient missing route.
+                    if (reply.moved.drained or std.meta.eql(actual, route.placement)) return error.InvalidTimelineOwner;
+                    try reply.moved.verify(id, table, route.group, key);
+                    var aborting = row;
+                    aborting.phase = .rolling_back;
+                    return self.advanceStatementSplit(term, .{ .activation = descriptor.prior.logicalDigest(), .generation = descriptor.split.fence_generation, .previous = row.phase, .record = aborting }, request);
+                } else {
+                    if (reply != .frozen) return error.InvalidTimelineOwner;
+                    try reply.frozen.verify(&plan, ordinal, descriptor.sequence, key);
+                    proofs[ordinal] = reply.frozen;
+                }
+                break;
+            } else return failure;
         }
         if (!retire) return self.decideStatementSplit(term, .{ .prior = descriptor.prior, .split = descriptor.split, .sequence = descriptor.sequence, .proofs = proofs }, request);
-        const evidence = try std.json.Stringify.valueAlloc(a, Split.Retirement{ .prior = descriptor.prior, .acknowledgments = replies }, .{});
+        var recovered = descriptor.prior;
+        recovered.ranges = mounts;
+        if (!recovered.sameCut(descriptor.prior)) return error.InvalidTimelineOwner;
+        _ = try recovered.digest(a);
+        const evidence = try std.json.Stringify.valueAlloc(a, Split.Retirement{ .prior = recovered, .acknowledgments = replies }, .{});
         var terminal = row;
         terminal.phase = .rolled_back;
         try self.advanceStatementSplit(term, .{ .activation = descriptor.prior.logicalDigest(), .generation = descriptor.split.fence_generation, .previous = row.phase, .record = terminal, .retirement = evidence }, request);

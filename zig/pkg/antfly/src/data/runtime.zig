@@ -15400,7 +15400,7 @@ pub const DataServer = struct {
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         if (apply.kernel_owner_source != owner) return error.InvalidTimelineOwner;
         const placement = try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner;
-        if (!std.meta.eql(route.placement, placement)) return error.InvalidTimelineOwner;
+
         const record = try store.installedStatementRoute(a, group);
         defer record.deinit();
         try record.value.verifyPreparation(a, prior, try prior.digest(a));
@@ -15415,7 +15415,24 @@ pub const DataServer = struct {
         if (!std.meta.eql(digest, try current.admissionDigest(a))) return error.InvalidTimelineOwner;
         const verifier = owner.statementVerifier(group, table, desc, deadline);
         const binding = try verifier.statementBinding();
-        if (binding.root != route.primary_root or !binding.namespace.eql(.{ .table_id = prior.table, .shard_id = route.shard, .range_id = route.range })) return error.InvalidTimelineOwner;
+        if (!binding.namespace.eql(.{ .table_id = prior.table, .shard_id = route.shard, .range_id = route.range })) return error.InvalidTimelineOwner;
+        const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
+        const signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        const Retirement = ActivationControl.Split.Retirement;
+        var mounted = route;
+        mounted.placement = placement;
+        mounted.primary_root = binding.root;
+        const plan = try authorization.split.prepare(a, ActivationControl.Receipt.from(prior), prior);
+        try record.value.verifySplitSide(a, &plan, .prior);
+        if (!retire and !std.meta.eql(mounted, route)) {
+            // Never reinterpret a seal against a replacement plan. A
+            // signed leadership change can only initiate ordered abort.
+            if (std.meta.eql(placement, route.placement) or
+                !std.meta.eql(placement, try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner))
+                return error.InvalidTimelineOwner;
+            try request.ensureActive();
+            return .{ .moved = try ActivationControl.OwnerProof.sign(request_id, table_id, group, placement, binding.root, before.term, signer) };
+        }
         const lineage = (try prior.timeline()).lineage;
         const point = if (!retire) try verifier.drainedParent(lineage, route.bounds) else try verifier.rollbackHead(lineage, route.bounds, binding);
         const observed = try store.observeMergeMembership(a, group);
@@ -15425,16 +15442,14 @@ pub const DataServer = struct {
         if (!std.meta.eql(observed.statement_target orelse return error.InvalidTimelineOwner, digest)) return error.InvalidTimelineOwner;
         const sealing = !retire;
         const already_sealed = sealing and point.seal != null;
-        const plan = try authorization.split.prepare(a, ActivationControl.Receipt.from(prior), prior);
-        try record.value.verifySplitSide(a, &plan, .prior);
         const permit = SplitPermit{ .term = before.term, .index = before.applied_index + 1, .bytes = if (already_sealed) "" else blk: {
             if (!sealing and point.seal == null) break :blk try entries.encode(a, target, .{ .close = point.closed }, null);
-            const seal = try entries.SealCommand.forSplit(&plan, group, authorization.sequence, point, if (sealing) .freeze else .release);
+            const seal = try entries.SealCommand.forMountedSplit(&plan, group, authorization.sequence, point, if (sealing) .freeze else .release, if (retire) binding.root else null);
             const encoded = try seal.encode(a, target);
             try store.checkStatementHandoff(group, before.term, before.applied_index + 1, encoded);
             break :blk encoded;
         }, .previous = digest, .kind = if (sealing) .freeze else if (point.seal != null) .release else .close };
-        const challenge = if (sealing) plan.plan else grant.retirement orelse return error.InvalidTableTransitionFence;
+        const challenge = if (sealing) plan.plan else try Retirement.mountedChallenge(grant.retirement orelse return error.InvalidTableTransitionFence, route, mounted);
         if (!already_sealed) {
             const bytes = permit.bytes;
             const preflight = try self.preflightStatementInstall(a, group, deadline);
@@ -15450,8 +15465,6 @@ pub const DataServer = struct {
             try self.waitForLocalRaftBatchApply(token, local_deadline);
             if (try self.readTransactionBarrier(group, deadline) != apply) return error.NotLeader;
         }
-        const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
-        const signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
         if (sealing) {
             const after = try store.observeMergeMembership(a, group);
             const raw = after.statement_head orelse return error.InvalidTimelineOwner;
@@ -15485,7 +15498,12 @@ pub const DataServer = struct {
             const still = try input.load(self, a, group, request);
             if (!std.meta.eql(still.retirement, grant.retirement)) return error.InvalidTableTransitionFence;
             try request.ensureActive();
-            return .{ .retired = try ActivationControl.Split.Retirement.sign(challenge, prior, ordinal, placement, before.applied_index, native, after.statement_head.?, signer) };
+            var current_prior = prior;
+            const mounts = try a.dupe(ActivationControl.Range, prior.ranges);
+            mounts[ordinal] = mounted;
+            current_prior.ranges = mounts;
+            const ack = try Retirement.sign(challenge, current_prior, ordinal, placement, before.applied_index, native, after.statement_head.?, signer);
+            return .{ .retired = .{ .ack = ack, .placement = placement, .primary_root = binding.root } };
         }
     }
 
