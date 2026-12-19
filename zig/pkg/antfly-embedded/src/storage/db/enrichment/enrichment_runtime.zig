@@ -10030,6 +10030,9 @@ const PlatformEnrichmentRuntime = struct {
     artifact_store: ?*docstore_mod.DocStore = null,
     artifact_publication_dispatcher: ?ordered_publication.Dispatcher = null,
     next_reader_provenance_proposal_ms: std.atomic.Value(u64) = .init(0),
+    recovery_proposal_lock: std.atomic.Mutex = .unlocked,
+    recovery_proposal: ordered_publication.DispatchReceipt = .{},
+    next_recovery_proposal_ms: u64 = 0,
     artifact_unit_turn_commit: ?ArtifactUnitTurnCommit = null,
     change_journal: *change_journal_mod.Journal,
     replay_source: replay_source_mod.Source,
@@ -10307,6 +10310,7 @@ const PlatformEnrichmentRuntime = struct {
         clearIsolatedFailedIndexes(self);
         self.inference_recovery.deinit(self.alloc);
         if (self.pending_scoped_retries) |*state| state.deinit(self.alloc);
+        self.recovery_proposal.release();
         self.submitted_outputs.deinit(self.alloc);
         self.publication_flights.deinit(self.alloc);
         self.ownership.deinit(self.alloc);
@@ -35778,7 +35782,7 @@ fn ensureMediaWindowOutputsAt(runtime: *EnrichmentRuntime, a: Allocator, input: 
 /// Only real window work raises the catalog floor. Publish the normal
 /// catalog proposal so the server enforces the all-member Raft barrier.
 fn requestMediaWindowProtocol(runtime: *EnrichmentRuntime, receipt_pending: ?*bool) !void {
-    if (try requestArtifactEffectProtocol(runtime, @import("../artifact_inventory.zig").scalar_window_retirement_protocol)) {
+    if (try requestArtifactEffectProtocol(runtime, @import("../artifact_inventory.zig").scalar_window_retirement_protocol, null)) {
         if (receipt_pending) |pending| pending.* = true;
     }
 }
@@ -35789,9 +35793,32 @@ fn proposeReaderFloor(runtime: *EnrichmentRuntime, floor: u16) !bool {
     // Older replicas may hold the floor throughout a rolling upgrade. Keep
     // proposals bounded across documents and avoid retrying their OCR.
     const now = runtime.deadline_clock.nowRealtimeMs();
+    if (floor == @import("../artifact_inventory.zig").ocr_recovery_protocol) {
+        // Admission is asynchronous. A retry while the proposal is queued
+        // must defer OCR, even inside the rate limit. A completed attempt
+        // without a decoder fence permits legacy diagnostics during upgrades.
+        if (!runtime.recovery_proposal_lock.tryLock()) return true;
+        defer runtime.recovery_proposal_lock.unlock();
+        if (runtime.recovery_proposal.observe()) |observed| {
+            if (observed.state == .active) return true;
+            runtime.recovery_proposal.release();
+            runtime.recovery_proposal = .{};
+            runtime.next_recovery_proposal_ms = now +| 1000;
+            // The caller's probe can predate completion. Recapture the
+            // catalog if activation won, otherwise use legacy diagnostics.
+            var read = try runtime.store.beginProbe();
+            defer read.abort();
+            const active = (try ordered_publication.authority(&read)) orelse return error.ArtifactCatalogDrift;
+            return @import("../artifact_catalog_activation.zig").recoveryFenced(&read, active);
+        }
+        if (now < runtime.next_recovery_proposal_ms) return false;
+        const queued = try requestArtifactEffectProtocol(runtime, floor, &runtime.recovery_proposal);
+        runtime.next_recovery_proposal_ms = now +| 1000;
+        return queued;
+    }
     const next = runtime.next_reader_provenance_proposal_ms.load(.monotonic);
     if (now < next or runtime.next_reader_provenance_proposal_ms.cmpxchgStrong(next, now +| 1000, .monotonic, .monotonic) != null) return false;
-    return requestArtifactEffectProtocol(runtime, floor) catch |err| switch (err) {
+    return requestArtifactEffectProtocol(runtime, floor, null) catch |err| switch (err) {
         error.ArtifactPublicationPending => false,
         else => return err,
     };
@@ -35799,7 +35826,7 @@ fn proposeReaderFloor(runtime: *EnrichmentRuntime, floor: u16) !bool {
 
 /// Propose a floor through the normal catalog path so that opaque effect
 /// payloads are admitted only after the entire shard can interpret them.
-fn requestArtifactEffectProtocol(runtime: *EnrichmentRuntime, floor: u16) !bool {
+fn requestArtifactEffectProtocol(runtime: *EnrichmentRuntime, floor: u16, receipt: ?*ordered_publication.DispatchReceipt) !bool {
     const inventory = @import("../artifact_inventory.zig");
     const dispatcher = runtime.artifact_publication_dispatcher orelse return error.ArtifactCatalogDrift;
     const a = runtime.alloc;
@@ -35826,7 +35853,11 @@ fn requestArtifactEffectProtocol(runtime: *EnrichmentRuntime, floor: u16) !bool 
         encoded = try @import("../artifact_catalog_proposal.zig").encode(a, command);
     }
     defer a.free(encoded);
-    try dispatcher.submit(namespace, encoded);
+    if (receipt) |out| {
+        out.* = try dispatcher.submitTracked(namespace, encoded);
+    } else {
+        try dispatcher.submit(namespace, encoded);
+    }
     return true;
 }
 

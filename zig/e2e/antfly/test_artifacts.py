@@ -873,6 +873,7 @@ def _assert_pdf_review_preview_and_preserve(
         assert before["generation"] == final["generation"]
         _, unit = review(before, initial_requests + 1, "identifier_disagreement")
     recovery = unit["provenance"]["ocr_recovery"]
+    assert recovery is not None, (unit["provenance"]["quality"], server.stats())
     assert recovery["route"] == "quality_retry"
     assert recovery["outcome"] == "rejected"
     assert recovery["calls"] == 1

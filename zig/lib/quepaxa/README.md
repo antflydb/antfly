@@ -783,6 +783,11 @@ serial number and legacy diagnostics. After probes resume, a second review
 records the rejected candidate in the recovery field. Each review makes one
 reader call. This exercises failed capability discovery with current binaries.
 
+The shared replay worker tracks the OCR catalog proposal separately from the
+reader provenance upgrade. A queued proposal defers review until its dispatch
+finishes. The worker then checks the applied decoder fence again. This avoids
+discarding recovery details when the proposal is still waiting for a voter.
+
 A later source edit can carry a completed replay sequence forward only when
 the guarded prior manifest records the same sequence. Selection updates the
 directory and navigation summary and removes obsolete navigation blocks in
