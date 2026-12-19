@@ -363,6 +363,7 @@ func (c explorerCollection) query(q, mode string) (map[string]any, error) {
 			return nil, err
 		}
 		payload["full_text_search"] = map[string]any{"query": expr}
+		payload["highlight"] = map[string]any{"fields": []string{"text"}, "fragment_size": 320, "max_fragments": 1}
 	case "semantic":
 		payload["semantic_search"] = q
 		payload["indexes"] = []string{DefaultEmbeddingIndex}

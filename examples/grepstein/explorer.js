@@ -128,13 +128,13 @@ function pageReview(card, info, url, offset, transcript, version) {
 }
 // The passage, its source page, and whatever else is known about that page.
 // Nothing here runs until someone asks for the page.
-function pageView(info, url, offset, transcript, version, pattern) {
+function pageView(info, url, offset, transcript, version, evidenceMarks) {
   const page = info.page + offset;
   const compare = element("div", undefined, "compare"), frame = document.createElement("iframe");
   frame.title = "Source page " + page;
   frame.src = url + (version ? "&version=" + encodeURIComponent(version) : "") + "#page=" + page + "&navpanes=0&view=FitH";
   const text = element("p", undefined, "quote"), more = document.createElement("div");
-  mark(text, transcript, pattern);
+  mark(text, transcript, evidenceMarks);
   let lookup;
   if (typeof info.warning === "string" && info.warning.includes("photo_evidence=")) {
     more.append(element("pre", "Machine evidence · verify against source\n" + info.warning));
@@ -266,51 +266,53 @@ function timeLabel(seconds) {
   const whole = Math.floor(seconds);
   return Math.floor(whole / 60) + ":" + String(whole % 60).padStart(2, "0");
 }
-// Literal reading aids only. Avoid guessing inflections or marking excluded
-// terms. Leave complex negations unmarked rather than inventing evidence.
-function matchPattern(q, mode) {
-  if (mode !== "text") return null;
-  const parts = [], excluded = [false];
-  let negate = false;
-  for (const [token] of q.matchAll(/"[^"]*"|[()]|[^\s"()]+/gu)) {
-    if (token === "NOT" || token === "-") { negate = true; continue; }
-    if (token === "(") {
-      excluded.push(negate || excluded.at(-1));
-      negate = false;
-      continue;
+// Convert only the server's byte boundaries. JS string indexes count UTF-16
+// units, so non-ASCII text before a match must participate in the conversion.
+function passageEvidence(text, match) {
+  const fragment = match._highlights?.text?.[0];
+  if (!Array.isArray(fragment?.spans) || !fragment.spans.length || !Number.isSafeInteger(fragment.offset) || fragment.offset < 0) return null;
+  let bytes = 0, index = 0;
+  function advance(target) {
+    while (bytes < target && index < text.length) {
+      const cp = text.codePointAt(index);
+      bytes += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+      index += cp < 65536 ? 1 : 2;
     }
-    if (token === ")") { excluded.pop(); continue; }
-    if (token === "AND" || token === "OR" || token === "+") continue;
-    const skip = excluded.at(-1) || negate || token.startsWith("-");
-    negate = false;
-    if (skip) continue;
-    const phrase = token.startsWith('"'), prefix = !phrase && token.endsWith("*");
-    const term = phrase ? token.slice(1, -1).trim() : token.replace(/^\+|\*$/g, "");
-    if (!term) continue;
-    const body = term.split(/\s+/).map(w => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
-    parts.push(body + (prefix ? "[\\p{L}\\p{M}\\p{N}]*" : ""));
+    return target === bytes ? index : -1;
   }
-  return parts.length ? new RegExp("(?<![\\p{L}\\p{M}\\p{N}])(?:" + parts.join("|") + ")(?![\\p{L}\\p{M}\\p{N}])", "giu") : null;
+  const from = advance(fragment.offset);
+  if (from < 0 || typeof fragment.text !== "string" || !text.startsWith(fragment.text, from)) return null;
+  const to = from + fragment.text.length, spans = [];
+  for (const span of fragment.spans) {
+    const {start, end} = span || {};
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start >= end) return null;
+    const left = advance(fragment.offset + start), right = advance(fragment.offset + end);
+    if (left < 0 || right < 0 || right > to) return null;
+    spans.push([left, right]);
+  }
+  return {from, to, spans};
 }
-// Record text only ever becomes text nodes and <mark> text, never HTML.
-function mark(el, text, pattern) {
+
+function mark(el, text, evidence, preview = false) {
   el.replaceChildren();
   el.textContent = "";
-  let at = 0;
-  for (const m of pattern ? text.matchAll(pattern) : []) {
-    if (m.index > at) el.append(text.slice(at, m.index));
-    el.append(element("mark", m[0]));
-    at = m.index + m[0].length;
+  if (!evidence) { el.textContent = text; return; }
+  const from = preview ? evidence.from : 0, to = preview ? evidence.to : text.length;
+  let at = from;
+  if (from) el.append("… ");
+  for (const [left, right] of evidence.spans) {
+    if (left > at) el.append(text.slice(at, left));
+    const node = document.createElement("mark");
+    node.textContent = text.slice(left, right);
+    el.append(node);
+    at = right;
   }
-  if (!at) el.textContent = text;
-  else if (at < text.length) el.append(text.slice(at));
+  if (at < to) el.append(text.slice(at, to));
+  if (to < text.length) el.append(" …");
 }
 // A passage shows three lines starting near its first match. Selecting it
 // shows all of it and runs its action: open the page, or play from its time.
-function passageRow(where, spoken, text, pattern, flag, act, repeat) {
-  const first = pattern ? text.search(pattern) : -1;
-  const cut = first < 120 ? -1 : text.lastIndexOf(" ", first - 60);
-  const from = cut + 1;
+function passageRow(where, spoken, text, evidenceMarks, flag, act, repeat) {
   const row = element("button"), gutter = element("span", undefined, "where");
   const body = element("span", undefined, "body"), quote = document.createElement("span");
   row.type = "button";
@@ -319,7 +321,7 @@ function passageRow(where, spoken, text, pattern, flag, act, repeat) {
     row.className = "hit" + (open ? " current" : "");
     row.setAttribute("aria-expanded", String(open));
     quote.className = "quote" + (open ? "" : " clamp");
-    mark(quote, open || !from ? text : "… " + text.slice(from), pattern);
+    mark(quote, text, evidenceMarks, !open);
   };
   show(false);
   body.append(quote);
@@ -357,7 +359,7 @@ function recordDetails(hit, id, source, pinnedURL, quality) {
   details.append(element("summary", "Record details"), facts, element("small", "Raw record"), element("pre", JSON.stringify(hit, null, 2)));
   return details;
 }
-function record(hit, collection, pattern, pdfRows, labelled) {
+function record(hit, collection, pdfRows, labelled) {
   const card = document.createElement("article"), heading = document.createElement("header"), title = document.createElement("h3");
   const source = hit._source || hit.source || {}, id = hit._id || hit.id, name = source.title || id;
   const profile = collection.profile, audioProfile = profile === "transcription";
@@ -402,6 +404,7 @@ function record(hit, collection, pattern, pdfRows, labelled) {
   let inReader = false;
   for (const [i, match] of matches.entries()) {
     const text = (match._source || match.source || {}).text || "";
+    const evidenceMarks = passageEvidence(text, match);
     let row;
     if (audioProfile) {
       const evidence = unitEvidence(match), start = timestamp(evidence, "start_ms"), end = timestamp(evidence, "end_ms");
@@ -416,13 +419,13 @@ function record(hit, collection, pattern, pdfRows, labelled) {
         else { player.onloadedmetadata = () => { player.onloadedmetadata = null; go(); }; player.load(); }
         return () => { active = false; player.onloadedmetadata = null; player.pause(); };
       };
-      row = start === null ? passageRow("", "", text, pattern) :
-        passageRow(timeLabel(start) + (end !== null && end >= start ? "–" + timeLabel(end) : ""), "Play ", text, pattern, "", play, true);
+      row = start === null ? passageRow("", "", text, evidenceMarks) :
+        passageRow(timeLabel(start) + (end !== null && end >= start ? "–" + timeLabel(end) : ""), "Play ", text, evidenceMarks, "", play, true);
     } else if (profile === "pdf" && Number.isSafeInteger(info[i].page) && info[i].page > 0) {
       const evidence = {...info[i], reviewsEnabled: collection.reviews}, cited = evidence.page + offset;
       inReader = true;
-      row = passageRow("p. " + cited, "View ", text, pattern, qualityText(evidence, admin || !!collection.reviews), () => {
-        const view = pageView(evidence, mediaURL, offset, text, source.version, pattern);
+      row = passageRow("p. " + cited, "View ", text, evidenceMarks, qualityText(evidence, admin || !!collection.reviews), () => {
+        const view = pageView(evidence, mediaURL, offset, text, source.version, evidenceMarks);
         const top = document.createElement("header"), names = document.createElement("div"), close = textButton("Close");
         const original = element("a", "Open in a new tab");
         original.href = pinnedURL + "#page=" + cited;
@@ -440,7 +443,7 @@ function record(hit, collection, pattern, pdfRows, labelled) {
         if (!narrow?.matches) row.scrollIntoView?.({ block: "nearest" });
         return () => { view.close(); emptyViewer(); };
       });
-    } else row = passageRow("", "", text, pattern);
+    } else row = passageRow("", "", text, evidenceMarks);
     (i ? rest : card).append(row);
   }
   if (matches.length > 1) {
@@ -501,7 +504,7 @@ function restore() {
   const n = Number(params.get("page"));
   return search({
     q, collection: params.get("collection") || "all", mode: params.get("mode") || "text",
-    page: platform && Number.isSafeInteger(n) && n >= 1 && n <= 50 ? n : 1,
+    page: params.get("mode") !== "graph" && Number.isSafeInteger(n) && n >= 1 && n <= 50 ? n : 1,
   }, false);
 }
 globalThis.addEventListener?.("popstate", restore);
@@ -538,7 +541,7 @@ async function search(submitted, push) {
       api("search") + "?" +
         new URLSearchParams({
           q,
-          ...(platform ? {page: String(page)} : {}),
+          ...(mode !== "graph" ? {page: String(page)} : {}),
           mode,
           collection,
         }),
@@ -548,7 +551,7 @@ async function search(submitted, push) {
       (await response.text()).trim() || "Search failed.");
     const data = await response.json();
     if (request !== current) return;
-    const pattern = matchPattern(q, mode), pdfRows = [], nodes = [];
+    const pdfRows = [], nodes = [];
     let total = 0;
     const groups = data.responses || [data];
     for (const group of groups) {
@@ -556,7 +559,7 @@ async function search(submitted, push) {
       const collection = group.collection || { id: "pdf", profile: "pdf", label: "PDF records" };
       for (const hit of group.hits?.hits || group.hits || []) {
         total++;
-        nodes.push(record(hit, collection, pattern, pdfRows, groups.length > 1));
+        nodes.push(record(hit, collection, pdfRows, groups.length > 1));
       }
       if (group.graph_results) {
         const graph = document.createElement("details");
@@ -569,11 +572,13 @@ async function search(submitted, push) {
     }
     const filter = resultQualityFilter(pdfRows);
     if (filter) nodes.unshift(filter);
-    if (platform && (total || page > 1)) nodes.push(pager(submitted, data.has_more ?? total > 0));
+    if (mode !== "graph" && (page > 1 || data.has_more || (platform && total))) {
+      nodes.push(pager(submitted, data.has_more ?? (platform && total > 0)));
+    }
     leave();
     results.replaceChildren(...nodes);
     const count = total + (total === 1 ? " result." : " results.");
-    status.textContent = platform ? (!total && page > 1 ? "No more results." : page > 1 ? "Page " + page + " · " + count : count) :
+    status.textContent = platform || page > 1 ? (!total && page > 1 ? "No more results." : page > 1 ? "Page " + page + " · " + count : count) :
       count + (!total && mode !== "text" ? " Semantic and graph modes require their enrichment stages to finish." : "");
   } catch (error) {
     if (request !== current || error.name === "AbortError") return;

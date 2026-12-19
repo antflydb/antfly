@@ -350,9 +350,13 @@ test("admin hides selective retry on older servers", () => {
 
 test("a passage opens in steps and marks matched words without making HTML", async () => {
   const record = hit("Long", [{page_number:1}, {page_number:2}, {page_number:3}]);
-  const filler = "Earlier testimony about schedules and staffing. ".repeat(6);
+  const filler = "🦊 Éarlier testimony about schedules and staffing. ".repeat(6);
   const full = filler + "The pilot kept flight logs <b>daily</b> for years.";
   record.hierarchy.matches[0]._source.text = full;
+  record.hierarchy.matches[0]._highlights = {text:[{
+    text: full.slice(filler.length), offset: Buffer.byteLength(filler),
+    spans:[{start:4,end:9}]
+  }]};
   const f = fixture(async () => reply({ hits: [record] }));
   f.ids.get("#query").value = '"flight log" OR pilot*';
   await flush();
@@ -435,16 +439,15 @@ test("a failed search clears stale results and reports a busy service plainly", 
   assert.equal(f.results.attributes["aria-busy"], "false");
 });
 
-test("literal marks respect word boundaries, phrases, prefixes and excluded clauses", async () => {
+test("marks require native evidence and UTF-8 boundaries", async () => {
   const f = fixture(async () => reply({hits:[]}));
-  await flush();
-  const pattern = vm.runInContext("matchPattern", f.context);
-  const matches = (q, text) => Array.from(text.matchAll(pattern(q, "text")), m => m[0]);
-  assert.deepEqual(matches("flight OR (plane AND NOT log)", "flight log logger"), ["flight"]);
-  assert.deepEqual(matches('flight NOT ("pilot log" OR (jet AND plane)) -crew', "flight pilot log jet plane crew"), ["flight"]);
-  assert.deepEqual(matches('"flight log" OR pilot*', "flight logs flight log pilots"), ["flight log", "pilots"]);
-  assert.deepEqual(matches("log", "logger log logs"), ["log"]);
-  assert.equal(pattern("flight", "graph"), null);
+  const evidence = vm.runInContext("passageEvidence", f.context);
+  assert.equal(evidence("pilot", {}), null);
+  const fragment = {offset:0, text:"🦊pilot", spans:[{start:2,end:9}]};
+  const match = {_highlights:{text:[fragment]}};
+  assert.equal(evidence(fragment.text, match), null);
+  fragment.spans[0].start = 4;
+  assert.equal(evidence(fragment.text, match).spans[0][0], 2);
 });
 
 test("the last page honors the platform continuation even when it has results", async () => {
@@ -517,4 +520,19 @@ test("switching passages stops audio and invalidates delayed metadata callbacks"
   late();
   assert.equal(player.playCount, 0);
   assert.equal(player.paused, true);
+});
+
+test("local and admin paging honors submitted search and latest continuation", async () => {
+  for (const grepsteinAdmin of [false, true]) {
+    const f = fixture(async url => reply({has_more: url.includes("page=1"), hits: [hit("doc", [])]}), {grepsteinAdmin});
+    await flush();
+    await f.submit();
+    f.ids.get("#query").value = "draft";
+    await named(f.results, "Next").onclick();
+    const sent = new URL(f.calls.at(-1).url, "https://local.test").searchParams;
+    assert.equal(sent.get("page"), "2");
+    assert.equal(sent.get("q"), "records");
+    assert.equal(named(f.results, "Next"), undefined);
+    assert.ok(named(f.results, "Previous"));
+  }
 });
