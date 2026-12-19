@@ -6413,6 +6413,16 @@ submit a fresh restore against the same retained backup with a new
 `Idempotency-Key`. Reusing the previous key returns the previous job
 and its staging history. [Restore job API](../openapi.yaml)
 
+Portable backups omit document dependency state and history. The exporter
+checks these keys during inventory and carries an unresolved access record
+for each producer without recorded membership, including deleted producers.
+AFB2 metadata precedes rows, so finding any such producer adds one inventory
+pass over the same pinned snapshot before output begins. Encrypted scratch
+is recreated for this pass. The export fails if the estimated missing-key
+inventory exceeds 16 MiB. Online source copies keep their existing format.
+This protects new exports where dependency keys survive. An older logical
+archive may have discarded the only evidence of a former producer.
+
 Direct portable restore and embedded database archive import also check
 the stored producer catalog before replaying generated values. Repository
 and encrypted portable manifests provide any additional producer names

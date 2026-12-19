@@ -305,7 +305,47 @@ const PortableOutputMode = union(enum) {
     },
 };
 
+/// Portable rows omit dependency state and history. Preserve evidence of
+/// missing permissions before those keys disappear from the logical image.
+const ExportAudienceAudit = struct {
+    observed: context_dependency.RestoredProducers = .{},
+    missing: std.StringArrayHashMapUnmanaged(void) = .empty,
+    bytes: usize = 0,
+
+    fn deinit(self: *@This(), alloc: Allocator) void {
+        self.observed.deinit(alloc);
+        for (self.missing.keys()) |key| alloc.free(key);
+        self.missing.deinit(alloc);
+    }
+
+    fn observe(self: *@This(), alloc: Allocator, scan: *DocStore.Txn, key: []const u8) !void {
+        var previous = self.observed.names.count();
+        if (!try self.observed.observe(alloc, key)) {
+            self.observed.deinit(alloc);
+            self.observed = .{};
+            previous = 0;
+            if (!try self.observed.observe(alloc, key)) return error.BackupExpansionLimitExceeded;
+        }
+        if (previous == self.observed.names.count()) return;
+        var cursor = try scan.openCursor();
+        defer cursor.close();
+        const fence = try context_dependency.missingAudienceFenceAlloc(alloc, &cursor, self.observed.names.keys()[previous]) orelse return;
+        errdefer alloc.free(fence);
+        if (self.missing.contains(fence)) {
+            alloc.free(fence);
+            return;
+        }
+        // Bound exceptional metadata even if every document names a different
+        // retired producer. Never truncate access requirements to fit.
+        self.bytes += fence.len + 64;
+        if (self.bytes > 16 * 1024 * 1024) return error.BackupExpansionLimitExceeded;
+        try self.missing.putNoClobber(alloc, fence, {});
+    }
+};
+
 const PortableOutput = struct {
+    audience_audit: ?*ExportAudienceAudit = null,
+    missing_audiences: []const []const u8 = &.{},
     cancellation: @import("antfly_cancellation").CancellationToken = .none,
     alloc: Allocator,
     writer: ?*std.Io.Writer = null,
@@ -521,6 +561,7 @@ pub const ExportOptions = struct {
     /// Permit one snapshot scan by supplying placement for authenticated
     /// scratch. The limit applies to both logical bytes and sealed disk bytes.
     /// Without placement the exporter scans the same pinned snapshot twice.
+    /// Both modes add one pass if inventory discovers missing audiences.
     spool: ?struct { io: std.Io, directory: []const u8, max_bytes: u64 = std.math.maxInt(u64) } = null,
 };
 
@@ -646,18 +687,36 @@ fn exportPortableFrom(
 
     var objects = std.ArrayListUnmanaged(PortableObject).empty;
     defer objects.deinit(alloc);
-    var inventory_out: PortableOutput = .{ .alloc = alloc, .mode = .{ .inventory = &objects }, .stats = options.stats, .cancellation = options.cancellation };
-    if (certificate_builder) |*builder| inventory_out.source_certificate = builder;
-    // Only payloads need staging. Block types, lengths and digests stay in
-    // the trusted inventory, and never need to be parsed from scratch.
+    var audit: ExportAudienceAudit = .{};
+    defer audit.deinit(alloc);
+    var inventory_out: PortableOutput = undefined;
     var scratch: ?ExportScratch = null;
     defer if (scratch) |*file| file.deinit();
-    if (options.spool) |spool| {
-        scratch = try ExportScratch.create(alloc, spool.io, spool.directory);
-        inventory_out.scratch = &scratch.?;
-        inventory_out.max_bytes = spool.max_bytes;
+    // AFB2 requires metadata before rows. Discover missing audiences during
+    // inventory and rebuild only affected inventories from the same pin,
+    // before writing a byte to the sink. Never reuse a scratch encryption key.
+    while (true) {
+        inventory_out = .{
+            .alloc = alloc,
+            .mode = .{ .inventory = &objects },
+            .stats = options.stats,
+            .cancellation = options.cancellation,
+            .audience_audit = if (options.source_copy == null and audit.missing.count() == 0) &audit else null,
+            .missing_audiences = audit.missing.keys(),
+        };
+        if (certificate_builder) |*builder| inventory_out.source_certificate = builder;
+        if (options.spool) |spool| {
+            scratch = try ExportScratch.create(alloc, spool.io, spool.directory);
+            inventory_out.scratch = &scratch.?;
+            inventory_out.max_bytes = spool.max_bytes;
+        }
+        try exportPortableSnapshot(alloc, scan, &inventory_out, options.cohort, options.source_copy);
+        if (inventory_out.audience_audit == null or audit.missing.count() == 0) break;
+        objects.clearRetainingCapacity();
+        if (scratch) |*file| file.deinit();
+        scratch = null;
+        if (options.source_certificate) |certificate| certificate_builder = try source_snapshot.Builder.init(certificate.cut);
     }
-    try exportPortableSnapshot(alloc, scan, &inventory_out, options.cohort, options.source_copy);
 
     const descriptors = try alloc.alloc(backup_bundle.ObjectDescriptor, objects.items.len);
     defer alloc.free(descriptors);
@@ -754,6 +813,7 @@ fn exportPortableFrom(
     defer alloc.free(included);
     for (blob_descriptors, 0..) |blob, index| included[index] = blob.included;
     var bundle_out: PortableOutput = .{
+        .missing_audiences = audit.missing.keys(),
         .cancellation = options.cancellation,
         .alloc = alloc,
         .writer = sink_writer,
@@ -1255,6 +1315,21 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
         try exportSourceProofs(alloc, scan, out, source_range.?, proof.scope.namespace());
     } else try exportSourceContextAudience(alloc, scan, out, backup_bundle.context_audience_restore_reader_version);
 
+    if (out.missing_audiences.len != 0) {
+        out.min_reader_version = @max(out.min_reader_version, backup_bundle.context_audience_restore_reader_version);
+        for (out.missing_audiences) |key| {
+            try out.cancellation.check();
+            try metadata_batch.ensureUnusedCapacity(alloc, 1);
+            metadata_batch.appendAssumeCapacity(.{ .key = try alloc.dupe(u8, key), .value = "" });
+            metadata_batch_bytes += key.len + 8;
+            if (metadata_batch_bytes >= batch_target_bytes) {
+                try flushMetadataBatch(alloc, out, &metadata_batch);
+                metadata_batch_bytes = 0;
+            }
+        }
+        if (metadata_batch.items.len != 0) try flushMetadataBatch(alloc, out, &metadata_batch);
+    }
+
     // These owner-routed records are excluded from general metadata/data
     // traversal. Only the certified source-copy format may carry them; cohort
     // restore continues rebuilding target claims from canonical primary rows.
@@ -1381,6 +1456,8 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
                     try flushDocBatch(alloc, out, &doc_batch, &counts);
                     doc_batch_bytes = 0;
                 }
+            } else if (out.audience_audit != null and isContextDependencyRecord(kv.key)) {
+                try out.audience_audit.?.observe(alloc, scan, kv.key);
             } else if (internal_keys.isChunkArtifactRecordKey(kv.key)) {
                 try appendChunkArtifactEntry(alloc, &chunk_batch, kv.key, kv.value);
                 chunk_batch_bytes += kv.key.len + kv.value.len;
@@ -1909,6 +1986,11 @@ fn deinitKeyValueBatch(alloc: Allocator, batch: *std.ArrayListUnmanaged(backup_c
         alloc.free(entry.value);
     }
     batch.deinit(alloc);
+}
+
+fn isContextDependencyRecord(key: []const u8) bool {
+    const kind = context_dependency.docScopedKind(key) orelse return false;
+    return kind == context_dependency.state_kind or kind == context_dependency.history_kind;
 }
 
 /// A merge rebuilds indexes over the donor's copied records in the same
@@ -7335,9 +7417,29 @@ test "direct portable restore fences context outputs with missing archived audie
     try source.put(@import("db/artifact_inventory.zig").enrichment_key, catalog);
     try source.put(context_dependency.publication_audience_prefix ++ "recorded\x00\x00srv:7", "");
 
+    const state = try context_dependency.encodeStateAlloc(alloc, .{ .published_generation = 1, .published_version = 1 });
+    defer alloc.free(state);
+    for ([_][]const u8{ "recorded", "retired" }) |name| {
+        const key = try context_dependency.stateKeyAlloc(alloc, "doc", name);
+        defer alloc.free(key);
+        try source.put(key, state);
+    }
+    const retired = context_dependency.publication_audience_prefix ++ "retired\x00\x00" ++ context_dependency.missing_restored_audience;
     var archive = std.Io.Writer.Allocating.init(alloc);
     defer archive.deinit();
     try exportPortableToWriter(alloc, &source, &archive.writer);
+    try std.testing.expectError(error.NotFound, source.get(alloc, retired));
+    const spool_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{source_tmp.sub_path});
+    defer alloc.free(spool_path);
+    var spooled = std.Io.Writer.Allocating.init(alloc);
+    defer spooled.deinit();
+    var stats: ExportStats = .{};
+    try exportPortableToWriterWithOptions(alloc, &source, &spooled.writer, .{
+        .spool = .{ .io = io, .directory = spool_path },
+        .stats = &stats,
+    });
+    try std.testing.expectEqual(@as(u64, 2), stats.snapshot_passes);
+    try std.testing.expectEqualSlices(u8, archive.written(), spooled.written());
     const file = try source_tmp.dir.createFile(io, "legacy.afb", .{ .read = true });
     defer file.close(io);
     try file.writePositionalAll(io, archive.written(), 0);
@@ -7353,7 +7455,7 @@ test "direct portable restore fences context outputs with missing archived audie
 
         const old = context_dependency.publication_audience_prefix ++ "old\x00\x00" ++ context_dependency.missing_restored_audience;
         const companion = context_dependency.publication_audience_prefix ++ "companion\x00\x00" ++ context_dependency.missing_restored_audience;
-        for ([_][]const u8{ old, companion }) |key| {
+        for ([_][]const u8{ old, companion, retired }) |key| {
             const value = try destination.get(alloc, key);
             defer alloc.free(value);
             try std.testing.expectEqualStrings("", value);
