@@ -378,6 +378,67 @@ def assert_bcrypt_interoperability(antfly, reference, psycopg):
         assert failure.value.sqlstate == "54000"
 
 
+def assert_sha_crypt_interoperability(antfly, reference, psycopg, password):
+    sql = "SELECT crypt(%s::text, %s::text)"
+    for name, prefix, width in (("sha256crypt", "$5$", 43), ("SHA512CRYPT", "$6$", 86)):
+        for producer, consumer in ((antfly, reference), (reference, antfly)):
+            salts = producer.execute(
+                "SELECT gen_salt(%s), gen_salt(%s,0), gen_salt(%s,1000)",
+                (name, name, name),
+                prepare=True,
+            ).fetchone()
+            assert salts[0] != salts[1]
+            assert all(
+                len(s) == 31 and s.startswith(prefix + "rounds=5000$")
+                for s in salts[:2]
+            )
+            salt = salts[2]
+            assert len(salt) == 31 and salt.startswith(prefix + "rounds=1000$")
+            for sample in ("", "é-雪", password, "p" * 128, "p" * 129):
+                stored = producer.execute(sql, (sample, salt), prepare=True).fetchone()[
+                    0
+                ]
+                assert (
+                    stored.startswith(salt + "$")
+                    and len(stored) == len(salt) + 1 + width
+                )
+                assert consumer.execute(
+                    sql, (sample, stored), prepare=True
+                ).fetchone() == (stored,)
+        for setting in (
+            "",
+            "abc",
+            "rounds=999$salt",
+            "rounds=001234$0123456789abcdef-extra",
+        ):
+            args = (password, prefix + setting)
+            assert (
+                antfly.execute(sql, args, prepare=True).fetchone()
+                == reference.execute(sql, args, prepare=True).fetchone()
+            )
+        for db in (antfly, reference):
+            for invalid in (-1, 999, 1_000_000_000):
+                with pytest.raises(psycopg.Error) as failure:
+                    db.execute(
+                        "SELECT gen_salt(%s,%s::integer)", (name, invalid), prepare=True
+                    )
+                assert failure.value.sqlstate == "22023"
+            for setting, code in (("rounds=bad$salt", "42601"), ("salt!", "22023")):
+                with pytest.raises(psycopg.Error) as failure:
+                    db.execute(sql, (password, prefix + setting), prepare=True)
+                assert failure.value.sqlstate == code
+                assert password not in str(failure.value)
+        for query, params in (
+            (sql, (password, prefix + "rounds=1000001$abc")),
+            (sql, ("p" * 4097, prefix + "abc")),
+            ("SELECT gen_salt(%s,1000001)", (name,)),
+        ):
+            with pytest.raises(psycopg.Error) as failure:
+                antfly.execute(query, params, prepare=True)
+            assert failure.value.sqlstate == "54000"
+            assert password not in str(failure.value)
+
+
 def assert_hash_and_random_interoperability(antfly, reference, psycopg, text, key):
     for data, hmac_key, kind in (
         (text, key * 8, "text"),
@@ -540,6 +601,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
             assert_envelope_interoperability(antfly, reference, psycopg, text, password)
             assert_raw_aes_interoperability(antfly, reference, psycopg)
             assert_bcrypt_interoperability(antfly, reference, psycopg)
+            assert_sha_crypt_interoperability(antfly, reference, psycopg, password)
             assert_hash_and_random_interoperability(
                 antfly, reference, psycopg, text, password
             )

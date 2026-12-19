@@ -150,6 +150,7 @@ pub fn describe(err: anyerror) Diagnostic {
             std.debug.print("SQL catalog conflict cause={s}\n", .{@errorName(err)});
     }
     return switch (err) {
+        error.InvalidPgcryptoRounds => .{ .code = "42601", .message = "Could not parse salt options." },
         error.InvalidPgcryptoSalt => .{ .code = "22023", .message = "Invalid or unsupported salt or work factor." },
         error.InvalidPgcryptoCipher => .{ .code = "22023", .message = "Unsupported cipher, mode, or padding." },
         error.PgcryptoCipherFailure => .{ .code = "39000", .message = "Raw cipher operation failed." },

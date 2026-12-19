@@ -54,7 +54,7 @@ def test_standalone_lite_file_encryption_through_pgwire(tmp_path, monkeypatch, m
         path.chmod(0o600)
     encrypted_file = tmp_path / "service.aflite"
     file = tmp_path / "legacy-service.aflite" if migrate else encrypted_file
-    document, row = (secrets.token_hex(32) for _ in range(2))
+    document, row, sample = (secrets.token_hex(32) for _ in range(3))
     make_config = harness._write_remote_content_e2e_config
     use_config_keyring = not migrate
 
@@ -90,9 +90,17 @@ def test_standalone_lite_file_encryption_through_pgwire(tmp_path, monkeypatch, m
     try:
         with psycopg.connect(**connection) as pg:
             pg.execute(
-                "CREATE TABLE visits(id BIGINT PRIMARY KEY, notes TEXT NOT NULL)"
+                "CREATE TABLE visits(id BIGINT PRIMARY KEY, notes TEXT NOT NULL, "
+                "value256 TEXT NOT NULL, value512 TEXT NOT NULL)"
             )
-            pg.execute("INSERT INTO visits VALUES (1, %s)", (row,))
+            values = pg.execute(
+                "SELECT crypt(%s,gen_salt('sha256crypt',1000)), "
+                "crypt(%s,gen_salt('sha512crypt',1000))",
+                (sample, sample),
+                prepare=True,
+            ).fetchone()
+            assert values[0].startswith("$5$") and values[1].startswith("$6$")
+            pg.execute("INSERT INTO visits VALUES (1, %s, %s, %s)", (row, *values))
             pg.execute("CREATE INDEX visits_notes ON visits(notes)")
         url = server.api_url + "/tables/patients"
         requests.post(
@@ -107,6 +115,8 @@ def test_standalone_lite_file_encryption_through_pgwire(tmp_path, monkeypatch, m
         if migrate:
             server.pause(crash=True)
             source_bytes = file.read_bytes()
+            assert all(value.encode() in source_bytes for value in values)
+            assert sample.encode() not in source_bytes
             assert row.encode() in source_bytes and document.encode() in source_bytes
             encrypt = [
                 binary,
@@ -147,6 +157,12 @@ def test_standalone_lite_file_encryption_through_pgwire(tmp_path, monkeypatch, m
             assert pg.execute("SELECT notes FROM visits WHERE id=1").fetchone() == (
                 row,
             )
+            assert pg.execute(
+                "SELECT value256, value512, crypt(%s,value256), crypt(%s,value512) "
+                "FROM visits WHERE id=1",
+                (sample, sample),
+                prepare=True,
+            ).fetchone() == (*values, *values)
         response = requests.get(url + "/documents/p1", auth=auth, timeout=30)
         response.raise_for_status()
         assert response.json() == {"note": document}
@@ -167,6 +183,8 @@ def test_standalone_lite_file_encryption_through_pgwire(tmp_path, monkeypatch, m
         file.stat().st_size
         and document.encode() not in stored
         and row.encode() not in stored
+        and sample.encode() not in stored
+        and all(value.encode() not in stored for value in values)
     )
     subprocess.run(
         [binary, "lite", "--file-keyring", keyring, "check", file],

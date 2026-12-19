@@ -6855,23 +6855,22 @@ const Evaluator = struct {
                     break :blk Datum.typedTemporal(owned);
                 }
                 if (call.function == .crypt or call.function == .gen_salt) {
-                    const codec = @import("pgcrypto_bcrypt.zig");
+                    const codec = @import("pgcrypto_crypt.zig");
                     const first = try self.runDatum(call.args[0], depth + 1);
                     const second = if (call.args.len == 2) try self.runDatum(call.args[1], depth + 1) else Datum.json(.{ .integer = 0 });
                     if (first.sql_null or second.sql_null) break :blk .{};
                     if (first.value != .string) return error.SqlTypeMismatch;
-                    var buffer: [codec.hash_length]u8 = undefined;
+                    var buffer: [codec.max_length]u8 = undefined;
                     defer std.crypto.secureZero(u8, &buffer);
-                    const size: usize = if (call.function == .gen_salt) codec.salt_length else codec.hash_length;
-                    try self.charge(size);
-                    if (call.function == .gen_salt) {
+                    const result = if (call.function == .gen_salt) salt: {
                         if (second.value != .integer) return error.SqlTypeMismatch;
-                        try codec.generate(buffer[0..codec.salt_length], first.value.string, second.value.integer, self.limits.execution_io, self.workOwner());
-                    } else {
+                        break :salt try codec.generate(&buffer, first.value.string, second.value.integer, self.limits.execution_io, self.workOwner());
+                    } else hashed: {
                         if (second.value != .string) return error.SqlTypeMismatch;
-                        try codec.hash(&buffer, first.value.string, second.value.string, self.workOwner());
-                    }
-                    break :blk Datum.json(.{ .string = try self.alloc.dupe(u8, buffer[0..size]) });
+                        break :hashed try codec.hash(&buffer, first.value.string, second.value.string, self.workOwner());
+                    };
+                    try self.charge(result.len);
+                    break :blk Datum.json(.{ .string = try self.alloc.dupe(u8, result) });
                 }
                 if (rawCipher(call.function)) {
                     const Cipher = @import("pgcrypto_cipher.zig").Cipher;

@@ -9213,11 +9213,38 @@ The SQL function follows PostgreSQL’s 72-byte input truncation. It
 does not change the database user manager’s password policy. Both SQL
 functions accept costs 4 through 12. Costs 13 through 31 return SQLSTATE
 `54000` to bound synchronous work. Invalid costs return `22023`.
-Other `crypt` formats and salt algorithms remain unsupported.
+The SHA-crypt formats below have separate round limits.
 Stripped Debug package `6ef5479fa580` exchanged settings and results
 with PostgreSQL 18.7 over Pgwire in both directions. The test included
 empty, UTF-8 and longer than 72-byte values, NULL propagation, work
 limits and invalid argument types.
+
+For PostgreSQL 18 compatibility, `gen_salt('sha256crypt')` and
+`gen_salt('sha512crypt')` generate 16 random salt characters with
+5,000 rounds by default. An explicit zero selects that default.
+Supply 1,000 through 1,000,000 rounds to override it. `crypt(text, text)`
+accepts either a setting or a stored result with the `$5$` or `$6$`
+prefix. When reading an existing setting it uses at most 16 salt bytes
+and raises an explicit round count below 1,000 to 1,000. Passwords are
+measured in UTF-8 bytes and retain bytes beyond bcrypt's 72-byte limit.
+
+The [SQL implementation](pkg/antfly-embedded/src/sql/pgcrypto_crypt.zig)
+uses Zig's SHA-2 routines and fixed-size scratch space. Antfly caps
+SHA-crypt input at 4,096 password bytes and 1,000,000 rounds per call.
+The SQL work budget also covers the quadratic preparation step and all
+rounds. Hitting any of these limits returns SQLSTATE `54000`. Invalid
+generation counts outside PostgreSQL's range return `22023`. Other
+salt algorithms remain unsupported. These compatibility functions
+are independent of Antfly account authentication and database keys.
+
+Stripped Debug CLI `341c4bc308bb` passed 14 PostgreSQL 18.7 interoperability
+cases and the fresh and migrated encrypted Lite Pgwire cases in 89.60
+seconds. Both servers used each other's salts and stored results with
+empty, UTF-8 and long inputs. Both Lite cases checked the stored SHA-crypt
+strings after restart, recomputed them using the original input and
+checked the stopped file for plaintext. The migration case also verified
+the stored strings were visible before encryption. All 47 focused Zig
+tests passed, including work admission and cancellation within the rounds.
 
 For compatibility with existing PostgreSQL values, `encrypt`, `decrypt`,
 `encrypt_iv` and `decrypt_iv` accept binary inputs with AES-128, AES-192 or
