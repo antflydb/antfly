@@ -1541,6 +1541,38 @@ close. The full-document fixture still indexes the opaque payload. The
 smaller-row results show little change in overall memory. These measurements
 describe a shared host and do not establish a fixed memory limit.
 
+### Heap-backed text merge during restore
+
+A full output window reuses the original deletion snapshot. When all
+documents are live and encoded inputs total at least 1 MiB, the memory
+sink reserves their combined encoded size through the task allocator.
+The merge still checks the actual output length. Smaller retry windows
+build their own deletion masks. File-backed streaming is unchanged.
+
+For a reproducible merge comparison, pass `--max-merge-task-bytes` to
+`compare` or `restore --profile`. Each run must complete a merge and
+leave no pending segments. Paired runs must agree on completed merges
+and encoded input and output bytes for each drain. The limit applies to
+every candidate's peak task allocation, independently of process RSS.
+
+Repeating the two stripped ReleaseFast fixtures above with cold reopen
+gave these medians. The large fixture completed one merge per restore
+and the small-row fixture completed three. All 14 restores passed with
+zero worker retries. The respective task limits were 227,605,082 and
+16,777,216 bytes.
+
+| Rows | Library SHA-256 prefix | Peak task allocation | Peak RSS through close | Elapsed |
+|---|---|---:|---:|---:|
+| 16 | `44a03ea9551f` | 217.1 MiB | 563.9 MiB | 10.614 s |
+| 16 | `d18af15902d4` | 141.0 MiB | 563.4 MiB | 10.413 s |
+| 4,096 | `44a03ea9551f` | 12.1 MiB | 293.1 MiB | 1.644 s |
+| 4,096 | `d18af15902d4` | 10.6 MiB | 287.4 MiB | 1.688 s |
+
+The large-row task used 35% fewer peak allocation bytes. Its process
+peak barely changed. The smaller workload took slightly longer in this
+sample. Further process memory work needs separate measurements of
+publication and the lifetime of the input and output generations.
+
 ### Mixed text and vector restore on encrypted APFS
 
 A staged restore opens its private generation with background index replay

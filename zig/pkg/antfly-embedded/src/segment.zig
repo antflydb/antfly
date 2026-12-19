@@ -3323,6 +3323,8 @@ pub const MergeOptions = struct {
     /// Explicitly sort physical inputs that do not advertise the requested
     /// index order. Value domains and source payloads are still validated.
     input_order: enum { index_sorted, arbitrary } = .index_sorted,
+    /// Initial heap output reservation. Streaming sinks never use this hint.
+    initial_output_bytes: usize = 0,
     source_map: ?*MergeSourceMap = null,
     provenance: ?MergeProvenance = null,
     scratch: ?MergeScratchOptions = null,
@@ -3993,6 +3995,7 @@ pub fn mergeSegmentInputsWithOptions(alloc: Allocator, inputs: []const MergeInpu
 
     var sink_impl = MemorySegmentSink.init(alloc);
     errdefer sink_impl.deinit();
+    try sink_impl.out.ensureTotalCapacityPrecise(alloc, options.initial_output_bytes);
     var sink = sink_impl.sink();
     try writeMergedSegmentToSinkWithOptions(alloc, &sink, inputs, options);
     return try sink_impl.finishOwned();

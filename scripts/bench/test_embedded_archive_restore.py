@@ -724,3 +724,40 @@ def test_term_only_requires_text_searches(monkeypatch, tmp_path, options):
     with pytest.raises(SystemExit, match="2"):
         bench.main()
     assert not root.exists()
+
+
+def test_merge_budget_requires_comparable_work_and_checks_each_candidate(capsys):
+    from embedded_archive_restore import emit_report
+
+    def row(peak, **changes):
+        event = dict(
+            phase="runUntilIdle",
+            pending_segments=0,
+            failed_merges=0,
+            completed_merges=1,
+            merge_input_bytes=200,
+            merge_output_bytes=180,
+            merge_peak_task_alloc_bytes=peak,
+        )
+        event.update(changes)
+        return {"restore_phases": [event]}
+
+    trials = {"baseline": [row(400), row(410)], "candidate": [row(140), row(150)]}
+    report = {"trials": trials}
+    emit_report(report, None, paired=True, merge_limit=150)
+    assert report["merge_memory_check"]["max_peak_task_alloc_bytes"] == 150
+    with pytest.raises(SystemExit, match="max-merge-task"):
+        emit_report(report, None, paired=True, merge_limit=149)
+    assert '"passed": false' in capsys.readouterr().out
+    trials["baseline"][1] = row(410, merge_output_bytes=160)
+    with pytest.raises(ValueError, match="differs"):
+        emit_report(report, None, paired=True, merge_limit=150)
+    for invalid in (
+        row(10, pending_segments=1),
+        row(10, completed_merges=0),
+        row(0),
+        {"restore_phases": []},
+        {"restore_phases": [{"phase": "runUntilIdle"}]},
+    ):
+        with pytest.raises(ValueError, match="merge"):
+            emit_report(invalid, None, merge_limit=150)

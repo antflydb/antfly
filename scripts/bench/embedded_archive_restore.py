@@ -767,7 +767,30 @@ def _memory_check(peaks, limit):
     }
 
 
-def emit_report(report, limit, *, paired=False, cold_limit=None):
+def merge_sample(row):
+    """Keep each table's drain separate so omitted work cannot lower the peak."""
+    work = []
+    peak = 0
+    for phase in row.get("restore_phases", ()):
+        if phase["phase"] != "runUntilIdle":
+            continue
+        if phase.get("pending_segments") != 0 or phase.get("failed_merges") != 0:
+            raise ValueError("missing or incomplete text merge drain")
+        counts = tuple(
+            phase[key]
+            for key in ("completed_merges", "merge_input_bytes", "merge_output_bytes")
+        )
+        allocated = phase["merge_peak_task_alloc_bytes"]
+        if counts[0] and min(*counts, allocated) <= 0:
+            raise ValueError("missing text merge measurements")
+        work.append(counts)
+        peak = max(peak, allocated)
+    if not any(counts[0] for counts in work):
+        raise ValueError("no completed text merge")
+    return work, peak
+
+
+def emit_report(report, limit, *, paired=False, cold_limit=None, merge_limit=None):
     """Check restore through close and isolated reader processes independently."""
     trials = report["trials"]["candidate"] if paired else [report]
     if limit is not None:
@@ -779,6 +802,21 @@ def emit_report(report, limit, *, paired=False, cold_limit=None):
             [trial.get("cold_reopen", {}).get("peak_rss_bytes") for trial in trials],
             cold_limit,
         )
+    if merge_limit is not None:
+        samples = [merge_sample(row) for row in trials]
+        reference = samples[0][0]
+        if paired:
+            samples_to_check = samples + [
+                merge_sample(row) for row in report["trials"]["baseline"]
+            ]
+            if any(work != reference for work, _ in samples_to_check):
+                raise ValueError("text merge work differs between trials")
+        peak = max(value for _, value in samples)
+        report["merge_memory_check"] = {
+            "limit_bytes": merge_limit,
+            "max_peak_task_alloc_bytes": peak,
+            "passed": peak <= merge_limit,
+        }
     print(json.dumps(report))
     measured = (
         (row for rows in report["trials"].values() for row in rows)
@@ -790,6 +828,8 @@ def emit_report(report, limit, *, paired=False, cold_limit=None):
             raise SystemExit("native errors during profiled restore or verification")
         if any(phase.get("failed_merges") for phase in row.get("restore_phases", ())):
             raise SystemExit("failed text merges during profiled restore")
+    if merge_limit is not None and not report["merge_memory_check"]["passed"]:
+        raise SystemExit("merge exceeded --max-merge-task-bytes")
     if limit is not None and not report["memory_check"]["passed"]:
         raise SystemExit("restore exceeded --max-peak-rss-bytes")
     if cold_limit is not None and not report["cold_reopen_memory_check"]["passed"]:
@@ -894,6 +934,11 @@ def main():
             help="fail after reporting if any candidate process exceeds this RSS through close, excluding verification",
         )
         command.add_argument(
+            "--max-merge-task-bytes",
+            type=int,
+            help="require completed, fully drained text merges with equal work across trials and cap candidate peak task allocations",
+        )
+        command.add_argument(
             "--max-cold-reopen-rss-bytes",
             type=int,
             help="require --cold-reopen and bound each candidate reader through verification",
@@ -954,6 +999,12 @@ def main():
                 "--max-cold-reopen-rss-bytes requires a positive value and --cold-reopen"
             )
         paired = args.command == "compare"
+        if args.max_merge_task_bytes is not None and (
+            args.max_merge_task_bytes <= 0 or not (paired or args.profile)
+        ):
+            parser.error(
+                "--max-merge-task-bytes requires a positive value and restore --profile or compare"
+            )
         worker_options = {}
         if args.cold_reopen:
             if not (paired or args.profile):
@@ -992,6 +1043,7 @@ def main():
             args.max_peak_rss_bytes,
             paired=paired,
             cold_limit=args.max_cold_reopen_rss_bytes,
+            merge_limit=args.max_merge_task_bytes,
         )
 
 
