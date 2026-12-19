@@ -1509,6 +1509,45 @@ RSS or isolate the cost of retaining inline vectors. The separate
 increased median peak through close from 590 to 615 MiB over three
 paired trials. The staging cache policy remains unchanged.
 
+### Values spanning encrypted archive frames
+
+The [embedded reader](pkg/antfly-embedded/src/capi/database_backup.zig)
+grows one contiguous value as authenticated frames arrive. Initial capacity
+is bounded by the first fragment plus one frame. Growth rounds to frame
+boundaries and stops at the exact record length. When growth cannot happen
+in place, the reader wipes the populated part of the previous allocation
+before releasing it. Allocation can temporarily include both buffers.
+Custom quota and fault-injection allocators are preserved.
+
+A fixed-buffer regression reads two 1,300,000-byte values in successive
+batches with 4 KiB beyond one value for bookkeeping. Another case supplies
+a 1 GiB length but ends the authenticated input early. It fails within a
+2 MiB reader budget. These are reader limits, not process RSS limits.
+The Python tests cover damaged and truncated archives with values larger
+than the staging batch under both archive ciphers and check the unchanged
+destination bytes before retrying with the intact archive.
+
+The [benchmark](../scripts/bench/embedded_archive_restore.py) used
+`prepare --encrypted-source --without-text` on encrypted APFS with two
+tables. Hex encoding doubles the random input size. Each comparison used
+four alternating pairs of stripped ReleaseFast macOS arm64 builds with
+the baseline CPU target and `compare --trials 4 --cold-reopen`. Both
+archives were about 128 MiB. All 16 restores verified the rows again in
+a separate process without native errors or worker retries.
+
+| Rows × input bytes | Archive SHA-256 prefix | SDK | Median peak RSS through close | Median CPU | Median elapsed |
+|---|---|---|---:|---:|---:|
+| 32 × 2,097,152 | `bbd132bb83da` | `613f983d5ad2` | 242 MiB | 1.60 s | 5.36 s |
+| 32 × 2,097,152 | `bbd132bb83da` | `c55e3e382be0` | 242 MiB | 1.69 s | 13.52 s |
+| 8 × 8,388,608 | `9893835daa9e` | `613f983d5ad2` | 436 MiB | 1.94 s | 13.97 s |
+| 8 × 8,388,608 | `9893835daa9e` | `c55e3e382be0` | 331 MiB | 1.93 s | 10.94 s |
+
+Median peak RSS fell by 24% with 16 MiB payloads. The 4 MiB payload
+comparison showed no material memory reduction and higher elapsed time.
+The baseline predates the directory index generation changes. The elapsed
+regression needs further investigation on an isolated host. These numbers
+do not establish an indexed restore memory ceiling.
+
 ### Document cursor memory during primary restore
 
 Two local comparisons used stripped macOS arm64 ReleaseFast libraries

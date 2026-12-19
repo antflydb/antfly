@@ -246,7 +246,9 @@ def test_encrypted_multitable_archive_recovers_under_independent_keys(
     scratch = tmp_path / "stage"
     # A regular file makes a temporary plaintext archive beneath it impossible.
     scratch.write_bytes(b"unchanged")
-    marker = secrets.token_hex(300 * 1024)
+    # Span multiple authenticated frames and exceed the 1 MiB staging
+    # batch. A late authentication failure must discard committed staging.
+    marker = secrets.token_hex(640 * 1024)
     with af.create(source, file_keyring=writer) as db:
         db.create_table("patients", {})
         db.create_table("billing", {})
@@ -283,6 +285,7 @@ def test_encrypted_multitable_archive_recovers_under_independent_keys(
         tampered.write_bytes(retained[:middle] + bytes([retained[middle] ^ 1]) + retained[middle + 1 :])
         dest = tmp_path / f"{backup.stem}.aflite"
         with af.create(dest, file_keyring=recovery) as target:
+            before = dest.read_bytes()
             for artifact, keys in (
                 (damaged, archive_key),
                 (modified, archive_key),
@@ -292,6 +295,7 @@ def test_encrypted_multitable_archive_recovers_under_independent_keys(
             ):
                 with pytest.raises(af.errors.InvalidArgumentError):
                     target.import_encrypted_file(artifact, keyring=keys, staging_dir=scratch)
+                assert dest.read_bytes() == before
                 assert target.list_tables() == ["default"]
                 assert scratch.read_bytes() == b"unchanged"
             with pytest.raises(af.errors.AntflyError):

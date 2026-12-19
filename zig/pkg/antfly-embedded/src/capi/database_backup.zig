@@ -459,14 +459,42 @@ pub const StreamArchive = struct {
         if (len == 0) return a.alloc(u8, 0);
         const first = try self.part(len, true);
         if (first.len == len) return a.dupe(u8, first);
-        var bytes: std.ArrayList(u8) = .empty;
-        defer {
-            std.crypto.secureZero(u8, bytes.items);
-            bytes.deinit(a);
+        // One frame of lookahead covers most split values. Never reserve
+        // the entire untrusted length up front. For larger records grow
+        // geometrically, capping the last allocation at the exact length.
+        var bytes = try a.alloc(u8, @min(len, first.len +| self.source.buffer.len));
+        var used = first.len;
+        @memcpy(bytes[0..used], first);
+        errdefer {
+            std.crypto.secureZero(u8, bytes[0..used]);
+            a.free(bytes);
         }
-        try bytes.appendSlice(a, first);
-        while (bytes.items.len < len) try bytes.appendSlice(a, try self.part(len - bytes.items.len, true));
-        return bytes.toOwnedSlice(a);
+        while (used < len) {
+            const next = try self.part(len - used, true);
+            const end = used + next.len;
+            if (end > bytes.len) {
+                // A key or record header can leave the first frame short.
+                // Round growth to frames and include a final partial frame
+                // when it would otherwise force another full-value copy.
+                const frame = self.source.buffer.len;
+                const doubled = std.mem.alignBackward(usize, bytes.len +| (frame - 1), frame) *| 2;
+                const capacity = if (len -| doubled < frame) len else doubled;
+                // A moving realloc could release decrypted bytes without
+                // wiping them. Only let the allocator grow in place.
+                if (a.resize(bytes, capacity)) {
+                    bytes = bytes.ptr[0..capacity];
+                } else {
+                    const replacement = try a.alloc(u8, capacity);
+                    @memcpy(replacement[0..used], bytes[0..used]);
+                    std.crypto.secureZero(u8, bytes[0..used]);
+                    a.free(bytes);
+                    bytes = replacement;
+                }
+            }
+            @memcpy(bytes[used..end], next);
+            used = end;
+        }
+        return bytes;
     }
 
     fn finish(self: *StreamArchive) !void {
@@ -713,7 +741,10 @@ pub fn stageStream(archive: *StreamArchive, alloc: std.mem.Allocator, backend: ?
     }
     for (0..archive.images.len) |ordinal| {
         if (ordinal != 0) try archive.readImageHeader(ordinal);
-        var reader: StreamEntries = .{ .source = archive, .alloc = alloc };
+        // Frame-spanning values are disposable after each staging batch.
+        // Keep their large allocations out of the libc heap used by the
+        // long-lived database. Preserve custom allocator limits and faults.
+        var reader: StreamEntries = .{ .source = archive, .alloc = lite_restore.unpublishedRuntimeAllocator(alloc) };
         defer reader.deinit();
         const image = archive.images[ordinal];
         if (backend) |lite| {
@@ -880,8 +911,9 @@ test "streamed embedded archive verifies both footers and key ordering across re
     const path = try tmp.dir.realPathFileAlloc(io, "keyring", a);
     defer a.free(path);
     var ring: @import("../common/secret_keyring.zig").Keyring = .{ .alloc = a, .io = io, .path = path };
-    const cases = enum { valid, bad_inner, bad_outer, trailing, unordered };
-    for ([_]cases{ .valid, .bad_inner, .bad_outer, .trailing, .unordered }) |case| {
+    const cases = enum { valid, bad_inner, bad_outer, trailing, unordered, truncated_value };
+    for ([_]cases{ .valid, .bad_inner, .bad_outer, .trailing, .unordered, .truncated_value }) |case| {
+        const value_len: usize = if (case == .valid or case == .bad_inner) 1_300_000 else 300_000;
         var inner: std.Io.Writer.Allocating = .init(a);
         defer inner.deinit();
         const w = &inner.writer;
@@ -893,10 +925,10 @@ test "streamed embedded archive verifies both footers and key ordering across re
         for (0..3) |_| try w.writeInt(u64, 1, .little);
         for (0..2) |index| {
             try w.writeInt(u32, 2, .little);
-            try w.writeInt(u64, 300_000, .little);
+            try w.writeInt(u64, if (case == .truncated_value) 1 << 30 else value_len, .little);
             try w.writeByte(keys.user_namespace);
             try w.writeByte(if (index == 0 or case == .unordered) 'a' else 'b');
-            try w.splatByteAll('x', 300_000);
+            try w.splatByteAll('x', value_len);
         }
         try w.writeInt(u32, 0, .little);
         var digest: [32]u8 = undefined;
@@ -915,13 +947,26 @@ test "streamed embedded archive verifies both footers and key ordering across re
         var input = raw.limited(.limited(size), &buf);
         var source = try codec.Opener.init(a, ring.provider(), &input.interface, inner.written().len);
         defer source.deinit(a);
-        var archive = try StreamArchive.init(a, &source, &input, size);
+        var archive = try StreamArchive.init(a, &source, &input, if (case == .truncated_value) 2 << 30 else size);
         defer archive.deinit();
-        var reader: StreamEntries = .{ .source = &archive, .alloc = a };
+        // A split value fits with only its final allocation plus keys and
+        // batch bookkeeping. A second full-size buffer would exhaust this.
+        const limit = try a.alloc(u8, if (case == .truncated_value) 2 << 20 else value_len + 4096);
+        defer a.free(limit);
+        var fixed = std.heap.FixedBufferAllocator.init(limit);
+        var reader: StreamEntries = .{ .source = &archive, .alloc = if (case == .valid or case == .truncated_value) fixed.allocator() else a };
         defer reader.deinit();
+        try reader.batch.ensureTotalCapacity(reader.alloc, 1);
         try std.testing.expect(!archive.authenticated);
+        if (case == .truncated_value) {
+            // The declared value spans far more than the authenticated
+            // input. Exhaust the frames without reserving a gigabyte.
+            try std.testing.expectError(error.InvalidBackupRequest, reader.next());
+            try std.testing.expect(!archive.authenticated);
+            continue;
+        }
         const first = (try reader.next()).?;
-        try std.testing.expectEqual(@as(usize, 300_000), first.value.len);
+        try std.testing.expectEqual(value_len, first.value.len);
         reader.releaseBatch();
         if (case == .unordered) {
             try std.testing.expectError(error.InvalidBackupRequest, reader.next());
@@ -937,7 +982,7 @@ test "streamed embedded archive verifies both footers and key ordering across re
             .bad_inner => try std.testing.expectError(error.InvalidBackupRequest, archive.finish()),
             .bad_outer => try std.testing.expectError(error.InvalidEncryptedBackup, archive.finish()),
             .trailing => try std.testing.expectError(error.SourceFileChanged, archive.finish()),
-            .unordered => unreachable,
+            .unordered, .truncated_value => unreachable,
         }
         try std.testing.expectEqual(case == .valid, archive.authenticated);
     }
