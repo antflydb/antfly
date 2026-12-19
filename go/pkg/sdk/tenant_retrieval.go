@@ -21,7 +21,9 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -181,28 +183,105 @@ func (c *AntflyClient) SearchTenantDocuments(ctx context.Context, table string, 
 	return c.searchTenant(ctx, "SEARCH TENANT DOCUMENTS $1 ON $2", table, search)
 }
 
+// IndexTenantDocuments backfills the tenant postings for one page of
+// existing physical keys. Check the mutation outcome before continuing.
+// A pending commit or a lost reply must be reconciled, never blindly replayed.
+func (c *AntflyClient) IndexTenantDocuments(ctx context.Context, table string, keys []string) (SQLMutationOutcome, error) {
+	if !tenantIdentifier.MatchString(table) || len(keys) < 1 || len(keys) > 128 {
+		return "", errors.New("invalid tenant index page")
+	}
+	seen := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		if len(key) == 0 || len(key) > 1024 || seen[key] || !utf8.ValidString(key) {
+			return "", errors.New("invalid tenant index key")
+		}
+		seen[key] = true
+	}
+	page, err := json.Marshal(struct {
+		Keys []string `json:"keys"`
+	}{keys})
+	if err != nil {
+		return "", err
+	}
+	name, _ := json.Marshal(table)
+	req := SQLRequest{Statement: "INDEX TENANT DOCUMENTS $1 ON $2", Parameters: []json.RawMessage{page, name}}
+	resp, err := c.client.ExecuteSQL(ctx, req)
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
+		_, err := parseSQLResponse(resp)
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, overflow, err := readLimitedBody(resp.Body, 65536)
+	var result SQLResponse
+	invalid := errors.New("unconfirmed tenant index outcome, reconcile before continuing")
+	if err != nil || overflow || json.Unmarshal(body, &result) != nil || result.CommandTag != "INDEX" || result.RowsAffected != int64(len(keys)) {
+		return "", invalid
+	}
+	switch result.MutationOutcome {
+	case "committed":
+		if resp.StatusCode != http.StatusOK {
+			return "", invalid
+		}
+	case "committed_pending", "committed_repair_required":
+		if resp.StatusCode != http.StatusAccepted {
+			return "", invalid
+		}
+	default:
+		return "", invalid
+	}
+	return result.MutationOutcome, nil
+}
+
 // TenantChangePage holds invalidations from document batches. An
 // Invalidate flag means the local view needs a full refresh. Keys are
-// currently readable and must be fetched again to obtain their content.
+// currently readable. Images requested by workers are from delivery time.
+// Scope binds a job acknowledgment to one credential and grant incarnation.
 type TenantChangePage struct {
+	Scope  string `json:"scope,omitempty"`
 	Cursor uint64 `json:"cursor"`
 	Events []struct {
-		Sequence   uint64   `json:"sequence"`
-		Keys       []string `json:"keys"`
-		Invalidate bool     `json:"invalidate"`
+		Sequence   uint64                     `json:"sequence"`
+		Keys       []string                   `json:"keys"`
+		Invalidate bool                       `json:"invalidate"`
+		Documents  map[string]json.RawMessage `json:"documents,omitempty"`
 	} `json:"events"`
 }
 
 // PollTenantChanges with a nil cursor returns the head before an initial
 // scan. A stale ring cursor returns a conflict and requires a new scan.
 func (c *AntflyClient) PollTenantChanges(ctx context.Context, table string, after *uint64, limit int) (*TenantChangePage, error) {
-	if !tenantIdentifier.MatchString(table) || limit < 1 || limit > 32 {
+	return c.tenantChanges(ctx, table, changePoll{After: after, Limit: limit})
+}
+
+// PollTenantImages adds the current visible primary images to a change
+// page. Two changes to one key may have the same delivery-time image.
+func (c *AntflyClient) PollTenantImages(ctx context.Context, table string, after uint64, limit int) (*TenantChangePage, error) {
+	return c.tenantChanges(ctx, table, changePoll{After: &after, Limit: limit, Images: true})
+}
+
+type changeAck struct {
+	From    uint64 `json:"from"`
+	Through uint64 `json:"through"`
+	Scope   string `json:"scope"`
+}
+
+type changePoll struct {
+	After  *uint64    `json:"after,omitempty"`
+	Limit  int        `json:"limit"`
+	Images bool       `json:"images,omitempty"`
+	Job    *uint8     `json:"job,omitempty"`
+	Ack    *changeAck `json:"ack,omitempty"`
+}
+
+func (c *AntflyClient) tenantChanges(ctx context.Context, table string, poll changePoll) (*TenantChangePage, error) {
+	after, limit := poll.After, poll.Limit
+	if !tenantIdentifier.MatchString(table) || limit < 1 || limit > 32 || (poll.Job != nil && *poll.Job > 15) {
 		return nil, errors.New("invalid tenant change request")
 	}
-	opts, err := json.Marshal(struct {
-		After *uint64 `json:"after,omitempty"`
-		Limit int     `json:"limit"`
-	}{after, limit})
+	opts, err := json.Marshal(poll)
 	if err != nil {
 		return nil, err
 	}
@@ -220,6 +299,16 @@ func (c *AntflyClient) PollTenantChanges(ctx context.Context, table string, afte
 	if json.Unmarshal(resp.Rows[0][0], &payload) != nil || json.Unmarshal([]byte(payload), &page) != nil || page.Events == nil || len(page.Events) > limit {
 		return nil, invalid
 	}
+	if poll.Job != nil {
+		if len(page.Scope) != 64 || uint64(len(page.Events)) > page.Cursor {
+			return nil, invalid
+		}
+		if poll.Ack != nil && (page.Scope != poll.Ack.Scope || page.Cursor != poll.Ack.Through || len(page.Events) != 0) {
+			return nil, invalid
+		}
+		start := page.Cursor - uint64(len(page.Events))
+		after = &start
+	}
 	if after == nil {
 		if len(page.Events) > 0 {
 			return nil, invalid
@@ -230,6 +319,16 @@ func (c *AntflyClient) PollTenantChanges(ctx context.Context, table string, afte
 			if ev.Sequence == 0 || ev.Sequence != seq+1 || ev.Keys == nil {
 				return nil, invalid
 			}
+			if poll.Images {
+				if ev.Documents == nil || len(ev.Documents) != len(ev.Keys) {
+					return nil, invalid
+				}
+				for _, key := range ev.Keys {
+					if _, ok := ev.Documents[key]; !ok {
+						return nil, invalid
+					}
+				}
+			}
 			seq = ev.Sequence
 		}
 		if seq != page.Cursor {
@@ -237,4 +336,53 @@ func (c *AntflyClient) PollTenantChanges(ctx context.Context, table string, afte
 		}
 	}
 	return &page, nil
+}
+
+// ProcessTenantJob delivers at most one page, then conditionally acknowledges
+// it. Use a dedicated credential and a stable slot (0-15) per consumer.
+// Make handlers idempotent. A competing worker, cancellation, revocation or
+// an ambiguous commit can cause a page to be processed more than once.
+func (c *AntflyClient) ProcessTenantJob(ctx context.Context, table string, slot uint8, limit int, handle func(context.Context, TenantChangePage) error) (bool, error) {
+	if handle == nil {
+		return false, errors.New("missing tenant job handler")
+	}
+	poll := changePoll{Job: &slot, Limit: limit, Images: true}
+	page, err := c.tenantChanges(ctx, table, poll)
+	if err != nil || len(page.Events) == 0 {
+		return false, err
+	}
+	poll.Ack = &changeAck{From: page.Cursor - uint64(len(page.Events)), Through: page.Cursor, Scope: page.Scope}
+	if err := handle(ctx, *page); err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	_, err = c.tenantChanges(ctx, table, poll)
+	return err == nil, err
+}
+
+// RunTenantJob drains a durable consumer until cancellation or the first
+// error. Supervise the worker outside Antfly. Each poll and acknowledgment
+// independently authenticates against the current policy.
+func (c *AntflyClient) RunTenantJob(ctx context.Context, table string, slot uint8, limit int, idle time.Duration, handle func(context.Context, TenantChangePage) error) error {
+	if idle <= 0 {
+		return errors.New("invalid tenant job interval")
+	}
+	for {
+		advanced, err := c.ProcessTenantJob(ctx, table, slot, limit, handle)
+		if err != nil {
+			return err
+		}
+		if advanced {
+			continue
+		}
+		timer := time.NewTimer(idle)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }

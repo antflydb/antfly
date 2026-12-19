@@ -318,12 +318,12 @@ policy DDL above for the grant and activation.
 ### Restricted HTTP deployment
 
 The optional `tenant_isolation` setting in the native server configuration
-admits one-shot HTTP SQL reads and explicitly enabled document operations.
+admits one-shot HTTP SQL reads and explicitly enabled document and pgwire operations.
 Authentication defaults remain unchanged when the setting is absent. Configure every public node
 before exposing it. Configure `antfly.trusted_principal.secret` with at
 least 32 bytes and set `antfly.trusted_principal.issuer`. Distributed
 deployments also need a separate `antfly.internal_service.secret` and
-`antfly.internal_service.issuer` in enforce mode. Disable pgwire. Keep
+`antfly.internal_service.issuer` in enforce mode. Leave pgwire disabled unless using the restricted listener below. Keep
 administrative listeners private and restrict signing material to trusted
 processes. The server cannot enforce the profile
 on an older node or a listener that lacks this configuration.
@@ -362,11 +362,23 @@ change who may read or write within the tenant.
 The limit counts concurrent requests per active tenant on each API
 server. A saturated tenant receives HTTP 429. Set `cluster_quota` to
 also limit concurrent requests and admission rate across servers.
-Transaction handles, prepared resources, SQL writes and other unlisted
+HTTP transaction handles, prepared resources, general SQL writes and unlisted
 public APIs stay closed to tenants. Health and readiness remain available.
 Use a separate local account with global admin permission and no tenant for
 operator routes. Operators remain subject to ordinary authorization and
 installed row policies.
+
+### Tenant pgwire reads
+
+Set `"pgwire_reads": true` inside `tenant_isolation`, configure
+`grants_table_id` and enable a loopback listener at the top level with
+`"pgwire": {"enabled":true,"bind_host":"127.0.0.1","bind_port":15432}`.
+Keep the transport protected. Omit replication publication and spool
+options. Authenticate as a tenant user or via the trusted gateway. Use
+the `default` database, `public` schema and autocommit SELECT statements.
+A prepared SELECT checks the current grant again at execution and before
+resuming a buffered result. COPY, replication, explicit transactions,
+declared cursors and writes are outside this listener's scope.
 
 ### Tenant document access
 
@@ -418,6 +430,31 @@ without offsets. Every page uses current permissions and can observe changes.
 }
 ```
 
+To maintain persistent postings, also enable `search_index` on a table
+with `document_writes`. Every dispatcher write then updates the index.
+For existing data, use a local credential with read and write access
+and send the following to `POST /db/v1/sql` for each page of up to 128
+keys before enabling indexed queries.
+
+```json
+{"statement":"INDEX TENANT DOCUMENTS $1 ON $2","parameters":[{"keys":["t/YWxwaGE/YQ"]},"documents"]}
+```
+
+Check `rows_affected` or use `IndexTenantDocuments(ctx, "documents", keys)`
+and check its mutation outcome. Reindexing issues a change event and leaves
+the primary unchanged. Keep direct writers off this table. The server
+cannot infer completeness of a partial backfill.
+
+Add `"indexed":true` to a query with `text`, `vector` or both. Omit
+`query` and `filter_query`. The index uses at most 256 unique label terms
+per document and four angular buckets for up to 1,024 dimensions. Limit
+each batch to 512 distinct posting lists touched. Each list holds at most
+16,384 keys and 2 MiB. A query admits up to 16,384 distinct private
+candidates and fewer than 4,096 visible documents. Narrow the query or
+split the batch if it exceeds a bound. Vector and hybrid retrieval are
+approximate. Counts and aggregates describe the authorized candidates.
+Omit `indexed` for exhaustive scoring within the scan limit.
+
 For graph traversal call `SearchTenantDocuments` or send this body to
 `POST /db/v1/sql`. Each document supplies a `label`, an `embedding` and
 optional `neighbors` containing document keys. Only admitted nodes
@@ -441,6 +478,26 @@ Reconcile the stored state before retrying. Replay keys are unsupported.
 {"inserts":{"t/YWxwaGE/YQ":{"tenant_id":"alpha","label":"green","embedding":[1,0],"price":7}},"sync_level":"write"}
 ```
 
+Enable `sql_writes` in addition to `document_writes` to use single-row
+document DML at `POST /db/v1/sql` with the same local credentials.
+Use a single request for each statement and pass parameters as a JSON
+array. Leave the database, namespace, session, limit and read requirements
+unset. The following statements illustrate the accepted shapes.
+
+```sql
+INSERT INTO documents (_id, tenant_id, label, embedding) VALUES ($1,$2,$3,$4)
+UPDATE documents SET label = $1 WHERE _id = $2
+DELETE FROM documents WHERE _id = $1
+```
+
+INSERT requires an unused key. UPDATE preserves unspecified fields.
+Missing or invisible rows affect zero rows on UPDATE and DELETE.
+Concurrent changes can return HTTP 409. A commit includes `mutation_outcome`.
+HTTP 202 with `committed_pending` or `committed_repair_required` confirms
+commit. Reconcile visibility or repair before continuing. Never replay
+a confirmed commit. Arbitrary predicates, joins and RETURNING are
+unsupported.
+
 Call `PollTenantChanges(ctx, "documents", nil, 16)` before the initial
 scan to get the current head. Pass the last cursor on subsequent polls,
 or send the equivalent SQL command with a limit from 1 to 32.
@@ -453,10 +510,26 @@ Polls require read access and an active grant on a table configured for
 document writes. Keep each cursor with its tenant, table and credential.
 Events contain currently readable keys. Fetch their new images. On
 `invalidate: true` or HTTP 409, restart from a fresh head and rescan.
-Only the last 256 batches for a tenant and table are retained. The stream
+By default the stream retains the last 256 batches per tenant and table.
+Add `durable_changes` to the table configuration alongside `document_writes`
+to retain subsequent records by sequence. Upgrade every node first and
+keep this enabled once activated. Budget for ongoing storage growth.
+Call `PollTenantImages` or add `"images":true` to the polling options
+to receive current permitted
+documents keyed by ID with each event. The stream
 reveals batch activity within the tenant. It excludes administrative
 writes, background changes and policy changes. Refresh separately when
 permissions change. See [delivery and recovery](../design/tenant-isolation.md#document-mutations-and-invalidations).
+
+For a background consumer use the Go SDK's
+`RunTenantJob(ctx, "documents", 0, 16, time.Second, handle)` or call
+`ProcessTenantJob` for one page. A handler takes `context.Context` and
+`sdk.TenantChangePage` and returns an error. Each slot from 0 through 15
+has its own durable checkpoint for this table, tenant and exact credential
+grant. The first poll begins at the first durable sequence. Seed any
+earlier state separately. Returning an error leaves the page unacknowledged.
+Make processing idempotent, supervise the worker, and handle invalidations
+by refreshing your local view. Grant replacement starts a new checkpoint.
 
 ### Revoking a tenant grant
 
@@ -943,12 +1016,13 @@ Shared index statistics and timing isolation remain unqualified.
 | Native SQL over HTTP | Local Basic and API-key proofs use the owner evaluator. Each base relation needs its own grant. The join regression covers independent credential filters, outer join NULLs and restart. |
 | Document owners | Primary lookup, bounded scan and SQL document sessions check the complete stored document before projecting fields. The document evaluator supports top-level string columns. Missing or non-string required values deny the row. Batch and transaction gates check existing and proposed images. Distributed mutation recovery still needs qualification. |
 | Verified gateway | Ordinary read proofs require the configured issuer and secret, `aud=antfly:tenant`, `principal_kind=user`, positive integer `auth_revision`, `iat`, `exp`, a lifetime of at most 300 seconds and `metadata.tenant_id`. An optional `tenant` must agree. The proof expires with the token or earlier. The policy principal is `trusted:<issuer>:<subject>` with no local roles. Gateway writes and delegated view proofs remain denied. Strip untrusted principal and internal headers at ingress. |
-| Search and graph | Document policy publication rejects unsupported indexes, graph artifacts and external sources. Use exact SQL scoring, per-request retrieval or verified collection indexes with bounded traversal. The opt-in document query uses authorized primary images. General persistent search and graph routes stay closed. |
+| Search and graph | Document policy publication rejects unsupported indexes, graph artifacts and external sources. Use exact SQL scoring, scoped document postings, per-request retrieval or verified collection indexes with bounded traversal. The opt-in document query uses authorized primary images. General persistent search and graph routes stay closed. |
 | Remote and forwarded requests | Participating owners need the signed proof and current generation. Forwarded document reads also require internal service authentication and a policy acknowledgement before consuming a successful response. The quota test transfers leadership and stops a data leader among three local voters. Rolling upgrades, remote fallbacks, restore and physical host failure remain unqualified. Upgrade every participant before creating these policies. Older readers can reject the new proof, policy program or protected document catalog. |
-| pgwire, MCP, agents and serverless | No end-to-end tenant qualification. Keep these paths inaccessible to untrusted tenants until the applicable credential, query and mutation cases are tested. |
+| pgwire | Opt-in one-shot SELECT with grant and policy rechecks. Use a protected listener. |
+| MCP, agents and serverless | No end-to-end tenant qualification. Keep these paths inaccessible to untrusted tenants until the applicable credential, query and mutation cases are tested. |
 | Embedded and Lite | The host owns the files, configuration and signing material. Only trusted application code may access that boundary. |
-| Cursor and change delivery | Document key pagination and the bounded batch invalidation ring recheck permission on each request. General CDC and retained server cursors remain closed. |
-| Exports, backup and jobs | Keep operator-only. These paths still require authorization on retries and delivery. |
+| Cursor and change delivery | Document key pagination and ring or durable document changes recheck permission on each request. General CDC and retained server cursors remain closed. |
+| Exports, backup and jobs | Scoped document consumers can use the SDK worker. Keep exports, backups and other jobs operator-only. These paths still require authorization on retries and delivery. |
 
 ### Key layout and source knowledge
 
@@ -1026,8 +1100,9 @@ server or changes a live table.
 ### Copying while application writes continue
 
 Use the Go SDK migration API for plain documents when the operator can
-supply every key, including any reserved for future inserts. Drain legacy
-writers first. Prohibit direct writes and DDL throughout the copy. Use a
+supply every key, including any reserved for future inserts. For the
+cooperative example below, drain legacy writers first. Prohibit direct
+writes and DDL throughout this example. Use a
 fresh private target, a private `tenant_grants` table, and an operator
 credential with full access to all three tables. Confirm physical IDs from
 the serving catalog. The SDK verifies these IDs on each operation.
@@ -1071,8 +1146,17 @@ further writes through the migration API. Compare the new table with the
 trusted manifest, rebuild references, install and verify the target policies,
 then switch application traffic. No tenant should have access during
 verification. Keep the isolated source for rollback. Reconcile later writes
-before switching back. A direct writer that ignores the checkpoint invalidates
-the copy guarantee. Use offline backfill if writers cannot participate.
+before switching back.
+
+If direct writers must remain online during copying, keep DDL frozen and
+restrict source changes to assigned keys. Optionally run
+`migration.Reconcile(ctx, start, limit)` on copied ranges of up to 128
+assignments to catch up. For cutover, stop and drain direct writers,
+then replace `Seal` in the example with `ReconcileAndSeal(ctx)`. Keep
+the source fenced while it rechecks the entire manifest and through the
+traffic switch. An interrupted pass can restart from the beginning.
+Check `Progress` after any uncertain commit. Use offline backfill when
+the ownership manifest or write fence cannot be guaranteed.
 
 ### Reproducing the isolation checks
 
@@ -1125,13 +1209,14 @@ checks that a stale writer cannot commit after sealing.
 
 Run `zig test pkg/antfly-embedded/src/sql/tenant_resolution.zig` from
 `zig/` for the spelling and permission tests. The `db-index-race-vopr-test`
-target replays all six orderings of a read and a revoke/restore sequence.
+target replays all six orderings of a read and a revoke/restore sequence
+and all six orderings of a worker acknowledgment, retry and grant replacement.
 
 To test failover locally, build `antfly` and run the following from `zig/`.
 
 ```sh
 zig build antfly
-ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly pytest -q e2e/antfly/test_tenant_failover.py
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly --with "psycopg[binary]>=3.2" pytest -q e2e/antfly/test_tenant_failover.py
 ```
 
 The fixture starts three metadata and three data processes with separate
@@ -1189,7 +1274,11 @@ ungranted tenant with HTTP 403. Each round queries every tenant in
 order and then again in reverse order, interleaving one extra hot read
 per tenant on the second pass. Every result must contain exactly its own
 row. The JSON reports list endpoint counts, throughput, p50, p95, p99
-and retry counts. Latency includes retries on HTTP 429 and 503. A local
+and retry counts. Latency includes retries on HTTP 429 and 503.
+Supply `--min-qps` and `--max-retries` to set a minimum total throughput
+and a retry budget for each pass. Set `--max-p99-ms` to check every
+endpoint independently in each pass. A missed target fails the run
+after all measurements print. No targets are assumed by default. A local
 run measures process and routing behavior on one machine. Use the
 target deployment's results for provisioning decisions.
 

@@ -48,6 +48,23 @@ and policy tables private, including on other listeners and older nodes.
    change invalidates the request. Changes committed after the final check can
    race network delivery. A later revocation cannot recall delivered bytes.
 
+### PostgreSQL wire protocol
+
+A listener requires `pgwire_reads` and an explicit grants table. Its backend
+exposes authenticated Describe and Execute for one-shot SELECT statements in
+`default.public`. Both acquire tenant capacity, read the grant, record policy
+generations while binding and validate both before returning. The listener
+has no replication, native streaming, COPY, SQL cursor or transaction
+callbacks. The configuration rejects replication publication and spool
+settings. Ordinary deployment defaults are unchanged.
+
+Prepared plans cache syntax. Executing a bound statement reauthenticates its
+authority at execution time. A buffered portal retains its original grant
+alongside the catalog and permission observations. Delivery checks that
+same grant at the protocol's validation boundaries, including resumption.
+Grant replacement invalidates the result even if the audience is unchanged.
+See the [listener example](../reference/auth.md#tenant-pgwire-reads).
+
 ### Remote document reads
 
 A routed read carries the signed principal and database in internal headers.
@@ -82,13 +99,19 @@ The bounded document API accepts tenant-prefixed keys. It requires local
 read and write authority, an enabled private grant, and write opt-in for
 batches. Credential filters which cannot be enforced on both images prevent
 writing. The owner evaluates existing and proposed documents with the signed
-mutation proof. There is no implicit SQL mutation, artifact generation, seed
-planning, client-supplied owner token or replay identity in this path.
+mutation proof. With `sql_writes` the SQL compiler admits a single VALUES
+row with an explicit `_id` or an UPDATE or DELETE whose complete predicate
+is equality on `_id`. Inspect the parsed statement before lowering. Reject
+expressions, joined sources, RETURNING, conflicts and missing predicates.
+INSERT requires an absent primary. UPDATE and DELETE first read the complete
+visible image and fence the transaction with its version and digest. A missing
+visible image affects zero rows. The same transaction handles HTTP batches,
+point SQL mutations and their corresponding index and change records.
 
 A transaction includes the primary writes, a predicate on the credential
 grant version and digest, and a compare-and-swap on a private stream head
 for the table and tenant. Each successful batch increments the head and
-writes one of 256 ring slots. Keys start with `c1/<table-id>/t/<tenant>/`.
+writes one of 256 ring slots by default. Keys start with `c1/<table-id>/t/<tenant>/`.
 The head serializes concurrent writers in that tenant and table. A collision
 requires rereading state. An uncertain commit requires reconciliation.
 Authorization changes can prevent delivery even after a successful commit.
@@ -102,8 +125,27 @@ from a fresh head and scan. Stream positions expose batch activity within
 a tenant. Use this interface only where that is acceptable. A numeric cursor
 is a position within the caller's current scope and cannot confer authority.
 
-This feed covers batches through this dispatcher. SQL changes by operators,
-background maintenance, permission changes and general CDC require separate
+With `durable_changes` the first durable transaction pins the next sequence
+as `durable_from`. Later entries use `log/<sequence>` under the same prefix.
+Old ring positions are checked relative to the end of the ring period.
+An older reader must never interpret the durable segment as a new ring.
+Durable records consume storage until operator retirement of the stream.
+They retain keys privately. Delivery can hydrate current images under the
+same proof as lookup. Historical images and invisible delete keys cannot
+be recovered from this interface.
+
+A background consumer owns one of 16 slots per tenant, table, principal and
+grant incarnation. The worker calls back only on a validated page. The
+server accepts a separate acknowledgment with the observed scope, starting
+position and ending position. An atomic predicate on the cursor and grant
+serializes acknowledgments. The scope identifies a checkpoint and grants
+no access. A replacement grant starts a fresh consumer at the beginning
+of the durable segment. Work is at least once. Use idempotent effects and
+rebuild state on invalidations. A worker that acknowledges a page is trusted
+to have processed it. The database never executes user-submitted programs.
+
+This feed covers writes and index backfill through this dispatcher.
+SQL changes by operators, background maintenance, permission changes and general CDC require separate
 refresh or invalidation. Never treat a cached result as durable permission.
 The unrestricted changefeed service remains operator-only.
 
@@ -112,14 +154,31 @@ The unrestricted changefeed service remains operator-only.
 | Path | Visibility and freshness |
 | --- | --- |
 | Document query | Bounded ReadIndex scan of the selected prefix with an owner proof and credential filter. Score text and vectors and compute metrics from the admitted primary images. |
+| Indexed document query | Look up private text and angular postings, deduplicate keys, read authorized primaries and compare the original stream head again before ranking. |
 | Document graph search | Build the adjacency map and angular index in the request arena. Keys identify nodes. Missing targets cannot bridge components. Use exact mode for exhaustive ranking. |
 | Uniform evidence | Use the protected audience projection. The caller cannot choose the audience. |
 | Published contributions | Bind an ordinal bitmap to a specific immutable publication, credential, revision and expiry. Skip denied directories and intersect postings with that bitmap before fetching vectors. |
 | Live contributions | Check current source and record permissions, deduplicate observations and validate the grant, records and catalog entries together with version and digest predicates in a distributed read-only prepare. |
 | External authority | Optional version 5 extension for unsynchronized upstream changes. Repeat upstream checks before the final local transaction so that local edits during that round trip participate in validation. No distributed transaction extends into an external service. |
 
-The primary document path requires no publication workflow. It trades scan
-cost for freshness. The published path amortizes indexing across readers.
+The document posting directory lives in the private control table under
+`c1/<table-id>/t/<tenant>/i1/`. Each document has a reverse directory
+and each normalized term or angular bucket has a posting list. Changes
+to both directions commit with the primary write and stream head. A
+concurrent writer invalidates that head. A backfill transaction reads
+each authorized primary and pins its version and digest without rewriting
+its data. Before routing indexed requests, backfill every preexisting key
+and keep all writers on this path. An operator writing directly must
+coordinate another backfill. Changing tokenization or the four eight-bit
+angular projections requires rebuilding the directory.
+
+Term candidates use the scoring tokenizer and ASCII case folding. Angular
+buckets include vector dimensionality. Hybrid search unions the two sets.
+The candidate list may include keys inaccessible within the tenant.
+Only visible images can contribute to scores, counts, projections and
+aggregates. Broad queries can exhaust the private candidate budget or
+reveal timing differences. Use exhaustive search for exact vector results.
+The published knowledge path continues to use its own visibility bitmap.
 A bounded exact baseline is important for comparing candidate recall. A
 general persistent HBC or full-text index needs a matching generation of
 owner-visible postings at every shard, including after a split or rebuild.
@@ -135,8 +194,7 @@ request. Retain the last approved boundary during rollback. A missing owner
 or a partially installed generation must deny access.
 
 Rekeying needs an independent ownership map. Use the [offline backfill](../reference/auth.md#validating-and-rekeying-a-document-export)
-for arbitrary writers. For a fixed key space and a trusted application that
-can route **all** writes through one protocol, use the
+for exports. For a fixed key space use the
 [Go migration API](../reference/auth.md#copying-while-application-writes-continue).
 Keep the target private until validation and policy activation.
 
@@ -160,8 +218,15 @@ its throughput. It avoids an asynchronous log and an unbounded replay lag.
   and reading the checkpoint. Reconcile uncertain writes before retrying.
 
 The manifest is the operator's completeness assertion. Verify it independently.
-Prevent direct writes, restores and DDL for the duration. An administrator
-must switch traffic after checking the target. There is no automatic rename,
+Prevent restores and DDL for the duration. If legacy applications continue
+writing directly during copy, use `Reconcile` to refresh copied ranges.
+Drain direct writers and run `ReconcileAndSeal` before opening the target.
+It rereads each assigned source and destination, guards versions and
+absences, and repairs mismatched images and tombstones in bounded pages.
+The last page seals the checkpoint. Restart an interrupted reconciliation
+from the first page. This final pass needs an external write fence for the
+whole pass and cutover since the transaction protects one page at a time.
+An administrator must switch traffic after checking the target. There is no automatic rename,
 general CDC, reference rewrite or enforcement on an out-of-band writer.
 The bounded change ring cannot supply that missing coordination. For a
 known commit with recovery pending, the SDK verifies every affected image
@@ -173,15 +238,17 @@ because the response was lost.
 
 The mounted SQL suite exercises cold activation, independent join filters,
 lookup, scans, foreign cursors, document queries and writes, graph expansion,
-grant withdrawal and invalidation delivery. The SDK probe also runs real
-publication reads and withdrawals. Run the [local six-process sweep](../reference/auth.md#replicated-tenant-capacity)
+point SQL mutations, buffered pgwire delivery, index maintenance and job
+acknowledgments across grant and policy changes. The SDK probe also runs
+migration reconciliation, publication reads and withdrawals. Run the [local six-process sweep](../reference/auth.md#replicated-tenant-capacity)
 and the VOPR replays alongside these tests. The 10,000-tenant sweep measures
 ordinary SQL reads on one host. Measure write contention, graph cost and
 replicated capacity independently before sizing a deployment.
 
-Prepared handles, tenant SQL writes, general durable changefeeds, exports,
-background jobs, pgwire, agents and MCP still require scope propagation,
-current grant checks on every resumption and owner-level qualification.
+General SQL write plans, replication, unrestricted exports and changefeeds,
+server-managed arbitrary jobs, agents and MCP stay outside the profile.
+Each would require current grant checks on every resumption and independent
+owner-level qualification.
 Keep administrative operations on private credentials and listeners.
 
 ### Local measurements

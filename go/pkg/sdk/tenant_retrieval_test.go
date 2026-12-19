@@ -18,9 +18,12 @@ package sdk
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestTenantEvidenceKeysAndScopedSearch(t *testing.T) {
@@ -123,5 +126,103 @@ func TestTenantDocumentCommands(t *testing.T) {
 	}
 	if requests != 5 {
 		t.Fatal(requests)
+	}
+}
+
+func TestTenantJobRedeliveryAndAck(t *testing.T) {
+	stamp := strings.Repeat("a", 64)
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req SQLRequest
+		var poll changePoll
+		if json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Parameters) != 2 || json.Unmarshal(req.Parameters[0], &poll) != nil || poll.Job == nil || *poll.Job != 7 || !poll.Images {
+			t.Error("invalid poll")
+			w.WriteHeader(400)
+			return
+		}
+		calls++
+		payload := `{"scope":"` + stamp + `","cursor":9,"events":[{"sequence":9,"keys":["k"],"documents":{"k":{"x":1}},"invalidate":false}]}`
+		if calls == 3 {
+			if poll.Ack == nil || *poll.Ack != (changeAck{From: 8, Through: 9, Scope: stamp}) {
+				t.Error("ack mismatch")
+			}
+			payload = `{"scope":"` + stamp + `","cursor":9,"events":[]}`
+		} else if poll.Ack != nil {
+			t.Error("ack before success")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"columns": []any{map[string]any{"name": "changes", "type": "string"}}, "rows": [][]string{{payload}}})
+	}))
+	defer srv.Close()
+	c, err := NewAntflyClient(srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	stopped := errors.New("handler stopped")
+	err = c.RunTenantJob(t.Context(), "docs", 7, 2, time.Second, func(context.Context, TenantChangePage) error { return stopped })
+	if !errors.Is(err, stopped) {
+		t.Fatal(err)
+	}
+	ok, err := c.ProcessTenantJob(t.Context(), "docs", 7, 2, func(_ context.Context, p TenantChangePage) error {
+		if string(p.Events[0].Documents["k"]) != `{"x":1}` {
+			t.Fatal(p)
+		}
+		return nil
+	})
+	if !ok || err != nil || calls != 3 {
+		t.Fatal(ok, err, calls)
+	}
+}
+
+func TestTenantIndexAndImageResponses(t *testing.T) {
+	count := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req SQLRequest
+		if json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Parameters) != 2 {
+			t.Error("invalid request")
+			w.WriteHeader(400)
+			return
+		}
+		count++
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Statement {
+		case "INDEX TENANT DOCUMENTS $1 ON $2":
+			if string(req.Parameters[0]) != `{"keys":["t/YQ/Yg"]}` {
+				t.Error(string(req.Parameters[0]))
+			}
+			if count == 1 {
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte(`{"command_tag":"INDEX","rows_affected":1,"mutation_outcome":"committed_pending"}`))
+			} else {
+				_, _ = w.Write([]byte(`{"command_tag":"INDEX","rows_affected":0,"mutation_outcome":"committed"}`))
+			}
+		case "POLL TENANT CHANGES $1 ON $2":
+			_ = json.NewEncoder(w).Encode(map[string]any{"columns": []any{map[string]any{"name": "changes", "type": "string"}}, "rows": [][]string{{`{"cursor":1,"events":[{"sequence":1,"keys":["k"],"documents":{},"invalidate":false}]}`}}})
+		default:
+			t.Error(req.Statement)
+		}
+	}))
+	defer srv.Close()
+	c, err := NewAntflyClient(srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	keys := []string{"t/YQ/Yg"}
+	if _, err := c.IndexTenantDocuments(t.Context(), "docs", append(keys, keys...)); err == nil {
+		t.Fatal("duplicate key accepted")
+	}
+	if outcome, err := c.IndexTenantDocuments(t.Context(), "docs", keys); err != nil || outcome != "committed_pending" {
+		t.Fatal(outcome, err)
+	}
+	if _, err := c.IndexTenantDocuments(t.Context(), "docs", keys); err == nil {
+		t.Fatal("short page accepted")
+	}
+	if _, err := c.PollTenantImages(t.Context(), "docs", 0, 1); err == nil {
+		t.Fatal("missing image accepted")
+	}
+	if count != 3 {
+		t.Fatal(count)
 	}
 }

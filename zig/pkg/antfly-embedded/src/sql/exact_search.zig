@@ -18,7 +18,7 @@
 const std = @import("std");
 const Json = std.json.Value;
 
-fn component(value: Json) !f64 {
+pub fn component(value: Json) !f64 {
     const number: f64 = switch (value) {
         .integer => @floatFromInt(value.integer),
         .float => value.float,
@@ -51,7 +51,7 @@ pub fn cosine(left: Json, right: Json) !f64 {
     return std.math.clamp(xy / (@sqrt(xx) * @sqrt(yy)), -1.0, 1.0);
 }
 
-const separators = " \t\n\r.,!?;:/()[]{}\"";
+pub const separators = " \t\n\r.,!?;:/()[]{}\"";
 
 // Fraction of unique query terms found in this document. At most 32
 // comparisons per token, no index statistics or hidden result counts.

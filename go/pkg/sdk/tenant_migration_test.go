@@ -133,9 +133,24 @@ func testNativeTenantMigration(t *testing.T, ctx context.Context, c *AntflyClien
 			t.Fatalf("copied tombstone %s: %v", raw, err)
 		}
 	}
+	// A direct writer modifies an already copied key, creates one of the
+	// reserved keys, then deletes it after the first catch-up pass.
+	if _, err := c.Batch(ctx, spec.Source, BatchRequest{Inserts: map[string]any{
+		"mig-a": map[string]any{"label": "legacy"},
+		"mig-b": map[string]any{"label": "temporary"},
+	}, SyncLevel: SyncLevelWrite}); err != nil {
+		t.Fatal(err)
+	}
+	check(newPlan().Reconcile(ctx, 0, 3))
+	if doc, err := c.LookupKey(ctx, spec.Target, m.rows[1].dest); err != nil || doc["label"] != "temporary" || doc["account"] != "beta" {
+		t.Fatal(doc, err)
+	}
+	if _, err := c.Batch(ctx, spec.Source, BatchRequest{Deletes: []string{"mig-b"}, SyncLevel: SyncLevelWrite}); err != nil {
+		t.Fatal(err)
+	}
 	stale := c.NewTransaction()
 	prior := check(m.state(ctx, stale))
-	if s := check(newPlan().Seal(ctx)); !s.Sealed {
+	if s := check(newPlan().ReconcileAndSeal(ctx)); !s.Sealed {
 		t.Fatal(s)
 	}
 	if _, err := m.commit(ctx, stale, prior, map[string]BatchRequest{spec.Source: {Deletes: []string{"mig-a"}}}); err == nil || !strings.Contains(err.Error(), "aborted") {
@@ -144,8 +159,14 @@ func testNativeTenantMigration(t *testing.T, ctx context.Context, c *AntflyClien
 	if _, err := m.Delete(ctx, "mig-a"); err == nil {
 		t.Fatal("accepted a sealed write")
 	}
-	if doc, err := c.LookupKey(ctx, spec.Source, "mig-a"); err != nil || doc["label"] != "updated" {
+	if doc, err := c.LookupKey(ctx, spec.Source, "mig-a"); err != nil || doc["label"] != "legacy" {
 		t.Fatalf("stale legacy writer changed the source %v %v", err, doc)
+	}
+	if doc, err := c.LookupKey(ctx, spec.Target, m.rows[0].dest); err != nil || doc["label"] != "legacy" || doc["account"] != "alpha" {
+		t.Fatal(doc, err)
+	}
+	if raw, err := m.read(ctx, c.NewTransaction(), spec.Target, m.rows[1].dest); err != nil || raw != nil {
+		t.Fatal(raw, err)
 	}
 	t.Log("tenant_migration checkpoint, replay, mirror, tombstones and stale-writer rejection verified")
 }

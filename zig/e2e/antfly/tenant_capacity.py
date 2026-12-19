@@ -19,6 +19,7 @@ import argparse
 import base64
 import hmac
 import json
+import math
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -124,7 +125,11 @@ def measure(endpoints, tenants, clients, headers, rounds=1):
             with ThreadPoolExecutor(max_workers=clients) as pool:
                 batches = list(pool.map(worker, range(clients)))
             elapsed = time.monotonic() - start
-            times = sorted(t for batch, _ in batches for part in batch for t in part)
+            by_endpoint = [
+                sorted(t for batch, _ in batches for t in batch[i])
+                for i in range(len(endpoints))
+            ]
+            times = sorted(t for part in by_endpoint for t in part)
             if len(times) != tenants * (2 if hot else 1):
                 raise RuntimeError("partial workload")
             report.append(
@@ -134,9 +139,9 @@ def measure(endpoints, tenants, clients, headers, rounds=1):
                     "tenants": tenants,
                     "clients": clients,
                     "reads": len(times),
-                    "per_endpoint": [
-                        sum(len(batch[i]) for batch, _ in batches)
-                        for i in range(len(endpoints))
+                    "per_endpoint": [len(part) for part in by_endpoint],
+                    "per_endpoint_p99_ms": [
+                        part[len(part) * 99 // 100] for part in by_endpoint
                     ],
                     "retries": sum(count for _, count in batches),
                     "elapsed": elapsed,
@@ -146,6 +151,25 @@ def measure(endpoints, tenants, clients, headers, rounds=1):
             )
             print("tenant_capacity", json.dumps(report[-1]), flush=True)
     return report
+
+
+def qualify(report, *, min_qps=None, max_p99_ms=None, max_retries=None):
+    """Check every pass and endpoint against operator-supplied objectives."""
+    failures = []
+    for run in report:
+        label = f"round {run['round']} hot={run['hot']}"
+        if min_qps is not None and run["qps"] < min_qps:
+            failures.append(f"{label} below {min_qps} reads/s")
+        if max_retries is not None and run["retries"] > max_retries:
+            failures.append(f"{label} exceeded {max_retries} retries")
+        if max_p99_ms is not None:
+            for index, latency in enumerate(run["per_endpoint_p99_ms"]):
+                if latency > max_p99_ms:
+                    failures.append(
+                        f"{label} endpoint {index} exceeded {max_p99_ms} ms p99"
+                    )
+    if failures:
+        raise RuntimeError("\n".join(failures))
 
 
 def main():
@@ -161,7 +185,15 @@ def main():
     parser.add_argument("--tenants", type=int, default=10000)
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--issuer", default="tenant-e2e")
+    parser.add_argument("--min-qps", type=float)
+    parser.add_argument("--max-p99-ms", type=float)
+    parser.add_argument("--max-retries", type=int)
     args = parser.parse_args()
+    for threshold in (args.min_qps, args.max_p99_ms):
+        if threshold is not None and (not math.isfinite(threshold) or threshold <= 0):
+            parser.error("throughput and latency targets must be finite and positive")
+    if args.max_retries is not None and args.max_retries < 0:
+        parser.error("retry budget cannot be negative")
     hosts = set()
     for endpoint in args.endpoints:
         uri = urlsplit(endpoint)
@@ -182,12 +214,18 @@ def main():
         parser.error(
             "configure a dedicated benchmark issuer and ANTFLY_TENANT_CAPACITY_SECRET"
         )
-    measure(
+    report = measure(
         args.endpoints,
         args.tenants,
         args.clients,
         lambda tenant: signed_headers(tenant, "tenant_docs", args.issuer, secret),
         args.rounds,
+    )
+    qualify(
+        report,
+        min_qps=args.min_qps,
+        max_p99_ms=args.max_p99_ms,
+        max_retries=args.max_retries,
     )
 
 

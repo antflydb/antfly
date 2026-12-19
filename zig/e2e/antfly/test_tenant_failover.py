@@ -34,8 +34,9 @@ from conftest import (
 from e2e_scheduler import e2e_resource
 from helpers import wait_until
 from tenant_capacity import encode as _encode
-from tenant_capacity import measure, signed_headers
+from tenant_capacity import measure, qualify, signed_headers
 from test_backup_restore import (
+    PgwireBackupCluster,
     ThreeByThreeBackupCluster,
     _create_cluster_table_when_admitted,
     _seed_cluster_docs_when_writable,
@@ -58,7 +59,11 @@ def tenant_cluster(request, monkeypatch):
     monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
     monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_SECRET", secrets.token_hex(32))
     monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_ISSUER", "tenant-e2e")
-    cluster = TenantCluster(binary)
+    cluster = (
+        PgwireBackupCluster(binary, {})
+        if getattr(request, "param", None) == "pgwire"
+        else TenantCluster(binary)
+    )
     try:
         yield cluster
     finally:
@@ -268,7 +273,7 @@ def _install_tenant_policy(c, admin, table_id, column="tenant_id"):
     return pin
 
 
-def _install_document_cluster(c, n, *, documents=False):
+def _install_document_cluster(c, n, *, documents=False, indexed_writes=False):
     column = "account" if documents else "tenant_id"
     schema = {
         "storage_mode": "document",
@@ -316,6 +321,9 @@ def _install_document_cluster(c, n, *, documents=False):
                 tenant_column=column,
                 document_api=True,
                 document_writes=True,
+                durable_changes=True,
+                sql_writes=indexed_writes,
+                search_index=indexed_writes,
                 follow_policy=True,
             )
     config = json.loads(c.config_path.read_text())
@@ -324,8 +332,13 @@ def _install_document_cluster(c, n, *, documents=False):
         "tables": [pin],
         "grants_table_id": c.table_ids["tenant_grants"],
         "max_concurrent_requests": 8,
+        "pgwire_reads": isinstance(c, PgwireBackupCluster),
     }
     c.config_path.write_text(json.dumps(config))
+    if isinstance(c, PgwireBackupCluster):
+        for path in c.data_configs:
+            pgwire = json.loads(path.read_text())["pgwire"]
+            path.write_text(json.dumps({**config, "pgwire": pgwire}))
     for metadata in (False, True):
         for index in range(3):
             _stop(c, metadata, index)
@@ -333,6 +346,151 @@ def _install_document_cluster(c, n, *, documents=False):
             assert c.metadata_stable_leader_id(timeout_s=30)
             assert wait_until(c.all_data_nodes_registered, timeout_s=45)
     return [url + ANTFLY_PUBLIC_API_ROOT for url in c.metadata_admin_urls]
+
+
+@pytest.mark.parametrize("tenant_cluster", ["pgwire"], indirect=True)
+def test_tenant_pgwire_delivery(tenant_cluster):
+    psycopg = pytest.importorskip("psycopg")
+    c = tenant_cluster
+    _install_document_cluster(c, 3, documents=True)
+    query = "SELECT account, label FROM tenant_docs"
+    with psycopg.connect(
+        host="127.0.0.1",
+        port=c.pgwire_ports[0],
+        dbname="default",
+        user="__antfly_trusted_principal__",
+        password=_headers("t0", "tenant_docs")["X-Antfly-Trusted-Principal"],
+        autocommit=True,
+        connect_timeout=10,
+    ) as conn:
+        assert conn.execute(query, prepare=True).fetchall() == [("t0", "t0")]
+        with pytest.raises(psycopg.Error):
+            conn.execute("DELETE FROM tenant_docs")
+        assert conn.execute(query, prepare=True).fetchall() == [("t0", "t0")]
+        with requests.Session() as admin:
+            admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+            grant = f"v1/{_encode(b't0')}/{_encode(b'trusted:tenant-e2e:reader')}"
+            _seed_cluster_docs_when_writable(
+                c,
+                admin,
+                "tenant_grants",
+                {grant: {"enabled": False, "revision": 1, "audience_id": "red"}},
+            )
+        with pytest.raises(psycopg.Error):
+            conn.execute(query, prepare=True).fetchall()
+    c.assert_processes_alive()
+
+
+def test_tenant_document_write_delivery(tenant_cluster):
+    c = tenant_cluster
+    endpoints = _install_document_cluster(c, 3, documents=True, indexed_writes=True)
+    base = endpoints[0]
+    password = secrets.token_urlsafe(24)
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        response = admin.post(
+            c.metadata_admin_urls[0] + "/auth/v1/users/profile-writer",
+            json={
+                "password": password,
+                "metadata": {"tenant_id": "t0", "auth_revision": 1},
+                "initial_policies": [
+                    {"resource": "tenant_docs", "resource_type": "table", "type": op}
+                    for op in ("read", "write")
+                ],
+            },
+            timeout=15,
+        )
+        assert response.status_code == 201, (response.status_code, response.text[:150])
+        grant = f"v1/{_encode(b't0')}/{_encode(b'basic:profile-writer')}"
+        _seed_cluster_docs_when_writable(
+            c,
+            admin,
+            "tenant_grants",
+            {grant: {"enabled": True, "revision": 1, "audience_id": "red"}},
+        )
+
+    def write(statement, params):
+        response = requests.post(
+            base + "/sql",
+            auth=("profile-writer", password),
+            json={"statement": statement, "parameters": params},
+            timeout=20,
+        )
+        assert response.status_code == 200, (
+            response.status_code,
+            response.text[:250],
+            [line for line in c.debug_logs().splitlines() if "tenant document" in line][
+                -2:
+            ],
+        )
+        assert response.json()["rows_affected"] == 1
+        assert response.json()["mutation_outcome"] == "committed"
+
+    def poll(endpoint, opts):
+        response = requests.post(
+            endpoint + "/sql",
+            headers=_headers("t0", "tenant_docs"),
+            json={
+                "statement": "POLL TENANT CHANGES $1 ON $2",
+                "parameters": [opts, "tenant_docs"],
+            },
+            timeout=20,
+        )
+        assert response.status_code == 200, (response.status_code, response.text[:250])
+        return json.loads(response.json()["rows"][0][0])
+
+    key = f"t/{_encode(b't0')}/Yg"
+    write(
+        "INSERT INTO tenant_docs (_id,account,label,embedding) VALUES ($1,$2,$3,$4)",
+        [key, "t0", "created", "[1,0]"],
+    )
+    write("UPDATE tenant_docs SET label = $1 WHERE _id = $2", ["renamed", key])
+    job = {"job": 1, "images": True}
+    page = poll(endpoints[1], job)
+    assert page["cursor"] == 2
+    assert len(bytes.fromhex(page["scope"])) == 32
+    assert [event["documents"][key]["label"] for event in page["events"]] == [
+        "renamed",
+        "renamed",
+    ]
+    assert (
+        poll(
+            endpoints[2],
+            {**job, "ack": {"scope": page["scope"], "from": 0, "through": 2}},
+        )["events"]
+        == []
+    )
+    assert poll(endpoints[1], job)["events"] == []
+    query = {"indexed": True, "text": "renamed", "vector": [1, 0], "fields": ["label"]}
+    response = requests.post(
+        endpoints[2] + "/tables/tenant_docs/query",
+        headers=_headers("t0", "tenant_docs"),
+        json=query,
+        timeout=20,
+    )
+    assert response.status_code == 200, (response.status_code, response.text[:250])
+    assert [hit["_id"] for hit in response.json()["responses"][0]["hits"]["hits"]] == [
+        key
+    ]
+    write("DELETE FROM tenant_docs WHERE _id = $1", [key])
+    removed = poll(endpoints[2], job)
+    assert removed["cursor"] == 3
+    assert removed["events"] == [
+        {"sequence": 3, "keys": [], "invalidate": True, "documents": {}}
+    ]
+    original = f"t/{_encode(b't0')}/YQ"
+    write("INDEX TENANT DOCUMENTS $1 ON $2", [{"keys": [original]}, "tenant_docs"])
+    result = requests.post(
+        endpoints[1] + "/tables/tenant_docs/query",
+        headers=_headers("t0", "tenant_docs"),
+        json={"indexed": True, "text": "t0"},
+        timeout=20,
+    )
+    assert result.status_code == 200, (result.status_code, result.text[:250])
+    assert [hit["_id"] for hit in result.json()["responses"][0]["hits"]["hits"]] == [
+        original
+    ]
+    c.assert_processes_alive()
 
 
 def test_tenant_document_grant_withdrawal(tenant_cluster):
@@ -380,6 +538,7 @@ def test_tenant_document_grant_withdrawal(tenant_cluster):
                 line
                 for line in c.debug_logs().splitlines()
                 if "tenant document request unavailable" in line
+                or "tenant checkpoint" in line
             ][-3:],
         )
         if expected == 403:
@@ -413,6 +572,17 @@ def test_tenant_document_grant_withdrawal(tenant_cluster):
         read(base, path + "/query", cursor, 403, "t1")
         read(base, path + "/batch", {"deletes": [key]}, 403)
         read(base, "/sql", poll, 200)
+        read(
+            base,
+            "/sql",
+            {
+                "statement": "DELETE FROM tenant_docs WHERE _id = $1",
+                "parameters": [key],
+            },
+            403,
+        )
+        job = {**poll, "parameters": [{"job": 3, "images": True}, "tenant_docs"]}
+        assert json.loads(read(base, "/sql", job, 200)["rows"][0][0])["events"] == []
 
     # Change just one grant, then resume the page and poll via every ingress.
     with requests.Session() as admin:
@@ -427,11 +597,36 @@ def test_tenant_document_grant_withdrawal(tenant_cluster):
     for base in endpoints:
         read(base, path + "/query", cursor, 403)
         read(base, "/sql", poll, 403)
+        read(base, "/sql", job, 403)
         page = read(
             base, path + "/query", {"vector": [1, 0], "fields": ["label"]}, 200, "t1"
         )
         assert page["responses"][0]["hits"]["hits"][0]["_source"] == {"label": "t1"}
     c.assert_processes_alive()
+
+
+def test_capacity_objectives_check_each_endpoint_and_pass():
+    sample = {
+        "round": 0,
+        "hot": False,
+        "qps": 100,
+        "retries": 0,
+        "per_endpoint_p99_ms": [30, 40],
+    }
+    hot = {
+        **sample,
+        "hot": True,
+        "qps": 90,
+        "retries": 1,
+        "per_endpoint_p99_ms": [30, 80],
+    }
+    qualify([sample, hot], min_qps=90, max_p99_ms=80, max_retries=1)
+    with pytest.raises(RuntimeError, match="endpoint 1"):
+        qualify([sample, hot], max_p99_ms=75)
+    with pytest.raises(RuntimeError, match="reads/s"):
+        qualify([sample, hot], min_qps=95)
+    with pytest.raises(RuntimeError, match="retries"):
+        qualify([sample, hot], max_retries=0)
 
 
 @pytest.mark.skipif(
@@ -445,4 +640,7 @@ def test_tenant_cluster_capacity(tenant_cluster):
     endpoints = _install_document_cluster(c, n)
     report = measure(endpoints, n, 6, lambda tenant: _headers(tenant, "tenant_docs"))
     assert [run["reads"] for run in report] == [n, 2 * n]
+    for run in report:
+        assert sum(run["per_endpoint"]) == run["reads"]
+        assert len(run["per_endpoint_p99_ms"]) == len(endpoints)
     c.assert_processes_alive()

@@ -35,7 +35,8 @@ import (
 // TenantMigrationPlan covers a complete, immutable assignment of legacy
 // document keys to tenant-local keys. Reserve keys for new writes in advance.
 // Keep the source, empty target and tenant_grants private, prohibit concurrent
-// DDL and route every source writer through this migration until cutover.
+// DDL. Route writers through this migration or drain direct writers before
+// ReconcileAndSeal and keep them fenced through cutover.
 type TenantMigrationPlan struct {
 	Source        string
 	SourceID      uint64
@@ -402,4 +403,73 @@ func (m *TenantMigration) Seal(ctx context.Context) (TenantMigrationProgress, er
 	}
 	s.Sealed = true
 	return m.commit(ctx, tx, s, map[string]BatchRequest{})
+}
+
+// ReconcileAndSeal repairs the target after an online copy with legacy
+// writers. Stop and drain direct source writes before calling and keep the
+// source fenced. Participating Write and Delete continue to use the same
+// checkpoint until sealed. Every page observes both images and the control
+// row in the repair transaction. Restart a failed pass from the beginning.
+func (m *TenantMigration) ReconcileAndSeal(ctx context.Context) (TenantMigrationProgress, error) {
+	for start := 0; ; start += 128 {
+		end := min(start+128, len(m.rows))
+		s, err := m.reconcile(ctx, start, end, end == len(m.rows))
+		if err != nil || s.Sealed {
+			return s, err
+		}
+	}
+}
+
+// Reconcile refreshes a copied range while direct legacy writers are live.
+// A writer can make a page stale again. Always run ReconcileAndSeal once
+// direct writers have drained, even if a full online pass has completed.
+func (m *TenantMigration) Reconcile(ctx context.Context, start, limit int) (TenantMigrationProgress, error) {
+	if start < 0 || start >= len(m.rows) || limit < 1 || limit > 128 {
+		return TenantMigrationProgress{}, errors.New("invalid reconciliation range")
+	}
+	return m.reconcile(ctx, start, min(start+limit, len(m.rows)), false)
+}
+
+func (m *TenantMigration) reconcile(ctx context.Context, start, end int, seal bool) (TenantMigrationProgress, error) {
+	tx := m.client.NewTransaction()
+	s, err := m.state(ctx, tx)
+	if err != nil {
+		return TenantMigrationProgress{}, err
+	}
+	if s.Sealed {
+		return s, errors.New("migration already sealed")
+	}
+	if end > s.Next {
+		return TenantMigrationProgress{}, errors.New("range has not been copied")
+	}
+	next := BatchRequest{Inserts: map[string]any{}, SyncLevel: SyncLevelWrite}
+	for _, row := range m.rows[start:end] {
+		source, err := m.read(ctx, tx, m.spec.Source, row.key)
+		if err != nil {
+			return TenantMigrationProgress{}, err
+		}
+		target, err := m.read(ctx, tx, m.spec.Target, row.dest)
+		if err != nil {
+			return TenantMigrationProgress{}, err
+		}
+		if source == nil {
+			if target != nil {
+				next.Deletes = append(next.Deletes, row.dest)
+			}
+			continue
+		}
+		_, image, err := m.images(row, source)
+		if err != nil {
+			return TenantMigrationProgress{}, err
+		}
+		if !sameMigrationImage(target, image) {
+			next.Inserts[row.dest] = image
+		}
+	}
+	writes := map[string]BatchRequest{}
+	if len(next.Inserts)+len(next.Deletes) > 0 {
+		writes[m.spec.Target] = next
+	}
+	s.Sealed = seal
+	return m.commit(ctx, tx, s, writes)
 }

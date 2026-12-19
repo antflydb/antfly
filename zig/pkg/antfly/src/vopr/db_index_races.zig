@@ -1532,3 +1532,96 @@ test "DB index request races VOPR exact replays live mention revocation and rest
         replay.deinit();
     }
 }
+
+// Two workers can finish the same delivered page. Only one checkpoint
+// may advance. Replacement of a grant creates a new consumer at the same
+// numeric position. An old acknowledgment cannot advance that consumer.
+const ConsumerRace = struct {
+    const log = @import("antfly_local_sources").sql_runtime.tenant_retrieval.document_search.change_log;
+    pub const name: []const u8 = "db-index-tenant-consumer";
+    pub const version: u32 = 1;
+    const safe = vopr.id.stable("property", name ++ ".checkpoint");
+    const finished = vopr.id.stable("property", name ++ ".finished");
+    pub const properties = &[_]vopr.property.Declaration{
+        .{ .id = safe, .name = name ++ ".checkpoint", .kind = .always },
+        .{ .id = finished, .name = name ++ ".finished", .kind = .reachable },
+    };
+    const first = vopr.id.stable("transition", name ++ ".first");
+    const retry = vopr.id.stable("transition", name ++ ".retry");
+    const reset = vopr.id.stable("transition", name ++ ".replace-grant");
+    pub const World = struct {
+        pos: u64 = 300,
+        applied: u8 = 0,
+        first_done: bool = false,
+        retry_done: bool = false,
+        replaced: bool = false,
+        steps: u8 = 0,
+        isolated: bool = true,
+    };
+    pub fn init(_: std.mem.Allocator) !World {
+        return .{};
+    }
+    pub fn deinit(_: *World, _: std.mem.Allocator) void {}
+    pub fn enumerate(w: *World, list: *vopr.transition.List, a: std.mem.Allocator) !void {
+        if (!w.first_done) try list.append(a, .{ .id = first, .name = name ++ ".first", .kind = .workload });
+        if (!w.retry_done) try list.append(a, .{ .id = retry, .name = name ++ ".retry", .kind = .workload });
+        if (!w.replaced) try list.append(a, .{ .id = reset, .name = name ++ ".replace-grant", .kind = .maintenance });
+    }
+    pub fn execute(w: *World, t: vopr.transition.Transition, events: *vopr.event.Sink, a: std.mem.Allocator) !vopr.outcome.TransitionOutcome {
+        if (t.id == reset) {
+            w.pos = 300;
+            w.replaced = true;
+        } else {
+            const ack: log.Ack = .{ .from = 300, .through = 316, .scope = "first" };
+            const head: log.Head = .{ .sequence = 1000, .durable_from = 301 };
+            try head.validate(w.pos);
+            const expected = !w.replaced and !w.first_done and !w.retry_done;
+            if (ack.validate(if (w.replaced) "replacement" else "first", w.pos, head.sequence)) |_| {
+                w.applied += 1;
+                w.pos = ack.through;
+                w.isolated = w.isolated and expected;
+            } else |err| {
+                if (err != error.VersionConflict) return err;
+                w.isolated = w.isolated and !expected;
+            }
+            if (t.id == first) w.first_done = true else w.retry_done = true;
+        }
+        w.steps += 1;
+        try events.emitNamed(a, .state_change, t.name, w.steps);
+        return .applied();
+    }
+    pub fn evaluate(w: *World, sink: *vopr.property.Sink, a: std.mem.Allocator) !void {
+        try sink.check(a, safe, w.isolated and w.applied <= 1 and (!w.replaced or w.pos == 300));
+        try sink.check(a, finished, done(w));
+    }
+    pub fn observe(w: *World, builder: *vopr.observation.Builder, a: std.mem.Allocator) !void {
+        try builder.addNamed(a, name ++ ".pos", @intCast(w.pos));
+        try builder.addNamed(a, name ++ ".replaced", @intFromBool(w.replaced));
+        try builder.addNamed(a, name ++ ".applied", w.applied);
+        try builder.addNamed(a, name ++ ".first", @intFromBool(w.first_done));
+        try builder.addNamed(a, name ++ ".retry", @intFromBool(w.retry_done));
+    }
+    pub fn healthSnapshot(w: *World) vopr.health.Snapshot {
+        return .{ .progress_expected = true, .progress_units = w.steps, .consistency_valid = w.isolated, .cleanup_complete = done(w) };
+    }
+    pub fn done(w: *World) bool {
+        return w.first_done and w.retry_done and w.replaced;
+    }
+};
+
+test "DB index request races VOPR exact replays tenant job redelivery and grant replacement" {
+    const S = ConsumerRace;
+    const a = std.testing.allocator;
+    for ([_][3]u64{
+        .{ S.first, S.retry, S.reset }, .{ S.first, S.reset, S.retry },
+        .{ S.retry, S.first, S.reset }, .{ S.retry, S.reset, S.first },
+        .{ S.reset, S.first, S.retry }, .{ S.reset, S.retry, S.first },
+    }) |order| {
+        var script = vopr.choice.Scripted{ .selections = &order };
+        var artifact = try vopr.runner.run(S, a, script.source(), .{ .system = "antfly", .transition_budget = 3, .source_revision = "tenant-consumer-v1", .target = "native", .optimize = @tagName(builtin.mode) });
+        defer artifact.deinit();
+        try std.testing.expectEqual(@as(u64, 0), artifact.summary.?.property_failures);
+        var replay = try vopr.replay.exact(S, a, &artifact);
+        replay.deinit();
+    }
+}

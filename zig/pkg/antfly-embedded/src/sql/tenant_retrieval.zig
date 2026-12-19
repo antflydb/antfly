@@ -106,6 +106,13 @@ fn norm(vector: []const f64) !f64 {
     return @sqrt(sum);
 }
 
+pub fn angularBuckets(a: A, vector: []const f64) ![4]u8 {
+    _ = try norm(vector);
+    const index = try Index.init(a, vector.len);
+    defer a.free(index.planes);
+    return index.hash(vector);
+}
+
 // Four independent 8-bit angular LSH tables. Random signed projections
 // are deterministic across executions and never depend on hidden rows.
 const Index = struct {

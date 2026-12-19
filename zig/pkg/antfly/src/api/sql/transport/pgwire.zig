@@ -1572,17 +1572,34 @@ pub const CatalogReplicationFactory = struct {
     };
 };
 
+const tenant_grants = @import("../execution/tenant_grant.zig");
+const tenant_quota = @import("../execution/tenant_quota.zig");
+
 pub const Adapter = struct {
     server: *http.ApiHttpServer,
     native_replication: ?ReplicationFactory = null,
 
     pub fn backend(self: *Adapter) wire.Backend {
+        if (self.server.tenantProfile() != null) return .{ .context = self, .vtable = &tenant_backend };
         return .{ .context = self, .vtable = if (self.replicationFactory() != null) &replication_backend else &sql_backend };
     }
 
     fn replicationFactory(self: *Adapter) ?ReplicationFactory {
+        if (self.server.tenantProfile() != null) return null;
         return self.native_replication orelse self.server.cfg.pgwire_replication;
     }
+
+    // Expose only one-shot plans. In particular no replication, COPY,
+    // native stream or session callbacks may bypass Job's tenant admission.
+    const tenant_backend: wire.Backend.VTable = .{
+        .native_parameters = true,
+        .authenticate = authenticate,
+        .refresh = refresh,
+        .describe = describe,
+        .same_binding_targets = sameBindingTargets,
+        .execute = execute,
+        .disconnect = disconnect,
+    };
 
     const sql_backend: wire.Backend.VTable = .{
         .native_parameters = true,
@@ -1894,12 +1911,14 @@ pub const Adapter = struct {
         const self: *Adapter = @ptrCast(@alignCast(raw));
         // A password callback is mandatory even if HTTP auth is disabled.
         // Neither a startup username nor database name creates authority.
-        if (self.server.tenantProfile() != null) return error.Unauthorized;
+        if (self.server.tenantProfile()) |profile| if (!profile.pgwire_reads) return error.Unauthorized;
         const manager = self.server.cfg.user_manager;
         if (username.len == 0 or username.len > 256 or password.len > 4096) return error.Unauthorized;
         const credential = if (std.mem.eql(u8, username, trusted_principal_username)) blk: {
             break :blk try Credential.authenticateTrusted(alloc, self.server, manager, password);
         } else try Credential.authenticate(alloc, manager orelse return error.Unauthorized, username, password);
+        errdefer Credential.release(credential, alloc);
+        if (self.server.tenantProfile() != null and credential.tenant_session == null) return error.Unauthorized;
         return .{ .principal = credential.principal, .context = credential, .release = Credential.release, .renewable = credential.trusted_server != null };
     }
 
@@ -3102,6 +3121,7 @@ const CursorAdmission = struct {
 
 const RetainedRead = struct {
     const Domain = @import("antfly_local_sources").system_catalog_domain;
+    tenant_grant: ?tenant_grants.Cut = null,
     adapter: *Adapter,
     policies: []const OwnedRead.Policy,
     bindings: []const Domain.CursorBinding,
@@ -3254,6 +3274,11 @@ const RetainedRead = struct {
         if (materialized and !std.meta.eql(self.cut.stamp, cut.stamp)) return error.CatalogGenerationChanged;
         // Advance both hints only after the complete check. The original cut
         // still owns the incarnation, policy digest and materialization fence.
+        if (self.tenant_grant) |before| {
+            var caller = try credential.identity(a);
+            defer caller.deinit(a);
+            try before.recheck(try tenant_grants.capture(a, self.adapter.server, caller, context));
+        }
         self.validated = revision;
         self.validated_stamp = cut.stamp;
     }
@@ -3518,6 +3543,7 @@ const Credential = struct {
             };
             return (try http.cloneCatalogIdentity(alloc, cached)).?;
         }
+        const admitted = self.manager.?.authorization_revision.load(.acquire);
         var lease = try self.manager.?.acquireSnapshotLease();
         // Copy credentials and policies under one lease without recursively
         // acquiring the user-manager mutex or retaining a login-time grant.
@@ -3550,6 +3576,7 @@ const Credential = struct {
         };
         var owned = result;
         errdefer owned.deinit(alloc);
+        owned.admitted_authorization_revision = admitted;
         try owned.bindTenantSession(alloc);
         if (!std.mem.eql(u8, http.transactionPrincipal(owned) orelse return error.Unauthorized, self.sessionPrincipal())) return error.Unauthorized;
         try self.validate();
@@ -3868,6 +3895,13 @@ const Job = struct {
     }
 
     fn runInner(self: *Job) !void {
+        const profile = self.adapter.server.tenantProfile();
+        if (profile) |config| {
+            if (!config.pgwire_reads or (self.kind != .execute and self.kind != .describe) or
+                self.request.session_id != null or self.request.copy_input or
+                !std.mem.eql(u8, self.request.database orelse "default", "default") or
+                !std.mem.eql(u8, self.request.namespace orelse "public", "public")) return error.Forbidden;
+        }
         if (self.kind == .discard_connection) return self.runDiscard();
         if (self.kind == .notification_connect) return self.runNotificationConnect();
         if (self.kind == .notifications) return self.runNotifications();
@@ -3943,6 +3977,7 @@ const Job = struct {
             effective.uses_advisory = effective.uses_advisory or source.uses_advisory;
         };
         const compiled = &effective;
+        if (profile != null and (compiled.statement != .select or compiled.requiresWriteAdmission())) return error.Forbidden;
         if (self.request.capture_cursor_authority == .require_select and compiled.statement != .select) return error.UnsupportedSqlExecution;
         const write = self.kind == .execute and compiled.requiresWriteAdmission();
         const server = self.adapter.server;
@@ -3958,6 +3993,20 @@ const Job = struct {
         defer identity.?.deinit(server.alloc);
         var authority = Authority{ .server = server, .credential = self.credential, .identity = &identity, .request = self.request };
         var context = try authority.context();
+        var tenant_policies: execution.Adapter.TenantPolicies = .{ .allocator = self.alloc };
+        var local_slot: ?http.ApiHttpServer.TenantLease = null;
+        defer if (local_slot) |slot| slot.release();
+        var cluster_slot: ?tenant_quota.Lease = null;
+        defer if (cluster_slot) |slot| slot.release() catch {};
+        const grant: ?tenant_grants.Cut = if (profile) |config| blk: {
+            if (!server.tenantTraffic(identity) or identity.?.tenant_session.len == 0) return error.Forbidden;
+            const tenant = try usermgr.row_policy_authority.tenant_scope.selected(self.alloc, identity.?.metadata_json) orelse return error.Forbidden;
+            local_slot = try server.tenant_admission.acquire(server.owner_alloc, tenant, config.max_concurrent_requests);
+            const before = try tenant_grants.capture(self.alloc, server, identity.?, context);
+            cluster_slot = try tenant_quota.Lease.acquire(self.alloc, server, identity.?, context);
+            if (cluster_slot) |slot| context.deadline_ns = @min(context.deadline_ns orelse slot.deadline, slot.deadline);
+            break :blk before;
+        } else null;
         var connection_lease: ?@import("../session/connection_admission.zig").Lease = null;
         defer if (connection_lease) |*value| value.release(server.embedding_provider_runtime.io);
         var command_scope: @import("../session/command_execution.zig").Request = .{};
@@ -3966,13 +4015,14 @@ const Job = struct {
         errdefer if (command_scope.failed(identity, null) catch true) {
             if (self.request.diagnostics) |diagnostic| diagnostic.transaction_status = .failed;
         };
-        const native_connection = if (self.kind == .execute) try self.credential.ensureNativeConnection(server, identity, self.request) else null;
+        const native_connection = if (self.kind == .execute and profile == null) try self.credential.ensureNativeConnection(server, identity, self.request) else null;
         if (native_connection) |id| {
             connection_lease = try server.sql_connection_admission.acquire(server.alloc, server.embedding_provider_runtime.io, .init(id, self.credential.sessionPrincipal()));
             if (try command_scope.start(server, context, identity, &connection_lease.?, .{ .statement = self.request.statement, .parameters = self.request.parameters, .database = self.request.database }))
                 context = command_scope.attach(context);
         }
         var native_adapter = execution.Adapter{
+            .tenant_policies = if (grant != null) &tenant_policies else null,
             .backend_pid = self.request.backend_pid,
             .notification_interest = &self.credential.notification_interest,
             .copy_input = self.request.copy_input or compiled.statement == .copy_from,
@@ -4111,10 +4161,18 @@ const Job = struct {
             }
             const filter_types = try self.alloc.alloc(wire.Type, filter_descriptors.len);
             for (filter_descriptors, filter_types) |descriptor, *out| out.* = if (descriptor.kind) |kind| try wireType(kind) else .unknown;
+            if (grant) |before| {
+                if (cluster_slot) |slot| {
+                    cluster_slot = null;
+                    try slot.release();
+                }
+                try tenant_policies.validate(&native_adapter);
+                try before.recheck(try tenant_grants.capture(self.alloc, server, identity.?, context));
+            }
             self.description = .{
                 .is_select = compiled.statement == .select,
                 .stamp = if (probe.sampled and probe.catalog == null) null else .{ .catalog = probe.catalog, .authority = authority_revision, .reusable = !compiled.uses_current_setting and !describe_freeze },
-                .cursor_readable = compiled.statement == .select,
+                .cursor_readable = compiled.statement == .select and profile == null,
                 .copy_out = if (compiled.statement == .copy_to and compiled.statement.copy_to.target == null) try compiled.statement.copy_to.options.clone(self.alloc) else null,
                 .copy_in = if (copy_columns != null and compiled.statement.copy_from.target == null) .{ .freeze_admitted = describe_freeze and self.request.copy_freeze_admission, .source_statement = if (compiled.statement.copy_from.predicate != null or describe_freeze) try self.alloc.dupe(u8, self.request.statement) else null, .table = try cloneName(self.alloc, compiled.statement.copy_from.table), .columns = copy_columns.?, .options = try compiled.statement.copy_from.options.clone(self.alloc) } else null,
                 .columns = if (@import("../copy/server.zig").target(compiled.statement) != null) &.{} else columns,
@@ -4185,10 +4243,19 @@ const Job = struct {
         native_adapter.releaseExecutionOwners();
         command_scope.finish() catch return error.SqlMutationOutcomeUnknown;
         command_finished = true;
+        if (grant) |before| {
+            if (cluster_slot) |slot| {
+                cluster_slot = null;
+                try slot.release();
+            }
+            try tenant_policies.validate(&native_adapter);
+            try before.recheck(try tenant_grants.capture(self.alloc, server, identity.?, context));
+        }
         const cursor_authority: ?wire.CursorAuthority = if (cursor_revision != null) authority_result: {
             const capture = opening.captured orelse return error.InvalidSqlBackendResponse;
             const pinned = try self.alloc.create(RetainedRead);
             pinned.* = capture;
+            pinned.tenant_grant = grant;
             break :authority_result .{ .ptr = pinned, .validate = RetainedRead.validateBuffered };
         } else null;
         self.result = .{

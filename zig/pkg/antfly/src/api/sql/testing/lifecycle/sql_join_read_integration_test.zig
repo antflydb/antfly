@@ -998,8 +998,11 @@ const DocumentsCampaign = struct {
         table.document_api = true;
         table.follow_policy = true;
         table.document_writes = true;
+        table.durable_changes = true;
+        table.sql_writes = true;
+        table.search_index = true;
         const a = std.testing.allocator;
-        const raw = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .grants_table_id = self.grants_id, .tables = .{table} } }, .{});
+        const raw = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .pgwire_reads = true, .grants_table_id = self.grants_id, .tables = .{table} } }, .{});
         defer a.free(raw);
         const config = try local.common_config.Config.parseFromSlice(a, raw);
         self.config.deinit();
@@ -1048,19 +1051,93 @@ const DocumentsCampaign = struct {
         , 403, null);
         try check(&writer, batch, put, 201, "committed");
         try check(&reader, docs ++ "/t%2FYWxwaGE%2FYw", null, 200, "created");
+        const indexed =
+            \\{"indexed":true,"text":"CREATED","vector":[1,0],"fields":["label"]}
+        ;
+        try check(&reader, search, indexed, 200, "created");
+        try check(&reader, search, "{\"indexed\":true,\"text\":\"created\",\"fields\":[\"label\"]}", 200, "created");
+        try check(&reader, search, "{\"indexed\":true,\"vector\":[1,0],\"fields\":[\"label\"]}", 200, "created");
+        try check(&reader, search, "{\"indexed\":true,\"text\":\"created\",\"filter_query\":{}}", 400, null);
         try check(&reader, sql,
             \\{"statement":"SEARCH TENANT DOCUMENTS $1 ON $2","parameters":[{"vector":[0,1],"anchor":"t/YWxwaGE/Yw","max_depth":2},"tenant_docs"]}
         , 200, "visible");
         try check(&reader, sql, poll, 200, "t/YWxwaGE/Yw");
         try check(&writer, batch, "{\"deletes\":[\"t/YWxwaGE/Yw\"]}", 201, "committed");
         try check(&reader, docs ++ "/t%2FYWxwaGE%2FYw", null, 404, null);
+        try check(&reader, search, indexed, 200, "\"hits\":[]");
         try check(&reader, sql, poll, 200, "invalidate");
         try check(&reader, sql,
             \\{"statement":"POLL TENANT CHANGES $1 ON $2","parameters":[{"after":3},"tenant_docs"]}
         , 409, null);
+        const insert =
+            \\{"statement":"INSERT INTO tenant_docs (_id,tenant_id,label,embedding) VALUES ($1,$2,$3,$4)","parameters":["t/YWxwaGE/ZA","alpha","new label","[1,0]"]}
+        ;
+        try check(&reader, sql, insert, 403, null);
+        try check(&writer, sql, insert, 200, "\"mutation_outcome\":\"committed\"");
+        try check(&writer, sql, insert, 409, null);
+        try check(&writer, sql,
+            \\{"statement":"UPDATE tenant_docs SET tenant_id = 'beta' WHERE _id = 't/YWxwaGE/ZA'"}
+        , 403, null);
+        try check(&writer, sql,
+            \\{"statement":"UPDATE tenant_docs SET label = $1 WHERE _id = $2","parameters":["updated","t/YWxwaGE/ZA"]}
+        , 200, "UPDATE");
+        try check(&reader, docs ++ "/t%2FYWxwaGE%2FZA", null, 200, "updated");
+        try check(&reader, search, "{\"indexed\":true,\"text\":\"new\"}", 200, "\"hits\":[]");
+        try check(&reader, search, "{\"indexed\":true,\"text\":\"updated\",\"fields\":[\"label\"]}", 200, "updated");
+        try check(&writer, sql,
+            \\{"statement":"DELETE FROM tenant_docs"}
+        , 403, null);
+        const remove =
+            \\{"statement":"DELETE FROM tenant_docs WHERE _id = 't/YWxwaGE/ZA'"}
+        ;
+        try check(&writer, sql, remove, 200, "DELETE");
+        try check(&writer, sql, remove, 200, "\"rows_affected\":0");
+        const job =
+            \\{"statement":"POLL TENANT CHANGES $1 ON $2","parameters":[{"job":0,"limit":2,"images":true},"tenant_docs"]}
+        ;
+        var page = try fixture.request(ctx.alloc, ctx.transport, reader.reader_headers, ctx.base, sql, .POST, job);
+        defer page.deinit(ctx.alloc);
+        try std.testing.expectEqual(@as(u16, 200), page.status);
+        const envelope = try std.json.parseFromSliceLeaky(Json, a, page.body, .{});
+        const payload = try std.json.parseFromSliceLeaky(Json, a, envelope.object.get("rows").?.array.items[0].array.items[0].string, .{});
+        const stamp = payload.object.get("scope").?.string;
+        const ack = try std.fmt.allocPrint(a,
+            \\{{"statement":"POLL TENANT CHANGES $1 ON $2","parameters":[{{"job":0,"ack":{{"from":0,"through":2,"scope":"{s}"}}}},"tenant_docs"]}}
+        , .{stamp});
+        try check(&writer, sql, ack, 409, null);
+        try check(&reader, sql, ack, 200, "events");
+        try check(&reader, sql, ack, 409, null);
+        try check(&reader, sql, job, 200, "documents");
+        const backfill =
+            \\{"statement":"INDEX TENANT DOCUMENTS $1 ON $2","parameters":[{"keys":["t/YWxwaGE/YQ"]},"tenant_docs"]}
+        ;
+        try check(&reader, sql, backfill, 403, null);
+        try check(&writer, sql,
+            \\{"statement":"INDEX TENANT DOCUMENTS $1 ON $2","parameters":[{"keys":["t/YmV0YQ/Yg"]},"tenant_docs"]}
+        , 403, null);
+        try check(&writer, sql, backfill, 200, "\"rows_affected\":1");
+        try check(&reader, search, "{\"indexed\":true,\"text\":\"visible\",\"fields\":[\"label\"]}", 200, "visible");
+        const pg_backend = @import("../../../../pgwire/backend.zig");
+        var pg: @import("../../transport/pgwire.zig").Adapter = .{ .server = ctx.metadata.server.owned_public_http_server.? };
+        const backend = pg.backend();
+        const id = try backend.vtable.authenticate(backend.context, a, "tenant-reader", "test-only-password");
+        defer id.release(id.context, a);
+        const canceled = std.atomic.Value(bool).init(false);
+        const request: pg_backend.Request = .{ .statement = "SELECT label FROM tenant_docs", .limit = 8, .io = std.testing.io, .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = std.math.maxInt(i96) } }, .cancel_requested = &canceled, .capture_cursor_authority = .if_select };
+        _ = try backend.vtable.describe(backend.context, a, id, request);
+        var rows = try backend.vtable.execute(backend.context, a, id, request);
+        defer rows.deinit();
+        try std.testing.expectEqual(@as(usize, 1), rows.rowCount());
+        const guard = rows.cursor_authority.?;
+        try guard.validate(guard.ptr, a, id, request, true);
+        var write = request;
+        write.statement = "DELETE FROM tenant_docs";
+        try std.testing.expectError(error.Forbidden, backend.vtable.execute(backend.context, a, id, write));
         // Exercise withdrawal while the policy still permits the row.
         const key = try GrantCampaign.grants.keyAlloc(a, "alpha", "basic:tenant-reader");
         try GrantCampaign.write(ctx, "tenant_grants", try std.fmt.allocPrint(a, "{{\"deletes\":[\"{s}\"],\"sync_level\":\"write\"}}", .{key}));
+        try std.testing.expectError(error.Forbidden, guard.validate(guard.ptr, a, id, request, true));
+        try std.testing.expectError(error.Forbidden, backend.vtable.execute(backend.context, a, id, request));
         try check(&reader, sql, poll, 403, null);
         try check(&reader, docs, "{}", 403, null);
         try check(&writer, sql, poll, 200, "invalidate");
@@ -1073,6 +1150,7 @@ const DocumentsCampaign = struct {
         const pin = self.base.approved.?;
         try lifecycle.command(ctx, ctx.admin_headers, "CREATE POLICY hide_visible ON tenant_docs AS RESTRICTIVE FOR SELECT TO PUBLIC USING (label = 'other')", null);
         const next = try lifecycle.waitPublication(ctx, pin.table_id, .active, pin.policy_generation.?);
+        try check(&writer, search, "{\"indexed\":true,\"text\":\"visible\",\"fields\":[\"label\"]}", 200, "\"hits\":[]");
         try check(&writer, docs ++ "/t%2FYWxwaGE%2FYQ", null, 404, null);
         try lifecycle.command(ctx, ctx.admin_headers, "DROP POLICY hide_visible ON tenant_docs", null);
         const restored = try lifecycle.waitPublication(ctx, pin.table_id, .active, next);

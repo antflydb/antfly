@@ -1078,11 +1078,14 @@ pub const Config = struct {
         };
         const auth_enabled = try optionalBoolField(root, "enable_auth") orelse false;
         const tenant_profile: ?TenantProfile = if (root.get("tenant_isolation")) |input| blk: {
-            if (!auth_enabled or (pgwire != null and pgwire.?.enabled)) return error.InvalidConfig;
+            if (!auth_enabled) return error.InvalidConfig;
             var parsed = std.json.parseFromValue(TenantProfile, alloc, input, .{}) catch return error.InvalidConfig;
             defer parsed.deinit();
             var profile = parsed.value;
             try profile.validate();
+            if (pgwire) |wire| {
+                if (wire.enabled and (!profile.pgwire_reads or wire.replication_publication != null or wire.replication_spool != null)) return error.InvalidConfig;
+            }
             try profile.cloneTables(alloc);
             break :blk profile;
         } else null;

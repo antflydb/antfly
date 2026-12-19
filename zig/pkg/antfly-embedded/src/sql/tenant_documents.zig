@@ -26,9 +26,11 @@ fn eq(l: S, r: S) bool {
 }
 
 pub const search_statement = "SEARCH TENANT DOCUMENTS $1 ON $2";
+pub const change_log = @import("tenant_changes.zig");
 pub const changes_statement = "POLL TENANT CHANGES $1 ON $2";
 
-const Query = struct {
+pub const Query = struct {
+    indexed: bool = false,
     table: ?S = null,
     query: ?Json = null,
     filter_query: ?Json = null,
@@ -53,6 +55,7 @@ pub const Input = union(enum) {
             return .{ .search = req };
         }
         const q = std.json.parseFromSliceLeaky(Query, a, raw, .{}) catch return error.InvalidQueryRequest;
+        if (q.indexed and (q.query != null or q.filter_query != null or (q.text == null and q.vector == null))) return error.InvalidQueryRequest;
         if (q.table) |name| if (!eq(table, name)) return error.Forbidden;
         if (q.limit > 1000 or q.offset > retrieval.row_limit or q.fields.len > 128 or (q.search_after != null and q.search_before != null)) return error.InvalidQueryRequest;
         if (q.search_after orelse q.search_before) |cursor| {
@@ -89,6 +92,34 @@ const Hit = struct {
         return std.mem.lessThan(u8, left._id, right._id);
     }
 };
+// Keys in a tenant's private posting directory. Text and vector paths use
+// the same tokenizer, numeric checks and angular projections as scoring.
+pub const Terms = std.StringArrayHashMapUnmanaged(void);
+pub fn terms(a: A, text: ?S, embedding: ?Json) !Terms {
+    var result: Terms = .empty;
+    if (text) |label| {
+        var tokens = std.mem.tokenizeAny(u8, label, scoring.separators);
+        while (tokens.next()) |word| {
+            if (word.len > 4096) return error.SqlProgramLimitExceeded;
+            const lower = try std.ascii.allocLowerString(a, word);
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(lower, &digest, .{});
+            try result.put(a, try std.fmt.allocPrint(a, "t/{x}", .{&digest}), {});
+            if (result.count() > 256) return error.SqlProgramLimitExceeded;
+        }
+    }
+    if (embedding) |raw| {
+        const v = try value(a, raw);
+        if (v != .array or v.array.items.len > 1024) return error.InvalidQueryRequest;
+        const data = try a.alloc(f64, v.array.items.len);
+        for (data, v.array.items) |*cell, item| cell.* = try scoring.component(item);
+        for (try retrieval.angularBuckets(a, data), 0..) |bucket, band| {
+            try result.put(a, try std.fmt.allocPrint(a, "a/{d}/{d}/{d}", .{ data.len, band, bucket }), {});
+        }
+    }
+    return result;
+}
+
 fn value(a: A, raw: Json) !Json {
     return if (raw == .string) try std.json.parseFromSliceLeaky(Json, a, raw.string, .{}) else raw;
 }
@@ -298,4 +329,16 @@ test "visibility runs cannot overrun a directory or set its unused bits" {
     for ([_]S{ "AAD/", "AQD/", "ACD/", "//8/", "AgAAAgAA" }) |raw| try std.testing.expectError(error.Forbidden, decodeVisibility(a, 2, raw, 65535));
     try std.testing.expectError(error.Forbidden, decodeVisibility(a, 1, "Aw==", 1));
     try std.testing.expectError(error.Forbidden, decodeVisibility(a, 3, "AQ==", 1));
+}
+
+test "tenant posting keys share tokenizer and scoped angular projections" {
+    var region = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer region.deinit();
+    const a = region.allocator();
+    const first = try terms(a, "Tea, tea!", .{ .string = "[1,0]" });
+    const second = try terms(a, "TEA", try std.json.parseFromSliceLeaky(Json, a, "[2,0]", .{}));
+    try std.testing.expectEqual(@as(usize, 5), first.count());
+    for (first.keys()) |name| try std.testing.expect(second.contains(name));
+    const opposite = try terms(a, null, .{ .string = "[-1,0]" });
+    for (opposite.keys()) |name| try std.testing.expect(!first.contains(name));
 }
