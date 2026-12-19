@@ -18,10 +18,37 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 )
+
+var errPublicationFailed = errors.New("document_artifact_publication_failed")
+
+// Standalone returns a coded conflict. Hosted deployments may wrap it in
+// a problem detail and a serialized upstream error. Never echo provider text.
+func publicationFailed(err error) bool {
+	var e *corpusHTTPError
+	if !errors.As(err, &e) || e.StatusCode != http.StatusConflict {
+		return false
+	}
+	raw := e.Body
+	for range 3 {
+		var msg struct{ Code, Error, Detail string }
+		if json.Unmarshal(raw, &msg) != nil {
+			return false
+		}
+		if msg.Code == "document_artifact_publication_failed" || msg.Error == "document_artifact_publication_failed" {
+			return true
+		}
+		raw = []byte(msg.Detail)
+		if len(raw) == 0 {
+			raw = []byte(msg.Error)
+		}
+	}
+	return false
+}
 
 // Verify every native unit, including units without searchable chunks. Work is
 // bounded by the manifest count and 100-row pages, never a corpus-sized list.
@@ -29,37 +56,70 @@ func qualifyMediaUnits(ctx context.Context, client *http.Client, tableURL, id, s
 	return qualifyProducerUnits(ctx, client, tableURL, id, source, expected, profile, corpusUnits)
 }
 func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string) (int, error) {
-	const pageSize = 100
+	return walkQualifiedUnits(ctx, client, tableURL, id, source, expected, profile, unitsArtifact, nil, -1)
+}
+
+func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, export *recordExport, expectedAttempts int) (int, error) {
+	attempts := 0
+	visual := strings.HasPrefix(unitsArtifact, "document_units_captions_")
+	pageSize := 100
 	units, evidence := 0, 0
 	var cursor []string
 	snapshot := ""
 	for {
 		body := map[string]any{"fields": []string{"text", "provenance"}, "hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": unitsArtifact, "parent": map[string]any{"level": "source", "id": id}}}, "order_by": []any{map[string]any{"field": "_hierarchy.position", "desc": false}}, "limit": pageSize}
+		if profile.Evidence == pdfPageEvidence && export == nil && !visual {
+			// Blank and redacted pages can legitimately have no text. Only request
+			// the source and position needed to prove complete child traversal.
+			body["fields"] = []string{"provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
+		}
 		if cursor != nil {
 			body["search_after"] = cursor
 		}
 		if snapshot != "" {
 			body["remote_snapshot"] = snapshot
 		}
-		raw, err := corpusRequestWithContext(ctx, client, "POST", tableURL+"/query", body)
+		raw, err := corpusRequestHeaders(ctx, client, "POST", tableURL+"/query", body, http.Header{"Prefer": {"retained-snapshot"}}, nil)
 		if err != nil {
+			var upstream *corpusHTTPError
+			if pageSize > 1 && (errors.Is(err, errCorpusResponseTooLarge) || errors.As(err, &upstream) && upstream.StatusCode == 413) {
+				pageSize /= 2
+				continue
+			}
+			if publicationFailed(err) {
+				return 0, fmt.Errorf("%s: %w for %s. Inspect repair issues and retry the affected producer", id, errPublicationFailed, unitsArtifact)
+			}
 			return 0, err
 		}
 		var response struct {
+			Errors    json.RawMessage
 			Responses []struct {
+				Errors   json.RawMessage
 				Status   int             `json:"status"`
 				Error    json.RawMessage `json:"error"`
 				Snapshot string          `json:"remote_snapshot"`
+				Live     bool            `json:"live_read"`
 				Hits     *struct {
 					Hits []struct {
 						ID     string   `json:"_id"`
 						Sort   []string `json:"_sort"`
 						Source struct {
-							Text       string `json:"text"`
+							Text       *string `json:"text"`
 							Provenance struct {
-								Source          string `json:"source_url"`
-								Used            bool   `json:"transcript_used"`
-								OCRUsed         bool   `json:"ocr_used"`
+								Quality struct {
+									Status   string `json:"status"`
+									Verified bool   `json:"human_verified"`
+								} `json:"quality"`
+								Method          string          `json:"method"`
+								Regions         json.RawMessage `json:"text_regions"`
+								Model           string          `json:"reader_model"`
+								Revision        string          `json:"reader_revision"`
+								Status          string          `json:"extraction_status"`
+								Page            int             `json:"page_number"`
+								Source          string          `json:"source_url"`
+								Used            bool            `json:"transcript_used"`
+								Attempted       *bool           `json:"ocr_attempted"`
+								OCRUsed         bool            `json:"ocr_used"`
 								TranscriptSpans []struct {
 									Start     *uint64 `json:"start_ms"`
 									End       *uint64 `json:"end_ms"`
@@ -75,25 +135,95 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 		if err := json.Unmarshal(raw, &response); err != nil {
 			return 0, err
 		}
-		if len(response.Responses) != 1 {
+		if len(response.Responses) != 1 || hasQueryErrors(response.Errors) {
 			return 0, fmt.Errorf("%s: invalid native unit traversal response", id)
 		}
 		page := response.Responses[0]
-		if page.Status != 200 || page.Hits == nil || (len(page.Error) > 0 && string(page.Error) != "null") {
+		// A batch can deliver transport success and an oversized query result.
+		if page.Status == http.StatusRequestEntityTooLarge && pageSize > 1 {
+			pageSize /= 2
+			continue
+		}
+		if page.Status != 200 || hasQueryErrors(page.Errors) || page.Hits == nil || page.Hits.Hits == nil || len(page.Hits.Hits) > pageSize || (len(page.Error) > 0 && string(page.Error) != "null") {
 			return 0, fmt.Errorf("%s: native unit traversal is incomplete", id)
 		}
-		if snapshot != "" && page.Snapshot != snapshot {
+		if page.Live && (cursor != nil || len(page.Hits.Hits) == pageSize) || cursor != nil && page.Snapshot != snapshot {
 			return 0, fmt.Errorf("%s: native unit snapshot changed", id)
 		}
 		snapshot = page.Snapshot
 		hits := page.Hits.Hits
 		for _, hit := range hits {
 			unit := hit.Source
-			if units >= expected || hit.ID == "" || strings.TrimSpace(unit.Text) == "" || unit.Provenance.Source != source {
+			text := ""
+			if unit.Text != nil {
+				text = *unit.Text
+			} else if export != nil {
+				return 0, fmt.Errorf("%s: missing unit text projection", id)
+			}
+			if units >= expected || hit.ID == "" || unit.Provenance.Source != source || (profile.Evidence != pdfPageEvidence && strings.TrimSpace(text) == "") {
 				return 0, fmt.Errorf("%s: missing native unit text/source evidence", id)
 			}
+			var regions []captionRegion
+			if visual {
+				p := unit.Provenance
+				if p.Attempted != nil && *p.Attempted {
+					attempts++
+				}
+				valid := unit.Text != nil && !p.Quality.Verified && p.Attempted != nil && *p.Attempted == (p.Method != "visual_skipped")
+				if text == "" {
+					valid = valid && !p.OCRUsed && (len(p.Regions) == 0 || string(p.Regions) == "null" || string(p.Regions) == "[]") && ((p.Method == "visual_skipped" && p.Status == "") || (p.Method == "visual_abstained" && p.Status == "completed_no_text"))
+				} else {
+					var ok bool
+					regions, ok = captionRegions(p.Regions, text)
+					valid = valid && p.Status == "completed" && captionMethod(p.Method) && validCaptionIdentity(p.Model, p.Revision) && p.OCRUsed && ok && (p.Method != "visual_page_description" || len(regions) == 1)
+					evidence++
+				}
+				if !valid {
+					return 0, fmt.Errorf("%s: missing visual provenance on page %d", id, units+1)
+				}
+			}
+			if export != nil {
+				p := unit.Provenance
+				row := datasetUnit{ID: id, Ordinal: units + 1, Generation: export.generation, Text: text, Model: p.Model, Revision: p.Revision, Quality: p.Quality.Status, Verified: p.Quality.Verified}
+				if visual {
+					row.Generated = true
+					row.CaptionMethod = p.Method
+					row.Verified = false
+					row.Regions = regions
+				}
+				if profile.Evidence == pdfPageEvidence {
+					row.Page = p.Page + export.first - 1
+					row.Correction = export.corrections[row.Page]
+				}
+				if profile.Evidence == transcriptEvidence && len(p.TranscriptSpans) > 0 {
+					row.Start = p.TranscriptSpans[0].Start
+					for _, span := range p.TranscriptSpans {
+						if span.End != nil && (row.End == nil || *span.End > *row.End) {
+							row.End = span.End
+						}
+					}
+					raw, err := json.Marshal(p.TranscriptSpans)
+					if err != nil {
+						return 0, err
+					}
+					row.Timing = string(raw)
+				}
+				if err := export.enc.Encode(row); err != nil {
+					return 0, err
+				}
+			}
+			if profile.Evidence == pdfPageEvidence {
+				if state := unit.Provenance.Status; strings.HasPrefix(state, "pending_") || strings.HasPrefix(state, "failed_") {
+					return 0, fmt.Errorf("%s: incomplete extraction on PDF page %d", id, units+1)
+				}
+				if unit.Provenance.Page != units+1 {
+					return 0, fmt.Errorf("%s: expected published PDF page %d, got %d", id, units+1, unit.Provenance.Page)
+				}
+				units++
+				continue
+			}
 			if profile.Evidence == groundedImageEvidence {
-				blocks, err := validateGroundedImage(unit.Text)
+				blocks, err := validateGroundedImage(text)
 				if err != nil || !unit.Provenance.OCRUsed {
 					return 0, fmt.Errorf("%s: missing grounded image evidence: %v", id, err)
 				}
@@ -109,7 +239,7 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 			}
 			var previous uint64
 			for _, span := range unit.Provenance.TranscriptSpans {
-				if span.Start == nil || span.End == nil || span.CharStart == nil || span.CharEnd == nil || *span.End <= *span.Start || *span.Start < previous || *span.CharEnd <= *span.CharStart || *span.CharEnd > uint64(len(unit.Text)) {
+				if span.Start == nil || span.End == nil || span.CharStart == nil || span.CharEnd == nil || *span.End <= *span.Start || *span.Start < previous || *span.CharEnd <= *span.CharStart || *span.CharEnd > uint64(len(text)) {
 					return 0, fmt.Errorf("%s: invalid transcript timestamp/span evidence", id)
 				}
 				previous = *span.Start
@@ -121,13 +251,53 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 			break
 		}
 		next := hits[len(hits)-1].Sort
-		if len(next) != 2 || (len(cursor) == 2 && cursor[0] == next[0] && cursor[1] == next[1]) {
+		if snapshot == "" || len(next) != 2 || (len(cursor) == 2 && cursor[0] == next[0] && cursor[1] == next[1]) {
 			return 0, fmt.Errorf("%s: native unit traversal has no stable continuation", id)
 		}
 		cursor = next
+	}
+	if visual && expectedAttempts >= 0 && attempts != expectedAttempts {
+		return 0, fmt.Errorf("%s: visual attempts differ from manifest", id)
 	}
 	if units != expected {
 		return 0, fmt.Errorf("%s: native unit inventory differs from manifest", id)
 	}
 	return evidence, nil
+}
+
+// Spans are UTF-8 byte offsets in the filtered description, one box per body.
+type captionRegion struct {
+	BBox []float64 `json:"bbox"`
+	Span []int     `json:"span"`
+}
+
+func captionRegions(raw json.RawMessage, text string) ([]captionRegion, bool) {
+	var wire []struct {
+		BBox []*float64 `json:"bbox"`
+		Span []*int     `json:"span"`
+	}
+	if len(raw) > 8192 || json.Unmarshal(raw, &wire) != nil || len(wire) == 0 || len(wire) > 8 {
+		return nil, false
+	}
+	offset := 0
+	regions := make([]captionRegion, len(wire))
+	for i, entry := range wire {
+		b, s := entry.BBox, entry.Span
+		if len(b) != 4 || len(s) != 2 || b[0] == nil || b[1] == nil || b[2] == nil || b[3] == nil || s[0] == nil || s[1] == nil {
+			return nil, false
+		}
+		r := captionRegion{BBox: []float64{*b[0], *b[1], *b[2], *b[3]}, Span: []int{*s[0], *s[1]}}
+		regions[i] = r
+		if i > 0 {
+			if offset >= len(text) || text[offset] != '\n' {
+				return nil, false
+			}
+			offset++
+		}
+		if r.Span[0] != offset || r.Span[1] <= offset || r.Span[1] > len(text) || r.BBox[0] >= r.BBox[2] || r.BBox[1] >= r.BBox[3] {
+			return nil, false
+		}
+		offset = r.Span[1]
+	}
+	return regions, offset == len(text)
 }

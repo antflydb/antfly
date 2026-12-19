@@ -13918,8 +13918,12 @@ pub const DocumentExtractionNativeTextConfig = struct {
 pub const DocumentExtractionOcrConfig = struct {
     reader: ?DocumentExtractionReaderConfig = null,
     generator: ?GeneratorConfig = null,
-    /// `auto` reads PDF pages whose native text fails `native_text.quality`, and images. `always` reads every page.
+    /// `auto` reads PDF pages whose native text fails `native_text.quality`, and images. `always` reads every page. `visual_descriptions` produces only generated visual descriptions in a separate PDF-only artifact. Requires explicit_only routing and an image-capable reader or generator. Omit prompt and OCR recovery options.
     mode: ?[]const u8 = null,
+    /// Visual descriptions only. Reader-native grounding (reader default), prompted image blocks (generator default), or a prompted whole-page caption without inferred object coordinates.
+    caption_format: ?[]const u8 = null,
+    /// Operator-declared revision of an external vision deployment. Required for external captions. Antfly models use the immutable model reference instead.
+    caption_revision: ?[]const u8 = null,
     /// Overrides the OCR prompt. Omit it to let the reader run its own OCR task. Apple readers reject prompts.
     prompt: ?[]const u8 = null,
     render: ?DocumentExtractionRenderConfig = null,
@@ -13934,6 +13938,8 @@ pub const DocumentExtractionOcrConfig = struct {
         .{ "reader", "reader", true },
         .{ "generator", "generator", true },
         .{ "mode", "mode", true },
+        .{ "caption_format", "caption_format", true },
+        .{ "caption_revision", "caption_revision", true },
         .{ "prompt", "prompt", true },
         .{ "render", "render", true },
         .{ "quality", "quality", true },
@@ -13961,6 +13967,14 @@ pub const DocumentExtractionOcrConfig = struct {
         }
         if (self.mode) |value| {
             try jw.objectField("mode");
+            try jw.write(value);
+        }
+        if (self.caption_format) |value| {
+            try jw.objectField("caption_format");
+            try jw.write(value);
+        }
+        if (self.caption_revision) |value| {
+            try jw.objectField("caption_revision");
             try jw.write(value);
         }
         if (self.prompt) |value| {
@@ -29911,6 +29925,8 @@ pub const HierarchyMatchHit = struct {
     /// Raw vector distance when this hit came directly from a dense-vector search; lower values are better.
     _distance: ?f32 = null,
     _source: ?std.json.ArrayHashMap(std.json.Value) = null,
+    /// Passage highlights for projected text. Offsets are UTF-8 bytes relative to the passage and spans relative to the fragment.
+    _highlights: ?std.json.ArrayHashMap([]const HighlightFragment) = null,
     hierarchy: ?HierarchyMatchContext = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -29919,6 +29935,7 @@ pub const HierarchyMatchHit = struct {
         .{ "_score", "_score", false },
         .{ "_distance", "_distance", true },
         .{ "_source", "_source", true },
+        .{ "_highlights", "_highlights", true },
         .{ "hierarchy", "hierarchy", true },
     };
 
@@ -29942,6 +29959,10 @@ pub const HierarchyMatchHit = struct {
         }
         if (self._source) |value| {
             try jw.objectField("_source");
+            try jw.write(value);
+        }
+        if (self._highlights) |value| {
+            try jw.objectField("_highlights");
             try jw.write(value);
         }
         if (self.hierarchy) |value| {

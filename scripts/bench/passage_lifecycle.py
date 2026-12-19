@@ -759,7 +759,8 @@ def run_http(
         )
     table = "/tables/" + quote(b, safe="")
     # A zero-hit vector query alone cannot detect an existing, unindexed document.
-    for ident in dict.fromkeys((row["id"], *preflight_absent_ids)):
+    schedule_ids = getattr(write_schedule, "preflight_absent_ids", ())
+    for ident in dict.fromkeys((row["id"], *schedule_ids, *preflight_absent_ids)):
         try:
             request(table + "/documents/" + quote(ident, safe=""), writer_auth)
         except HTTPError as e:
@@ -777,7 +778,7 @@ def run_http(
             writer_auth,
             dict(inserts={row["id"]: doc}, sync_level="write"),
         )
-        if reply.get("status") != "committed":
+        if reply.get("status") != "committed" or reply.get("errors"):
             raise RuntimeError("write did not commit")
 
     def dispatch():

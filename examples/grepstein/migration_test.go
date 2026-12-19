@@ -18,6 +18,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -145,6 +146,8 @@ func TestMigrationCutover(t *testing.T) {
 						t.Error("scanned before checking candidate indexes")
 					}
 					json.NewEncoder(w).Encode(doc)
+				case path == "/query":
+					servePDFUnits(w, doc["url"].(string), []int{1})
 				case path == "/documents/doc/artifacts/document_units_v2":
 					if r.URL.Query().Get("detail") != "raw" {
 						t.Error("missing raw manifest")
@@ -321,5 +324,71 @@ func TestVersionedCommandsRequirePDFPublication(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(state, "grep.json"))
 	if err != nil || !strings.Contains(string(data), "transcript") {
 		t.Fatal("missing legacy audio binding", err)
+	}
+}
+
+func TestCaptionStage(t *testing.T) {
+	t.Setenv("GREPSTEIN_COLLECTIONS", "")
+	pin := "@" + strings.Repeat("a", 40)
+	reader := filepath.Join(t.TempDir(), "reader.json")
+	if err := atomicCorpusJSON(reader, map[string]string{"model": "lightonai/LightOnOCR-3-0.8B:safetensors" + pin, "provider": "antfly"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, choice := range []string{"primary", "recovery", "example/fresh-vlm" + pin} {
+		var seen atomic.Bool
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "GET" {
+				fmt.Fprint(w, `{"artifacts":[]}`)
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/document_units_captions_v1/enrichment") {
+				seen.Store(true)
+				raw, _ := io.ReadAll(r.Body)
+				for _, field := range []string{"visual_descriptions", "explicit_only", "model_input", pin, "1024", map[string]string{"primary": "0.8B", "recovery": "4B"}[choice]} {
+					if !strings.Contains(string(raw), field) {
+						t.Error(string(raw))
+					}
+				}
+				if strings.Contains(string(raw), "recovery_model") || strings.Contains(string(raw), `"generator"`) != strings.HasPrefix(choice, "example/") {
+					t.Error(string(raw))
+				}
+			}
+			fmt.Fprint(w, `{}`)
+		}))
+		args := []string{"--url", server.URL, "--table", "docs", "--pipeline", "captions_v1", "--reader-config", reader, "--recovery-model", "lightonai/LightOnOCR-3-4B:safetensors" + pin, "--caption-model", choice}
+		if err := runMigration(append(args, "--action", "stage"), io.Discard); err != nil || !seen.Load() {
+			t.Fatal(err)
+		}
+		server.Close()
+		if err := runMigration([]string{"--url", server.URL, "--table", "docs", "--pipeline", "captions_v1", "--action", "promote"}, io.Discard); err == nil || !strings.Contains(err.Error(), "cannot replace") {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestExternalCaptionDeployment(t *testing.T) {
+	units := map[string]any{"producer": map[string]any{"config": map[string]any{}}, "producer_json": `{"config":{}}`}
+	for _, executor := range []string{"reader", "generator"} {
+		for _, revision := range []string{"", "latest", strings.Repeat("a", 64)} {
+			err := configureCaptions(units, "vision-model", "", "", "", executor, "page", "openai", revision, 512)
+			if len(revision) != 64 {
+				if err == nil {
+					t.Fatal("accepted unpinned external deployment")
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := fmt.Sprint(units)
+			for _, token := range []string{revision, executor, "page", "vision-model"} {
+				if !strings.Contains(body, token) {
+					t.Fatal(body)
+				}
+			}
+			if configureCaptions(units, "vision-model", "", "", "private", executor, "page", "openai", revision, 512) == nil {
+				t.Fatal("accepted Antfly credentials on external route")
+			}
+		}
 	}
 }

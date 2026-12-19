@@ -339,6 +339,45 @@ the failure page number is relative to the current document window.
 | `RenderedPageOutputTooLarge` | Check the encoded attachment cap. Test `model_input` and compare text quality before changing render bounds. |
 | `PdfRenderTimeout` | Isolate the slow PDF and measure rendering separately from inference. |
 
+#### Verify page publication and recovery
+
+A converged manifest can survive a failed publication. For PDFs, `qualify`
+also walks the selected producer's unit children in batches of 100, requesting
+the source URL, page number and extraction status. It checks consecutive window-relative
+pages, then checks the generation and source version again. Blank pages count.
+A `document_artifact_publication_failed` conflict blocks qualification. Inspect
+the producer's repair issues and compare the requested generation with the
+published generation before retrying. For `InvalidReadResultCount`, check that
+the reader returns one result per input image before resubmitting the record.
+
+When OCR returns at least four Markdown images with numbered filename labels
+for fewer than half, the page enters review under `uncovered_text_regions`
+with the additional reason `missing_contact_labels`. Generated image targets
+do not count as labels. This heuristic can flag unlabeled galleries. Compare
+the original before making a correction. Previously published pages retain
+their stored classifications until refreshed.
+
+With a pinned reader, alternate OCR model and positive region budget, eligible
+contact sheets get one full-page alternate read within that budget. Existing
+native tables and grounded spans are protected. Acceptance requires preserving
+the original tokens in order and a visible numbered label for each image. If
+the alternate rewrites cells, keep the original for review.
+
+Inspect the unit's `provenance.ocr_recovery` for the latest pass. It records
+the route, call count, outcome and SHA-256 of the configured model reference.
+Compare the digest to the exact configured string without a trailing newline.
+It does not attest which weights served a request. An absent record gives no
+evidence of an alternate invocation. New units with this metadata use the
+`duf11` fingerprint. Upgrade readers before writing them.
+
+#### Rolling out OCR recovery diagnostics
+
+Upgrade all replicas before relying on per-page recovery diagnostics. Ordered
+publication gates the new unit fingerprint (duf11) on catalog protocol 23.
+During a rolling upgrade the existing transcript and warnings remain available.
+Older pages retain their recorded diagnostics and retry counts. Reprocessing
+creates fresh diagnostics. No corpus rewrite is required for the upgrade.
+
 #### Qualify the OCR ladder
 
 For a small comparison table, pass
@@ -1484,7 +1523,7 @@ migrate_pdf v1 restore --idempotency-key initial-v1
 # In the existing collection list, update only the selected PDF binding.
 export GREPSTEIN_COLLECTIONS="$(jq -ce --arg table "$PDF_TABLE" '
   if any(.[]; .profile == "pdf" and .table == $table)
-  then map(if .table == $table then .text_index = "document_search" else . end)
+  then map(if .profile == "pdf" and .table == $table then .text_index = "document_search" else . end)
   else error("missing PDF binding") end' <<< "$GREPSTEIN_COLLECTIONS")"
 # Deploy this collection list to the compatible explorer and verify both
 # PDF and audio searches before continuing. An export only affects this shell.
@@ -1544,6 +1583,71 @@ migrate_pdf v1 restore --expected-index document_text_v2 --idempotency-key rollb
 
 Use fresh idempotency keys for distinct changes. Reuse a key only for the same
 request. No migration action deletes artifacts or indexes.
+
+### Search generated PDF descriptions
+
+Keep literal search on its existing index. Use the `migrate_pdf` helper above
+to create a second, independently versioned pipeline. Choose one of these
+staging commands per version. The first two resolve the supplied reader pins
+at staging time. The third uses a dedicated vision generator.
+
+```bash
+migrate_pdf captions_primary stage --caption-model primary --reader-config migration-reader.example.json
+migrate_pdf captions_v1 stage --caption-model recovery \
+  --recovery-model lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a
+migrate_pdf captions_gemma stage \
+  --caption-model "google/gemma-4-E4B-it:safetensors@${GEMMA_REVISION:?set the immutable model revision}" \
+  --caption-tokens 1024
+```
+
+Primary and recovery select readers. A named model defaults to a generator.
+Use `--caption-executor reader` for another reader. Select `--caption-format
+grounding` for native reader grounding, `regions` for prompted boxes, or
+`page` for a whole-page description without localized evidence. For example,
+to use a hosted image generator with server-configured credentials, pass
+`--caption-provider openai --caption-model "$MODEL" --caption-revision "$REVISION" --caption-format page`.
+Record the deployment's immutable 40- or 64-digit lowercase hex revision.
+Use the native artifact configuration for providers that require additional
+settings such as a project ID. Keep Antfly routing options off external requests.
+
+For remote Antfly inference, supply the matching `--inference-url` and
+`--inference-secret` at stage time. Include `--source-connection` for
+private sources. Confirm that the endpoint serves the selected pin.
+Grepstein renders at 150 dpi within 1600 pixels on the longer edge and
+2 megapixels, with one image per batch. The separate output allowance
+defaults to 1024 tokens per page and accepts 1–8192.
+
+```bash
+migrate_pdf captions_v1 start --batch-size 1 --to-key "${PILOT_LAST_KEY:?set an inclusive bound}"
+migrate_pdf captions_v1 advance --job "$JOB_ID"
+migrate_pdf captions_v1 status --job "$JOB_ID"
+```
+
+Use the returned job ID and repeat advances as for OCR. Inspect descriptions
+against the original photos and mixed pages. Check blank, redacted and
+table-only controls, unsupported claims, latency and cost. After qualification
+and approval, run a full bounded job without key bounds. On the sealed corpus,
+run `migrate_pdf captions_v1 attach` and then `migrate_pdf captions_v1 validate`.
+Check the captioned, skipped and abstained counts alongside failures.
+
+Add a binding after the existing PDF entry in `GREPSTEIN_COLLECTIONS`, using
+the same table. For example, for a table named `docs` use
+
+```json
+[
+  {"id":"pdf","label":"Documents","table":"docs","profile":"pdf","text_index":"document_search"},
+  {"id":"visual","label":"Generated descriptions","table":"docs","profile":"captions","text_index":"document_text_captions_v1"}
+]
+```
+
+Select `visual` in Explorer, query `/v1/search?collection=visual&q=drive`,
+or fetch `/v1/grep.json?collection=visual` for GrepAF. The direct
+`./grepstein grep` binding accepts `--pipeline captions_v1`. Default and
+`all` searches exclude generated PDF descriptions. Treat these matches as
+leads and verify them against the cited page. To change models, qualify
+another caption version and switch only the caption binding. Restore the
+previous binding to roll back. Caption pipelines cannot promote or restore
+the literal alias.
 
 ### Inspect suspect transcriptions
 
@@ -1616,3 +1720,15 @@ grid checks. Sample prior successes alongside failures. Block expansion on
 any lost text, identifier mismatch, missing redaction, grid regression,
 unexpected read on a blank control or budget overrun. Record model calls,
 peak memory and latency against the serving generation before promotion.
+
+### Passage evidence and paging
+
+Text search scopes phrases, AND, OR, NOT and trailing prefix stars to one
+passage. A match may include `_highlights.text` with a UTF-8 byte offset
+in `_source.text` and half-open byte spans relative to the fragment. Render
+plain text when absent, including semantic results and older servers.
+
+Pages 1–50 share 20 results across independently ranked collections. Unused
+slots go to other collections. Follow `has_more` for the next page. Later
+multi-collection pages probe the preceding source IDs without loading their
+passages. Paging reflects current data and can shift during indexing.

@@ -9,6 +9,7 @@ local development and token-based review. Never expose that mode publicly.
 | `explore --surface web` | grepstein.io | Static search, citations, original viewer and published corrections |
 | `explore --surface platform --url …` | platform.grepstein.io | Public API and GrepAF adapter |
 | `explore --surface admin --url …` | admin.grepstein.io | IAP-authenticated reviews and operations |
+| `explore --surface data` | data.grepstein.io | Read-only approved release files and coverage |
 | `publication-job` | Cloud Run Jobs only | Fixed attach, validate, promote and restore operations |
 
 ## Public contract
@@ -17,21 +18,31 @@ The public UI calls the same versioned endpoints as API clients. Start with
 `/docs` or `/openapi.json`. A sample native client session after activation is
 
 ```sh
-curl --fail https://platform.grepstein.io/v1/grep.json -o grep.json
-grepaf --table-config grep.json 'search phrase'
+grepaf source add grepstein 'https://platform.grepstein.io/v1/grep.json?collection=all'
+grepaf --source grepstein --json -F 'search phrase'
 ```
 
 * `GET /v1/collections` lists public IDs. Use `GET /v1/search?q=…&collection=all&mode=text&page=1`.
+  Full text requires all words in one indexed passage. Use `"Eric Trump"` for an
+  ordered phrase, `Eric OR Trump` for either word, or
+  `("Palm Beach" OR Manhattan) AND flight*` for a grouped prefix search.
+  Operators are uppercase. Group mixed operators explicitly. Prefixes need
+  two characters. Searches allow 64 words, four prefixes and eight group levels.
+  Field overrides and arbitrary wildcards are disabled. Invalid syntax returns
+  HTTP 400 with a correction hint. Semantic input is sent unchanged.
   Text and semantic searches accept up to 2048 bytes and pages 1 through 50.
-  Each collection gets an equal share of 20 results. Rankings may move between
-  requests. For exhaustive PDF text traversal use GrepAF.
+  Each numbered page shares up to 20 slots across collections. Empty
+  collections yield their slots to other collections. Follow `has_more`
+  to request subsequent pages. Live rankings can change between requests.
+  Use GrepAF for traversal.
 * `GET /v1/document?collection=…&id=…` returns public metadata. Include
   `version` and original `page` to see any published partial correction.
   `GET /v1/page-regions` uses the same parameters, requires version and page,
   and accepts an optional artifact guard. `GET /v1/original` accepts a single
   byte range and optional version. Use that version for stable citations.
-* The adapter accepts the native PDF index probes and bounded query shapes on
-  the logical table `pdf`. It rebuilds requests and filters results. Arbitrary
+* The adapter defaults to PDF for compatibility. Request `/v1/grep.json`
+  with `collection=all` or the public media ID to include transcripts or
+  image descriptions. It accepts native index probes and bounded query shapes. It rebuilds requests and filters results. Arbitrary
   queries, user filters, writes and reviewer routes are unavailable. With the
   `document_search` alias the adapter resolves v1 or v2 for each request.
   Refresh grep.json and restart after promotion, rollback or snapshot expiry.
@@ -94,3 +105,68 @@ node --test explorer_ui_test.mjs
 
 The native client test uses a loopback fixture. Production requires separate
 validation of TLS, IAP, instance credentials, private routing and live bindings.
+
+## Release operations
+
+Provision the data origin with only `GREPSTEIN_RELEASE_BUCKET` and read
+access to that private bucket. Use separate operator identities for private
+exports and uploads. Never upload the spool or approval bundle as a directory.
+
+1. Prepare a private JSON array with an entry such as
+   `{"collection":"pdf","state":"state/pdf","table":"records","pipeline":"v2"}`
+   per binding. Omit pipeline for the original generation. Audit from the
+   operator machine with read access to the sealed inventories and artifacts.
+
+   ```sh
+   grepstein coverage --url "$API" --config audit-config.json --output coverage.json
+   shasum -a 256 coverage.json
+   uv run release_data.py audit coverage.json --bucket "$BUCKET" --generation "$CURRENT" --approval "$REVIEWED_SHA"
+   ```
+
+   Review aggregate counts before uploading. Use generation zero for a new
+   audit or the current coverage.json generation for replacement. Public API
+   routes are /v1/coverage and /v1/coverage/{collection}.
+
+2. Export each selected binding into a fresh private directory. Resume an
+   interrupted run with the same arguments. The command prints the spool path.
+   Allow space for two files per record plus staged partitions and originals
+   inventory. See [snapshot semantics](../../docs/design/grepstein/dataset-publication.md).
+
+   ```sh
+   grepstein export --url "$API" --state state/pdf --table records --pipeline v2 --output private/cut1
+   ```
+
+3. Prepare a private build config. Set previous to the current catalog head
+   after the first release. Repeat the collection object per approved binding.
+
+   ```json
+   {"release":"2026-12-18.1","previous":null,"notes":"Describe changes and exclusions.",
+    "collections":[{"collection":"pdf","spool":"private/cut1/REPLACE",
+      "publication":"REPLACE_WITH_PUBLICATION_SHA256","bucket":"private-source"}]}
+   ```
+
+   ```sh
+   uv run release_data.py build config.json private/builds
+   ```
+
+4. Verify the release scope, rights, redactions, pinned originals, corrections,
+   aggregate counts, schema and checksums. Obtain approval for the printed
+   digest of approval.json before running the separate publisher.
+
+   ```sh
+   uv run release_data.py publish private/builds/2026-12-18.1 --bucket "$BUCKET" --approval "$REVIEWED_SHA"
+   ```
+
+   Verify /v1/releases and /v1/releases/{release} on platform, then
+   /releases.json, /latest.json and /releases/{release}/manifest.json on
+   data. Check a range read of an original and run `shasum -a 256 -c checksums.sha256`
+   from the downloaded files directory. The documents, units and corrections
+   partitions use the collection and record ID as the join key.
+
+5. For an approved withdrawal use the current releases.json generation.
+   If CDN invalidation fails after the catalog update, repeat the command
+   with the new generation. It skips the completed withdrawal and retries the purge.
+
+   ```sh
+   uv run release_data.py withdraw 2026-12-18.1 --bucket "$BUCKET" --generation "$CURRENT" --project "$PROJECT" --url-map "$MAP"
+   ```

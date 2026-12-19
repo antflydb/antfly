@@ -84,7 +84,7 @@ func TestExplorerCollectionSearchBoundsScopeAndTiming(t *testing.T) {
 		if data, _ := json.Marshal(payload); strings.Contains(string(data), "text_regions") {
 			t.Error("eager geometry")
 		}
-		if payload["limit"] != float64(10) {
+		if payload["limit"] != float64(21) {
 			t.Error("combined source result bound changed")
 		}
 		if strings.Contains(r.URL.Path, "audio_table") {
@@ -445,6 +445,111 @@ func TestPageRegionsUnavailable(t *testing.T) {
 		}
 		if w.Code != want {
 			t.Fatal(code, w.Code)
+		}
+	}
+}
+
+func TestCollectionPagingRedistributesWithoutRepeats(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Limit, Offset int
+			Highlight     json.RawMessage
+			Fields        []string
+		}
+		if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+			t.Error(err)
+			return
+		}
+		if q.Limit != 21 && (q.Highlight != nil || len(q.Fields) != 0) {
+			t.Error("probe loaded extra fields")
+		}
+		count := 38
+		if strings.Contains(r.URL.Path, "audio") {
+			count = 2
+		}
+		hits := []map[string]any{}
+		for i := q.Offset; i < min(count, q.Offset+q.Limit); i++ {
+			hits = append(hits, map[string]any{"_id": fmt.Sprintf("%d-%d", count, i)})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"hits": map[string]any{"hits": hits}}}})
+	}))
+	defer upstream.Close()
+	h := explorerCollectionsHandler(collectionFixture(t, upstream.URL), upstream.Client(), "", nil)
+	seen := map[string]bool{}
+	for page := 1; page <= 2; page++ {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", fmt.Sprintf("/api/search?q=hello&collection=all&page=%d", page), nil))
+		var data struct {
+			More      bool `json:"has_more"`
+			Responses []struct {
+				Hits struct {
+					Hits []struct {
+						ID string `json:"_id"`
+					}
+				}
+			}
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &data) != nil || data.More != (page == 1) {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		for _, r := range data.Responses {
+			for _, hit := range r.Hits.Hits {
+				if seen[hit.ID] {
+					t.Fatal("duplicate", hit.ID)
+				}
+				seen[hit.ID] = true
+			}
+		}
+		if len(seen) != page*20 {
+			t.Fatal(len(seen))
+		}
+	}
+	if got := fmt.Sprint(allocateRanks([]int{0, 100, 100, 100}, 40)); got != "[0 14 14 12]" {
+		t.Fatal(got)
+	}
+}
+
+func TestPageAndProbeRejectPartialResults(t *testing.T) {
+	for _, raw := range []string{
+		`{"status":503,"responses":[{"hits":{"hits":[]}}]}`,
+		`{"responses":[{"status":503,"hits":{"hits":[]}}]}`,
+		`{"responses":[],"hits":{"hits":[]}}`,
+		`{"responses":[{"hits":{"hits":[]}},{"hits":{"hits":[]}}]}`,
+		`{"hits":{"hits":[]},"errors":["partial"]}`,
+	} {
+		client := &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) { return response(200, raw), nil })}
+		h := explorerCollectionsHandler(collectionFixture(t, "https://native.test"), client, "", nil)
+		for _, page := range []string{"1", "2"} {
+			out := httptest.NewRecorder()
+			h.ServeHTTP(out, httptest.NewRequest("GET", "/api/search?q=hello&collection=all&page="+page, nil))
+			if out.Code != 502 {
+				t.Fatalf("page %s accepted %s: %d", page, raw, out.Code)
+			}
+		}
+	}
+}
+
+func TestGeneratedGeometryBinding(t *testing.T) {
+	version := strings.Repeat("b", 64) + ":1"
+	for _, artifact := range []string{"document_units_captions_v1", "document_units_v1"} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "GET" {
+				w.Header().Set("X-Antfly-Version", "1")
+				fmt.Fprintf(w, `{"version":%q,"metadata":{"page_start":1,"page_end":1,"original_pages":1},"mime_type":"application/pdf"}`, version)
+				return
+			}
+			fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"hierarchy":{"artifact":{"name":%q}},"_source":{"provenance":{"method":"visual_page_description","page_number":1,"page_bbox":[0,0,5,5],"text_regions":[{"bbox":[0,0,5,5]}]}}}]}}]}`, artifact)
+		}))
+		c := explorerCollection{Profile: "captions", tableURL: server.URL, TextIndex: "document_text_captions_v1"}
+		w := httptest.NewRecorder()
+		c.pageRegions(server.Client())(w, httptest.NewRequest("GET", "/?id=x&page=1&version="+version, nil))
+		server.Close()
+		if artifact == corpusUnits {
+			if w.Code != 409 {
+				t.Fatal(w.Code, w.Body.String())
+			}
+		} else if w.Code != 200 || !strings.Contains(w.Body.String(), "visual_page_description") || !strings.Contains(w.Body.String(), `"generated":true`) {
+			t.Fatal(w.Code, w.Body.String())
 		}
 	}
 }

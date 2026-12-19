@@ -56,7 +56,12 @@ pub const dense_artifact_flags_protocol: u16 = 19;
 pub const scalar_window_retirement_protocol: u16 = 20;
 pub const artifact_seed_protocol: u16 = 21;
 pub const document_reader_provenance_protocol: u16 = 22;
-pub const max_effect_protocol: u16 = document_reader_provenance_protocol;
+/// Reserve the same number across release lines. Floors 21 and 22 were
+/// assigned to seeds and reader proofs on main.
+pub const ocr_recovery_protocol: u16 = 23;
+/// Every applying member must understand visual recipes and attributed PDF units.
+pub const visual_description_protocol: u16 = 24;
+pub const max_effect_protocol: u16 = visual_description_protocol;
 
 pub const Binding = struct {
     epoch: u64,
@@ -84,6 +89,27 @@ pub const Catalogs = struct {
     enrichments: []const u8 = "",
     resolvers: []const u8 = "",
 
+    // Inspect the decoded mode, including escaped JSON. Only catalog changes
+    // need discovery. SemanticDigestCache retains the result for readiness.
+    fn visualProducer(alloc: std.mem.Allocator, raw: []const u8) !bool {
+        if (raw.len == 0) return false;
+        const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            return false;
+        };
+        defer parsed.deinit();
+        const root = parsed.value;
+        if (root != .object) return false;
+        const kind = root.object.get("type") orelse return false;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "document_extraction")) return false;
+        const config = root.object.get("config") orelse return false;
+        if (config != .object) return false;
+        const ocr = config.object.get("ocr") orelse return false;
+        if (ocr != .object) return false;
+        const mode = ocr.object.get("mode") orelse return false;
+        return mode == .string and std.mem.eql(u8, mode.string, "visual_descriptions");
+    }
+
     /// Select capabilities from this immutable definition cut, independently
     /// of the database's monotonic reader floor. Resolver/producer receipts
     /// need protocol 15; grouped producer ownership needs protocol 16.
@@ -98,6 +124,7 @@ pub const Catalogs = struct {
             for (producers) |*cfg| cfg.deinit(alloc);
             alloc.free(producers);
         }
+        for (producers) |cfg| if (cfg.kind == .asset and try visualProducer(alloc, cfg.producer_json)) return visual_description_protocol;
         for (producers) |cfg| if (cfg.seed_json.len != 0 or enrichments.externallyMaintained(cfg)) return artifact_seed_protocol;
         var required: u16 = if (producers.len != 0) 15 else 14;
         for (producers) |cfg| if (cfg.group_source_json.len != 0 or cfg.prior_context_json.len != 0) {

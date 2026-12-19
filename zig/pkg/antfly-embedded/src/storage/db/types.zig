@@ -3109,6 +3109,18 @@ pub fn canonicalGroupedMatchSelectionRequest(req: SearchRequest) SearchRequest {
     return selection;
 }
 
+pub fn projectsPassageText(req: SearchRequest) bool {
+    const options = req.highlight orelse return false;
+    if (!req.hierarchy_grouped_matches) return false;
+    if (options.fields.len > 0 and !hasPassageField(options.fields)) return false;
+    if (req.hierarchy_match_include_all_fields) return !req.defer_stored_projection or req.include_all_fields or hasPassageField(req.fields);
+    return hasPassageField(req.hierarchy_match_fields);
+}
+fn hasPassageField(fields: []const []const u8) bool {
+    for (fields) |field| if (std.mem.eql(u8, field, "text")) return true;
+    return false;
+}
+
 /// Build a bounded grouped-match request. `parent_filter` may contain one
 /// source for local expansion or the complete globally selected page for a
 /// distributed batch expansion.
@@ -3139,6 +3151,8 @@ pub fn canonicalGroupedMatchDescendantRequest(
     parent_filter: []const []const u8,
 ) SearchRequest {
     var match_req = canonicalGroupedMatchExpansionRequest(req, parent_filter);
+    // Compute positional evidence once, on the final projected passages.
+    match_req.highlight = null;
     match_req.return_mode = .chunk;
     match_req.max_chunks_per_parent = 0;
     match_req.hierarchy_grouped_matches = false;
@@ -3901,6 +3915,7 @@ pub fn freeIndexScores(alloc: Allocator, scores: []fusion_mod.IndexScore) void {
 }
 
 pub const ChunkHit = struct {
+    highlights: []HighlightedField = &.{},
     id: []u8,
     score: ?f32 = null,
     distance: ?f32 = null,
@@ -3912,6 +3927,7 @@ pub const ChunkHit = struct {
     pub fn clone(self: ChunkHit, alloc: Allocator) !ChunkHit {
         var cloned: ChunkHit = .{ .id = try alloc.dupe(u8, self.id) };
         errdefer cloned.deinit(alloc);
+        cloned.highlights = try cloneHighlights(alloc, self.highlights);
         cloned.score = self.score;
         cloned.distance = self.distance;
         cloned.stored_data = if (self.stored_data) |data| try alloc.dupe(u8, data) else null;
@@ -3922,6 +3938,7 @@ pub const ChunkHit = struct {
     }
 
     pub fn deinit(self: *ChunkHit, alloc: Allocator) void {
+        freeHighlights(alloc, self.highlights);
         alloc.free(self.id);
         if (self.stored_data) |data| alloc.free(data);
         if (self.ancestor_source_data) |data| alloc.free(data);
@@ -5816,6 +5833,27 @@ pub const DBIndexStats = struct {
     /// from generic backfill because public coverage normalization may clear
     /// stale replay activity once external artifacts are complete.
     dense_vector_projection_pending: bool = false,
+    /// Owner status JSON omits null fields. An absent watermark means
+    /// unknown, distinct from a proven sequence of zero.
+    dense_posting_frontier: ?struct {
+        durable: u64,
+        applied: u64,
+        searchable: ?u64 = null,
+        consolidated: ?u64 = null,
+        // Checkpoint coverage alone does not establish physical compaction.
+        // These gauges belong to the same pinned generation as applied.
+        layout: ?struct {
+            segments: u64,
+            overlay_depth: u64,
+            debt_leaves: u64,
+            debt_chunks: u64,
+            debt_runs: u64,
+            // Optional for older owners. A false scan proof means unverified,
+            // including a generation that maintenance has not visited yet.
+            checkpoint_generation: ?u64 = null,
+            scan_verified: ?bool = null,
+        } = null,
+    } = null,
     /// Durable native-storage rollout state. Authority is published only after
     /// both the HBC generation and its shared exact-vector projection validate
     /// at one source boundary; mixed-shard aggregation reports the least
@@ -6945,4 +6983,26 @@ test "rerank orders parse, list present stages and place the graph metric blend"
     const text = try order.writeAlloc(std.testing.allocator);
     defer std.testing.allocator.free(text);
     try std.testing.expect(std.meta.eql(RerankOrder.parse(text).?, order));
+}
+
+test "posting frontier survives owner JSON omission of unknown watermarks" {
+    const alloc = std.testing.allocator;
+    const Frontier = @typeInfo(@FieldType(DBIndexStats, "dense_posting_frontier")).optional.child;
+    for ([_]?u64{ null, 0, 7 }) |searchable| {
+        for ([_]?u64{ null, 0, 4 }) |consolidated| {
+            const observation: Frontier = .{
+                .durable = 9,
+                .applied = 7,
+                .searchable = searchable,
+                .consolidated = consolidated,
+            };
+            const wire = try std.json.Stringify.valueAlloc(alloc, observation, .{ .emit_null_optional_fields = false });
+            defer alloc.free(wire);
+            var decoded = try std.json.parseFromSlice(Frontier, alloc, wire, .{});
+            defer decoded.deinit();
+            try std.testing.expectEqualDeep(observation, decoded.value);
+        }
+    }
+    try std.testing.expectError(error.MissingField, std.json.parseFromSlice(Frontier, alloc, "{\"applied\":7}", .{}));
+    try std.testing.expectError(error.MissingField, std.json.parseFromSlice(Frontier, alloc, "{\"durable\":9}", .{}));
 }

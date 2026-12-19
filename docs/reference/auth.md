@@ -33,6 +33,10 @@ docker run -p 127.0.0.1:8080:8080 \
   standalone --host 0.0.0.0 --data-dir /antflydb --auth true
 ```
 
+Use an exclusive volume for the data directory. Include the local authentication
+store in your [backup and recovery plan](../operations/standalone-storage.md#back-up-data-and-access).
+Restoring tables alone does not restore local users or grants.
+
 The administrator username is `admin`. The password is stored as a hash;
 Antfly never logs it. The bootstrap variable can be removed after successful
 initialization. Subsequent startups preserve an existing non-default password,

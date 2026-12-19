@@ -22,7 +22,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: grepstein stage-originals|fetch|fetch-archive|prepare-small|prepare|migrate|publish|load|plan-search|enrich|wait|qualify|compare-ocr|graph|grep|repair-grep-metadata|cloud-jobs|stats|replay-reviews|explore|datasets")
+		fmt.Fprintln(os.Stderr, "usage: grepstein stage-originals|fetch|fetch-archive|prepare-small|prepare|migrate|publish|load|plan-search|enrich|wait|qualify|coverage|export|compare-ocr|graph|grep|repair-grep-metadata|cloud-jobs|stats|replay-reviews|explore|datasets")
 		os.Exit(2)
 	}
 	var err error
@@ -37,6 +37,10 @@ func main() {
 		err = fetchArchiveCmd(os.Args[2:])
 	case "compare-ocr":
 		err = compareOCRCmd(os.Args[2:])
+	case "coverage":
+		err = coverageCmd(os.Args[2:])
+	case "export":
+		err = exportCmd(os.Args[2:])
 	case "qualify":
 		err = qualifyCmd(os.Args[2:])
 	case "wait":

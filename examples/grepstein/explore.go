@@ -43,18 +43,30 @@ var explorerJS string
 //go:embed review.js
 var reviewJS string
 
+//go:embed favicon.svg
+var faviconSVG string
+
+func serveFavicon(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "image/svg+xml")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	fmt.Fprint(w, faviconSVG)
+}
+
 func exploreCmd(args []string) error {
 	f := flag.NewFlagSet("explore", flag.ContinueOnError)
 	endpoint := f.String("url", DefaultAntflyURL, "Antfly API")
 	table := f.String("table", "grepstein_corpus", "PDF corpus table")
 	collections := f.String("collections", os.Getenv("GREPSTEIN_COLLECTIONS"), "JSON array of named table/profile collections")
-	surface := f.String("surface", "local", "local, web, platform or admin")
+	surface := f.String("surface", "local", "local, web, platform, data or admin")
 	listen := f.String("listen", ":"+envDefault("PORT", "3000"), "Listen address")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	if *surface == "admin" && os.Getenv("GREPSTEIN_IAP_AUDIENCE") == "disabled" {
 		return serveSurface(*listen, http.NotFoundHandler())
+	}
+	if *surface == "data" {
+		return serveData(*listen)
 	}
 	if *surface == "web" {
 		return serveSurface(*listen, webHandler())
@@ -124,13 +136,14 @@ func explorerHandlerWithStorage(tableURL string, client *http.Client, bucket str
 func (c explorerCollection) handler(client *http.Client, bucket string, storageClient func(context.Context) (*http.Client, error)) http.Handler {
 	tableURL, profile := c.tableURL, c.Profile
 	mux := http.NewServeMux()
-	if profile == "pdf" {
+	if profile == "pdf" || profile == "captions" {
 		mux.HandleFunc("GET /api/page-regions", c.pageRegions(client))
 	}
 	if handler := reviewHandler(tableURL, client); profile == "pdf" && handler != nil {
 		mux.HandleFunc("GET /api/reviews", handler)
 		mux.HandleFunc("POST /api/reviews", handler)
 	}
+	mux.HandleFunc("GET /favicon.svg", serveFavicon)
 	mux.HandleFunc("GET /explorer.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -161,12 +174,12 @@ func (c explorerCollection) handler(client *http.Client, bucket string, storageC
 			return
 		}
 		if err := requireExplorerGraphIndex(r.Context(), client, tableURL, mode); err != nil {
-			writeExplorerSearchError(w, err)
+			writeExplorerSearchError(w, mode, err)
 			return
 		}
 		raw, err := corpusRequestWithContext(r.Context(), client, "POST", tableURL+"/query", payload)
 		if err != nil {
-			writeExplorerSearchError(w, err)
+			writeExplorerSearchError(w, mode, err)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -265,6 +278,9 @@ func (c explorerCollection) handler(client *http.Client, bucket string, storageC
 			}
 		}
 		w.Header().Set("Content-Type", contentType)
+		if r.URL.Query().Get("download") == "1" {
+			w.Header().Set("Content-Disposition", "attachment")
+		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "private, no-store")
 		if r.Context().Value(cacheOriginal{}) == true && u.Scheme == "gs" && reviewVersion.MatchString(r.URL.Query().Get("version")) {
@@ -320,7 +336,14 @@ func requireExplorerGraphIndex(ctx context.Context, client *http.Client, tableUR
 	return err
 }
 
-func writeExplorerSearchError(w http.ResponseWriter, err error) {
+func writeExplorerSearchError(w http.ResponseWriter, mode string, err error) {
+	var upstream *corpusHTTPError
+	if (mode == "" || mode == "text") && errors.As(err, &upstream) &&
+		upstream.Method == http.MethodPost && strings.HasSuffix(upstream.Path, "/query") &&
+		upstream.StatusCode == http.StatusBadRequest && strings.TrimSpace(string(upstream.Body)) == "invalid query request" {
+		http.Error(w, "Invalid full-text search. Check quotes, parentheses and Boolean operators.", http.StatusBadRequest)
+		return
+	}
 	message := "Search unavailable; check index coverage and server logs"
 	if errors.Is(err, errExplorerGraphNotConfigured) {
 		message = errExplorerGraphNotConfigured.Error()
@@ -333,6 +356,9 @@ func explorerQuery(q, mode string) (map[string]any, error) {
 }
 func (c explorerCollection) query(q, mode string) (map[string]any, error) {
 	profile := c.Profile
+	if profile == "captions" && mode != "" && mode != "text" {
+		return nil, fmt.Errorf("captions support text search only")
+	}
 	payload := map[string]any{"limit": 20, "fields": []string{"title", "original_url", "metadata", "version"}}
 	switch mode {
 	case "", "text":
@@ -341,7 +367,12 @@ func (c explorerCollection) query(q, mode string) (map[string]any, error) {
 			index = corpusTextIndex
 		}
 		payload["full_text_index"] = index
-		payload["full_text_search"] = map[string]any{"match": q, "field": "text"}
+		expr, err := passageQuery(q)
+		if err != nil {
+			return nil, err
+		}
+		payload["full_text_search"] = map[string]any{"query": expr}
+		payload["highlight"] = map[string]any{"fields": []string{"text"}, "fragment_size": 320, "max_fragments": 1}
 	case "semantic":
 		payload["semantic_search"] = q
 		payload["indexes"] = []string{DefaultEmbeddingIndex}
@@ -372,6 +403,7 @@ var originalObjectPath = regexp.MustCompile(`^/objects/sha256/[a-f0-9]{64}\.([a-
 var singleMediaRange = regexp.MustCompile(`^bytes=(?:[0-9]+-[0-9]*|-[0-9]+)$`)
 
 var explorerMediaTypes = map[string]map[string]string{
+	"captions":      {"pdf": "application/pdf"},
 	"pdf":           {"pdf": "application/pdf"},
 	"transcription": {"wav": "audio/wav", "mp3": "audio/mpeg", "m4a": "audio/mp4", "ogg": "audio/ogg", "opus": "audio/ogg", "aac": "audio/aac", "aif": "audio/aiff", "aiff": "audio/aiff", "caf": "audio/x-caf", "flac": "audio/flac"},
 	"images":        {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp"},

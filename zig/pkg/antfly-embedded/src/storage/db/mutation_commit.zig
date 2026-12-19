@@ -478,6 +478,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (S.ownerField(self, "enrichment_runtime").*) |runtime| runtime.notifySequence(replay_sequence);
                 self.notifyResolverReplayRuntimes(replay_sequence);
             };
+            if (S.ownerField(self, "core").*.index_manager.resource_manager) |manager| {
+                // Soft delay before apply admission only. Never wait for a
+                // replay frontier after committing the caller's primary WAL.
+                if (manager.storage_io.enabled and opts.checked_native_atomic == null and
+                    opts.transaction_resolution == null and !opts.bypass_replication_write_gate and
+                    S.ownerField(self, "executor").*.backlogThrottleTargetSequence() != null)
+                {
+                    sleepNs(manager.storage_io.ingestDelayNs());
+                    if (opts.preparation_context) |context| try context.check();
+                }
+            }
             var replication_mutation = if (opts.checked_native_atomic) |checked| moved: {
                 const owned = checked.replication_owner.*;
                 checked.replication_owner.* = null;
@@ -4805,6 +4816,29 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try effect_budget.checkpoint(write_buffers.store_writes.items, write_buffers.delete_keys.items);
                 if (replay_append) |entry| try effect_budget.reserve(entry.payload.len, 1);
             }
+            const snapshot_manager = S.ownerField(self, "core").*.index_manager;
+            const check_append = if (snapshot_manager.resource_manager) |resources| resources.dense_append_snapshot else false;
+            const append_proven = if (check_append) proof: {
+                // Check the exact identity transition under ordered apply, not
+                // the request verb. An upsert can replace a previous vector.
+                const n = effective_req.writes.len;
+                const inserts = append_derived_replay and
+                    opts.transaction_resolution == null and opts.group_source_command == null and
+                    req.merge_checkpoint == null and req.merge_page == null and effective_req.merge_artifacts.len == 0 and
+                    effective_req.graph_writes.len == 0 and effective_req.graph_deletes.len == 0 and
+                    effective_req.deletes.len == 0 and effective_req.transforms.len == 0 and
+                    deleted_artifact_keys.len == 0 and precomputed_generated.artifact_writes.len == 0 and
+                    precomputed_generated.artifact_delete_keys.len == 0 and
+                    n != 0 and n == write_buffers.identity_upsert_keys.items.len and
+                    n == write_buffers.explicit_embedding_artifact_writes.items.len and
+                    identityUpsertStoreWritesAreNew(write_buffers.identity_upsert_write_indexes.items, overwritten_flags) and
+                    pending_identity_visibility_summary != null and
+                    pending_identity_visibility_summary.?.tombstone_ordinals == 0 and
+                    pending_identity_visibility_summary.?.live_ordinals -| identity_live_before == n;
+                if (!inserts) break :proof false;
+                const probe = batchProbe(&batch_probe, self) catch break :proof false;
+                break :proof freshEmbeddingArtifacts(probe, write_buffers.identity_upsert_keys.items, write_buffers.explicit_embedding_artifact_writes.items) catch false;
+            } else false;
             types.write_stall_trace.phase(stall_batch, "primary_submit");
             const primary_submit_started_ns = if (profile != null) monotonicTimeNs() else 0;
             const transaction_applied = if (opts.transaction_resolution) |resolution| blk: {
@@ -4890,6 +4924,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 break :blk transactions_mod.ResolutionOutcome{ .applied = true, .replay_sequence = sequence };
             };
             types.write_stall_trace.phase(stall_batch, "primary_submitted");
+            if (check_append) {
+                snapshot_manager.dense_append_window.record(sequence, snapshot_manager.writePlanGeneration(), transaction_applied.applied and append_proven);
+            }
             if (profile) |active_profile| {
                 active_profile.store_prepare_ns += primary_submit_started_ns -| store_write_start_ns;
                 recordProfileNs(profile, &active_profile.primary_submit_ns, primary_submit_started_ns);
@@ -5948,6 +5985,33 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const validator = (view orelse return false).validator() orelse return false;
             return (if (validator.schema.unique_constraints) |constraints| constraints.value.len != 0 else false) or
                 (if (validator.schema.foreign_keys) |constraints| constraints.value.len != 0 else false);
+        }
+
+        // A document can acquire its first identity after an artifact-only
+        // write. Prove each supplied vector is new in the pre-submit view.
+        // Probe physical references in bounded batches without loading payloads.
+        fn freshEmbeddingArtifacts(probe: *docstore_mod.DocStore.Txn, docs: []const []const u8, writes: []const types.BatchWrite) !bool {
+            if (docs.len != writes.len) return false;
+            var keys: [128][]const u8 = undefined;
+            var values: [128]?[]const u8 = undefined;
+            var start: usize = 0;
+            while (start < writes.len) {
+                const n = @min(keys.len, writes.len - start);
+                for (writes[start..][0..n], docs[start..][0..n], 0..) |write, doc, idx| {
+                    const parsed = try internal_keys.parseEmbeddingArtifactKeyView(write.key) orelse return false;
+                    if (!std.mem.eql(u8, parsed.doc_key, doc)) return false;
+                    keys[idx] = write.key;
+                }
+                std.mem.sort([]const u8, keys[0..n], {}, struct {
+                    fn less(_: void, a: []const u8, b: []const u8) bool {
+                        return std.mem.lessThan(u8, a, b);
+                    }
+                }.less);
+                try probe.getManySortedPhysical(keys[0..n], values[0..n]);
+                for (values[0..n]) |value| if (value != null) return false;
+                start += n;
+            }
+            return true;
         }
 
         pub fn identityUpsertStoreWritesAreNew(write_indexes: []const usize, overwritten_flags: []const bool) bool {

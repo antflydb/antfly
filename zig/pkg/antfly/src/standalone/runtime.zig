@@ -654,6 +654,7 @@ const StandaloneHealthSource = struct {
     fn checkReady(ptr: *anyopaque) bool {
         const self: *StandaloneHealthSource = @ptrCast(@alignCast(ptr));
         if (self.supervisor.currentState() != .ready) return false;
+        if (self.data_server.hasInvalidManifest()) return false;
         switch (self.data_server.hot_standby_public_gate_state.currentRole()) {
             .transitioning, .fenced_primary => return false,
             .disabled, .standby, .primary => {},
@@ -2084,6 +2085,7 @@ const LocalStandaloneMetadata = struct {
             .metadata_incarnation = self.metadata_incarnation,
             .metadata_raft_role = "disabled",
             .projected_tables = self.manager.tables.count(),
+            .local_manifest_unreadable = if (self.data_server) |server| server.hasInvalidManifest() else false,
             .projected_extension_packages = self.extension_catalog.packages.items.len,
             .projected_installed_extensions = self.extension_catalog.installed.items.len,
             .projected_extension_members = self.extension_catalog.members.items.len,
@@ -7367,7 +7369,10 @@ pub fn runFromIterator(
     var supervisor = antfly.common.runtime_lifecycle.RuntimeSupervisor.init(30_000);
     defer supervisor.markStopped();
     var setup_io = std.Io.Threaded.init(alloc, .{});
-    defer setup_io.deinit();
+    defer {
+        supervisor.enterShutdownStage(.executors);
+        setup_io.deinit();
+    }
 
     var secret_store: antfly.common.secrets.FileStore = undefined;
     var secret_store_initialized = false;
@@ -7500,7 +7505,11 @@ pub fn runFromIterator(
     }
 
     var node_backend_runtime = try antfly.db.background_runtime.BackendRuntimeHandle.init(alloc, .{});
-    defer node_backend_runtime.deinit();
+    defer {
+        supervisor.enterShutdownStage(.backend);
+        node_backend_runtime.deinit();
+        supervisor.enterShutdownStage(.kernel);
+    }
     var native_query_repository: ?@import("../api/native_query_repository.zig").Repository = null;
     defer if (native_query_repository) |*repository| {
         node_backend_runtime.ptr().query_cut_repository = null;
@@ -8314,7 +8323,11 @@ pub fn runFromIterator(
         data_server.provisioned_storage.setDenseNativeAuthorityPermitted(true);
     }
     data_server.stops_borrowed_context_on_shutdown = control_only_storage_sources;
-    defer data_server.deinitWithDeadline(supervisor.deadline());
+    defer {
+        supervisor.enterShutdownStage(.storage);
+        data_server.deinitWithDeadline(supervisor.deadline());
+        supervisor.enterShutdownStage(.local_stores);
+    }
     // Control callers are joined by the later unified lifecycle defer. Release
     // borrowed resource-manager charges before DataServer destroys that owner.
     defer local_metadata.index_reconciliation.deinit(node_backend_runtime.ptr().filesystemIo().?);
@@ -8345,10 +8358,12 @@ pub fn runFromIterator(
         // embedded provider. Drain them while the node is valid, then release
         // tokenizer reservations while DataServer's ResourceManager is valid.
         // The earlier data_server.deinit defer performs final storage teardown.
-        data_server.quiesceExternalProviderUsersWithDeadline(supervisor.deadline()) catch |err| {
+        supervisor.enterShutdownStage(.provider_drain);
+        data_server.quiesceProviderTracked(supervisor.deadline(), &supervisor) catch |err| {
             std.log.err("standalone provider shutdown barrier failed err={s}", .{@errorName(err)});
             @panic("standalone provider shutdown barrier failed");
         };
+        supervisor.enterShutdownStage(.inference);
         embedded_provider_lifetime.quiesce();
         if (comptime inline_inference_codegen)
             inference_host.linkedInferenceDestroy(antfly_node)
@@ -8473,10 +8488,12 @@ pub fn runFromIterator(
                 };
             }
         };
+        supervisor.enterShutdownStage(.sql_drain);
         var shutdown_context: ShutdownControl = .{ .data = &data_server, .metadata = &local_metadata, .reconcile_local = !hot_standby_role_requested, .deadline = supervisor.deadline() };
         var shutdown_control = antfly.raft.ManagedProgressDriver.init(control_io, .{ .ptr = &shutdown_context, .run_once = ShutdownControl.run }, 10 * std.time.ns_per_ms);
         if (shutdown_control.start()) |_| {
             data_server.drainSqlConnectionsWithDeadline(supervisor.deadline());
+            supervisor.enterShutdownStage(.control_join);
             shutdown_control.stop();
             shutdown_control.checkFailure() catch |err| {
                 std.log.warn("standalone shutdown control progress failed err={s}", .{@errorName(err)});
@@ -8485,6 +8502,7 @@ pub fn runFromIterator(
             std.log.warn("standalone shutdown control progress unavailable err={s}", .{@errorName(err)});
         }
         shutdown_control.deinit();
+        supervisor.enterShutdownStage(.metadata_services);
     }
     if (local_metadata.lifecycle_store != null) try api_server.attachReplicatedRestoreJobStore(local_metadata.restorePersistence());
     try local_metadata.provisionRestoreOwners();
@@ -8648,9 +8666,13 @@ pub fn runFromIterator(
     }
 
     const process_shutdown_deadline = supervisor.deadline();
+    supervisor.enterShutdownStage(.physical_maintenance);
     data_server.stopPhysicalMaintenance();
+    supervisor.enterShutdownStage(.http_drain);
     unified_lifecycle.shutdown(process_shutdown_deadline);
+    supervisor.enterShutdownStage(.http_join);
     _ = unified_future.await(control_io);
+    supervisor.enterShutdownStage(.public_services);
     future_awaited = true;
     if (unified_lifecycle.runtimeFailure()) |err| return supervisor.fail("standalone", "unified-http", err);
 }
