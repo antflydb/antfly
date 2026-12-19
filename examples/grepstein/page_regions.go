@@ -105,7 +105,14 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 		}
 		children := map[string]any{"level": "unit", "parent": map[string]string{"level": "source", "id": id}}
 		admin := iapActor(r.Context()) != ""
-		if suffix := q.Get("pipeline"); admin && (suffix == "v1" || suffix == "v2") {
+		if c.Profile == "captions" {
+			p, err := visualPipeline(c.TextIndex)
+			if err != nil {
+				failed()
+				return
+			}
+			children["artifact"] = p.units
+		} else if suffix := q.Get("pipeline"); admin && (suffix == "v1" || suffix == "v2") {
 			p, _ := selectPipeline(suffix)
 			children["artifact"] = p.units
 		} else if v2, _ := selectPipeline("v2"); c.TextIndex == v2.text {

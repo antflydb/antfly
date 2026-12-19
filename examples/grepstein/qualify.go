@@ -140,6 +140,9 @@ func (q *pageQualitySummary) counts(pages int) (pageQualitySummary, error) {
 }
 
 type extractionQualification struct {
+	CaptionedPages     int                `json:"captioned_pages,omitempty"`
+	AbstainedPages     int                `json:"abstained_pages,omitempty"`
+	SkippedPages       int                `json:"skipped_pages,omitempty"`
 	Unverified         int                `json:"unverified_records,omitempty"`
 	Checked            int                `json:"checked_records,omitempty"`
 	Quality            pageQualitySummary `json:"page_quality"`
@@ -237,6 +240,9 @@ func inspectPipeline(ctx context.Context, client *http.Client, tableURL, state s
 		return q, fmt.Errorf("versioned pipeline requires a PDF publication")
 	}
 	q.Profile = profile.Name
+	if pipeline.visual() {
+		q.Profile = "captions"
+	}
 	var publication struct {
 		SHA256 string `json:"sha256"`
 	}
@@ -303,6 +309,9 @@ func inspectPipeline(ctx context.Context, client *http.Client, tableURL, state s
 			}
 			q.Records += result.Records
 			q.Pages += result.Pages
+			q.CaptionedPages += result.CaptionedPages
+			q.AbstainedPages += result.AbstainedPages
+			q.SkippedPages += result.SkippedPages
 			q.Units += result.Units
 			q.AudioRecords += result.AudioRecords
 			q.ImageRecords += result.ImageRecords
@@ -377,7 +386,11 @@ func qualifyRecordExport(ctx context.Context, client *http.Client, tableURL stri
 		return q, fmt.Errorf("%s: invalid PDF page inventory", record.ID)
 	}
 	sourceURL := tableURL + "/documents/" + url.PathEscape(record.ID) + "?fields=url,version"
-	checkReviews := export != nil && profile.Evidence == pdfPageEvidence
+	visual := strings.HasPrefix(unitsArtifact, "document_units_captions_")
+	if visual && export != nil {
+		export.first = int(first)
+	}
+	checkReviews := export != nil && profile.Evidence == pdfPageEvidence && !visual
 	if checkReviews {
 		sourceURL += ",metadata.page_start,metadata.page_end,ocr_reviews.v" + reviewHash([]byte(version))
 	}
@@ -550,6 +563,14 @@ func qualifyRecordExport(ctx context.Context, client *http.Client, tableURL stri
 	}
 	if profile.Evidence == pdfPageEvidence {
 		q.Pages = *artifact.Units
+		if visual {
+			q.CaptionedPages = segments
+			q.AbstainedPages = q.OCRAttempted - segments
+			q.SkippedPages = q.Pages - q.OCRAttempted
+			if q.SkippedPages < 0 || q.AbstainedPages < 0 {
+				return q, fmt.Errorf("%s: inconsistent visual coverage", record.ID)
+			}
+		}
 	} else if profile.Evidence == groundedImageEvidence {
 		q.ImageRecords = 1
 		q.GroundedBlocks = segments

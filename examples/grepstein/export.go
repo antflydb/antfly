@@ -39,19 +39,21 @@ import (
 // A private, restartable spool. A unit file is committed only after the
 // qualifier has rechecked the generation and the source binding.
 type datasetUnit struct {
-	ID         string  `json:"id"`
-	Ordinal    int     `json:"ordinal"`
-	Generation uint64  `json:"generation"`
-	Page       int     `json:"page"`
-	Text       string  `json:"text"`
-	Model      string  `json:"model"`
-	Revision   string  `json:"revision"`
-	Quality    string  `json:"quality"`
-	Verified   bool    `json:"verified"`
-	Start      *uint64 `json:"start_ms"`
-	End        *uint64 `json:"end_ms"`
-	Timing     string  `json:"timing"`
-	Correction string  `json:"correction"`
+	Generated  bool            `json:"generated,omitempty"`
+	Regions    json.RawMessage `json:"regions,omitempty"`
+	ID         string          `json:"id"`
+	Ordinal    int             `json:"ordinal"`
+	Generation uint64          `json:"generation"`
+	Page       int             `json:"page"`
+	Text       string          `json:"text"`
+	Model      string          `json:"model"`
+	Revision   string          `json:"revision"`
+	Quality    string          `json:"quality"`
+	Verified   bool            `json:"verified"`
+	Start      *uint64         `json:"start_ms"`
+	End        *uint64         `json:"end_ms"`
+	Timing     string          `json:"timing"`
+	Correction string          `json:"correction"`
 }
 type recordExport struct {
 	enc         *json.Encoder
@@ -103,6 +105,9 @@ func exportCmd(args []string) error {
 	p, err := publicationPipeline(*endpoint, table, *suffix, *state)
 	if err != nil {
 		return err
+	}
+	if p.visual() {
+		profile = captionProfile()
 	}
 	tableURL := strings.TrimRight(*endpoint, "/") + "/tables/" + *table
 	client := &http.Client{Timeout: time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

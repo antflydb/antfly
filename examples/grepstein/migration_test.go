@@ -18,6 +18,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -323,5 +324,44 @@ func TestVersionedCommandsRequirePDFPublication(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(state, "grep.json"))
 	if err != nil || !strings.Contains(string(data), "transcript") {
 		t.Fatal("missing legacy audio binding", err)
+	}
+}
+
+func TestCaptionStage(t *testing.T) {
+	t.Setenv("GREPSTEIN_COLLECTIONS", "")
+	pin := "@" + strings.Repeat("a", 40)
+	reader := filepath.Join(t.TempDir(), "reader.json")
+	if err := atomicCorpusJSON(reader, map[string]string{"model": "lightonai/LightOnOCR-3-0.8B:safetensors" + pin, "provider": "antfly"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, choice := range []string{"primary", "recovery", "google/gemma-4-E4B-it:safetensors" + pin} {
+		var seen atomic.Bool
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "GET" {
+				fmt.Fprint(w, `{"artifacts":[]}`)
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/document_units_captions_v1/enrichment") {
+				seen.Store(true)
+				raw, _ := io.ReadAll(r.Body)
+				for _, field := range []string{"visual_descriptions", "explicit_only", "model_input", pin, "1024", map[string]string{"primary": "0.8B", "recovery": "4B"}[choice]} {
+					if !strings.Contains(string(raw), field) {
+						t.Error(string(raw))
+					}
+				}
+				if strings.Contains(string(raw), "recovery_model") || strings.Contains(string(raw), `"generator"`) != strings.HasPrefix(choice, "google/") {
+					t.Error(string(raw))
+				}
+			}
+			fmt.Fprint(w, `{}`)
+		}))
+		args := []string{"--url", server.URL, "--table", "docs", "--pipeline", "captions_v1", "--reader-config", reader, "--recovery-model", "lightonai/LightOnOCR-3-4B:safetensors" + pin, "--caption-model", choice}
+		if err := runMigration(append(args, "--action", "stage"), io.Discard); err != nil || !seen.Load() {
+			t.Fatal(err)
+		}
+		server.Close()
+		if err := runMigration([]string{"--url", server.URL, "--table", "docs", "--pipeline", "captions_v1", "--action", "promote"}, io.Discard); err == nil || !strings.Contains(err.Error(), "cannot replace") {
+			t.Fatal(err)
+		}
 	}
 }

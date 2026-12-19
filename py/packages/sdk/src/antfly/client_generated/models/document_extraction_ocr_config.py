@@ -31,7 +31,10 @@ class DocumentExtractionOcrConfig:
             generator (GeneratorConfig | Unset): A unified configuration for a generative AI provider.
                  Example: {'provider': 'openai', 'model': 'gpt-4.1', 'temperature': 0.7, 'max_tokens': 2048}.
             mode (DocumentExtractionOcrConfigMode | Unset): `auto` reads PDF pages whose native text fails
-                `native_text.quality`, and images. `always` reads every page. Default: DocumentExtractionOcrConfigMode.AUTO.
+                `native_text.quality`, and images. `always` reads every page. `visual_descriptions` produces only generated
+                visual descriptions in a separate PDF-only artifact. Requires explicit_only routing and a pinned Antfly
+                LightOnOCR-3 reader or Gemma 4 E4B generator. Omit prompt and OCR recovery options. Default:
+                DocumentExtractionOcrConfigMode.AUTO.
             prompt (str | Unset): Overrides the OCR prompt. Omit it to let the reader run its own OCR task. Apple readers
                 reject prompts.
             render (DocumentExtractionRenderConfig | Unset): How PDF pages are rasterized for OCR.

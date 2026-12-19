@@ -59,13 +59,14 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 	return walkProducerUnits(ctx, client, tableURL, id, source, expected, profile, unitsArtifact, nil)
 }
 func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, export *recordExport) (int, error) {
+	visual := strings.HasPrefix(unitsArtifact, "document_units_captions_")
 	pageSize := 100
 	units, evidence := 0, 0
 	var cursor []string
 	snapshot := ""
 	for {
 		body := map[string]any{"fields": []string{"text", "provenance"}, "hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": unitsArtifact, "parent": map[string]any{"level": "source", "id": id}}}, "order_by": []any{map[string]any{"field": "_hierarchy.position", "desc": false}}, "limit": pageSize}
-		if profile.Evidence == pdfPageEvidence && export == nil {
+		if profile.Evidence == pdfPageEvidence && export == nil && !visual {
 			// Blank and redacted pages can legitimately have no text. Only request
 			// the source and position needed to prove complete child traversal.
 			body["fields"] = []string{"provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
@@ -107,13 +108,15 @@ func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, s
 									Status   string `json:"status"`
 									Verified bool   `json:"human_verified"`
 								} `json:"quality"`
-								Model           string `json:"reader_model"`
-								Revision        string `json:"reader_revision"`
-								Status          string `json:"extraction_status"`
-								Page            int    `json:"page_number"`
-								Source          string `json:"source_url"`
-								Used            bool   `json:"transcript_used"`
-								OCRUsed         bool   `json:"ocr_used"`
+								Method          string          `json:"method"`
+								Regions         json.RawMessage `json:"text_regions"`
+								Model           string          `json:"reader_model"`
+								Revision        string          `json:"reader_revision"`
+								Status          string          `json:"extraction_status"`
+								Page            int             `json:"page_number"`
+								Source          string          `json:"source_url"`
+								Used            bool            `json:"transcript_used"`
+								OCRUsed         bool            `json:"ocr_used"`
 								TranscriptSpans []struct {
 									Start     *uint64 `json:"start_ms"`
 									End       *uint64 `json:"end_ms"`
@@ -157,9 +160,27 @@ func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, s
 			if units >= expected || hit.ID == "" || unit.Provenance.Source != source || (profile.Evidence != pdfPageEvidence && strings.TrimSpace(text) == "") {
 				return 0, fmt.Errorf("%s: missing native unit text/source evidence", id)
 			}
+			if visual {
+				p := unit.Provenance
+				valid := unit.Text != nil && !p.Quality.Verified
+				if text == "" {
+					valid = valid && !p.OCRUsed && (p.Method == "visual_skipped" || (p.Method == "visual_abstained" && p.Status == "completed_no_text"))
+				} else {
+					valid = valid && p.Status == "completed" && p.Method == "visual_description" && pinnedReader(p.Model+"@"+p.Revision) && p.OCRUsed && validCaptionRegions(p.Regions, text)
+					evidence++
+				}
+				if !valid {
+					return 0, fmt.Errorf("%s: missing visual provenance on page %d", id, units+1)
+				}
+			}
 			if export != nil {
 				p := unit.Provenance
 				row := datasetUnit{ID: id, Ordinal: units + 1, Generation: export.generation, Text: text, Model: p.Model, Revision: p.Revision, Quality: p.Quality.Status, Verified: p.Quality.Verified}
+				if visual {
+					row.Generated = true
+					row.Verified = false
+					row.Regions = p.Regions
+				}
 				if profile.Evidence == pdfPageEvidence {
 					row.Page = p.Page + export.first - 1
 					row.Correction = export.corrections[row.Page]
@@ -229,4 +250,36 @@ func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, s
 		return 0, fmt.Errorf("%s: native unit inventory differs from manifest", id)
 	}
 	return evidence, nil
+}
+
+// Spans are UTF-8 byte offsets in the filtered description, one box per body.
+func validCaptionRegions(raw json.RawMessage, text string) bool {
+	_, ok := captionRegions(raw, text)
+	return ok
+}
+
+type captionRegion struct {
+	BBox []float64 `json:"bbox"`
+	Span []int     `json:"span"`
+}
+
+func captionRegions(raw json.RawMessage, text string) ([]captionRegion, bool) {
+	var regions []captionRegion
+	if len(raw) > 8192 || json.Unmarshal(raw, &regions) != nil || len(regions) == 0 || len(regions) > 8 {
+		return nil, false
+	}
+	offset := 0
+	for i, r := range regions {
+		if i > 0 {
+			if offset >= len(text) || text[offset] != '\n' {
+				return nil, false
+			}
+			offset++
+		}
+		if len(r.BBox) != 4 || len(r.Span) != 2 || r.Span[0] != offset || r.Span[1] <= offset || r.Span[1] > len(text) || r.BBox[0] >= r.BBox[2] || r.BBox[1] >= r.BBox[3] {
+			return nil, false
+		}
+		offset = r.Span[1]
+	}
+	return regions, offset == len(text)
 }
