@@ -381,7 +381,7 @@ test "distributed txn MATCH PARTIAL diagnostic admits guarded deletion and corre
         try std.testing.expectEqualStrings("", progress.failure);
         // A stale repair cannot bypass healthy coverage after the diagnostic
         // has been cleared, even though it was planned before publication.
-        try std.testing.expectError(error.InvalidConstraintActivation, writer.commitBatchWithCancellation(alloc, repair.tables, .write, .none));
+        try std.testing.expectError(error.ConstraintActivationChanged, writer.commitBatchWithCancellation(alloc, repair.tables, .write, .none));
     }
 }
 

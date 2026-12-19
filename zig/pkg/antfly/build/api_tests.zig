@@ -1122,7 +1122,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     api_transactions_docid_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const fk_validation_transactions = b.addTest(.{
         .root_module = api_transactions_docid_test_mod,
-        .filters = &.{"foreign key validation"},
+        .filters = &.{ "foreign key validation", "distributed txn MATCH PARTIAL diagnostic", "distributed txn CHECK activation" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const fk_validation_run = addFilteredTestRunArtifact(b, fk_validation_transactions);
