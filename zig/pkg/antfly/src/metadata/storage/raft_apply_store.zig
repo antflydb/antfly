@@ -64648,11 +64648,48 @@ test "metadata.table storage extension preserves statement timeline through cold
         const routes = [_]SnapshotStatementRange{SnapshotStatementRange.from(record)};
         const digest = statement_activation.Intent.cutDigest(cluster, @splat(2), group, 7, 4, 6, &routes);
         const receipt = StatementActivationReceipt{ .table = 7, .generation = 4, .incarnation = cluster, .digest = digest, .definition = @splat(2), .baseline = 6 };
+        const fence_key = try tableTransitionFenceKeyForGroup(&buf, group, 7);
+        var fence = try decodeTableTransitionFence(try txn.get(fence_key));
+        fence.generation = receipt.generation + 2;
+        var fence_bytes: [table_transition_fence_encoded_len]u8 = undefined;
+        encodeTableTransitionFence(&fence_bytes, fence);
+        try txn.put(fence_key, &fence_bytes);
         try txn.put(try statementActivationKey(&buf, group, 7), &receipt.encode());
         try txn.commit();
     }
     const activated = try source.snapshotBuilder().buildSnapshot(a, group);
     defer a.free(activated);
+    // A matching catalog digest does not authorize a hole, overlap,
+    // stale fence or a different set of owners.
+    {
+        var left = record;
+        left.end_key = "m";
+        var right = record;
+        right.group_id = 72;
+        right.range_id = 72;
+        right.start_key = "m";
+        var members: topology_protocol.RangeMembershipAccumulator = .{};
+        try members.add(71);
+        try members.add(72);
+        var fence = TableTransitionFence{ .generation = 6, .active_count = 0, .range_membership = members };
+        var routes = [_]SnapshotStatementRange{ SnapshotStatementRange.from(left), SnapshotStatementRange.from(right) };
+        var receipt = StatementActivationReceipt{ .table = 7, .generation = 4, .incarnation = cluster, .digest = undefined, .definition = @splat(2), .baseline = 6 };
+        receipt.digest = statement_activation.Intent.cutDigest(cluster, receipt.definition, group, 7, 4, 6, &routes);
+        std.mem.swap(SnapshotStatementRange, &routes[0], &routes[1]);
+        try SnapshotStatementRange.verify(&routes, group, receipt, fence);
+        fence.generation = 5;
+        try std.testing.expectError(error.InvalidMetadataSnapshot, SnapshotStatementRange.verify(&routes, group, receipt, fence));
+        fence.generation = 6;
+        try fence.range_membership.add(73);
+        try std.testing.expectError(error.InvalidMetadataSnapshot, SnapshotStatementRange.verify(&routes, group, receipt, fence));
+        fence.range_membership = members;
+        for ([_][]const u8{ "l", "n" }) |boundary| {
+            right.start_key = boundary;
+            routes[1] = SnapshotStatementRange.from(right);
+            receipt.digest = statement_activation.Intent.cutDigest(cluster, receipt.definition, group, 7, 4, 6, &routes);
+            try std.testing.expectError(error.InvalidMetadataSnapshot, SnapshotStatementRange.verify(&routes, group, receipt, fence));
+        }
+    }
     // A cold receiver has no local history. Group membership, epoch and
     // table identity all still match when just the lower bound moves.
     {
@@ -64729,6 +64766,7 @@ const SnapshotStatementRange = struct {
     range: u64,
     bounds: [32]u8,
     start: []const u8,
+    end: ?[]const u8,
 
     fn from(record: metadata.RangeRecord) @This() {
         return .{
@@ -64737,6 +64775,7 @@ const SnapshotStatementRange = struct {
             .range = metadata_table_manager.rangeDocIdentityRangeId(record),
             .bounds = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest(record.start_key, record.end_key orelse ""),
             .start = record.start_key,
+            .end = record.end_key,
         };
     }
 
@@ -64744,9 +64783,23 @@ const SnapshotStatementRange = struct {
         return std.mem.lessThan(u8, a.start, b.start);
     }
 
-    fn verify(routes: []@This(), group: u64, receipt: StatementActivationReceipt) !void {
+    fn verify(routes: []@This(), group: u64, receipt: StatementActivationReceipt, fence: TableTransitionFence) !void {
         if (routes.len == 0 or routes.len > 4096) return error.InvalidMetadataSnapshot;
         std.mem.sort(@This(), routes, {}, less);
+        // A matching digest identifies the declared cut. Independently
+        // require a complete partition of the keyspace and its published
+        // membership, including on a node with no predecessor snapshot.
+        var lower: ?[]const u8 = "";
+        var membership: topology_protocol.RangeMembershipAccumulator = .{};
+        for (routes) |route| {
+            if (!std.mem.eql(u8, lower orelse return error.InvalidMetadataSnapshot, route.start))
+                return error.InvalidMetadataSnapshot;
+            if (route.end) |end| if (!std.mem.lessThan(u8, route.start, end)) return error.InvalidMetadataSnapshot;
+            membership.add(route.group) catch return error.InvalidMetadataSnapshot;
+            lower = route.end;
+        }
+        if (lower != null or fence.generation < receipt.generation + 2 or
+            !membership.finish(receipt.table).eql(fence.membership(receipt.table))) return error.InvalidMetadataSnapshot;
         const digest = statement_activation.Intent.cutDigest(receipt.incarnation, receipt.definition, group, receipt.table, receipt.generation, receipt.baseline, routes);
         if (!std.meta.eql(digest, receipt.digest)) return error.InvalidMetadataSnapshot;
     }
@@ -64798,7 +64851,6 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: []c
             if (bucket.value_ptr.items.len >= 4096) return error.InvalidMetadataSnapshot;
             pos = 0;
             const record = try readRangeRecordProjected(cut_alloc, row.value, &pos, true);
-            if (record.end_key) |end| if (!std.mem.lessThan(u8, record.start_key, end)) return error.InvalidMetadataSnapshot;
             try bucket.value_ptr.append(cut_alloc, SnapshotStatementRange.from(record));
         }
     }
@@ -64821,7 +64873,9 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: []c
                 const timeline = active.statement_timeline orelse return error.InvalidMetadataSnapshot;
                 if (timeline.activation_epoch != receipt.generation + 1) return error.InvalidMetadataSnapshot;
                 const cover = cuts.get(receipt.table) orelse return error.InvalidMetadataSnapshot;
-                try SnapshotStatementRange.verify(cover.items, group_id, receipt);
+                const fence_bytes = seen.get(try tableTransitionFenceKeyForGroup(&receipt_key, group_id, receipt.table)) orelse return error.InvalidMetadataSnapshot;
+                const fence = decodeTableTransitionFence(fence_bytes) catch return error.InvalidMetadataSnapshot;
+                try SnapshotStatementRange.verify(cover.items, group_id, receipt, fence);
                 continue;
             }
             const intent = statement_activation.decode(a, statement_activation.Intent, row.value) catch return error.InvalidMetadataSnapshot;
