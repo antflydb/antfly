@@ -349,6 +349,86 @@ test "ruled reader context preserves each band and never includes neighboring te
 /// Require several tiles with short strokes across multiple scanlines, off
 /// the footer. A flat image or isolated grid rules cannot meet that test.
 pub const Photo = struct { box: Box, sideways: bool };
+/// A failed full-page read with a native stamp is a poor reason to send
+/// another entire photograph. Sample the background before narrowing the
+/// alternate read. White scans, grids and ambiguous layouts keep their route.
+/// This heuristic never certifies coverage or replaces literal text.
+pub fn photoDetail(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype) !?Photo {
+    if (w < 384 or h < 384 or w > 8192 or h > 8192 or stride < w * 4 or rgba.len / stride < h) return null;
+    var mid: usize = 0;
+    var samples: usize = 0;
+    var tones: u16 = 0;
+    var y: u32 = 8;
+    while (y < h * 9 / 10) : (y += 16) {
+        try owner.check();
+        var x: u32 = 8;
+        while (x < w) : (x += 16) {
+            const k = y * stride + x * 4;
+            const v = rgba[k + 1];
+            samples += 1;
+            if (rgba[k + 3] != 255 or v < 24 or v > 222) continue;
+            mid += 1;
+            tones |= @as(u16, 1) << @intCast(v / 16);
+        }
+    }
+    if (mid * 2 < samples or @popCount(tones) < 7) return null;
+    // A rolling 3x3 tile score bounds scratch independently of page height.
+    // Prefer clusters of short, dark strokes to long edges or one busy tile.
+    const edge = 48;
+    var rows: [3][8192 / edge]u16 = @splat(@splat(0));
+    var best: u32 = 0;
+    var result: ?Photo = null;
+    for (0..h * 9 / 10 / edge) |ty| {
+        try owner.check();
+        for (0..w / edge) |tx| {
+            var score: u16 = 0;
+            for (0..edge) |dy| {
+                const start = (ty * edge + dy) * stride + tx * edge * 4;
+                var n: u16 = 0;
+                for (2..edge - 2) |dx| {
+                    const k = start + dx * 4 + 1;
+                    const v: u16 = rgba[k];
+                    if (v < 180 and rgba[k - 8] >= v + 26 and rgba[k + 8] >= v + 26) n += 1;
+                }
+                if (n >= 3 and n <= 14) score += 1;
+            }
+            rows[ty % 3][tx] = score;
+            if (tx < 2 or ty < 2) continue;
+            var total: u32 = 0;
+            var occupied: u32 = 0;
+            for (&rows) |*row| for (row[tx - 2 .. tx + 1]) |v| {
+                total += v;
+                if (v >= 4) occupied += 1;
+            };
+            if (occupied < 3 or total < 24 or total <= best) continue;
+            best = total;
+            var box = Box{ .left = @intCast((tx - 2) * edge), .top = @intCast((ty - 2) * edge), .right = @intCast((tx + 1) * edge), .bottom = @intCast((ty + 1) * edge) };
+            padBox(&box, w, h, @max(edge, @min(w, h) / 8));
+            result = .{ .box = box, .sideways = false };
+        }
+    }
+    return result;
+}
+
+test "PDF evidence photo detail requires texture and clustered strokes" {
+    const Owner = struct {
+        pub fn check(_: @This()) !void {}
+    };
+    const pixels = try std.testing.allocator.alloc(u8, 512 * 512 * 4);
+    defer std.testing.allocator.free(pixels);
+    @memset(pixels, 255);
+    try std.testing.expect(try photoDetail(pixels, 512, 512, 2048, Owner{}) == null);
+    for (0..512) |row| for (0..512) |col| {
+        pixels[(row * 512 + col) * 4 + 1] = @intCast(40 + (col / 16 % 10) * 16);
+    };
+    try std.testing.expect(try photoDetail(pixels, 512, 512, 2048, Owner{}) == null);
+    for (110..220) |row| for (110..220) |col| {
+        if (col % 8 == 0 and row % 7 < 4) pixels[(row * 512 + col) * 4 + 1] = 0;
+    };
+    const detail = (try photoDetail(pixels, 512, 512, 2048, Owner{})).?;
+    try std.testing.expect(detail.box.left < 160 and detail.box.right > 160 and detail.box.bottom < 400);
+}
+
 pub fn photo(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype) !?Photo {
     if (w < 192 or h < 192 or w > 8192 or h > 8192 or stride < @as(usize, w) * 4 or rgba.len / stride < h) return null;
     const tile = 48;

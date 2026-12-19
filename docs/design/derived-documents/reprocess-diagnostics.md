@@ -161,3 +161,22 @@ Antfly transaction appends an event, advances the page head, updates the
 queue and publishes the version-bound projection together. Only the latest
 decision per page participates in replay. A new source revision cannot
 inherit the prior annotations.
+
+## Resume an optional alternate read
+
+A timeout after a terminal primary truncation leaves the page incomplete.
+Inspect the unit's `provenance.ocr_recovery` receipt and warning. Submit the
+following body to the literal artifact's reprocess endpoint, substituting
+the exact source key. Calling the document regeneration endpoint instead can
+replace all pages.
+
+```json
+{"exact_key":"document-key","selection":"incomplete","limit":1}
+```
+
+The request can address multiple incomplete pages in that document. For
+a verified single-call alternate timeout, the runtime retains the primary
+result and retries recovery. Other failed pages may require fresh primary
+reads. Compare the new generation and failure inventory before submitting
+again. A converged generation may still need review. See
+[PDF page evidence](../pdf-page-evidence.md) for eligibility and search behavior.

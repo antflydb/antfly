@@ -367,6 +367,9 @@ func registerTraversal(m *http.ServeMux, client *http.Client, name string, c exp
 				}
 				projection = append(projection, "provenance."+f)
 			}
+			if kind == p.units && (c.Profile == "pdf" || c.Profile == "captions") {
+				projection = append(projection, "provenance.tasks", "provenance.extraction_status")
+			}
 			body["fields"] = projection
 		}
 		if body == nil {
@@ -448,6 +451,9 @@ func registerTraversal(m *http.ServeMux, client *http.Client, name string, c exp
 					provenance := object(s["provenance"])
 					location := publicFields(provenance, fields...)
 					delete(location, "text_regions")
+					if kind == p.units && (c.Profile == "pdf" || c.Profile == "captions") {
+						addPublicPageTasks(location, provenance)
+					}
 					if p.visual() && kind == p.units && text != "" {
 						rawRegions, err := json.Marshal(provenance["text_regions"])
 						regions, ok := captionRegions(rawRegions, text)

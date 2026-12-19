@@ -607,3 +607,14 @@ test("combined results group both citations without changing generated labels", 
   assert.equal(cards.length, 2);
   assert.deepEqual(cards.map(c => descendants(c).some(x => x.textContent.includes("AI-generated"))), [false,true]);
 });
+
+test("coverage warnings survive empty results and identify retained PDF text", async () => {
+  let hits = [];
+  const f = fixture(async () => reply({responses: [{collection: collections[0], observed_coverage: "partial", hits: {hits}}]}));
+  await flush();
+  await f.submit();
+  assert.match(f.ids.get("#status").textContent, /Some PDF text is missing/);
+  hits = [hit("Photo", [{page_number: 1, extraction_status: "failed_ocr", method:"pdf_text"}])];
+  await f.submit();
+  assert.ok(descendants(f.ids.get("#results")).some(x => x.textContent.includes("Some text could not be transcribed")));
+});

@@ -106,6 +106,14 @@ pub fn attach(a: Allocator, literal: *V, visual: V, artifact: []const u8) !void 
         }
         if (offset != text.len) return invalid;
     }
+    // Add the independently validated companion to the response only.
+    // Legacy literal units may have no task summary.
+    const provenance = source.object.getPtr("provenance") orelse return invalid;
+    const entry = try provenance.object.getOrPut(a, "tasks");
+    if (!entry.found_existing or entry.value_ptr.* == .null) entry.value_ptr.* = .{ .object = .empty };
+    if (entry.value_ptr.* != .object) return invalid;
+    const task: []const u8 = if (std.mem.eql(u8, state, "skipped")) "not_applicable" else if (std.mem.eql(u8, state, "abstained")) "completed" else state;
+    try entry.value_ptr.object.put(a, "captioning", .{ .string = task });
     try source.object.put(a, "visuals", .{ .array = list });
     try source.object.put(a, "visual_status", .{ .string = state });
 }

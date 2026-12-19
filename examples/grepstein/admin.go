@@ -610,7 +610,7 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 		cursor = id
 		src := object(doc["_source"])
 		first, _ := object(src["metadata"])["page_start"].(float64)
-		units, e := query(map[string]any{"hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": p.units, "parent": map[string]string{"level": "source", "id": id}}}, "fields": []string{"provenance.page_number", "provenance.quality", "provenance.extraction_warning", "provenance.reader_model", "provenance.ocr_recovery"}, "order_by": []any{map[string]string{"field": "_hierarchy.position"}}, "limit": 101})
+		units, e := query(map[string]any{"hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": p.units, "parent": map[string]string{"level": "source", "id": id}}}, "fields": []string{"provenance.page_number", "provenance.tasks", "provenance.extraction_status", "provenance.quality", "provenance.extraction_warning", "provenance.reader_model", "provenance.ocr_recovery"}, "order_by": []any{map[string]string{"field": "_hierarchy.position"}}, "limit": 101})
 		if publicationFailed(e) {
 			counts["publication_failed"]++
 			items = append(items, map[string]any{"id": id, "status": "publication_failed"})
@@ -643,7 +643,7 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 			if page < 1 {
 				continue
 			}
-			items = append(items, map[string]any{"id": id, "page": int(page) + max(0, int(first)-1), "version": src["version"], "status": state, "reasons": quality["reasons"], "warning": prov["extraction_warning"], "reader_model": prov["reader_model"], "recovery": prov["ocr_recovery"]})
+			items = append(items, map[string]any{"id": id, "page": int(page) + max(0, int(first)-1), "version": src["version"], "tasks": prov["tasks"], "partial": prov["extraction_status"] == "failed_ocr", "status": state, "reasons": quality["reasons"], "warning": prov["extraction_warning"], "reader_model": prov["reader_model"], "recovery": prov["ocr_recovery"]})
 		}
 	}
 	if len(docs) < 4 {

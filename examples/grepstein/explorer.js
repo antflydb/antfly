@@ -76,6 +76,7 @@ function pageEvidence(match) {
   const known = q?.version === 1 && Object.hasOwn(qualityLabels, q.status);
   return {
     status: known ? q.status : "unknown",
+    partial: field("extraction_status") === "failed_ocr",
     reasons: known && Array.isArray(q.reasons) ? q.reasons.filter(v => typeof v === "string") : [],
     verified: known && q.human_verified === true,
     method: field("method"), warning: field("extraction_warning"),
@@ -125,8 +126,9 @@ function regionMap(info) {
 function qualityText(info, full) {
   if (info.generated) return [info.method === "visual_page_description" ? "AI-generated whole-page description" : "AI-generated description", info.model, info.revision].filter(Boolean).join(" · ");
   const flagged = ["needs_review", "unresolved", "failed"].includes(info.status);
-  return (full ? [qualityLabels[info.status], ...info.reasons, info.verified ? "Human verified" : "Unverified", info.model, info.revision] :
+  const detail = (full ? [qualityLabels[info.status], ...info.reasons, info.verified ? "Human verified" : "Unverified", info.model, info.revision] :
     [...(flagged ? [qualityLabels[info.status], ...info.reasons] : []), info.verified && "Human verified"]).filter(Boolean).join(" · ");
+  return info.partial ? ["Some text could not be transcribed", detail].filter(Boolean).join(" · ") : detail;
 }
 function pageReview(card, info, url, offset, transcript, version) {
   card.append(element("strong", qualityText(info, true)));
@@ -629,6 +631,9 @@ async function search(submitted, push) {
     const count = total + (total === 1 ? " result." : " results.");
     status.textContent = platform || page > 1 ? (!total && page > 1 ? "No more results." : page > 1 ? "Page " + page + " · " + count : count) :
       count + (!total && mode !== "text" ? " Semantic and graph modes require their enrichment stages to finish." : "");
+    const coverage = (data.responses || []).map(group => group.observed_coverage);
+    if (coverage.includes("partial")) status.textContent += " Some PDF text is missing. A search can miss matches.";
+    else if (coverage.includes("unknown")) status.textContent += " PDF coverage could not be verified.";
   } catch (error) {
     if (request !== current || error.name === "AbortError") return;
     leave();

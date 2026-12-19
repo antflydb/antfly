@@ -28,6 +28,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 )
@@ -124,7 +126,7 @@ func explorerProvenanceFields(profile string) []string {
 		return []string{"provenance.start_time_ms", "provenance.end_time_ms", "provenance.transcript_spans", "provenance.speaker"}
 	}
 	if profile == "pdf" || profile == "captions" {
-		return []string{"provenance.page_number", "provenance.quality", "provenance.reader_model", "provenance.reader_revision", "provenance.method", "provenance.extraction_warning", "provenance.page_bbox"}
+		return []string{"provenance.page_number", "provenance.tasks", "provenance.extraction_status", "provenance.quality", "provenance.reader_model", "provenance.reader_revision", "provenance.method", "provenance.extraction_warning", "provenance.page_bbox"}
 	}
 	return []string{"provenance.page_number"}
 }
@@ -133,7 +135,11 @@ func explorerProvenanceFields(profile string) []string {
 // Browsers cannot choose arbitrary native paths, artifacts or query bodies.
 func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bucket string, storageClient func(context.Context) (*http.Client, error)) http.Handler {
 	handlers := map[string]http.Handler{}
+	observations := map[string]*pdfObservation{}
 	for _, c := range cs {
+		if c.Profile == "pdf" && c.TextIndex == "document_search" {
+			observations[c.ID] = &pdfObservation{}
+		}
 		handlers[c.ID] = c.handler(client, bucket, storageClient)
 	}
 	selectCollections := func(id string) ([]explorerCollection, error) {
@@ -236,7 +242,14 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 			// Rankings remain independent; total source results are bounded to twenty.
 			results := make([]map[string]json.RawMessage, len(selected))
 			work, ctx := errgroup.WithContext(r.Context())
+			coverage := make([]string, len(selected))
 			for i, c := range selected {
+				if entry := observations[c.ID]; entry != nil && (mode == "" || mode == "text") {
+					work.Go(func() error {
+						coverage[i] = entry.observe(ctx, client, c)
+						return nil
+					})
+				}
 				if payloads[i] == nil {
 					identity, _ := json.Marshal(c.public())
 					results[i] = map[string]json.RawMessage{"collection": identity, "hits": json.RawMessage(`{"hits":[]}`)}
@@ -270,6 +283,11 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 			if err := work.Wait(); err != nil {
 				writeExplorerSearchError(w, mode, err)
 				return
+			}
+			for i, state := range coverage {
+				if state != "" {
+					results[i]["observed_coverage"], _ = json.Marshal(state)
+				}
 			}
 			w.Header().Set("Content-Type", "application/json")
 			if !combined && mode != "graph" {
@@ -609,4 +627,79 @@ func combinedRanks(ctx context.Context, client *http.Client, cs []explorerCollec
 		}
 	}
 	return ids, false, nil
+}
+
+// One entry per configured PDF alias. A readiness observation is advisory,
+// never a certificate for the snapshot used by a concurrent search.
+type pdfObservation struct {
+	mu      sync.Mutex
+	until   time.Time
+	value   string
+	loading bool
+}
+
+func (o *pdfObservation) observe(ctx context.Context, client *http.Client, c explorerCollection) string {
+	o.mu.Lock()
+	if time.Now().Before(o.until) {
+		v := o.value
+		o.mu.Unlock()
+		return v
+	}
+	if o.loading {
+		o.mu.Unlock()
+		return "unknown"
+	}
+	o.loading = true
+	o.mu.Unlock()
+	probe, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	state := observePDFIndex(probe, client, c.tableURL)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.loading = false
+	if ctx.Err() == nil {
+		ttl := 15 * time.Second
+		if state == "unknown" {
+			ttl = 2 * time.Second
+		}
+		o.until = time.Now().Add(ttl)
+		o.value = state
+	}
+	return state
+}
+func observePDFIndex(ctx context.Context, client *http.Client, table string) string {
+	raw, err := corpusRequestWithContext(ctx, client, http.MethodGet, table+"/index-aliases/document_search", nil)
+	var a struct{ Index string }
+	if err != nil || json.Unmarshal(raw, &a) != nil {
+		return "unknown"
+	}
+	p := originalPipeline
+	if a.Index != p.text {
+		p, err = selectPipeline(strings.TrimPrefix(a.Index, corpusTextIndex+"_"))
+		if err != nil || p.text != a.Index || p.visual() {
+			return "unknown"
+		}
+	}
+	partial := false
+	for _, target := range []struct{ index, artifact string }{{p.text, p.chunks}, {p.pages, p.units}} {
+		raw, err = corpusRequestWithContext(ctx, client, http.MethodGet, table+"/indexes/"+target.index, nil)
+		if err != nil || !pipelineTextIndex(raw, target.artifact) {
+			return "unknown"
+		}
+		ok, err := indexComplete(raw)
+		if err != nil {
+			return "unknown"
+		}
+		if !ok {
+			ready, err := indexReady(raw, true)
+			if err != nil || !ready {
+				return "unknown"
+			}
+			partial = true
+		}
+	}
+	if partial {
+		return "partial"
+	}
+	return "complete"
 }

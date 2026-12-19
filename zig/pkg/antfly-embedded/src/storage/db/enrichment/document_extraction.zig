@@ -1620,6 +1620,42 @@ test "OCR resume contact sheet placeholders are not labels" {
     try std.testing.expect(!missingContactLabels("ordinary table 001 002 003"));
 }
 
+// Derived from the published evidence. These fields never authorize reuse,
+// replace a review or change the fingerprint of a retained unit.
+pub const PageTasks = struct {
+    const Status = enum { completed, not_applicable, partial, failed, pending, unknown };
+    native_text: ?Status = null,
+    ocr: ?Status = null,
+    captioning: ?Status = null,
+};
+
+pub fn pageTasks(unit: Unit) ?PageTasks {
+    if (unit.page_number == null or !std.mem.eql(u8, unit.unit_type, "page")) return null;
+    const status = unit.extraction_status orelse "";
+    const pending = std.mem.startsWith(u8, status, "pending_");
+    const failed = std.mem.startsWith(u8, status, "failed_");
+    if (std.mem.startsWith(u8, unit.method, "visual_")) {
+        return .{ .captioning = if (pending) .pending else if (failed) .failed else if (std.mem.eql(u8, unit.method, "visual_skipped")) .not_applicable else if (std.mem.eql(u8, status, "completed") or std.mem.eql(u8, status, "completed_no_text")) .completed else .unknown };
+    }
+    const native: PageTasks.Status = if (unit.native_text_diagnostics) |d| (if (d.extraction_complete and !d.actual_text_incomplete) .completed else .partial) else .unknown;
+    const literal = std.mem.eql(u8, unit.method, "pdf_text") and hasMeaningfulOcrContent(unit.text);
+    return .{ .native_text = native, .ocr = if (pending) .pending else if (failed) (if (literal) .partial else .failed) else if (unit.ocr_attempted and std.mem.startsWith(u8, status, "completed")) .completed else if (status.len == 0 and !unit.ocr_attempted and pageQuality(unit).status == .accepted) .not_applicable else .unknown };
+}
+
+test "PDF evidence tasks preserve independent literal and generated coverage" {
+    var unit = Unit{ .unit_id = @constCast("page:1"), .unit_type = @constCast("page"), .method = @constCast("pdf_text"), .page_number = 1, .text = @constCast("ABCD00000012"), .ocr_attempted = true, .extraction_status = @constCast("failed_ocr") };
+    try std.testing.expect(pageTasks(unit).?.ocr == .partial);
+    unit.text = @constCast("");
+    try std.testing.expect(pageTasks(unit).?.ocr == .failed);
+    unit.method = @constCast("visual_description");
+    unit.extraction_status = @constCast("completed");
+    const tasks = pageTasks(unit).?;
+    try std.testing.expect(tasks.captioning == .completed and tasks.ocr == null and tasks.native_text == null);
+    unit.method = @constCast("visual_skipped");
+    unit.extraction_status = null;
+    try std.testing.expect(pageTasks(unit).?.captioning == .not_applicable);
+}
+
 pub fn pageQuality(u: Unit) PageQuality {
     const status = u.extraction_status orelse "";
     if (@hasField(Unit, "page_review")) {
@@ -3980,6 +4016,43 @@ fn nativeEmptyGridTables(alloc: Allocator, parsed: *pdf.reader.Reader, page_num:
 
 // Caption producers never inherit native text, tables or OCR fallbacks.
 // Keep page slots stable for resumable jobs and source citations.
+/// Restrict speculative sharing to the typed unconditional PDF route.
+/// Arbitrary matching rules still belong to the ordinary dispatcher.
+pub fn captionOnlyPdf(config: Config) bool {
+    if (config.ocr_mode != .visual_descriptions or config.route_preset != .explicit_only or config.routes.len != 1 or config.routes[0].extractor_type != .pdf) return false;
+    const match = config.routes[0].match;
+    return match.content_type.len == 0 and match.content_type_prefix.len == 0 and match.extensions.len == 0 and match.magic_prefixes.len == 0;
+}
+
+/// Only share pixels from pages selected independently by the visual policy.
+/// A new unit keeps native text, warnings, OCR regions and attribution private.
+pub fn captionInput(config: Config, source: Unit) ?Unit {
+    const number = source.page_number orelse return null;
+    if (number == 0 or source.page_bbox == null or (@hasField(Unit, "page_review") and source.page_review != null)) return null;
+    const selection = config.native_text.captions;
+    switch (selection.policy) {
+        .auto => {
+            const d = source.native_text_diagnostics orelse return null;
+            if (!d.extraction_complete or !d.has_nontext_visual or d.has_unrendered_annotations) return null;
+        },
+        .explicit => if (!selection.includes(number)) return null,
+        .all => {},
+    }
+    return .{ .unit_id = source.unit_id, .unit_type = @constCast("page"), .method = @constCast("visual_pending"), .text = &.{}, .page_number = number, .page_label = source.page_label, .page_bbox = source.page_bbox, .page_rotation = source.page_rotation, .char_start = 0, .char_end = 0, .extraction_status = @constCast("pending_ocr") };
+}
+
+test "PDF evidence sharing passes geometry only to eligible captions" {
+    var cfg = Config{ .ocr_mode = .visual_descriptions };
+    var u = Unit{ .unit_id = @constCast("page:000001"), .unit_type = @constCast("page"), .method = @constCast("pdf_ocr_pending"), .text = @constCast("private"), .page_number = 1, .page_bbox = .{ 0, 0, 500, 700 }, .ocr_attempted = true, .extraction_warning = @constCast("private"), .reader_model = @constCast("primary") };
+    try std.testing.expect(captionInput(cfg, u) == null);
+    u.native_text_diagnostics = .{ .has_nontext_visual = true };
+    const fresh = captionInput(cfg, u).?;
+    try std.testing.expect(fresh.text.len == 0 and fresh.extraction_warning == null and fresh.reader_model == null and !fresh.ocr_attempted);
+    try std.testing.expectEqualStrings("visual_pending", fresh.method);
+    cfg.native_text.captions = .{ .policy = .explicit, .pages = &.{2} };
+    try std.testing.expect(captionInput(cfg, u) == null);
+}
+
 fn visualPage(a: Allocator, parsed: *pdf.reader.Reader, number: usize, selection: CaptionSelection) !Unit {
     const selected = switch (selection.policy) {
         .auto => try parsed.pageMayHaveVisuals(number),

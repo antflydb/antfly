@@ -1789,3 +1789,25 @@ Pages 1–50 share 20 results across independently ranked collections. Unused
 slots go to other collections. Follow `has_more` for the next page. Later
 multi-collection pages probe the preceding source IDs without loading their
 passages. Paging reflects current data and can shift during indexing.
+
+### Search a PDF candidate with known OCR gaps
+
+The default migration requires complete coverage. To evaluate a candidate
+with terminal OCR failures that retain verified native text, use the
+migration helper above and inspect the returned counts.
+
+~~~bash
+migrate_pdf v2 attach --coverage available
+# After both candidate indexes catch up
+migrate_pdf v2 validate --coverage available
+~~~
+
+Only repeat the flag on promotion after reviewing the gaps and comparing
+the two generations. Keep the expected index and idempotency key. A partial
+publication still reports incomplete coverage. Caption and export checks
+remain strict.
+
+The native grep client accepts --allow-incomplete for stable partial scans.
+Exit 1 then means no match in the available evidence. Keep the JSON coverage
+events with any saved search. See [PDF page evidence](../../docs/design/pdf-page-evidence.md)
+for retry eligibility, page task status and rollback.

@@ -100,6 +100,25 @@ func pick(m map[string]any, keys ...string) map[string]any {
 }
 func object(v any) map[string]any { m, _ := v.(map[string]any); return m }
 
+func addPublicPageTasks(dst, src map[string]any) {
+	tasks := map[string]string{}
+	for _, k := range []string{"native_text", "ocr", "captioning"} {
+		value, _ := object(src["tasks"])[k].(string)
+		switch value {
+		case "completed", "not_applicable", "partial", "failed", "pending", "unknown":
+			tasks[k] = value
+		}
+	}
+	if len(tasks) > 0 {
+		dst["tasks"] = tasks
+	}
+	status, _ := src["extraction_status"].(string)
+	switch status {
+	case "failed_ocr", "pending_ocr", "completed", "completed_no_text":
+		dst["extraction_status"] = status
+	}
+}
+
 // Public fields are scalars except for specifically typed arrays. Do not
 // publish arbitrary nested values stored under an allowed field name.
 func publicFields(m map[string]any, keys ...string) map[string]any {
@@ -201,6 +220,7 @@ func collectionHits(raw json.RawMessage, limit int, c explorerCollection) (json.
 				p[k] = v
 			}
 			evidence := publicFields(p, "source_sha256", "page_number", "page_bbox", "reader_model", "reader_revision", "method", "start_time_ms", "end_time_ms", "speaker")
+			addPublicPageTasks(evidence, p)
 			evidence["quality"] = publicFields(object(p["quality"]), "version", "status", "human_verified", "reasons")
 			if spans, ok := p["transcript_spans"].([]any); ok && len(spans) > 0 {
 				addPublicTiming(evidence, p)

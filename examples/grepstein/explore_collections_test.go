@@ -332,6 +332,13 @@ func TestExplorerCollectionIndexIsolation(t *testing.T) {
 	t.Setenv("GREPSTEIN_TEXT_INDEX", "global_should_never_apply")
 	var calls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			if r.URL.Path != "/tables/pdf_table/index-aliases/document_search" {
+				t.Errorf("unexpected %v", r.URL)
+			}
+			http.NotFound(w, r)
+			return
+		}
 		calls.Add(1)
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
