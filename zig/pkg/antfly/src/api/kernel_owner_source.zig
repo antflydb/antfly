@@ -6360,6 +6360,31 @@ pub const ProvisionedKernelOwnerSource = struct {
         return true;
     }
 
+    /// Transaction recovery runs on the database's own maintenance task.
+    /// A nested consensus call can apply a decision that retires this owner.
+    /// Pin the initiating database until the callback returns, then let apply
+    /// control account for the release. Closing inline would join this task.
+    pub const RecoveryPin = struct {
+        lease: Lease,
+
+        pub fn deinit(self: *@This()) void {
+            self.lease.deinit();
+        }
+    };
+
+    pub fn tryPinRecoveryOwner(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8) ?RecoveryPin {
+        if (!self.mutex.state.tryLock()) return null;
+        defer self.mutex.unlock();
+        if (self.quiescing or self.apply_control_stopping or !self.apply_control_started.load(.acquire)) return null;
+        for (self.entries.items) |entry| {
+            if (entry.group_id != group or entry.frozen_population_scope != null or !std.mem.eql(u8, entry.table_name, table)) continue;
+            var lease = self.borrowEntryLocked(entry) catch return null;
+            lease.apply_only = true;
+            return .{ .lease = lease };
+        }
+        return null;
+    }
+
     fn release(self: *ProvisionedKernelOwnerSource, entry: *Entry, exclusive: bool, apply_only: bool) void {
         if (apply_only) {
             std.debug.assert(!exclusive);
@@ -10962,13 +10987,33 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer wait_io_impl.deinit();
         const wait_io = wait_io_impl.io();
         const transition_wait_ns = 5 * std.time.ns_per_s;
-        var deadline_ns = platform_time.monotonicNs() +| transition_wait_ns;
+        const started_ns = platform_time.monotonicNs();
+        var deadline_ns = started_ns +| transition_wait_ns;
         const trace_start = if (controls.trace_query_id != null) platform_time.monotonicNs() else 0;
         var registry_retries: usize = 0;
         var transition_retries: usize = 0;
         var slot_retries: usize = 0;
         var polled_ns: u64 = 0;
         defer if (controls.trace_query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=owner_retry_summary initial={s} registry={d} transition={d} slot={d} poll_ns={d} elapsed_ns={d} at_ns={d}", .{ id, group_id, @errorName(initial_error), registry_retries, transition_retries, slot_retries, polled_ns, platform_time.monotonicNs() -| trace_start, platform_time.monotonicNs() });
+        errdefer if (controls.durable_catalog and platform_time.monotonicNs() -| started_ns >= 500 * std.time.ns_per_ms) {
+            // Take a best-effort snapshot. Do not block or log while holding
+            // the registry lock on this timeout path.
+            var users: ?usize = null;
+            var pending: usize = 0;
+            var cause: []const u8 = "registry";
+            if (self.mutex.state.tryLock()) {
+                defer self.mutex.unlock();
+                cause = if (self.mutex.reservations.forGroup(group_id) != null) "opening" else "absent";
+                for (self.entries.items) |entry| {
+                    if (entry.group_id != group_id or !std.mem.eql(u8, entry.table_name, table_name)) continue;
+                    users = entry.active_users;
+                    pending = entry.pending_apply_releases.load(.acquire);
+                    cause = if (entry.closing) "closing" else if (entry.retired) "retired" else if (entry.exclusive_active) "exclusive" else if (entry.exclusive_pending) "exclusive_pending" else if (entry.catalog_drain_pending) "drain" else "resident";
+                    break;
+                }
+            }
+            std.log.warn("durable catalog owner admission failed group={} initial={s} registry={} transition={} slot={} state={s} users={?} pending={}", .{ group_id, @errorName(initial_error), registry_retries, transition_retries, slot_retries, cause, users, pending });
+        };
         var reason = initial_error;
         if (controls.point_request) |point| point.initial_wait = initial_error;
         var waiter: ColdOwnerOpen.Waiter = .{ .io = wait_io, .request_group = group_id, .point_read = controls.primaryRequest() != null };
@@ -10990,7 +11035,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 error.StorageKernelOwnerRegistryContended => !waiter.point_read and controls.recovery == .join and self.cold_open.subscribe(&waiter, group_id),
                 else => false,
             };
-            if (controls.trace_query_id != null) switch (reason) {
+            if (controls.trace_query_id != null or controls.durable_catalog) switch (reason) {
                 error.StorageKernelOwnerRegistryContended => registry_retries += 1,
                 error.StorageKernelOwnerTransitionRequired => transition_retries += 1,
                 error.StorageKernelColdSlotBusy => slot_retries += 1,
@@ -16959,10 +17004,13 @@ test "owner descriptor changes close admission before draining existing readers"
             .restore_bootstrap_json = @constCast(""),
             .initial_child_bootstrap_json = @constCast(""),
             .owner = undefined,
-            .active_users = 1,
             .resident = true,
         };
         try source.entries.append(std.testing.allocator, &entry);
+        try std.testing.expect(source.tryPinRecoveryOwner(1, "docs") == null);
+        source.apply_control_started.store(true, .release);
+        var pin = source.tryPinRecoveryOwner(1, "docs") orelse return error.MissingRecoveryPin;
+        source.apply_control_started.store(false, .release);
         const descriptor: descriptor_contract.Descriptor = .{
             .lsm_root_generation = entry.generation,
             .identity = entry.identity,
@@ -16983,7 +17031,10 @@ test "owner descriptor changes close admission before draining existing readers"
             try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", "/unused", old_descriptor, .shared, .resident, .{}));
         }
         try std.testing.expectEqual(@as(usize, 1), entry.active_users);
-        entry.pending_apply_releases.store(1, .release);
+        pin.deinit();
+        // The callback cannot retire the DB on its own stack.
+        try std.testing.expectEqual(@as(usize, 1), entry.active_users);
+        try std.testing.expect(!entry.closing);
         source.reconcileApplyReleasesLocked();
         try std.testing.expectEqual(@as(usize, 0), entry.active_users);
         try std.testing.expectEqual(admission != .exclusive_if_idle, entry.retired);

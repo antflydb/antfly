@@ -10862,6 +10862,7 @@ pub const DataServer = struct {
     }
 
     const TransactionRecoveryScope = struct {
+        const RecoveryPin = antfly.public_api.ProvisionedKernelOwnerSource.RecoveryPin;
         const recovery = @import("../api/transaction_recovery_source.zig");
         const txn = antfly.public_api.distributed_txn;
         const types = antfly.db.types;
@@ -10870,6 +10871,7 @@ pub const DataServer = struct {
         server: *DataServer,
         scope: recovery.Source.Scope,
         coordinator: txn.ParticipantRef,
+        pin: ?RecoveryPin,
         work: ShardWork,
         deadline_ns: u64,
 
@@ -10901,12 +10903,18 @@ pub const DataServer = struct {
             if (server.background_jobs_shutdown.load(.acquire)) return null;
             if (server.hotStandbyWriteGate()) |gate| try gate.check();
             var coordinator = txn.parseParticipantRef(participant) orelse return error.InvalidParticipant;
+            var pin: ?RecoveryPin = null;
+            defer if (pin) |*held| held.deinit();
             const work: ShardWork = switch (if (server.quepaxa_shards) |host| host.route(group) else .raft) {
                 .raft => .{ .raft = server.acquireLocalRaftWork(coordinator.group_id) catch return null },
                 .unavailable => return null,
                 .mounted => |mounted| value: {
                     if (coordinator.group_id != group or !validLocator(coordinator))
                         return error.InvalidParticipant;
+                    if (coordinator.restore_staging_scope == null) {
+                        const owners = server.kernel_owner_source orelse return null;
+                        pin = owners.tryPinRecoveryOwner(group, coordinator.table_name) orelse return null;
+                    }
                     const token = server.availableShardWork(mounted, group) catch |err| switch (err) {
                         error.NotLeader => return null,
                         else => return err,
@@ -10921,14 +10929,17 @@ pub const DataServer = struct {
                 .server = server,
                 .scope = .{ .source = .{ .ptr = scope, .vtable = &vtable }, .close = close },
                 .coordinator = coordinator,
+                .pin = pin,
                 .work = work,
                 .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s,
             };
+            pin = null;
             return &scope.scope;
         }
 
         fn close(scope: *recovery.Source.Scope) void {
             const self: *TransactionRecoveryScope = @alignCast(@fieldParentPtr("scope", scope));
+            if (self.pin) |*held| held.deinit();
             const alloc = self.server.alloc;
             alloc.free(self.coordinator.table_name);
             alloc.destroy(self);
@@ -10949,7 +10960,12 @@ pub const DataServer = struct {
                         .mounted => |value| value,
                         else => return error.NotLeader,
                     };
-                    const cancellation: types.CancellationToken = .fromAtomic(&server.background_jobs_shutdown);
+                    const control: antfly.raft.transport.http_common.RequestCancellation = .{
+                        .borrowed = &server.background_jobs_shutdown,
+                        .borrowed_context = self,
+                        .borrowed_is_cancelled = scopeExpired,
+                    };
+                    const cancellation = control.token();
                     var arena = std.heap.ArenaAllocator.init(server.alloc);
                     defer arena.deinit();
                     const alloc = arena.allocator();
@@ -17788,10 +17804,26 @@ pub const DataServer = struct {
         // Native preparations are usable only with synchronous publication of
         // actual enrolled group observations. Fail before opening/compiling an
         // owner when this required production transport is absent.
+        var phase: []const u8 = "execution";
+        const started_ns = platform_time.monotonicNs();
+        errdefer {
+            const elapsed_ms = (platform_time.monotonicNs() -| started_ns) / std.time.ns_per_ms;
+            if (elapsed_ms >= 500)
+                std.log.warn("slow schema preparation failed group={} phase={s} elapsed_ms={}", .{ group, phase, elapsed_ms });
+        }
         const native_group = try self.groupUsesNativeExecution(a, group, table, context);
+        phase = "metadata";
         const metadata_identity = try self.schemaRecoveryIdentity();
         if (!std.mem.eql(u8, &request.metadata_incarnation, &metadata_identity.metadata_incarnation)) return error.MetadataIncarnationMismatch;
+        // Only the assigned voter can sign a QuePaxa preparation. A
+        // follower's local root can still be waiting for historical apply,
+        // so establish the assignment before waiting on that root.
+        phase = "assignment";
+        const shard = if (native_group) null else try self.schemaQuePaxaHost(group);
+        const assignment = if (shard) |host| try self.availableShardWork(host, group) else null;
+        try context.ensureActive();
         const source = try self.ensureKernelOwnerSource();
+        phase = "owner_state";
         const before = try source.schemaOwnerStateAtRoot(group, table, context);
         if (!before.state.namespace.eql(request.namespace)) return error.IdentityNamespaceMismatch;
         const runtime = self.backend_runtime orelse return error.BackendRuntimeUnavailable;
@@ -17801,12 +17833,13 @@ pub const DataServer = struct {
         var arena = std.heap.ArenaAllocator.init(working.allocator());
         defer arena.deinit();
         const owner_alloc = arena.allocator();
+        phase = "root";
         const root = try local.storage_db_root_signing_identity.load(owner_alloc, io, self.write_source.replica_root_dir);
+        phase = "signer";
         const signer: antfly.public_api.ProvisionedKernelOwnerSource.SchemaPreparationSigner = if (!native_group) raft: {
-            if (try self.schemaQuePaxaHost(group)) |host| {
-                // Bind the physical root recorded by metadata to the voter
-                // that can publish work for this shard.
-                _ = try self.availableShardWork(host, group);
+            if (shard) |host| {
+                phase = "replica";
+                if (!host.stillAssigned(assignment.?)) return error.NotLeader;
                 break :raft try self.schemaQuePaxaSigner(host, group, table, request.namespace.table_id, request.metadata_incarnation, root);
             }
             const actual = (try self.raftLocalOwnerScopeAtRoot(group, request.namespace, before.root_generation, context)).facts;
@@ -17829,13 +17862,18 @@ pub const DataServer = struct {
                 !std.mem.eql(u8, &registration.identity.public_key, &root.public_key)) return error.StoreRootEnrollmentChanged;
             break :native .{ .identity = registration.identity, .reporter_incarnation = registration.reporter_incarnation, .authority = .{ .native = try registration.binding().digest() } };
         };
+        phase = "capture";
         var prepared = source.captureSchemaPreparationAtRoot(owner_alloc, group, table, .{ .id = request.id, .provisional_plan = request.provisional_plan, .transition_id = request.transition_id, .namespace = request.namespace }, request.before_schema, request.after_schema, request.selection, signer, root, context) catch |err| {
             if (working.denied()) return error.ResourceBudgetExceeded;
             return err;
         };
         defer prepared.deinit();
+        phase = "verify";
         if (prepared.signed.value.physical_root_incarnation != before.state.physical_root_incarnation or prepared.signed.proof.root_generation != before.root_generation) return error.SchemaValidationRuntimeRecoveryRequired;
         try context.ensureActive();
+        if (shard) |host| {
+            if (!host.stillAssigned(assignment.?)) return error.NotLeader;
+        }
         if (signer.authority == .native) try self.publishNativeOwnerGroup(group, table, context);
         return antfly.public_api.schema_validation_preparation.encode(a, prepared.signed, if (request.hasInput(prepared.signed.value.binding.inputs)) "" else prepared.inputs);
     }

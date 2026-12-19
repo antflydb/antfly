@@ -1022,11 +1022,12 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
             inserts={"8:new-child": {"id": 17}},
             offline_data=offline_data,
         )
-        validation = session.post(
-            f"{cluster.data_api_urls[1]}/sql",
-            json={"statement": f"ALTER TABLE {child} VALIDATE CONSTRAINT parent_fk"},
-            timeout=30,
+        validation = _submit_ddl_when_admitted(
+            session,
+            cluster.data_api_urls[1],
+            f"ALTER TABLE {child} VALIDATE CONSTRAINT parent_fk",
         )
+        assert validation is not None, cluster.debug_logs()
         assert validation.status_code in (200, 202), (
             validation.text,
             cluster.debug_logs(),
@@ -1227,6 +1228,43 @@ def test_initial_fk_publishes_sql_identity_counter(
             )["rows"] == [*rows, [generated, reference]]
 
 
+def _ddl_publication_pending(diagnostic):
+    return (
+        diagnostic.get("code") == "53300"
+        and diagnostic.get("retryable") is True
+        and diagnostic.get("transaction_status") == "idle"
+        and diagnostic.get("transaction_id") is None
+        and diagnostic.get("ddl_receipt") is None
+        and diagnostic.get("message")
+        == "The relation catalog publication is not ready to authorize this DDL. "
+        "No schema change was admitted. Wait for catalog publication, "
+        "then retry the complete DDL."
+    )
+
+
+def test_ddl_retry_requires_explicit_nonadmission_without_receipt():
+    diagnostic = {
+        "code": "53300",
+        "retryable": True,
+        "transaction_status": "idle",
+        "message": (
+            "The relation catalog publication is not ready to authorize this DDL. "
+            "No schema change was admitted. Wait for catalog publication, "
+            "then retry the complete DDL."
+        ),
+    }
+    assert _ddl_publication_pending(diagnostic)
+    for change in (
+        {"transaction_status": "active"},
+        {"transaction_id": "recorded"},
+        {"ddl_receipt": {}},
+        {"code": "57014"},
+        {"message": "DDL outcome unknown."},
+        {"retryable": False},
+    ):
+        assert not _ddl_publication_pending(diagnostic | change)
+
+
 def _submit_ddl_when_admitted(session, base, statement):
     def submit():
         response = session.post(
@@ -1234,11 +1272,7 @@ def _submit_ddl_when_admitted(session, base, statement):
         )
         if response.status_code == 503:
             diagnostic = response.json()
-            if diagnostic.get(
-                "code"
-            ) == "53300" and "No schema change was admitted." in diagnostic.get(
-                "message", ""
-            ):
+            if _ddl_publication_pending(diagnostic):
                 return None
         return response
 

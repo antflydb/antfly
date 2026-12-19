@@ -7227,6 +7227,7 @@ pub const DB = struct {
             traceClose(close_id, "transaction_stop");
             self.transaction_owner.deinitRuntime(self.runtime_alloc);
             self.transaction_runtime = null;
+            traceClose(close_id, "transaction_stopped");
             self.local_execution.source_publication.stop(self.backend_runtime.io() orelse std.Options.debug_io);
             self.local_execution.merge_artifact_layout.clear();
             self.local_execution.online_merge_reader.retire(self.backend_runtime.io() orelse std.Options.debug_io, null);

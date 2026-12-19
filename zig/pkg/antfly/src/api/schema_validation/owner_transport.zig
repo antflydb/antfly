@@ -48,7 +48,11 @@ pub const Transport = struct {
     pub fn prepareCohort(self: *@This(), ranges: []const local.common_topology_records.RangeRecord, context: local.api_operation.RequestContext) !void {
         try context.ensureActive();
         if (self.groups.len != 0) return error.InvalidGenerationPublication;
-        self.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), @import("antfly_platform").time.monotonicNs() +| preparation.max_budget_ms * std.time.ns_per_ms);
+        // Owners are prepared sequentially. Bound the full cohort by the
+        // statement budget even when the caller supplied no deadline.
+        const statement_ms = (@import("../../pgwire/protocol.zig").Limits{}).statement_timeout_ms;
+        const cohort_ms: u64 = @min(@as(u64, statement_ms), @as(u64, preparation.max_budget_ms) *| ranges.len);
+        self.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), @import("antfly_platform").time.monotonicNs() +| cohort_ms * std.time.ns_per_ms);
         self.groups = try self.alloc.alloc(u64, ranges.len);
         for (ranges, self.groups) |range, *group| group.* = range.group_id;
         if (self.server.cfg.deployment_mode == .standalone) return;
@@ -62,7 +66,7 @@ pub const Transport = struct {
         var fallback = router.CatalogBackedGroupRouter.init(self.server.catalogSource(), self.server.localSessionNodeId());
         const io = self.server.sharedApiIo() orelse return error.UnsupportedSqlExecution;
         const platform = @import("antfly_platform");
-        const deadline = self.deadline_ns orelse return error.InvalidGenerationPublication;
+        const deadline = @min(self.deadline_ns orelse return error.InvalidGenerationPublication, context.deadline_ns orelse std.math.maxInt(u64));
         const hosted = (self.server.cfg.session_router orelse fallback.router()).withBudget(.{ .clock = .{ .deadline_ns = deadline }, .cancellation = context.cancellation });
         var retry_ns: u64 = 20 * std.time.ns_per_ms;
         // This phase is read-only: no owner fence or user command exists yet.
@@ -86,22 +90,33 @@ pub const Transport = struct {
     pub fn prepare(self: *@This(), a: std.mem.Allocator, group: u64, table: []const u8, request: preparation.Request, context: local.api_operation.RequestContext) ![]u8 {
         try context.ensureActive();
         if (self.next >= self.groups.len or self.groups[self.next] != group) return error.InvalidGenerationPublication;
-        if (self.routes == null and self.server.cfg.deployment_mode == .distributed) try self.refreshRoutes(table, context);
+        // Freeze the owner's budget before routing so neither a refresh nor
+        // a retry can extend it or borrow time from a later owner.
+        const deadline = @min(
+            self.deadline_ns orelse return error.InvalidGenerationPublication,
+            context.deadline_ns orelse std.math.maxInt(u64),
+            @import("antfly_platform").time.monotonicNs() +| preparation.max_budget_ms * std.time.ns_per_ms,
+        );
+        var bounded = context;
+        bounded.deadline_ns = deadline;
+        if (self.routes == null and self.server.cfg.deployment_mode == .distributed) try self.refreshRoutes(table, bounded);
         const index = self.next;
         self.next += 1;
         const io = self.server.sharedApiIo() orelse return error.UnsupportedSqlExecution;
-        const deadline = self.deadline_ns orelse return error.InvalidGenerationPublication;
-        var bounded = context;
-        bounded.deadline_ns = deadline;
+        // A local quorum reader may not own schema work. Try the applied
+        // assignment once, then use the normal route and owner discovery if
+        // the hint has gone stale. Only a verified preparation can advance.
+        if (try self.prepareHint(a, index, group, table, request, bounded)) |bytes| return bytes;
         var retry_ns: u64 = 20 * std.time.ns_per_ms;
         while (true) {
             try context.ensureActive();
             if (@import("antfly_platform").time.monotonicNs() >= deadline) return error.CatalogPublicationProofPending;
             return self.prepareOnce(a, index, group, table, request, bounded) catch |err| switch (@as(anyerror, err)) {
-                // Owner preparation is also read-only. In particular, a remote
-                // 503 is readiness, never uncertain DDL admission. Preserve the
-                // request identity and refresh delivery hints after backoff.
-                error.GenerationAdmissionPending, error.SchemaValidationRuntimeRecoveryRequired, error.IndexOwnerReceiptChanged, error.StorageReadTemporarilyUnavailable, error.CatalogRoutingUnavailable, error.NotLeader, error.ReadUnavailable, error.ReadIndexTimeout, error.UnknownGroup => {
+                // Preparation is read-only. An owner can time out before
+                // the caller does, including an HTTP 408 or 504. Keep the
+                // same identity and cohort deadline across route refreshes.
+                error.GenerationAdmissionPending, error.SchemaValidationRuntimeRecoveryRequired, error.IndexOwnerReceiptChanged, error.StorageReadTemporarilyUnavailable, error.CatalogRoutingUnavailable, error.NotLeader, error.ReadUnavailable, error.ReadIndexTimeout, error.Timeout, error.UnknownGroup => {
+                    try context.ensureActive();
                     const remaining = deadline -| @import("antfly_platform").time.monotonicNs();
                     if (remaining == 0) return error.CatalogPublicationProofPending;
                     io.sleep(.fromNanoseconds(@min(remaining, retry_ns)), .awake) catch return error.Canceled;
@@ -112,6 +127,20 @@ pub const Transport = struct {
                 else => return err,
             };
         }
+    }
+
+    fn prepareHint(self: *@This(), a: std.mem.Allocator, index: usize, group: u64, table: []const u8, request: preparation.Request, context: local.api_operation.RequestContext) !?[]u8 {
+        const routes = self.routes orelse return null;
+        if (routes[index] != .local) return null;
+        const hosted = self.server.cfg.session_router orelse return null;
+        const budget = router.RouteBudget{ .clock = .{ .deadline_ns = context.deadline_ns }, .cancellation = context.cancellation };
+        var hint = (try hosted.withBudget(budget).projectionWorkRoute(a, group)) orelse return null;
+        defer hint.deinit(a);
+        if (hint != .remote) return null;
+        return self.prepareRemote(a, hint.remote.base_uri, group, table, request, context, hint.remote.node_id) catch |err| switch (err) {
+            error.NotLeader, error.GenerationAdmissionPending, error.SchemaValidationRuntimeRecoveryRequired, error.StorageReadTemporarilyUnavailable, error.ConnectionRefused, error.Timeout => null,
+            else => return err,
+        };
     }
 
     fn prepareOnce(self: *@This(), a: std.mem.Allocator, index: usize, group: u64, table: []const u8, request: preparation.Request, context: local.api_operation.RequestContext) ![]u8 {
@@ -132,13 +161,7 @@ pub const Transport = struct {
     fn prepareRouted(self: *@This(), a: std.mem.Allocator, index: usize, group: u64, table: []const u8, request: preparation.Request, context: local.api_operation.RequestContext) ![]u8 {
         if (self.routes) |routes| switch (routes[index]) {
             .local => {},
-            .remote => |remote| {
-                var client = @import("../http_client.zig").ApiHttpClient.init(a, self.server.cfg.session_executor orelse return error.HttpExecutorUnavailable);
-                _ = client.withInternalServiceAuth(self.server.cfg.internal_service_secret, self.server.cfg.internal_service_issuer);
-                var response = try client.fetchSchemaValidationPreparation(remote.base_uri, group, table, request, context);
-                defer response.deinit();
-                return a.dupe(u8, response.transport.body);
-            },
+            .remote => |remote| return self.prepareRemote(a, remote.base_uri, group, table, request, context, null),
         };
         return (self.server.cfg.schema_validation_preparation orelse return error.GenerationAdmissionPending).prepare(a, group, table, request, context);
     }
@@ -152,9 +175,23 @@ pub const Transport = struct {
         _ = client.withInternalServiceAuth(self.server.cfg.internal_service_secret, self.server.cfg.internal_service_issuer);
         const route = (try @import("../../metadata/quepaxa_shard_work.zig").resolvePublicOwner(a, &snapshot, request.namespace.table_id, group, &client, context)) orelse return null;
         defer a.free(route.uri);
-        var response = try client.fetchSchemaValidationPreparation(route.uri, group, table, request, context);
+        return try self.prepareRemote(a, route.uri, group, table, request, context, route.work.placement.node);
+    }
+
+    fn prepareRemote(self: *@This(), a: std.mem.Allocator, uri: []const u8, group: u64, table: []const u8, request: preparation.Request, context: local.api_operation.RequestContext, expected_node: ?u64) ![]u8 {
+        var client = @import("../http_client.zig").ApiHttpClient.init(a, self.server.cfg.session_executor orelse return error.HttpExecutorUnavailable);
+        _ = client.withInternalServiceAuth(self.server.cfg.internal_service_secret, self.server.cfg.internal_service_issuer);
+        const started_ns = @import("antfly_platform").time.monotonicNs();
+        errdefer {
+            const elapsed_ms = (@import("antfly_platform").time.monotonicNs() -| started_ns) / std.time.ns_per_ms;
+            if (elapsed_ms >= 500)
+                std.log.warn("slow schema preparation request failed group={} node={?} elapsed_ms={}", .{ group, expected_node, elapsed_ms });
+        }
+        var response = try client.fetchSchemaValidationPreparation(uri, group, table, request, context);
         defer response.deinit();
-        if (response.value.signed.proof.identity.node_id != route.work.placement.node) return error.SchemaValidationRuntimeRecoveryRequired;
+        if (expected_node) |node| {
+            if (response.value.signed.proof.identity.node_id != node) return error.SchemaValidationRuntimeRecoveryRequired;
+        }
         return try a.dupe(u8, response.transport.body);
     }
 };

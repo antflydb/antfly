@@ -845,12 +845,20 @@ test "SQL catalog ordinary schema preparation retries owner readiness but never 
     const preparation = @import("../../schema_validation/preparation.zig");
     const State = struct {
         calls: usize = 0,
-        fn prepare(raw: *anyopaque, _: A, group_id: u64, _: []const u8, request: preparation.Request, _: Context) ![]u8 {
+        owner_deadline: ?u64 = null,
+        fn prepare(raw: *anyopaque, _: A, group_id: u64, _: []const u8, request: preparation.Request, context: Context) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try std.testing.expectEqual(@as(u64, 11), group_id);
             try std.testing.expectEqualSlices(u8, &@as([16]u8, @splat(2)), &request.id);
+            const deadline = context.deadline_ns orelse return error.MissingDeadline;
+            if (self.owner_deadline) |first| try std.testing.expectEqual(first, deadline);
+            self.owner_deadline = deadline;
             self.calls += 1;
-            return if (self.calls == 1) error.GenerationAdmissionPending else error.Forbidden;
+            return switch (self.calls) {
+                1 => error.GenerationAdmissionPending,
+                2 => error.Timeout,
+                else => error.Forbidden,
+            };
         }
     };
     var state: State = .{};
@@ -861,10 +869,18 @@ test "SQL catalog ordinary schema preparation retries owner readiness but never 
     server.cfg.schema_validation_preparation = .{ .ptr = &state, .prepare_fn = State.prepare };
     var transport: @import("../../schema_validation/owner_transport.zig").Transport = .{ .server = &server, .alloc = a };
     defer transport.deinit();
-    try transport.prepareCohort(&.{.{ .group_id = 11, .table_id = 1, .start_key = "" }}, .{});
+    const now = @import("antfly_platform").time.monotonicNs();
+    const caller_deadline = now + 8 * std.time.ns_per_s;
+    try transport.prepareCohort(&.{
+        .{ .group_id = 11, .table_id = 1, .start_key = "" },
+        .{ .group_id = 12, .table_id = 1, .start_key = "x" },
+    }, .{ .deadline_ns = caller_deadline });
+    try std.testing.expectEqual(caller_deadline, transport.deadline_ns.?);
     const request: preparation.Request = .{ .group_id = 11, .metadata_incarnation = @splat('1'), .id = @splat(2), .provisional_plan = @splat(3), .transition_id = 4, .namespace = .{ .table_id = 1, .shard_id = 11, .range_id = 11 }, .before_schema = "{}", .after_schema = "{}", .selection = .{ .not_null = &.{"n"} } };
     try std.testing.expectError(error.Forbidden, transport.prepare(a, 11, "rows", request, .{}));
-    try std.testing.expectEqual(@as(usize, 2), state.calls);
+    try std.testing.expectEqual(@as(usize, 3), state.calls);
+    try std.testing.expect(state.owner_deadline.? < caller_deadline);
+    try std.testing.expectEqual(caller_deadline, transport.deadline_ns.?);
     try std.testing.expectEqual(@as(usize, 1), transport.next);
     try std.testing.expectEqual(@as(usize, 0), source.prepares);
     try std.testing.expectEqual(@as(usize, 0), source.attempts);
