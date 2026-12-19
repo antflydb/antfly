@@ -283,6 +283,14 @@ Add new scenarios using pytest node IDs with `{engine}` in place of the
 fixture's `raft` or `quepaxa` parameter. A passing inventory still needs the
 separate fault, SQL semantics and durability suites.
 
+For release qualification, set `ANTFLY_WASMTIME_LIB` to the Wasmtime shared
+library and add `--include-recovery` to the same command. This also runs
+[19 paired workflows](replication_recovery_matrix.txt) covering grouped-source
+recovery, foreign keys, row policies, schema publication with a lost reply or
+coordinator crash, SQL extension loading and catalog lifecycle. The same
+binary and paired-operation checks apply to every added case. Check
+`matrix.include_recovery` in the report to distinguish the two runs.
+
 The optional `replication_coverage` pytest plugin lists the database operations
 in the root `openapi.yaml`. It records successful HTTP requests through the
 three-by-three fixture's data gateways and metadata endpoints during passing

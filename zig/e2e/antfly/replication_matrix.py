@@ -39,8 +39,15 @@ REJECTIONS = {
 }
 
 
-def scenarios():
-    return (ROOT / "replication_matrix.txt").read_text(encoding="utf-8").splitlines()
+def scenarios(include_recovery=False):
+    cases = (ROOT / "replication_matrix.txt").read_text(encoding="utf-8").splitlines()
+    if include_recovery:
+        cases.extend(
+            (ROOT / "replication_recovery_matrix.txt")
+            .read_text(encoding="utf-8")
+            .splitlines()
+        )
+    return cases
 
 
 def node_ids(cases):
@@ -96,7 +103,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument(
+        "--include-recovery",
+        action="store_true",
+        help="Also require SQL, integrity and grouped-source recovery pairs (needs ANTFLY_WASMTIME_LIB)",
+    )
     args = parser.parse_args()
+    if args.include_recovery and not os.environ.get("ANTFLY_WASMTIME_LIB"):
+        parser.error("--include-recovery requires ANTFLY_WASMTIME_LIB")
     binary = args.binary.resolve(strict=True)
     if binary.name != "antfly":
         parser.error("The combined executable must be named antfly")
@@ -105,7 +119,7 @@ def main():
         parser.error("The report must be separate from the server executable")
     with binary.open("rb") as executable:
         digest = hashlib.file_digest(executable, "sha256").hexdigest()
-    cases = scenarios()
+    cases = scenarios(args.include_recovery)
     env = os.environ.copy()
     for name in (
         "ANTFLY_E2E_METADATA_BIN",
@@ -143,6 +157,7 @@ def main():
             report = {}
             errors = ["No route observations were recorded"]
         report["matrix"] = {
+            "include_recovery": args.include_recovery,
             "binary_sha256": digest,
             "pytest_exit_code": result.returncode,
             "failures": errors,

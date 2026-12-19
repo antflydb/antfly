@@ -241,7 +241,7 @@ def test_matrix_runner_pins_roles_and_requires_fresh_evidence(
     output = tmp_path / "report.json"
     output.write_text('{"matrix": {"passed": true}}')
     case = "test_read.py::test_get[{engine}]"
-    monkeypatch.setattr(matrix, "scenarios", lambda: [case])
+    monkeypatch.setattr(matrix, "scenarios", lambda include_recovery: [case])
     monkeypatch.setattr(matrix, "REJECTIONS", {})
     monkeypatch.setattr(
         matrix.sys,
@@ -289,3 +289,16 @@ def test_matrix_runner_pins_roles_and_requires_fresh_evidence(
     assert verdict["binary_sha256"] == digest
     assert bool(verdict["failures"]) == (exit_code == 4)
     assert set(tmp_path.iterdir()) == {binary, output}
+
+
+def test_recovery_matrix_extends_public_routes_without_duplicate_pairs():
+    import replication_matrix as matrix
+
+    base = list(matrix.node_ids(matrix.scenarios()))
+    extended = list(matrix.node_ids(matrix.scenarios(include_recovery=True)))
+    assert extended[: len(base)] == base
+    for engine in ("raft", "quepaxa"):
+        assert any(
+            node.endswith(f"[publication-reply_loss-{engine}]")
+            for node in extended[len(base) :]
+        )
