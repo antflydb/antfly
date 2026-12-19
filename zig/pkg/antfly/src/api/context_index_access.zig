@@ -210,6 +210,53 @@ fn collectGeneratedDocuments(a: Allocator, roots: *std.StringArrayHashMapUnmanag
     return projections;
 }
 
+const ProducerNames = std.StringArrayHashMapUnmanaged(void);
+
+fn addProducer(a: Allocator, names: *ProducerNames, value: std.json.Value) !void {
+    if (value != .string or value.string.len == 0) return error.InvalidTableIndexMetadata;
+    try names.put(a, value.string, {});
+}
+
+/// Authorization needs every source, including retained singular selectors
+/// and source arrays larger than the fixed-size index status preview.
+fn collectIndexProducers(a: Allocator, names: *ProducerNames, name: []const u8, config: std.json.Value) !void {
+    const kind = indexes.inferIndexType(name, config) orelse return;
+    if (kind == .algebraic or kind == .relational) return;
+    if (config != .object) return error.InvalidTableIndexMetadata;
+    var explicit = false;
+    if (config.object.get("sources")) |sources| {
+        if (sources != .array) return error.InvalidTableIndexMetadata;
+        for (sources.array.items) |source| {
+            if (source != .object) return error.InvalidTableIndexMetadata;
+            const artifact = source.object.get("artifact") orelse continue;
+            try addProducer(a, names, artifact);
+            explicit = true;
+        }
+    }
+    switch (kind) {
+        .full_text => {
+            if (config.object.get("artifact_name")) |artifact| try addProducer(a, names, artifact);
+            if (config.object.get("chunk_name")) |chunk| try addProducer(a, names, chunk);
+        },
+        .graph => if (config.object.get("source")) |source| {
+            if (source != .object) return error.InvalidTableIndexMetadata;
+            if (source.object.get("artifact")) |artifact| try addProducer(a, names, artifact);
+        },
+        .embeddings => {
+            if (config.object.get("source_artifact_name")) |artifact| try addProducer(a, names, artifact);
+            if (config.object.get("embedding_name")) |artifact| {
+                try addProducer(a, names, artifact);
+            } else if (!explicit) {
+                // Reuse the catalog's inline versus external embedder policy.
+                var implicit: [64][]const u8 = undefined;
+                for (indexes.configuredArtifactSourceNames(name, config, kind, &implicit)) |producer|
+                    try names.put(a, producer, {});
+            }
+        },
+        else => unreachable,
+    }
+}
+
 /// Root producers selected by the already bound public search request. The
 /// request's active text index and resolved physical alias names are used
 /// instead of interpreting public index selectors a second time.
@@ -242,10 +289,7 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
         const name = entry.key_ptr.*;
         const config = entry.value_ptr.*;
         if (!membership.contains(name) and !usesIndex(request, name, config)) continue;
-        const kind = indexes.inferIndexType(name, config) orelse continue;
-        var names: [64][]const u8 = undefined;
-        const sources = indexes.configuredArtifactSourceNames(name, config, kind, &names);
-        for (sources) |artifact| try roots.put(a, artifact, {});
+        try collectIndexProducers(a, &roots, name, config);
     }
     if (!all_artifacts and roots.count() == 0) return .{};
 
@@ -279,6 +323,9 @@ pub const ProducerArtifacts = struct {
 pub const ProducerScope = struct {
     source_tables: []const []const u8,
     upstream_source_tables: []const []const u8,
+    // Group membership and neighbor selection depend on other rows for
+    // which the output manifest has no individual commitments.
+    unscoped_tables: []const []const u8,
     owner_artifacts: []const []const u8,
     upstream: []const ProducerArtifacts,
 };
@@ -299,6 +346,20 @@ pub fn producerScopeAlloc(
         pending: std.ArrayListUnmanaged(Visit) = .empty,
         configs: std.AutoHashMapUnmanaged(u64, []const db.EnrichmentConfig) = .empty,
 
+        catalogs: std.AutoHashMapUnmanaged(u64, std.json.Value) = .empty,
+
+        fn pushGraph(self: *@This(), table: context_host.TableInfo, graph: []const u8) !void {
+            const entry = try self.catalogs.getOrPut(self.alloc, table.table_id);
+            if (!entry.found_existing) entry.value_ptr.* = try std.json.parseFromSliceLeaky(std.json.Value, self.alloc, table.indexes_json, .{});
+            const catalog = entry.value_ptr.*;
+            if (catalog != .object) return error.InvalidTableIndexMetadata;
+            const config = catalog.object.get(graph) orelse return error.ContextSourceTableUnavailable;
+            if (indexes.inferIndexType(graph, config) != .graph) return error.ContextSourceTableUnavailable;
+            var inputs: ProducerNames = .empty;
+            try collectIndexProducers(self.alloc, &inputs, graph, config);
+            for (inputs.keys()) |name| try self.push(table.table_id, name);
+        }
+
         fn push(self: *@This(), table: u64, name: []const u8) !void {
             const entry = try self.visited.getOrPut(self.alloc, table);
             if (!entry.found_existing) entry.value_ptr.* = .empty;
@@ -316,6 +377,7 @@ pub fn producerScopeAlloc(
     var walk: Walk = .{ .alloc = a };
     var source_tables: std.StringArrayHashMapUnmanaged(void) = .empty;
     var upstream_source_tables: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var unscoped_tables: ProducerNames = .empty;
     var by_id: std.AutoHashMapUnmanaged(u64, context_host.TableInfo) = .empty;
     for (tables) |table| try by_id.put(a, table.table_id, table);
     for (roots) |name| try walk.push(owner.table_id, name);
@@ -328,6 +390,13 @@ pub fn producerScopeAlloc(
         for (try walk.declarations(table)) |config| {
             if (!same(config.name, node.name)) continue;
             if (config.source_artifact_name.len != 0) try walk.push(node.table, config.source_artifact_name);
+            if (config.source != null or config.kind == .group or config.prior_context != null or config.neighbor_context != null) {
+                try source_tables.put(a, table.name, {});
+                try unscoped_tables.put(a, table.name, {});
+                if (!is_root) try upstream_source_tables.put(a, table.name, {});
+            }
+            if (config.prior_context) |prior| try walk.push(node.table, prior.artifact);
+            if (config.neighbor_context) |neighbor| try walk.pushGraph(table, neighbor.graph_index);
             if (config.context_sources_json.len == 0) continue;
             var declaration = try ctx.parseStoredJson(a, config.context_sources_json);
             defer declaration.deinit();
@@ -360,7 +429,7 @@ pub fn producerScopeAlloc(
             owner_artifacts = artifacts;
         } else try upstream.append(a, .{ .table = table, .artifacts = artifacts });
     }
-    return .{ .source_tables = source_tables.keys(), .upstream_source_tables = upstream_source_tables.keys(), .owner_artifacts = owner_artifacts, .upstream = upstream.items };
+    return .{ .source_tables = source_tables.keys(), .upstream_source_tables = upstream_source_tables.keys(), .unscoped_tables = unscoped_tables.keys(), .owner_artifacts = owner_artifacts, .upstream = upstream.items };
 }
 
 pub fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
@@ -418,6 +487,46 @@ test "auth row filter search scopes follow registered artifact producer inputs" 
     query.index_name = "plain";
     const ordinary = try selectAlloc(a, catalog, query);
     try std.testing.expectEqual(@as(usize, 0), ordinary.roots.len);
+}
+
+test "auth row filter search scopes retain prior groups and graph producer inputs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const catalog =
+        \\{"text":{"type":"full_text","chunk_name":"segments"},
+        \\"links":{"type":"graph","sources":[{"artifact":"edge-facts"},{"artifact":"former"}]},
+        \\"enrichments":[
+        \\{"name":"segments","kind":"chunk","source_artifact_name":"report","chunk_size":32},
+        \\{"name":"report","kind":"asset","source_artifact_name":"turns","prior_context":{"artifact":"earlier","render":"{{id}}"}},
+        \\{"name":"turns","kind":"group","source":{"group_by":"conversation","order_by":"ordinal","field":"body"}},
+        \\{"name":"earlier","kind":"asset","neighbor_context":{"graph_index":"links"}},
+        \\{"name":"edge-facts","kind":"asset","source_artifact_name":"original"}]}
+    ;
+    const table: context_host.TableInfo = .{ .table_id = 9, .name = "docs", .indexes_json = catalog };
+    const selected = try selectAlloc(a, catalog, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "body", .text = "example" } } });
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"segments"}), selected.roots);
+    const producers = try producerScopeAlloc(a, &.{table}, table, selected.roots);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "earlier", "edge-facts", "former", "original", "report", "segments", "turns" }), producers.owner_artifacts);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"docs"}), producers.unscoped_tables);
+    try std.testing.expectEqualDeep(producers.unscoped_tables, producers.source_tables);
+    const missing: context_host.TableInfo = .{ .table_id = 9, .name = "docs", .indexes_json =
+        \\{"enrichments":[{"name":"earlier","kind":"asset","neighbor_context":{"graph_index":"removed"}}]}
+    };
+    try std.testing.expectError(error.ContextSourceTableUnavailable, producerScopeAlloc(a, &.{missing}, missing, &.{"earlier"}));
+}
+
+test "auth row filter search scopes keep all physical index sources beyond 64" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var catalog: std.ArrayList(u8) = .empty;
+    try catalog.appendSlice(a, "{\"text\":{\"type\":\"full_text\",\"sources\":[");
+    for (0..65) |i| try catalog.print(a, "{s}{{\"artifact\":\"part-{d}\"}}", .{ if (i == 0) "" else ",", i });
+    try catalog.appendSlice(a, "]}}");
+    const selected = try selectAlloc(a, catalog.items, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "body", .text = "term" } } });
+    try std.testing.expectEqual(@as(usize, 65), selected.roots.len);
+    try std.testing.expectEqualStrings("part-64", selected.roots[64]);
 }
 
 test "auth row filter search scopes retain historical producer names on upstream tables" {

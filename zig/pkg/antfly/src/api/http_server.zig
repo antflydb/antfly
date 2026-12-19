@@ -24353,6 +24353,9 @@ pub const ApiHttpServer = struct {
         const scope = @import("context_index_access.zig");
         const owner = @import("context_host.zig").findByName(tables, table) orelse return error.NotFound;
         const producers = try scope.producerScopeAlloc(a, tables, owner, &.{artifact});
+        // A row commitment for one input cannot cover group members or
+        // graph neighbors selected by another producer on the same table.
+        for (producers.unscoped_tables) |physical| try lineage.addUnscoped(a, physical);
         if (try lineage.qualifyProducerRows(a, owner, artifact)) {
             // These manifests describe the exact outputs under review. A
             // current declaration can still name an additional source that
@@ -40708,6 +40711,35 @@ test "artifact operations apply source document row filter visibility" {
         .row_filter = row_filters[0..],
     };
     defer alloc.free(identity.username);
+
+    // Visibility of the destination document alone does not establish
+    // visibility of group members or neighbors behind an aggregate.
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const owner: @import("context_host.zig").TableInfo = .{ .name = "docs", .table_id = 10, .indexes_json =
+        \\{"links":{"type":"graph"},"enrichments":[
+        \\{"name":"conversation","kind":"group","source":{"group_by":"chat","order_by":"ordinal","field":"body"}},
+        \\{"name":"summary","kind":"asset","neighbor_context":{"graph_index":"links"}}]}
+    };
+    const Grants = struct {
+        fn allows(_: *const anyopaque, name: []const u8) bool {
+            return std.mem.eql(u8, name, "docs");
+        }
+    };
+    const filtered: ?AuthenticatedIdentity = identity;
+    const unrestricted: ?AuthenticatedIdentity = .{ .username = identity.username };
+    var request: api_operation.RequestContext = .{
+        .table_read_authorization = .{ .ptr = &filtered, .allows = Grants.allows },
+    };
+    for ([_][]const u8{ "conversation", "summary" }) |name| {
+        var lineage = try ApiHttpServer.ArtifactLineage.init(a, &.{owner}, &.{});
+        request.row_policy_credential = &filtered;
+        try server.addArtifactProducerAudience(a, request, &.{owner}, "docs", name, &lineage);
+        try std.testing.expectError(error.NotFound, server.requireLineageSourceReads(a, request, &lineage));
+        request.row_policy_credential = &unrestricted;
+        try server.requireLineageSourceReads(a, request, &lineage);
+    }
 
     try std.testing.expect(try server.sourceDocumentVisibleToIdentity("docs", "doc:public", identity));
     try std.testing.expect(!try server.sourceDocumentVisibleToIdentity("docs", "doc:private", identity));

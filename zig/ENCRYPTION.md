@@ -6478,6 +6478,14 @@ on other tables. It checks those identities and the declared sources
 before sending the grants to search owners. Each participating shard must
 support the audience read. Search owners must acknowledge the authorized
 scope before sending results.
+Authorization follows full-text chunk selectors, prior group artifacts
+and the producers that supply a neighbor graph. It checks every named
+index source, including entries beyond the first 64. A missing neighbor
+graph stops authorization. A stored commitment to the destination row
+does not cover the other group members or sampled neighbors. Until their
+row evidence is available, these producers require unrestricted source
+row access, including when the source is the destination table itself.
+
 Specialized distributed graph and statistics paths that cannot carry the
 grant reject scoped requests. Qualifying pre-99 and portable restore
 coverage remain open. Persisting the exact transitive source audience
