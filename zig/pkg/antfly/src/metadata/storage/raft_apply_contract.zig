@@ -427,7 +427,19 @@ const feed = @import("../changefeed_control.zig");
 /// independently compiled owner boundary without transporting Zig errors.
 pub const TableIndexMutationValidation = @import("index_mutation_validation.zig").Result;
 
+/// One native metadata transaction. Missing identity alone proves nothing
+/// about whether a prospective learner has prior application history.
+pub const StatementProtocolObservation = struct {
+    state: enum { empty, unidentified, initialized },
+    checkpoint: ?u64,
+    incarnation: ?[32]u8,
+    activated: bool,
+};
+
+pub const PendingStatementPage = struct { after: u64, table: ?u64 };
+
 pub const CatalogProjectionRequest = union(enum) {
+    statement_protocol: void,
     // Closed extension-family projections use the existing owned JSON CABI.
     // Preflight is read-only; the accepted mutation retains its decoder floor.
     sql_extension_registration_preflight: @import("../../extensions/mod.zig").PackageManifest,
@@ -614,6 +626,11 @@ pub const CatalogProjectionRequest = union(enum) {
     sql_graph_preparation_outcome: @import("../../system_catalog/graph_preparation.zig").Observation,
     sql_trigger_snapshot: @import("../../system_catalog/trigger_snapshot.zig").Request,
     has_index_alias_lifecycle_state: void,
+    statement_base: struct { incarnation: [32]u8, table: u64, ids: []const u64 },
+    statement_frontier: u64,
+    statement_pending_page: u64,
+    statement_activation_matches: struct { table: u64, receipt: [124]u8 },
+    statement_preparation: u64,
     policy_create_has_capacity: void,
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {

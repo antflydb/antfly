@@ -243,6 +243,10 @@ pub fn decodeForApply(alloc: std.mem.Allocator, payload: []const u8) !OwnedApply
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, payload, options);
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidReplicatedBatch;
+    // A timeline entry requires authenticated range dispatch. It cannot
+    // be projected, replayed or downgraded as a legacy row or barrier.
+    if (parsed.value.object.contains("statement_v1") or parsed.value.object.contains("statement_rows"))
+        return error.UnsupportedRaftBatchProtocolVersion;
     if (parsed.value.object.contains("history_commit_time_ns") or parsed.value.object.contains("row_batch_json")) {
         const clock = @import("history_clock_entry.zig");
         if (payload.len > clock.max_bytes) return error.InvalidReplicatedBatch;
@@ -295,6 +299,7 @@ pub fn decodeForApply(alloc: std.mem.Allocator, payload: []const u8) !OwnedApply
 fn decodeBatchValue(alloc: std.mem.Allocator, value: std.json.Value) !OwnedReplicatedBatch {
     if (value != .object) return error.InvalidReplicatedBatch;
     const root = value.object;
+    if (root.contains("statement_v1") or root.contains("statement_rows")) return error.UnsupportedRaftBatchProtocolVersion;
     if (root.contains("source_owner")) return error.UnsupportedRaftBatchProtocolVersion;
     if (root.contains("history_commit_time_ns") or root.contains("row_batch_json") or root.contains("source_legacy_terminal") or root.contains("history_control") or root.contains("source_plan") or root.contains("source_scope_control") or root.contains("source_retirement") or root.contains("source_producer_closure")) return error.UnsupportedRaftBatchProtocolVersion;
     const table_value = root.get("table") orelse return error.InvalidReplicatedBatch;

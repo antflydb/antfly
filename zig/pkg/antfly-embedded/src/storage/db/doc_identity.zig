@@ -731,6 +731,19 @@ pub fn lookupLiveOrdinalTxn(alloc: Allocator, txn: anytype, doc_id: []const u8) 
 }
 
 pub fn lookupOrdinalsTxnAlloc(alloc: Allocator, txn: anytype, doc_ids: []const []const u8) ![]?DocOrdinal {
+    return lookupOrdinalDirectory(alloc, txn, doc_ids, false);
+}
+
+/// Preserve the same visibility and corruption checks as lookupLiveOrdinalTxn.
+/// Lite holds borrowed values to transaction end, so release the page fork
+/// as soon as its ordinals have been copied.
+pub fn lookupLiveOrdinalPage(alloc: Allocator, txn: anytype, doc_ids: []const []const u8) ![]?DocOrdinal {
+    var page = try txn.forkRead();
+    defer page.abort();
+    return lookupOrdinalDirectory(alloc, &page, doc_ids, true);
+}
+
+fn lookupOrdinalDirectory(alloc: Allocator, txn: anytype, doc_ids: []const []const u8, comptime live: bool) ![]?DocOrdinal {
     const mutable_txn = txn;
     var ordinals = try alloc.alloc(?DocOrdinal, doc_ids.len);
     errdefer alloc.free(ordinals);
@@ -756,7 +769,7 @@ pub fn lookupOrdinalsTxnAlloc(alloc: Allocator, txn: anytype, doc_ids: []const [
     for (doc_ids, 0..) |doc_id, i| {
         pending[i] = .{
             .source_index = i,
-            .key = try keys.identityKey(doc_id),
+            .key = try keys.ordinalKey(doc_id, live),
         };
     }
     std.sort.pdq(PendingOrdinalLookup, pending, {}, PendingOrdinalLookup.lessThan);
@@ -773,7 +786,9 @@ pub fn lookupOrdinalsTxnAlloc(alloc: Allocator, txn: anytype, doc_ids: []const [
     for (pending, 0..) |item, i| {
         const raw = read_values[i] orelse continue;
         if (raw.len != @sizeOf(u32)) return error.InvalidDocIdentity;
-        ordinals[item.source_index] = std.mem.readInt(u32, raw[0..4], .big);
+        const ordinal = std.mem.readInt(u32, raw[0..4], .big);
+        if (live and ordinal == 0) return error.InvalidDocIdentity;
+        ordinals[item.source_index] = ordinal;
     }
     return ordinals;
 }
@@ -1754,6 +1769,86 @@ pub fn visiblePrimaryDocSetIfCompleteFromStoreAllocControlled(
 
 pub const default_max_nonvisible_doc_set_entries: usize = 65536;
 
+fn scanOutsideMapping(
+    alloc: Allocator,
+    store: *docstore_mod.DocStore,
+    txn: *docstore_mod.DocStore.Txn,
+    bounds: docstore_mod.ByteRange,
+    ctx: *anyopaque,
+    comptime visit: anytype,
+) !void {
+    const kind = internal_keys.identity_doc_to_ordinal_kind;
+    if (bounds.start.len != 0) {
+        const start = try internal_keys.identityDocToOrdinalKeyAlloc(alloc, bounds.start);
+        defer alloc.free(start);
+        try store.scanReadTxnWithContext(txn, &.{ internal_keys.identity_namespace, kind }, start, .{}, ctx, visit);
+    }
+    if (bounds.end.len != 0) {
+        const end = try internal_keys.identityDocToOrdinalKeyAlloc(alloc, bounds.end);
+        defer alloc.free(end);
+        try store.scanReadTxnWithContext(txn, end, &.{ internal_keys.identity_namespace, kind + 1 }, .{}, ctx, visit);
+    }
+}
+
+/// Whole-store materializations cannot subtract contributions from rows
+/// awaiting split cleanup. Probe each exterior mapping interval once, on
+/// the same root used for both the cells and any exact fallback.
+pub fn hasOutsideRangeFromTxn(
+    alloc: Allocator,
+    store: *docstore_mod.DocStore,
+    txn: *docstore_mod.DocStore.Txn,
+    bounds: docstore_mod.ByteRange,
+    control: ExecutionControl,
+) !bool {
+    const Probe = struct {
+        fn visit(raw: ?*anyopaque, _: []const u8, _: []const u8) !docstore_mod.DocStore.ScanAction {
+            const found: *bool = @ptrCast(@alignCast(raw.?));
+            found.* = true;
+            return .stop;
+        }
+    };
+    try control.check();
+    var found = false;
+    try scanOutsideMapping(alloc, store, txn, bounds, &found, Probe.visit);
+    try control.check();
+    return found;
+}
+
+/// A split can leave live copies on the old owner until cleanup. Seek only
+/// the two parts of the ordered identity mapping outside the pinned range.
+/// The ordinal domain applies before statistics, score selection and paging.
+pub fn outsideRangeFromTxnAlloc(
+    alloc: Allocator,
+    store: *docstore_mod.DocStore,
+    txn: *docstore_mod.DocStore.Txn,
+    bounds: docstore_mod.ByteRange,
+    control: ExecutionControl,
+) !doc_set.ResolvedDocSet {
+    if (bounds.start.len == 0 and bounds.end.len == 0) return .none;
+    try control.check();
+    const Scan = struct {
+        control: ExecutionControl,
+        ordinals: roaring.RoaringBitmap,
+        fn visit(raw: ?*anyopaque, key: []const u8, value: []const u8) !docstore_mod.DocStore.ScanAction {
+            const state: *@This() = @ptrCast(@alignCast(raw.?));
+            try state.control.check();
+            if (key.len < 4 or internal_keys.findComponentTerminator(key, 2) != key.len - 2 or value.len != @sizeOf(DocOrdinal))
+                return error.InvalidDocIdentity;
+            try state.ordinals.add(std.mem.readInt(DocOrdinal, value[0..4], .big));
+            return .@"continue";
+        }
+    };
+    var scan = Scan{ .control = control, .ordinals = roaring.RoaringBitmap.init(alloc) };
+    errdefer scan.ordinals.deinit();
+    try scanOutsideMapping(alloc, store, txn, bounds, &scan, Scan.visit);
+    try control.check();
+    if (scan.ordinals.cardinality() == 0) {
+        scan.ordinals.deinit();
+        return .none;
+    }
+    return .{ .ordinal_bitmap = scan.ordinals };
+}
+
 /// Complement of the broad visible-doc derivation: ordinals for docs that a
 /// query must not return — every deleted doc (query results must resolve to
 /// currently stored docs, matching the include path that drives off primary
@@ -1774,7 +1869,17 @@ pub fn nonVisibleDocSetFromStoreAlloc(
     var txn = try store.beginReadTxn();
     defer txn.abort();
 
-    if (try readVisibilitySummaryTxn(&txn)) |summary| {
+    return nonVisibleDocSetFromTxnAlloc(alloc, store, &txn, generation, max_entries);
+}
+
+pub fn nonVisibleDocSetFromTxnAlloc(
+    alloc: Allocator,
+    store: *docstore_mod.DocStore,
+    txn: *docstore_mod.DocStore.Txn,
+    generation: ?u64,
+    max_entries: usize,
+) !?doc_set.ResolvedDocSet {
+    if (try readVisibilitySummaryTxn(txn)) |summary| {
         // A request generation at or beyond the latest identity mutation has
         // current-state visibility semantics. Use the compact deleted-ordinal
         // side index just like an unpinned current read; older generations
@@ -1783,13 +1888,13 @@ pub fn nonVisibleDocSetFromStoreAlloc(
             generation.? >= latestGenerationFromSummary(summary);
         if (current_state_read) {
             if (summary.tombstone_ordinals == 0) return .none;
-            if (try currentNonVisibleDocSetFromDeletedChunksAlloc(alloc, store, &txn, summary, max_entries)) |current| {
+            if (try currentNonVisibleDocSetFromDeletedChunksAlloc(alloc, store, txn, summary, max_entries)) |current| {
                 return current;
             }
         }
     }
 
-    return try nonVisibleDocSetFromVisibilityChunksAlloc(alloc, store, &txn, generation, max_entries);
+    return try nonVisibleDocSetFromVisibilityChunksAlloc(alloc, store, txn, generation, max_entries);
 }
 
 fn currentNonVisibleDocSetFromDeletedChunksAlloc(

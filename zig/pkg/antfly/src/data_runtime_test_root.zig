@@ -4234,6 +4234,8 @@ const QuePaxaWorkHandoff = struct {
     }
 };
 
+pub const qualify_statement_timeline = true;
+
 test "OCR recovery catalog requires every replica to decode duf11" {
     const protocol = @import("common/data_raft_protocol.zig");
     const sources = @import("antfly_local_sources");

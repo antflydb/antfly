@@ -88,7 +88,7 @@ func ExtractAttachmentText(ctx context.Context, name, mime string, data []byte) 
 	case strings.HasPrefix(mime, "image/"):
 		text, err = attachmentCommand(ctx, "tesseract", nil, data, true)
 	default:
-		return nil, fmt.Errorf("%w: attachment %q (%s) requires a configured extractor", ErrInvalidInput, name, mime)
+		return nil, fmt.Errorf("%w: attachment %q (%s) requires a configured extractor", ErrExtractorRequired, name, mime)
 	}
 	if err != nil {
 		return nil, err
@@ -176,7 +176,7 @@ func attachmentCommand(ctx context.Context, executable string, args []string, da
 	defer cancel()
 	path, err := exec.LookPath(executable)
 	if err != nil {
-		return nil, fmt.Errorf("attachment extraction requires %s or an injected extractor", executable)
+		return nil, fmt.Errorf("%w: attachment extraction requires %s or an injected extractor", ErrExtractorRequired, executable)
 	}
 	f, err := os.CreateTemp("", "antfly-attachment-*")
 	if err != nil {

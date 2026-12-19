@@ -1,0 +1,1149 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Regress #2164 with per-prefix distributions that change every batch."""
+
+import json
+import os
+import re
+import subprocess
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event, Lock
+
+import pytest
+import requests
+from conftest import finish_create_table
+
+
+def enroll_local_owner(api):
+    # The Raft fixture registers a store, but registration alone is not
+    # administrative approval of its signing identity. Use the same ceremony
+    # as the multi-node backup suite, only on this disposable local cluster.
+    from conftest import ANTFLY_PUBLIC_API_ROOT, StatefulAntflyServer
+    from test_backup_restore import _enroll_store_root_once
+
+    server = api._server
+    assert isinstance(server, StatefulAntflyServer)
+    assert server.host == "127.0.0.1" and server.metadata_admin_url
+    base = server.metadata_admin_url
+    snapshot = requests.get(f"{base}/metadata/v1/admin/snapshot", timeout=5)
+    snapshot.raise_for_status()
+    identity = snapshot.json()["status"]["metadata_incarnation"]
+    command = [
+        server.binary,
+        "internal",
+        "store-root",
+        "proof",
+        "--replica-root-dir",
+        str(server.replica_root),
+        "--metadata-incarnation",
+        identity,
+        "--node-id",
+        "2",
+        "--store-id",
+        "2",
+    ]
+    proof = subprocess.run(
+        command, check=True, capture_output=True, text=True, timeout=15
+    )
+    _enroll_store_root_once(
+        requests, base + ANTFLY_PUBLIC_API_ROOT, json.loads(proof.stdout)
+    )
+
+
+def pending_primary_rows(api, name, docs, deadline):
+    # Large seed batches interleave twelve key prefixes. Verify every
+    # value through bounded primary scans, without consulting the index
+    # under test. Check gaps and stale values by key below. Small rotations
+    # keep their original point-read workload.
+    if len(docs) < 1000:
+        return docs
+    remaining = docs.copy()
+    prefixes = {}
+    for key in docs:
+        prefixes.setdefault(key[0], []).append(key)
+    for keys in prefixes.values():
+        lo, hi = min(keys), max(keys)
+        inclusive = True
+        while True:
+            assert time.monotonic() < deadline, ("primary scan", len(remaining))
+            started = time.monotonic()
+            try:
+                rows = api.scan_keys(
+                    name,
+                    {
+                        "from": lo,
+                        "to": hi,
+                        "inclusive_from": inclusive,
+                        "limit": 512,
+                        "fields": ["at", "other"],
+                    },
+                )
+            except requests.RequestException as exc:
+                elapsed_ms = round((time.monotonic() - started) * 1000)
+                exc.add_note(
+                    f"pending primary scan elapsed_ms={elapsed_ms} "
+                    f"remaining={len(remaining)} inclusive={inclusive}"
+                )
+                raise
+            assert time.monotonic() < deadline, ("primary scan", len(remaining))
+            if not rows:
+                break
+            for row in rows:
+                key = row["_id"]
+                assert (key >= lo if inclusive else key > lo) and key <= hi, key
+                lo, inclusive = key, False
+                if key in remaining and all(
+                    row.get(field) == value for field, value in remaining[key].items()
+                ):
+                    del remaining[key]
+            if lo == hi:
+                break
+    return remaining
+
+
+def confirm_batch(api, name, docs, *, indexed):
+    result = api.batch_write(name, inserts=docs, sync_level="full_index")
+    assert result["status"] in ("committed", "committed_pending"), result
+    assert result["inserted"] == len(docs) and not result.get("failure"), result
+    if result["status"] == "committed":
+        return
+    # A durable 202 cannot be retried. Check every affected primary before
+    # allowing a subsequent rotation to overwrite it. Readers keep running.
+    deadline = time.monotonic() + 60
+    for key, expected in pending_primary_rows(api, name, docs, deadline).items():
+        while True:
+            try:
+                row = api.lookup_key(name, key)
+            except requests.HTTPError as exc:
+                if exc.response is None or exc.response.status_code != 404:
+                    raise
+                row = None
+            assert time.monotonic() < deadline, (key, row, expected)
+            if row == expected:
+                break
+            time.sleep(0.02)
+    if indexed:
+        while True:
+            status = api.get_index(name, "counts")["status"]
+            assert time.monotonic() < deadline and not status["repair_degraded"], status
+            if (
+                status["planner_lifecycle_ready"]
+                and not status["replay_catch_up_required"]
+                and status["replay_applied_sequence"]
+                >= status["replay_target_sequence"]
+            ):
+                break
+            time.sleep(0.02)
+
+
+def test_pending_seed_preserves_scan_failure_without_resubmission():
+    calls = []
+
+    class Primary:
+        def scan_keys(self, name, payload):
+            calls.append(name)
+            raise requests.HTTPError("primary scan timed out")
+
+    with pytest.raises(requests.HTTPError) as error:
+        pending_primary_rows(
+            Primary(), "docs", {str(i): {} for i in range(1000)}, time.monotonic() + 10
+        )
+    assert calls == ["docs"]
+    assert "remaining=1000" in error.value.__notes__[0]
+
+
+def test_pending_seed_checks_every_row_with_gaps_and_short_pages():
+    docs = {f"{i % 2}{i}": {"at": str(i), "other": "expected"} for i in range(1000)}
+
+    class Primary:
+        def scan_keys(self, name, payload):
+            lo = payload["from"]
+            return [
+                dict(_id=k, at=v["at"], other="old" if k == "00" else v["other"])
+                for k, v in sorted(docs.items())
+                if (k >= lo if payload["inclusive_from"] else k > lo)
+                and k <= payload["to"]
+                and k != "11"
+            ][:37]
+
+    remaining = pending_primary_rows(Primary(), "docs", docs, time.monotonic() + 60)
+    assert remaining == {k: docs[k] for k in ("00", "11")}
+    assert len(docs) == 1000
+
+
+def test_pending_rotation_observes_rows_and_replay_without_resubmitting():
+    class Pending:
+        writes = lookups = checks = 0
+
+        def batch_write(self, name, *, inserts, sync_level):
+            self.writes += 1
+            return {"status": "committed_pending", "inserted": len(inserts)}
+
+        def lookup_key(self, name, key):
+            self.lookups += 1
+            return {"at": "old" if self.lookups == 1 else key}
+
+        def get_index(self, name, index):
+            self.checks += 1
+            return {
+                "status": {
+                    "planner_lifecycle_ready": True,
+                    "repair_degraded": False,
+                    "replay_catch_up_required": False,
+                    "replay_applied_sequence": self.checks,
+                    "replay_target_sequence": 2,
+                }
+            }
+
+    api = Pending()
+    confirm_batch(api, "docs", {"a": {"at": "a"}, "b": {"at": "b"}}, indexed=True)
+    assert (api.writes, api.lookups, api.checks) == (1, 3, 2)
+
+
+def retirement_counts(events):
+    commits = {key for key, event in events if event == "commit"}
+    retired = {key for key, event in events if event == "retire"}
+    return len(commits), len(commits - retired)
+
+
+def test_retirement_requires_matching_final_ack():
+    events = [("a", "commit"), ("a", "seal"), ("b", "retire"), ("b", "retire")]
+    assert retirement_counts(events) == (1, 1)
+    assert retirement_counts(events + [("a", "retire")]) == (1, 0)
+
+
+def require_retirement(api, expected):
+    # Read the local qualification log incrementally. debug_logs() only
+    # returns its tail, so long ingestion runs could otherwise lose commits.
+    pattern = re.compile(rb"statement_terminal id=([a-f0-9]{32}) event=(commit|retire)")
+    deadline = time.monotonic() + 90
+    events = set()
+    remaining = b""
+    with api._server.data_log_path.open("rb") as stream:
+        while True:
+            lines = (remaining + stream.read()).split(b"\n")
+            remaining = lines.pop()
+            for line in lines:
+                if match := pattern.search(line):
+                    events.add((match[1], match[2].decode("ascii")))
+            count, pending = retirement_counts(events)
+            if count == expected and not pending:
+                print(f"hourly retired={count} pending=0", flush=True)
+                return
+            if count > expected or time.monotonic() >= deadline:
+                pytest.fail(f"expected={expected} commits={count} pending={pending}")
+            time.sleep(0.25)
+
+
+def histogram_errors(key, buckets, expected):
+    if sum(b["doc_count"] for b in buckets) != sum(expected.values()):
+        yield f"{key}_wrong_mass"
+    if (
+        len(buckets) != len(expected)
+        or {b["key"]: b["doc_count"] for b in buckets} != expected
+    ):
+        yield f"{key}_mixed_bins"
+
+
+def percentile_99_ms(samples):
+    # Nearest rank, rounded up to the next millisecond. Store counts per
+    # latency bin so sustained runs need no list of individual requests.
+    remaining = (sum(samples.values()) * 99 + 99) // 100
+    for ms, count in sorted(samples.items()):
+        remaining -= count
+        if remaining <= 0:
+            return ms
+    raise AssertionError("no completed requests")
+
+
+def test_hourly_latency_bins():
+    assert percentile_99_ms({50: 1, 2: 98, 4: 1}) == 4
+    assert percentile_99_ms({13: 1}) == 13
+
+
+def record_tag_time(windows, batch, instant):
+    # Readers can finish out of order. Different full-table versions must
+    # still have strictly disjoint, ordered logical visibility intervals.
+    low, high = windows.get(batch, (instant, instant))
+    windows[batch] = min(low, instant), max(high, instant)
+    tags = sorted(windows)
+    for earlier, later in zip(tags, tags[1:]):
+        assert windows[earlier][1] < windows[later][0], windows
+
+
+def test_tag_time_rejects_reused_or_reversed_instants():
+    windows = {}
+    for batch, instant in ((2, 17), (0, 10), (1, 12), (1, 16), (2, 17)):
+        record_tag_time(windows, batch, instant)
+    for batch, instant in ((0, 12), (2, 15), (1, 9), (1, 17)):
+        with pytest.raises(AssertionError):
+            record_tag_time(windows.copy(), batch, instant)
+
+
+def test_torn_rotation_preserves_mass_but_changes_hours():
+    # Prove the oracle detects every proper nonempty prefix subset,
+    # for both write sizes. A shard may own several prefixes.
+    for size in (24, 120):
+        for mask in range(1, (1 << 12) - 1):
+            selected = [i for i in range(size) if mask & (1 << (i % 12))]
+            # Every other batch touches only the first 24 keys, so the
+            # remaining 96 are two rotations behind on the larger batch.
+            before = Counter((i - (1 if i < 24 else 2)) % 24 for i in selected)
+            after = Counter(i % 24 for i in selected)
+            assert before != after, (size, mask)
+
+    # Only half of the twelve prefix owners published the replacement.
+    initial = Counter(i % 24 for i in range(8192))
+    partial = initial.copy()
+    for i in range(120):
+        if i % 12 < 6:
+            partial[i % 24] -= 1
+            partial[(i + 1) % 24] += 1
+
+    def check(counts):
+        buckets = [{"key": k, "doc_count": n} for k, n in counts.items()]
+        return list(histogram_errors("h", buckets, initial))
+
+    assert not check(initial)
+    assert check(partial) == ["h_mixed_bins"]
+    assert check({}) == ["h_wrong_mass", "h_mixed_bins"]
+
+
+@pytest.mark.parametrize(
+    "mode,n,shards,rounds",
+    [
+        ("empty_ranges", 960, 4, 0),
+        ("restart_indexed", 960, 4, 8),
+        ("tagged", 960, 4, 10),
+        # At least four idle ranges alongside the populated participants.
+        # Both materialized and exact readers must see one batch identity.
+        ("tagged", 960, 16, 10),
+        ("backfill", 8192, 1, 0),
+        ("backfill", 8192, 4, 0),
+        ("plain", 8192, 4, 40),
+        ("bounded_scan", 8192, 4, 40),
+        ("indexed", 8192, 4, 40),
+        ("plain", 32000, 1, 80),
+        ("indexed", 32000, 1, 80),
+        ("distributed_fallback", 960, 16, 20),
+        ("distributed", 120000, 16, 20),
+        # Exceed the flat result budget without depending on a replay race.
+        ("bounded_scan", 120000, 16, 0),
+    ],
+)
+def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
+    api = stateful_api
+    if mode == "distributed":
+        # Keep the default CI control and let a quiet host run a longer
+        # sample without weakening or changing any correctness assertion.
+        rounds = int(os.environ.get("ANTFLY_HOURLY_BATCHES", rounds))
+        if not 20 <= rounds <= 2000:
+            pytest.fail("ANTFLY_HOURLY_BATCHES must be between 20 and 2000")
+    tagged = mode == "tagged"
+    # Track only extrema per tag, independent of reader throughput.
+    tagged_versions = {}
+    tagged_times = {}
+    versions_lock = Lock()
+    if (tagged or mode == "restart_indexed") and not api.supports_restart:
+        pytest.skip("requires an isolated, restartable fixture")
+    qualified = os.environ.get("ANTFLY_HOURLY_TIMELINE_TABLE")
+    if qualified:
+        assert os.environ.get("ANTFLY_E2E_STATEFUL_RAFT") == "1"
+        assert os.environ.get("ANTFLY_E2E_DISABLE_PROCESS_REUSE") == "1"
+        assert not os.environ.get("ANTFLY_STATEFUL_URL")
+        assert re.fullmatch(r"hourly_[a-z0-9_]+", qualified) and shards > 1
+    name = qualified or f"hourly_{mode}_{time.time_ns()}"
+    table = f"/tables/{name}"
+    field = {"type": "string", "x-antfly-field": {"type": "date", "sortable": True}}
+    recipe = {
+        "type": "algebraic",
+        "derive_from_schema": True,
+        "aggregates": [{"name": "h", "op": "count", "time": "at", "bucket": "hour"}],
+    }
+    config = {
+        "num_shards": shards,
+        "schema": {
+            "default_type": "trip",
+            "document_schemas": {
+                "trip": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {"at": field, "other": field},
+                    }
+                }
+            },
+        },
+        "indexes": {}
+        if mode in ("plain", "backfill", "bounded_scan")
+        else {"counts": recipe},
+    }
+    if qualified:
+        enroll_local_owner(api)
+    finish_create_table(api, name, api._request("POST", table, config))
+    if qualified:
+        # Admission happens on the metadata maintenance worker. Wait for
+        # the actual reader proof before beginning the measured workload.
+        deadline = time.monotonic() + 90
+        while True:
+            response = api.s.post(
+                api.url + table + "/query",
+                json={
+                    "limit": 0,
+                    "count": True,
+                    "profile": True,
+                    "aggregations": {
+                        "h": {
+                            "type": "date_histogram",
+                            "field": "at",
+                            "calendar_interval": "hour",
+                            "min_doc_count": 1,
+                        }
+                    },
+                },
+                timeout=10,
+            )
+            payload = response.json() if response.status_code == 200 else {}
+            result = payload.get("responses", [payload])[0]
+            if result.get("profile", {}).get("statement_read_time") is not None:
+                break
+            assert time.monotonic() < deadline, (
+                "timeline not active",
+                Counter(
+                    re.findall(
+                        r"\berr=(?:error\.)?([A-Za-z][A-Za-z0-9_]*)", api.debug_logs()
+                    )
+                ).most_common(8),
+                response.status_code,
+                result.get("status"),
+            )
+            time.sleep(0.25)
+    hours = [f"2026-12-01T{h:02}:00:00Z" for h in range(24)]
+    prefixes = ["\x07", "\x1d", "*", "7", "K", "T", "m", "y", "Ö", "ѐ", "愛", "𐌰"]
+    if mode == "empty_ranges":
+        # A fresh shard has neither writes nor cached visibility metadata.
+        # Keep every key on one range. The others still owe a read proof.
+        prefixes = ["a"] * 12
+    expected = Counter(hours[i % 24] for i in range(n))
+
+    distributed_indexed = tagged or mode in (
+        "distributed_fallback",
+        "distributed",
+        "restart_indexed",
+    )
+
+    # Every row of a tagged write carries the same batch ID in two
+    # different date fields. A coherent response has one even hour and
+    # the matching odd hour, regardless of how far replay is behind.
+    committed = 0
+
+    def documents(ids, shift):
+        return {
+            prefixes[i % 12] + str(i): {
+                "at": hours[2 * shift if tagged else (i + shift) % 24],
+                "other": hours[2 * shift + 1 if tagged else 0],
+            }
+            for i in ids
+        }
+
+    def write(ids, shift):
+        nonlocal committed
+        confirm_batch(
+            api,
+            name,
+            documents(ids, shift),
+            indexed=distributed_indexed or mode in ("indexed", "empty_ranges"),
+        )
+
+        committed = shift
+
+    for start in range(0, n, 5000):
+        end = min(n, start + 5000)
+        write(range(start, end), 0)
+        if n >= 5000:
+            print(f"hourly seed rows={end}/{n}", flush=True)
+
+    bounded = distributed_indexed or mode == "bounded_scan"
+    if mode == "bounded_scan":
+        # Fixed outliers must not influence the filtered total, even if
+        # another shard has already exported partials when the scan begins.
+        outliers = {
+            "a_before": {"at": "2026-11-30T23:59:59Z"},
+            "z_end": {"at": "2026-12-02T00:00:00Z"},
+        }
+        confirm_batch(api, name, outliers, indexed=False)
+
+    # Idle closes may advance logical time without changing any rows.
+    # Keep tokens opaque and compare every physical revision separately.
+    issued_times = {}
+
+    def same_versions(current, previous):
+        if not qualified:
+            return current == previous
+        return {k: v for k, v in current.items() if k != "token"} == {
+            k: v for k, v in previous.items() if k != "token"
+        }
+
+    def read(
+        session,
+        keys="h",
+        restrict=bounded,
+        *,
+        offset=0,
+        compound=False,
+        proof=None,
+        observed_times=None,
+        minimum=None,
+        writing=False,
+    ):
+        if tagged and compound:
+            keys = "hx"
+        payload = {
+            "limit": 0,
+            "count": True,
+            "profile": True,
+            "aggregations": {
+                k: {
+                    "type": "date_histogram",
+                    "field": "at" if k == "h" else "other",
+                    "calendar_interval": "hour",
+                    "min_doc_count": 1,
+                }
+                for k in keys
+            },
+        }
+        if offset:
+            payload["offset"] = offset
+        if restrict:
+            span = {
+                "field": "at",
+                "start": hours[0],
+                "end": "2026-12-02T00:00:00Z",
+                "inclusive_start": True,
+                "inclusive_end": False,
+            }
+            payload["query"] = {"bool": {"filter": [span]}}
+        if compound and not tagged:
+            # All fixture rows carry this value. Force the equivalent exact
+            # path with two additional row predicates on the same table.
+            payload["filter_query"] = {"term": {"path": "/other", "value": hours[0]}}
+            payload["exclusion_query"] = {"term": {"path": "/other", "value": hours[1]}}
+        if minimum is not None:
+            payload["consistency"] = {
+                "mode": "at_least",
+                "minimum_revision_token": minimum["token"],
+            }
+        try:
+            response = session.post(
+                api.url + table + "/query", json=payload, timeout=180
+            )
+        except requests.Timeout:
+            logs = api.debug_logs()
+            phases = re.findall(
+                r"statement_phase id=(\d+) phase=(\w+) shard=(\d+) elapsed_ms=(\d+)",
+                logs,
+            )
+            pending = {}
+            for ident, phase, ordinal, ms in phases:
+                if phase in {"released", "reduced", "scanned"}:
+                    pending.pop(ident, None)
+                else:
+                    pending[ident] = (phase, ordinal, ms)
+            print(
+                "hourly timeout",
+                "batch",
+                committed,
+                "unfinished phases",
+                list(pending.values())[-12:],
+                "errors",
+                Counter(re.findall(r"\berr=(?:error\.)?(\w+)", logs)).most_common(6),
+                flush=True,
+            )
+            raise
+        if response.status_code >= 400:
+            # Keep the server diagnostic when concurrent reads fail. A
+            # count alone loses the distinction between admission, owner
+            # and query execution errors. This fixture uses synthetic data.
+            # The server logs a physical table ID. Keep only error names
+            # from the local fixture, never query payloads or storage keys.
+            admission = re.findall(
+                r"statement admission expired err=\w+ local=\w+ shards=\d+ "
+                r"attempts=\d+ busy_captures=\d+ (?:window_retries=\d+ )?projection_retries=\d+ elapsed_ms=\d+ queued_polls=\d+ shared=\w+ offers=\d+(?: phase=\w+ group=\d+ last_busy_group=\d+ busy_by_phase=[{0-9, }]+(?:\s*waiting_group=\d+ lower=\d+ upper=\d+ lag=\d+)?)?",
+                api.debug_logs(),
+            )
+            if admission:
+                print(admission[-1])
+            diagnostics = re.findall(
+                r"\berr=(?:error\.)?([A-Za-z][A-Za-z0-9_]*)", api.debug_logs()
+            )
+            print(
+                "hourly request failed",
+                response.status_code,
+                keys,
+                diagnostics[-8:],
+                flush=True,
+            )
+            return (
+                f"http_{response.status_code}",
+                keys,
+                response.text[:512],
+                *diagnostics[-8:],
+            )
+        if response.status_code != 200:
+            return (f"http_{response.status_code}",)
+        payload = response.json()
+        result = payload.get("responses", [payload])[0]
+        if result["status"] != 200:
+            return (f"query_{result['status']}",)
+        if offset:
+            assert not result["hits"].get("hits")
+        total = result["hits"]["total"]
+        errors = []
+        if shards > 1:
+            if qualified:
+                instant = result.get("profile", {}).get("statement_read_time")
+                if (
+                    not isinstance(instant, str)
+                    or not instant.isdecimal()
+                    or not 0 < int(instant) < 2**128 - 1
+                ):
+                    errors.append("missing_logical_read_time")
+                else:
+                    token = result["revision_token"]
+                    assert token.startswith("rev3_")
+                    if minimum is not None:
+                        assert int(instant) >= issued_times[minimum["token"]]
+                    if proof is not None:
+                        assert issued_times.setdefault(token, int(instant)) == int(
+                            instant
+                        )
+                    if observed_times is not None:
+                        observed_times.append(int(instant))
+            # An exact answer on quiet data can hide a route that skipped
+            # statement acquisition. Require one owner proof per shard.
+            if proof is not None:
+                proof["token"] = result["revision_token"]
+            observations = result.get("shard_reads") or []
+            groups = {item["group_id"] for item in observations}
+            if len(groups) != shards or len(observations) != shards:
+                errors.append("missing_shard_proof")
+            for item in observations:
+                observed = item["consistency"]
+                freshness = item["freshness"]
+                if proof is not None:
+                    proof[item["group_id"]] = observed["read_revision"]
+                if (
+                    observed["mode"]
+                    != ("at_least" if minimum is not None else "published")
+                    or (
+                        minimum is not None
+                        and observed["read_revision"] < minimum[item["group_id"]]
+                    )
+                    or (
+                        proof is not None and not writing and not freshness["caught_up"]
+                    )
+                    or observed["read_revision"] > freshness["target_revision"]
+                    or freshness["caught_up"]
+                    != (observed["read_revision"] == freshness["target_revision"])
+                ):
+                    errors.append("invalid_shard_proof")
+        if total["relation"] != "exact" or total["value"] != n:
+            errors.append("inexact_total")
+        if tagged:
+            bins = result["aggregations"]["h"].get("buckets", [])
+            if len(bins) != 1 or bins[0]["key"] not in hours[0 : rounds * 2 + 1 : 2]:
+                return ("mixed_batch",)
+            batch = hours.index(bins[0]["key"]) // 2
+            with versions_lock:
+                if qualified and "missing_logical_read_time" not in errors:
+                    record_tag_time(tagged_times, batch, int(instant))
+                ranges = tagged_versions.setdefault(batch, {})
+                for item in observations:
+                    group = item["group_id"]
+                    rev = item["consistency"]["read_revision"]
+                    low, high = ranges.get(group, (rev, rev))
+                    ranges[group] = min(low, rev), max(high, rev)
+            if not writing and batch != committed:
+                errors.append("wrong_batch")
+        for key in keys:
+            buckets = result["aggregations"][key].get("buckets", [])
+            desired = expected if key == "h" else {hours[0]: n}
+            if tagged:
+                desired = {hours[2 * batch + int(key == "x")]: n}
+            errors.extend(histogram_errors(key, buckets, desired))
+        route = result.get("profile", {}).get("aggregation_execution")
+        if compound:
+            if not str(route).startswith("scan"):
+                errors.append(f"unexpected_{route}")
+        elif restrict and mode == "backfill":
+            # The owner can certify histogram mass as the exact hit count
+            # only for a predicate covering precisely the requested bins.
+            if route not in (
+                "scan",
+                "materialized_temporal",
+                "scan_missing_temporal_index",
+                "scan_stale_temporal_index",
+                "scan_temporal_index_not_ready",
+            ):
+                errors.append(f"unexpected_{route}")
+        elif restrict and mode == "bounded_scan":
+            if route != "scan_missing_temporal_index":
+                errors.append(f"unexpected_{route}")
+        # The per-owner fold supports the full 120k-row fixture too.
+        # During replay accept only a typed lag or busy decline. Require
+        # full coverage and every bin on both paths, plus agreement of
+        # their independent revision vectors on the quiet dataset.
+        elif (
+            restrict
+            and route != "materialized_temporal"
+            and not (
+                writing
+                and distributed_indexed
+                and route
+                in ("scan_stale_temporal_index", "scan_temporal_index_not_ready")
+            )
+        ):
+            errors.append(f"unexpected_{route}")
+        return tuple(errors) or (route,)
+
+    def successful(outcome):
+        return len(outcome) == 1 and (
+            outcome[0] in ("scan", "materialized_temporal")
+            or str(outcome[0]).startswith("scan_")
+        )
+
+    if (distributed_indexed or mode in ("indexed", "empty_ranges")) and shards > 1:
+        accelerated, scanned = {}, {}
+        initial_times = []
+        indexed = read(
+            api.s, restrict=True, proof=accelerated, observed_times=initial_times
+        )
+        assert indexed == ("materialized_temporal",), indexed
+        bounded_read = read(api.s, restrict=True, minimum=accelerated)
+        assert bounded_read == indexed, bounded_read
+        # Hit pagination must not change the reduction or lose its cohort.
+        offset_proof = {}
+        assert (
+            read(
+                api.s, restrict=True, offset=1, minimum=accelerated, proof=offset_proof
+            )
+            == indexed
+        )
+        assert same_versions(offset_proof, accelerated)
+        exact = read(
+            api.s,
+            restrict=True,
+            compound=True,
+            proof=scanned,
+            minimum=accelerated,
+            offset=1,
+        )
+        assert successful(exact), exact
+        assert len(scanned) == shards + 1 and same_versions(scanned, accelerated)
+        if mode == "empty_ranges":
+            unbounded = read(api.s, restrict=False)
+            assert successful(unbounded), unbounded
+            # An unbounded scan can include documents without a timestamp.
+            # Hit totals come from the rows, never from histogram mass.
+            confirm_batch(api, name, {"a_missing": {"other": hours[0]}}, indexed=True)
+            n += 1
+            sparse = read(api.s, restrict=False)
+            assert successful(sparse), sparse
+            return
+    if mode == "distributed":
+        control = read(api.s, restrict=False)
+        assert successful(control), control
+    quiet = read(api.s)
+    assert successful(quiet), quiet
+    if mode == "bounded_scan" and not rounds:
+        assert quiet == ("scan_missing_temporal_index",), quiet
+        return
+    if mode == "backfill" and shards > 1:
+        # Index DDL can change the revision domain. Compare both paths
+        # inside each stable domain, never recycle a floor across DDL.
+        for cycle in range(2):
+            if cycle:
+                api.delete_index(name, "counts")
+            absent = read(api.s, restrict=True)
+            assert absent == ("scan_missing_temporal_index",), absent
+            api._request("POST", table + "/indexes/counts", recipe).raise_for_status()
+            routes = Counter()
+            for _ in range(180):
+                sample = read(api.s, restrict=True)
+                assert successful(sample), sample
+                routes.update(sample)
+                if sample == ("materialized_temporal",):
+                    break
+                time.sleep(0.25)
+            else:
+                pytest.fail(f"distributed backfill did not converge ({routes})")
+            materialized = {}
+            assert read(api.s, restrict=True, proof=materialized) == (
+                "materialized_temporal",
+            )
+            for keys in ("hx", "xh"):
+                exact = {}
+                sample = read(
+                    api.s,
+                    keys,
+                    restrict=True,
+                    compound=True,
+                    minimum=materialized,
+                    proof=exact,
+                )
+                assert successful(sample), sample
+                assert exact == materialized, (exact, materialized)
+        return
+    if mode == "backfill":
+        api._request("POST", table + "/indexes/counts", recipe).raise_for_status()
+        routes = Counter()
+        for _ in range(180):
+            sample = read(api.s, restrict=True)
+            routes.update(sample)
+            assert successful(sample), sample
+            if sample == ("materialized_temporal",):
+                break
+            time.sleep(0.25)
+        else:
+            status = api.get_index(name, "counts")["status"]
+            pytest.fail(f"materialization never became available ({routes}, {status})")
+        # A single owner computes exact unbounded totals separately. It
+        # must still use the materialization, even with sparse timestamps.
+        for sparse in (False, True):
+            if sparse:
+                confirm_batch(
+                    api, name, {"a_missing": {"other": hours[0]}}, indexed=True
+                )
+                n += 1
+            unbounded = read(api.s)
+            assert unbounded == ("materialized_temporal",), (
+                unbounded,
+                sparse,
+                api.get_index(name, "counts")["status"],
+            )
+        for keys in ("hx", "xh"):
+            sample = read(api.s, keys)
+            assert successful(sample) and sample != ("materialized_temporal",), sample
+        return
+
+    # The shared test client serializes requests. Give each reader a separate
+    # connection with the same test principal and no implicit query retries.
+    # Repeat the unmodified control separately. Materializations may serve
+    # every concurrent read on a healthy host, hiding the slow scan path.
+    force_scan = mode == "distributed" and os.getenv("ANTFLY_HOURLY_FORCE_SCAN") == "1"
+    scan_progress = []
+    ready = Barrier(5, timeout=60)
+    stop = Event()
+
+    def reader(index):
+        counts = Counter()
+        latency = Counter()
+        with requests.Session() as session:
+            session.headers.update(api.s.headers)
+            session.auth = api.s.auth
+            session.cookies.update(api.s.cookies)
+            ready.wait()
+            while True:
+                started = time.monotonic_ns()
+                exact = force_scan and index == 3
+                before = committed
+                outcome = read(
+                    session,
+                    writing=True,
+                    compound=exact or (tagged and index % 2 == 1),
+                )
+                if exact:
+                    assert successful(outcome) and outcome[0].startswith("scan"), (
+                        outcome
+                    )
+                    scan_progress.append(committed - before)
+                counts[outcome] += 1
+                elapsed_ms = (time.monotonic_ns() - started + 999_999) // 1_000_000
+                latency[elapsed_ms] += 1
+                if elapsed_ms >= 1000:
+                    print(
+                        f"slow reader={index} start_ms={(started - epoch) // 1_000_000} "
+                        f"elapsed_ms={elapsed_ms} route={outcome[0]} batch={committed}",
+                        flush=True,
+                    )
+                if stop.is_set():
+                    return counts, latency
+
+    epoch = time.monotonic_ns()
+    with ThreadPoolExecutor(4) as pool:
+        jobs = [pool.submit(reader, index) for index in range(4)]
+        try:
+            write_latency = Counter()
+            start = time.monotonic()
+            ready.wait()
+            for i in range(rounds):
+                # Rotations preserve every bin. Tagged writes instead move
+                # the whole table in one atomic batch.
+                started = time.monotonic_ns()
+                write(range(n if tagged else (24 if i % 2 == 0 else 120)), i + 1)
+                elapsed_ms = (time.monotonic_ns() - started + 999_999) // 1_000_000
+                write_latency[elapsed_ms] += 1
+                if elapsed_ms >= 500:
+                    print(
+                        f"slow batch={i + 1} start_ms={(started - epoch) // 1_000_000} "
+                        f"elapsed_ms={elapsed_ms}",
+                        flush=True,
+                    )
+        finally:
+            stop.set()
+    elapsed = time.monotonic() - start
+    results, latency = Counter(), Counter()
+    for job in jobs:
+        counts, times = job.result()
+        failures = sum(c for k, c in counts.items() if not successful(k))
+        print(
+            f"hourly reader reads={sum(counts.values())} failures={failures} "
+            f"max_ms={max(times)}"
+        )
+        assert sum(counts.values()) > 0
+        results.update(counts)
+        latency.update(times)
+    if force_scan:
+        assert scan_progress and max(scan_progress) > 0, scan_progress
+        print(
+            f"hourly exact scans={len(scan_progress)} "
+            f"max_commits_during_scan={max(scan_progress)}"
+        )
+    # End-to-end latency includes JSON validation and pending commit checks.
+    print(
+        f"hourly {mode} rows={n} shards={shards} readers=4 batches={rounds} "
+        f"reads={sum(latency.values())} elapsed_s={elapsed:.3f} "
+        f"reads_per_s={sum(latency.values()) / elapsed:.2f} "
+        f"read_p99_ms={percentile_99_ms(latency)} "
+        f"batch_p99_ms={percentile_99_ms(write_latency)}"
+    )
+    final_cut = {}
+    final_times = []
+    final = read(api.s, proof=final_cut, observed_times=final_times)
+    assert successful(final), final
+    if shards > 1 and (distributed_indexed or mode == "indexed"):
+        if qualified and rounds:
+            assert final_times[0] > initial_times[0], (initial_times, final_times)
+        # A balanced histogram is identical after every complete rotation.
+        # Prove that the readers left the initial cut and that replay reached
+        # every owner's primary, including those untouched by the workload.
+        assert any(
+            final_cut[group] > revision
+            for group, revision in accelerated.items()
+            if group != "token"
+        ), (accelerated, final_cut)
+        exact_cut = {}
+        exact = read(
+            api.s, restrict=True, compound=True, minimum=final_cut, proof=exact_cut
+        )
+        assert successful(exact) and same_versions(exact_cut, final_cut), (
+            exact,
+            final_cut,
+            exact_cut,
+        )
+    if distributed_indexed:
+        assert results[("materialized_temporal",)] > 0, results
+        assert final == ("materialized_temporal",), final
+    assert sum(results.values()) > 4 and all(map(successful, results)), results
+    if tagged:
+        # Every populated range has the same keys overwritten by every
+        # tagged batch. Even a coherent-looking set of bins is wrong if a
+        # changed batch reuses an earlier populated range's row version.
+        tags = sorted(tagged_versions)
+        if qualified:
+            assert sorted(tagged_times) == tags
+        assert tags[0] == 0 and tags[-1] == rounds
+        groups = set(accelerated) - {"token"}
+        assert all(set(ranges) == groups for ranges in tagged_versions.values())
+        changed = [g for g in groups if final_cut[g] > accelerated[g]]
+        assert len(changed) >= 2
+        if shards > len(prefixes):
+            assert len(changed) <= len(prefixes), (changed, accelerated, final_cut)
+        for group in changed:
+            for earlier, later in zip(tags, tags[1:]):
+                assert (
+                    tagged_versions[earlier][group][1]
+                    < tagged_versions[later][group][0]
+                ), (group, earlier, later, tagged_versions)
+    if tagged or mode == "restart_indexed":
+        # Discard coordinator history and all process-local reader handles.
+        # A freshness floor is independent of the lifetime of those handles.
+        # This isolated fixture owns metadata. A legacy unbound token could
+        # also round-trip after restart, without exercising lineage checks.
+        assert final_cut["token"].startswith("rev3_" if qualified else "rev2_")
+        api.restart_server()
+        for compound in (False, True):
+            reopened = {}
+            outcome = read(
+                api.s,
+                restrict=True,
+                compound=compound,
+                proof=reopened,
+                minimum=final_cut,
+            )
+            assert successful(outcome), outcome
+            assert same_versions(reopened, final_cut), (reopened, final_cut)
+
+    if qualified and os.getenv("ANTFLY_HOURLY_RETIREMENT") == "1":
+        assert mode in {
+            "distributed",
+            "distributed_fallback",
+            "tagged",
+            "restart_indexed",
+        }
+        require_retirement(api, (n + 4999) // 5000 + rounds)
+
+    crash = os.getenv("ANTFLY_HOURLY_CRASH_DECISION")
+    if qualified and tagged and crash:
+        # Stop only the disposable local fixture. Verify the intended cut
+        # from the complete trace before starting either process again.
+        assert crash in {"prepare", "commit", "seal"}
+        marker = b" event=" + crash.encode("ascii")
+        assert os.getenv("ANTFLY_HOURLY_RETIREMENT") == "1"
+        assert os.getenv("ANTFLY_E2E_DISABLE_PROCESS_REUSE") == "1"
+        server = api._server
+        rounds += 1
+        with server.data_log_path.open("rb") as trace, ThreadPoolExecutor(1) as pool:
+            trace.seek(0, os.SEEK_END)
+            start = trace.tell()
+            pending = pool.submit(
+                api.s.post,
+                api.url + table + "/batch",
+                json={
+                    "inserts": documents(range(n), rounds),
+                    "sync_level": "full_index",
+                },
+                timeout=30,
+            )
+            until = time.monotonic() + 30
+            line = b""
+            while time.monotonic() < until:
+                line += trace.readline()
+                if b"statement_terminal id=" in line and marker in line:
+                    server.pause(crash=True)
+                    break
+                if line.endswith(b"\n"):
+                    line = b""
+                elif pending.done():
+                    pytest.fail("writer returned before decision crash")
+                else:
+                    time.sleep(0.001)
+            else:
+                pytest.fail("no coordinator decision observed")
+            trace.seek(start)
+            evidence = trace.read()
+            assert evidence.count(b" event=commit") == int(crash != "prepare")
+            assert b" event=abort" not in evidence
+            assert evidence.count(b" event=seal") == int(crash == "seal")
+            assert b" event=retire" not in evidence
+            with pytest.raises(requests.ConnectionError):
+                pending.result(timeout=10)
+        api.s.close()
+        api.resume_server()
+        if crash == "prepare":
+            # An unresolved vote must not turn into a commit or change
+            # either histogram. Keep the real five-minute expiry policy.
+            prepared = re.findall(
+                rb"statement_terminal id=([0-9a-f]{32}) event=prepare", evidence
+            )
+            assert len(prepared) == 1
+            key = b"statement_terminal id=" + prepared[0] + b" event="
+            deadline = time.monotonic() + 420
+            checks = 0
+            with server.data_log_path.open("rb") as trace:
+                trace.seek(start)
+                history = b""
+                while True:
+                    history += trace.read()
+                    assert key + b"commit" not in history
+                    if key + b"retire" in history:
+                        assert key + b"abort" in history and key + b"seal" in history
+                        break
+                    if time.monotonic() >= deadline:
+                        pytest.fail("prepared transaction did not abort and retire")
+                    visible = read(api.s, minimum=final_cut, compound=checks % 2 == 1)
+                    assert successful(visible), visible
+                    checks += 1
+                    if checks % 10 == 0:
+                        print(f"hourly prepared reads={checks}", flush=True)
+                    time.sleep(5)
+            assert checks > 0
+            print(f"hourly prepared reads={checks} aborted and retired")
+        else:
+            require_retirement(api, rounds + 1)
+            committed = rounds
+        recovered = {}
+        result = read(api.s, restrict=True, proof=recovered, minimum=final_cut)
+        assert successful(result), result
+        scanned = {}
+        exact = read(
+            api.s, restrict=True, compound=True, minimum=recovered, proof=scanned
+        )
+        assert successful(exact) and same_versions(scanned, recovered), (
+            exact,
+            scanned,
+            recovered,
+        )
+        print(f"hourly crash after {crash} recovered without resubmission")
+
+    if qualified and mode == "restart_indexed":
+        # Create a combination no coordinator has queried. The single-key
+        # commit must advance exactly one row clock above the prior cross-
+        # shard transaction. The other owners must close through its time
+        # without receiving a new batch or a query to publish a witness.
+        confirm_batch(
+            api,
+            name,
+            {"a_after_rotation": {"at": hours[17], "other": hours[0]}},
+            indexed=True,
+        )
+        expected[hours[17]] += 1
+        n += 1
+        api.restart_server()
+        fresh_cut = {}
+        fresh_times = []
+        cold = read(
+            api.s,
+            restrict=True,
+            proof=fresh_cut,
+            observed_times=fresh_times,
+            minimum=final_cut,
+        )
+        assert cold == ("materialized_temporal",), cold
+        assert fresh_times[0] > final_times[0], (fresh_times, final_times)
+        assert set(fresh_cut) == set(final_cut)
+        assert fresh_cut["token"] != final_cut["token"]
+        assert (
+            sum(
+                fresh_cut[group] > final_cut[group]
+                for group in final_cut
+                if group != "token"
+            )
+            == 1
+        ), (final_cut, fresh_cut)
+        scanned_cut = {}
+        scan = read(
+            api.s,
+            restrict=True,
+            compound=True,
+            minimum=fresh_cut,
+            proof=scanned_cut,
+        )
+        assert successful(scan) and same_versions(scanned_cut, fresh_cut), (
+            scan,
+            scanned_cut,
+        )

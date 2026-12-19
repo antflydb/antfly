@@ -260,7 +260,11 @@ func (s CatalogStore) readPage(ctx context.Context, keys []string) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
-	return s.Client.Query(ctx, s.table(), query)
+	raw, err := s.Client.Query(ctx, s.table(), query)
+	if err != nil {
+		return nil, fmt.Errorf("source catalog lookup: %w", err)
+	}
+	return raw, nil
 }
 
 func (p *Publisher) Query(ctx context.Context, table string, body []byte) ([]byte, error) {

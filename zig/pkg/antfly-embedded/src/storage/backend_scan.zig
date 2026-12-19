@@ -296,7 +296,7 @@ pub fn scanPrefixKeysLimited(
     return keys;
 }
 
-fn scanPrefixCursor(alloc: std.mem.Allocator, cur: *backend_erased.Cursor, prefix: []const u8) ![]OwnedKVPair {
+pub fn scanPrefixCursor(alloc: std.mem.Allocator, cur: *backend_erased.Cursor, prefix: []const u8) ![]OwnedKVPair {
     var results = std.ArrayListUnmanaged(OwnedKVPair).empty;
     errdefer {
         for (results.items) |item| {

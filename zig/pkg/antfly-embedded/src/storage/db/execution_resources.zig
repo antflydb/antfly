@@ -208,6 +208,7 @@ pub const QueryRecoveryFactory = struct {
 };
 
 pub const AsyncContext = struct {
+    publication_root_generation: ?u64 = null,
     apply_exclusive_held: bool = false,
     replay_publication: ?ReplayPublication = null,
     alloc: Allocator,
@@ -1372,6 +1373,9 @@ pub const BatchExecutionOptions = struct {
     replication_applied_lsn_marker: ?u64 = null,
     online_source_applied_index: ?u64 = null,
     ordered_apply_receipt: ?OrderedApplyReceipt = null,
+    // Internal ordered row commands only. Never inferred from physical time.
+    timeline_clock: ?@import("../statement_range.zig").RowClock = null,
+    timeline_assignment: ?@import("../statement_range.zig").AssignmentAt = null,
     ordered_history_commit_time_ns: i64 = 0,
     /// Trusted native ingress classification; missing old transport stays unlabelled.
     source_producer: @import("../source_producer_policy.zig").Producer = .unlabelled,
@@ -1440,6 +1444,7 @@ pub const DagSourcePreview = struct {
 };
 
 pub const TransactionResolution = struct {
+    timeline_decision: ?transactions_mod.TimelineDecision = null,
     dag_source_acceptances: []const @import("dag_graph_effects.zig").PreparedSource.Acceptance = &.{},
     replication_resolution: ?transactions_mod.ReplicationOrderedPhase = null,
     document_revision_references: []const @import("../document_revision_reservation.zig").Reference = &.{},

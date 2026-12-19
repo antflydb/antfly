@@ -133,7 +133,7 @@ pub const PinnedTextSource = struct {
     /// Immutable provider metadata retained by release_owner's lease.
     provider_metadata: ?*const anyopaque = null,
     logical_tie_rank: ?@import("../../../search/scorer.zig").TieRank = null,
-    shared_owner: ?*Shared = null,
+    ownership: union(enum) { exclusive, snapshot, lease: *Shared } = .exclusive,
     const Shared = struct {
         allocator: Allocator,
         source: PinnedTextSource,
@@ -152,27 +152,41 @@ pub const PinnedTextSource = struct {
     /// delivery keep the same native document-number space and authority;
     /// only the final owner quiesces the source and releases provider metadata.
     pub fn share(self: PinnedTextSource, allocator: Allocator) !PinnedTextSource {
-        if (self.shared_owner != null) return self;
+        if (self.ownership != .exclusive) return self;
+        // A native statement snapshot already owns immutable visibility and
+        // an atomic lifetime. Only lease-backed pins need a separate last
+        // release to quiesce capabilities or retire provider state.
+        if (self.snapshot.private_visibility and self.snapshot.read_context == null and
+            self.read_context == null and self.owner == null and self.release_owner == null and self.provider_metadata == null)
+        {
+            var native = self;
+            native.ownership = .snapshot;
+            return native;
+        }
         const owner = try allocator.create(Shared);
         owner.* = .{ .allocator = allocator, .source = self };
         var result = self;
-        result.shared_owner = owner;
+        result.ownership = .{ .lease = owner };
         return result;
     }
     pub fn clone(self: PinnedTextSource) !PinnedTextSource {
-        const owner = self.shared_owner orelse return error.InvalidArgument;
-        _ = owner.references.fetchAdd(1, .monotonic);
+        switch (self.ownership) {
+            .exclusive => return error.InvalidArgument,
+            .snapshot => _ = self.snapshot.retain(),
+            .lease => |owner| _ = owner.references.fetchAdd(1, .monotonic),
+        }
         return self;
     }
     pub fn deinit(self: *PinnedTextSource) void {
-        if (self.shared_owner) |owner| {
-            owner.release();
-            self.* = undefined;
-            return;
+        switch (self.ownership) {
+            .lease => |owner| owner.release(),
+            .snapshot => self.snapshot.release(),
+            .exclusive => {
+                self.snapshot.quiesceReadContext();
+                self.snapshot.release();
+                if (self.release_owner) |release| release(self.owner.?);
+            },
         }
-        self.snapshot.quiesceReadContext();
-        self.snapshot.release();
-        if (self.release_owner) |release| release(self.owner.?);
         self.* = undefined;
     }
     fn releaseLocal(raw: *anyopaque) void {
@@ -223,7 +237,171 @@ pub const NativeTieOrder = struct {
 };
 pub const LogicalSourceOpener = *const fn (?*anyopaque, Allocator) anyerror!?LogicalSourceReader;
 
+/// A published read owns both the text postings and the primary document
+/// transaction. Capture them under the same owner fence, while the applied
+/// sequence equals the primary sequence. Do not substitute a newer transaction
+/// when the requested generation is unavailable.
+pub const PublishedText = struct {
+    source: PinnedTextSource,
+    primary: docstore_mod.DocStore.Txn,
+    text_revision: u64,
+    primary_revision: u64,
+
+    pub const Pool = @import("published_view.zig").PublishedViews(PublishedText, 16);
+
+    pub fn compatible(self: *const PublishedText, rev: u64) bool {
+        return self.source.ownership != .exclusive and self.source.snapshot.private_visibility and self.text_revision == rev and self.primary_revision == rev;
+    }
+    pub fn deinit(self: *PublishedText) void {
+        self.primary.abort();
+        self.source.deinit();
+    }
+
+    /// Capture under the primary commit fence. The replay producer supplies
+    /// its own revision when publishing. A mismatch leaves the old view intact.
+    pub fn retainedBytes(self: *const PublishedText) usize {
+        const snapshot = self.source.snapshot;
+        var bytes: usize = @sizeOf(PublishedText) + @sizeOf(index_mod.IndexSnapshot);
+        // Charge shared segments conservatively per generation. No segment
+        // decoding or remote reads on the publication path.
+        for (snapshot.segments) |*segment| {
+            bytes +|= @sizeOf(@TypeOf(segment.*));
+            bytes +|= @sizeOf(@TypeOf(segment.shared.*));
+            bytes +|= segment.data.len();
+        }
+        return bytes;
+    }
+
+    /// A commit advances the desired frontier only. Capture once at a
+    /// replay boundary, skipping intermediate writes while a build is active.
+    /// The writer owns this state. Readers only touch the pool.
+    pub const Replay = struct {
+        pool: *Pool,
+        pending: ?Pending = null,
+        desired: u64 = 0,
+        pub fn committed(self: *Replay, revision: u64) void {
+            self.desired = @max(self.desired, revision);
+            self.pool.advance(revision);
+        }
+        pub fn capture(self: *Replay, store: *docstore_mod.DocStore) !void {
+            if (self.pending != null) return;
+            self.pending = try Pending.capture(self.pool, store, self.desired, @sizeOf(PublishedText));
+        }
+        pub fn close(self: *Replay) void {
+            if (self.pending) |*build| build.close();
+            self.pending = null;
+        }
+        pub fn completed(self: *Replay, source: PinnedTextSource, revision: u64) !bool {
+            const build = if (self.pending) |*item| item else return error.IncompatibleReadRevision;
+            try build.publish(source, revision);
+            self.close();
+            return revision < self.desired;
+        }
+    };
+
+    pub const Pending = struct {
+        reservation: Pool.Reservation,
+        primary: docstore_mod.DocStore.Txn,
+        revision: u64,
+
+        pub fn capture(pool: *Pool, store: *docstore_mod.DocStore, revision: u64, bytes: usize) !Pending {
+            const epoch = pool.publicationEpoch();
+            pool.advance(revision);
+            var reservation = try pool.reserve(epoch, bytes);
+            errdefer reservation.cancel();
+            return .{ .reservation = reservation, .primary = try store.beginReadTxn(), .revision = revision };
+        }
+        pub fn close(self: *Pending) void {
+            if (self.reservation.bytes == 0) return;
+            self.primary.abort();
+            self.reservation.cancel();
+        }
+        /// Consumes the shared source on success only.
+        pub fn publish(self: *Pending, source: PinnedTextSource, replay_revision: u64) !void {
+            try self.reservation.commit(self.revision, .{ .primary = self.primary, .source = source, .primary_revision = self.revision, .text_revision = replay_revision });
+        }
+    };
+
+    pub const Result = struct {
+        result: types.SearchResult,
+        consistency: @import("published_view.zig").Revision,
+    };
+
+    /// The owner supplies the schema, projection, visibility and filter
+    /// callbacks for this read. They may only consult the supplied reader.
+    /// Complete ranking and projection before releasing either component.
+    // Only an authenticated snapshot registry may resolve a continuation
+    // into a local lease serial. Public JSON never supplies this value.
+    pub fn query(pool: *Pool, alloc: Allocator, req: types.SearchRequest, text: types.TextQuery, retained: ?u64, owner: anytype) !Result {
+        try checkSearchRequestDeadline(req);
+        const mode = req.read_mode orelse .published;
+        if ((mode == .at_least) != (req.minimum_revision != null) or (mode == .snapshot) != (retained != null)) return error.InvalidQueryRequest;
+        const requirement: @import("published_view.zig").Requirement = switch (mode) {
+            .published => .published,
+            .snapshot => .{ .snapshot = retained.? },
+            .at_least => .{ .at_least = req.minimum_revision.? },
+        };
+        // Release the mutex between checks. Bound waits even for embedded
+        // callers without a deadline and observe cancellation during replay.
+        const end = req.execution_deadline_ns orelse (platform_time.monotonicNs() +| std.time.ns_per_s);
+        var reader = while (true) {
+            const left = end -| platform_time.monotonicNs();
+            if (left == 0) return error.Timeout;
+            const wait: std.Io.Timeout = .{ .duration = .{ .raw = .fromNanoseconds(@intCast(@min(left, 10 * std.time.ns_per_ms))), .clock = .awake } };
+            break Reader.open(pool, requirement, wait) catch |err| switch (err) {
+                error.Timeout => {
+                    try checkSearchRequestDeadline(req);
+                    continue;
+                },
+                else => return err,
+            };
+        };
+        defer reader.close();
+        try checkSearchRequestDeadline(req);
+        if (req.index_name) |index| if (!std.mem.eql(u8, index, reader.pin.view().source.name)) return error.IndexNotFound;
+        const executor: SearchTextQueryExecutor = try owner.bind(&reader);
+        defer owner.unbind();
+        if (executor.acquire_text_source == null or req.defer_stored_projection) return error.UnsupportedQueryRequest;
+        var result = try searchTextQuery(alloc, req, text, executor);
+        errdefer result.deinit();
+        try checkSearchRequestDeadline(req);
+        try reader.pin.validate();
+        if (reader.pin.view().source.selected_field) |field| {
+            result.read_projection = try std.json.Stringify.valueAlloc(result.alloc, .{ .type = "full_text", .field = field }, .{});
+        }
+        result.read_revision = reader.pin.observation.read_revision;
+        result.target_revision = reader.pin.observation.target_revision;
+        return .{ .result = result, .consistency = reader.pin.observation };
+    }
+
+    pub const Reader = struct {
+        pin: Pool.Lease,
+        txn: docstore_mod.DocStore.Txn,
+
+        pub fn open(pool: *Pool, requirement: @import("published_view.zig").Requirement, timeout: std.Io.Timeout) !Reader {
+            var pin = try pool.acquire(requirement, timeout);
+            errdefer pin.release();
+            // forkRead retains the immutable backend snapshot, but never
+            // shares its mutable cursor or scratch buffers with another reader.
+            var parent = pin.view().primary;
+            return .{ .pin = pin, .txn = try parent.forkStatementRead() };
+        }
+        pub fn acquireSource(self: *const Reader, name: ?[]const u8) !PinnedTextSource {
+            const source = self.pin.view().source;
+            if (name) |n| if (!std.mem.eql(u8, n, source.name)) return error.IndexNotFound;
+            return source.clone();
+        }
+        pub fn close(self: *Reader) void {
+            self.txn.abort();
+            self.pin.release();
+        }
+    };
+};
+
 pub const SearchTextQueryExecutor = struct {
+    /// Internal second pass for one source selected on this same snapshot.
+    /// This ordinal is never taken from the public request.
+    pinned_parent_ordinal: ?u32 = null,
     worker_stop: ?*const std.atomic.Value(bool) = null,
     open_logical_sources: ?LogicalSourceOpener = null,
     load_many_stored_values: ?*const fn (?*anyopaque, Allocator, []const []const u8) anyerror![]?[]u8 = null,
@@ -854,6 +1032,9 @@ fn composedComponents(buffer: []ComposedComponent, req: types.SearchRequest) []C
 }
 
 pub const ComposedSearchExecutor = struct {
+    /// Statistics are keyed by list position. Two indexes may share a field
+    /// name while assigning different frequencies to exactly the same term.
+    text_list_stats: []const @FieldType(types.SearchRequest, "distributed_text_stats") = &.{},
     ctx: ?*anyopaque,
     /// Optional independent component executions. Results must retain input
     /// order; fusion, graph dependencies and transforms remain on the caller.
@@ -1112,6 +1293,9 @@ pub fn searchComposed(
     executor: ComposedSearchExecutor,
 ) !types.SearchResult {
     resetLastSortRejectionDiagnostic();
+    if (executor.text_list_stats.len != 0 and
+        (executor.text_list_stats.len != req.full_text_queries.len or executor.search_components != null))
+        return error.UnsupportedQueryRequest;
     try validateComposedSortPageOptions(req);
     const bench_query_profile = shouldLogBenchQueryProfile();
     const collect_sort_profile = bench_query_profile or req.profile;
@@ -1239,8 +1423,9 @@ pub fn searchComposed(
             });
         }
     } else {
-        for (shared_req.full_text_queries) |full_text_query| {
-            const text_req = namedTextComponentRequest(try list_filters.request(executor, shared_req, full_text_query.name), full_text_query.index_name, full_text_query.query);
+        for (shared_req.full_text_queries, 0..) |full_text_query, i| {
+            var text_req = namedTextComponentRequest(try list_filters.request(executor, shared_req, full_text_query.name), full_text_query.index_name, full_text_query.query);
+            if (executor.text_list_stats.len != 0) text_req.distributed_text_stats = executor.text_list_stats[i];
             const phase_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
             const text_result = if (component_batch) |*batch| try batch.take() else try executor.search_text_query(executor.ctx, alloc, text_req, full_text_query.query);
             owned_results.appendAssumeCapacity(text_result);
@@ -4031,7 +4216,7 @@ fn groupedCandidateBudgetFromRaw(raw: ?[]const u8) u32 {
 
 pub threadlocal var test_grouped_candidate_budget: ?u32 = null;
 
-fn groupedCandidateBudget() u32 {
+pub fn groupedCandidateBudget() u32 {
     if (builtin.is_test) if (test_grouped_candidate_budget) |budget| return budget;
     return groupedCandidateBudgetFromRaw(getenv("ANTFLY_GROUPED_QUERY_CANDIDATE_BUDGET"));
 }
@@ -5196,14 +5381,21 @@ fn rejectUnexpectedVectorScoreStoredSortLoad(_: ?*anyopaque, _: Allocator, _: []
     return error.UnsupportedQueryRequest;
 }
 
-fn decorateVectorScoreOrderIfRequested(result: *types.SearchResult, req: types.SearchRequest) !void {
+pub fn decorateVectorScoreOrderIfRequested(result: *types.SearchResult, req: types.SearchRequest) !void {
     if (!requestHasVectorScoreOrderOnly(req)) return;
     var sort_req = req;
     sort_req.profile = false;
     sort_req.offset = 0;
+    try pageVectorScores(result, sort_req);
+}
+
+/// The coordinator owns a complete, bounded union of candidate lists.
+/// Use public score precision and the effective ID key before paging.
+pub fn pageVectorScores(result: *types.SearchResult, req: types.SearchRequest) !void {
+    if (!requestHasVectorScoreOrderOnly(req)) return error.UnsupportedQueryRequest;
     try sortAndPageSearchResultInPlace(
         result,
-        sort_req,
+        req,
         null,
         rejectUnexpectedVectorScoreStoredSortLoad,
         .{ .kind = .score_top_k },
@@ -8608,6 +8800,9 @@ fn admitMatchAllSortCandidates(
     return .{ .items = try admission.items.toOwnedSlice(alloc) };
 }
 
+// Only the producer can attest that a short cursor page exhausted the
+// ordered input. Total hits includes matches on the other side of the
+// cursor. Never infer exhaustion in the coordinator from that count.
 fn sortAndPageMatchAllCandidatesAlloc(
     alloc: Allocator,
     req: types.SearchRequest,
@@ -8766,6 +8961,7 @@ fn sortAndPageMatchAllCandidatesAlloc(
     return .{
         .alloc = alloc,
         .hits = selected,
+        .ordered_window_complete = true,
         .total_hits = @intCast(@min(candidates.items.len, @as(usize, std.math.maxInt(u32)))),
         .sort_profile = if (collect_sort_profile) sortResultProfile(effective_req, plan, native_loader != null, profile) else null,
         .graph_results = &.{},
@@ -9007,6 +9203,7 @@ fn sortAndPageMatchAllCandidateStreamAlloc(
     return .{
         .alloc = alloc,
         .hits = selected,
+        .ordered_window_complete = !stream_stats.stopped_early and options.primary_key_stop_before == null,
         .total_hits = stream_ctx.total_hits,
         .total_hits_relation = if (stream_stats.stopped_early or options.primary_key_stop_before != null) .gte else .exact,
         .sort_profile = if (collect_sort_profile) sortResultProfile(effective_req, plan, native_loader != null, profile) else null,
@@ -9172,6 +9369,7 @@ fn sortAndPageMatchAllIdSeekAlloc(
         .hits = hits,
         .total_hits = @intCast(@min(stats.accepted_count, @as(usize, std.math.maxInt(u32)))),
         .total_hits_relation = if (stats.stopped_early or reverse) .gte else .exact,
+        .ordered_window_complete = !stats.stopped_early and !reverse,
         .sort_profile = if (collect_sort_profile) sortResultProfile(effective_req, plan, false, profile) else null,
         .graph_results = &.{},
     };
@@ -10217,7 +10415,7 @@ fn sortAndPageMatchAllSortedSegmentsAlloc(
     native_loader: NativeSortValueLoader,
     membership: ?*const SortedSegmentDocMembership,
 ) !types.SearchResult {
-    const snapshot = text_entry.persistent.acquireSnapshot();
+    const snapshot = text_entry.persistent.acquireQuerySnapshot();
     defer snapshot.release();
     return sortAndPageMatchAllSortedSnapshotAlloc(alloc, req, executor, constraints, snapshot, plan, native_loader, membership);
 }
@@ -10419,6 +10617,7 @@ fn sortAndPageMatchAllSortedSnapshotAlloc(
         .hits = hits,
         .total_hits = @intCast(@min(selected_count, @as(usize, std.math.maxInt(u32)))),
         .total_hits_relation = if (stopped_early or heap.items.len > 0) .gte else .exact,
+        .ordered_window_complete = !stopped_early and heap.items.len == 0,
         .sort_profile = if (collect_sort_profile) sortResultProfile(effective_req, plan, true, profile) else null,
         .graph_results = &.{},
     };
@@ -12011,7 +12210,7 @@ pub fn graphIndexedPredicateAlloc(
     const has_range = hasStoredStandardRange(search_query);
     const complete_source = entry.coversPrimaryDocuments() and entry.source_artifact_names.len == 0;
     const projection_current = if (has_range or (complete_source and try patternFilterContainsMatch(parsed, 0))) try isRangeProjectionCurrent(executor, a, entry.config.name) else false;
-    const snapshot = entry.persistent.acquireSnapshot();
+    const snapshot = entry.persistent.acquireQuerySnapshot();
     defer snapshot.release();
     var deletion_hash = std.hash.Wyhash.init(0);
     for (snapshot.segments) |seg| {
@@ -12635,7 +12834,7 @@ fn collectMixedStructuredFilterAlloc(
     const policy_has_range = if (policy_query) |auth| hasStoredStandardRange(auth) else false;
     const projection_current = if (has_range or policy_has_range or requiresAnalyzedMatch(query) or
         (if (policy_query) |auth| requiresAnalyzedMatch(auth) else false)) try isRangeProjectionCurrent(executor, alloc, entry.config.name) else false;
-    const snapshot = entry.persistent.acquireSnapshot();
+    const snapshot = entry.persistent.acquireQuerySnapshot();
     defer snapshot.release();
     var deletions = std.hash.Wyhash.init(0);
     for (snapshot.segments) |seg| {
@@ -13374,7 +13573,7 @@ fn collectSearchQueryResolvedDocSetAlloc(
     var execute_ns: u64 = 0;
     var ordinal_ns: u64 = 0;
     const snapshot_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-    const snapshot = text_entry.persistent.acquireSnapshot();
+    const snapshot = text_entry.persistent.acquireQuerySnapshot();
     defer snapshot.release();
     var values = ValueExecution{ .a = alloc, .scope = text_entry.valueProjectionScope(), .snapshot = snapshot, .req = if (logical) |l| l.request else .{}, .load_ctx = executor.ctx, .load = executor.load_stored, .load_many = executor.load_many_stored_values, .open_projected = executor.open_logical_sources };
     defer values.deinit();
@@ -13472,6 +13671,68 @@ fn collectSearchQueryResolvedDocSetAlloc(
     return resolved;
 }
 
+/// A published statement can only claim predicates that are entirely
+/// resolved against its pinned index. Missing coverage must never broaden
+/// an inclusion or silently remove an exclusion.
+/// Resolve the parent predicate once. The native ordinal producer intersects
+/// posting candidates without scanning unrelated members or sharing doc nums.
+pub fn pinnedParentOrdinals(alloc: Allocator, req: types.SearchRequest, parent: *const PinnedTextSource, json: []const u8) !doc_set.ResolvedDocSet {
+    var eligible = try pinnedTextPredicate(alloc, req, parent, json);
+    defer eligible.deinit();
+    var ordinals = roaring.RoaringBitmap.init(alloc);
+    errdefer ordinals.deinit();
+    var iter = eligible.bitmap.iterator();
+    while (iter.next()) |doc| {
+        try checkSearchRequestDeadline(req);
+        try ordinals.add(try parent.snapshot.docOrdinal(doc) orelse return error.UnsupportedQueryRequest);
+    }
+    return .{ .ordinal_bitmap = ordinals };
+}
+
+pub fn pinnedTextPredicate(alloc: Allocator, req: types.SearchRequest, source: *const PinnedTextSource, json: []const u8) !IndexedTextPredicate {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const filter = (try exactTextFilter(arena.allocator(), req, source.snapshot, source.text_analysis, source.runtime_schema, json)) orelse return error.UnsupportedQueryRequest;
+    return .{ .bitmap = try source.snapshot.executeFilterBitmap(alloc, filter) };
+}
+
+fn exactTextFilter(
+    arena_alloc: Allocator,
+    req: types.SearchRequest,
+    snapshot: *const index_mod.IndexSnapshot,
+    analysis: introducer_mod.TextAnalysisConfig,
+    schema: ?runtime_schema_mod.TableSchema,
+    filter_query_json: []const u8,
+) !?query_mod.Filter {
+    const cached = filter_predicate.cachedFor(req.parsed_filter, req.parsed_exclusion, filter_query_json);
+    const parsed = filter_predicate.patternTreeFor(arena_alloc, cached, filter_query_json) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    if (patternFilterValueHasRole(parsed)) return null;
+    const search_query = patternFilterValueToSearchQuery(arena_alloc, parsed, analysis, schema) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+
+    if (hasStoredStandardRange(search_query) or containsPrimaryIds(search_query)) return null;
+
+    if (!(try searchQueryCanUseSnapshotWithControl(
+        snapshot,
+        search_query,
+        analysis,
+        schema,
+        false,
+        .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
+    ))) return null;
+
+    const filter = search_mod.searchQueryToFilterArena(arena_alloc, search_query) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    return filter.withControl(.{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns });
+}
+
 fn collectStructuredFilterTextDocNumsAlloc(
     alloc: Allocator,
     req: types.SearchRequest,
@@ -13482,32 +13743,12 @@ fn collectStructuredFilterTextDocNumsAlloc(
     executor.lockAnalysis(text_entry);
     defer text_entry.unlockAnalysisShared();
 
+    const snapshot = text_entry.persistent.acquireQuerySnapshot();
+    defer snapshot.release();
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const arena_alloc = arena.allocator();
-    const cached = filter_predicate.cachedFor(req.parsed_filter, req.parsed_exclusion, filter_query_json);
-    const parsed = filter_predicate.patternTreeFor(arena_alloc, cached, filter_query_json) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return null,
-    };
-    if (patternFilterValueHasRole(parsed)) return null;
-    const search_query = patternFilterValueToSearchQuery(arena_alloc, parsed, text_entry.text_analysis, text_entry.runtime_schema) catch return null;
-
-    if (hasStoredStandardRange(search_query) or containsPrimaryIds(search_query)) return null;
-
-    const snapshot = text_entry.persistent.acquireSnapshot();
-    defer snapshot.release();
-    if (!(try searchQueryCanUseSnapshotWithControl(
-        snapshot,
-        search_query,
-        text_entry.text_analysis,
-        text_entry.runtime_schema,
-        false,
-        .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
-    ))) return null;
-
-    const filter = search_mod.searchQueryToFilterArena(arena_alloc, search_query) catch return null;
-    const doc_nums = try snapshot.executeFilter(alloc, filter.withControl(.{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns }));
+    const filter = (try exactTextFilter(arena.allocator(), req, snapshot, text_entry.text_analysis, text_entry.runtime_schema, filter_query_json)) orelse return null;
+    const doc_nums = try snapshot.executeFilter(alloc, filter);
     if (doc_nums.len == 0) {
         alloc.free(doc_nums);
         return .none;
@@ -13591,7 +13832,7 @@ fn collectStructuredFilterDocIdsAlloc(
 
     if (hasStoredStandardRange(search_query)) return null;
 
-    const snapshot = text_entry.persistent.acquireSnapshot();
+    const snapshot = text_entry.persistent.acquireQuerySnapshot();
     defer snapshot.release();
     if (!(try searchQueryCanUseSnapshotWithControl(
         snapshot,
@@ -15718,7 +15959,7 @@ fn deriveNativeDenseConstraintsAlloc(
         if (doc_constraints.filter_doc_nums.len > 0) {
             const phase_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
             mapped = try denseVectorIdsForDocNumsAlloc(alloc, doc_constraints.filter_doc_nums, executor, index_name);
-            if (!member_backed and doc_constraints.filter_doc_nums_owned and doc_constraints.filter_doc_nums.len <= 65536) {
+            if (!member_backed and doc_constraints.filter_doc_nums_owned and mapped.len == doc_constraints.filter_doc_nums.len and doc_constraints.filter_doc_nums.len <= 65536) {
                 out.ordinal_hint.ordinals = doc_constraints.filter_doc_nums;
                 doc_constraints.filter_doc_nums_owned = false;
             }
@@ -16113,6 +16354,9 @@ fn returnModeRequiresUnitGrouping(return_mode: types.ReturnMode) bool {
     return return_mode == .unit or return_mode == .unit_with_chunks;
 }
 
+pub const simpleTextQuery = control_contract.simpleTextQuery;
+pub const hasStatementText = control_contract.hasStatementText;
+
 pub fn searchText(
     alloc: Allocator,
     req: types.SearchRequest,
@@ -16122,24 +16366,13 @@ pub fn searchText(
     return switch (req.query) {
         .match_none => try dispatcher.func(dispatcher.ctx, alloc, req, .{ .match_none = {} }),
         .match_all => try dispatcher.func(dispatcher.ctx, alloc, req, .{ .match_all = {} }),
-        .phrase => |phrase| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .phrase = .{
-            .field = phrase.field,
-            .terms = phrase.terms,
-            .max_edits = phrase.max_edits,
-            .auto_fuzzy = phrase.auto_fuzzy,
-            .boost = phrase.boost,
-        } }),
+        .phrase, .term, .match => try dispatcher.func(dispatcher.ctx, alloc, req, simpleTextQuery(req.query).?),
         .multi_phrase => |phrase| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .multi_phrase = .{
             .field = phrase.field,
             .terms = phrase.terms,
             .max_edits = phrase.max_edits,
             .auto_fuzzy = phrase.auto_fuzzy,
             .boost = phrase.boost,
-        } }),
-        .term => |term| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .term = .{
-            .field = term.field,
-            .term = term.term,
-            .boost = term.boost,
         } }),
         .fuzzy => |fuzzy| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .fuzzy = .{
             .field = fuzzy.field,
@@ -16207,12 +16440,6 @@ pub fn searchText(
             .relation = geo_shape.relation,
             .polygons = geo_shape.polygons,
             .boost = geo_shape.boost,
-        } }),
-        .match => |match| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .match = .{
-            .field = match.field,
-            .text = match.text,
-            .analyzer = match.analyzer,
-            .boost = match.boost,
         } }),
         .match_phrase => |phrase| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .match_phrase = .{
             .field = phrase.field,
@@ -17066,6 +17293,9 @@ fn sortAndPageTextDocValueCandidatesAlloc(
         .hits = selected,
         .total_hits = boundedU32(visible_candidate_count),
         .total_hits_relation = if (visible_candidate_count > std.math.maxInt(u32) or (ordered != null and bitmap != null and !bitmap.?.cardinality_exact)) .gte else .exact,
+        // A postings scan drains its iterator even when the cursor skips
+        // most matches. A sorted accelerator can stop at a page boundary.
+        .ordered_window_complete = ordered == null or (ordered_exhausted and ordered_tile_at == ordered_tile_len),
         .sort_profile = if (collect_sort_profile) sortResultProfile(effective_req, plan, true, profile) else null,
         .graph_results = &.{},
     };
@@ -17457,6 +17687,40 @@ fn scoreWindowCandidates(
     return hits[0..kept];
 }
 
+/// Native text collectors may break score ties by local ordinal. Fusion
+/// consumes ranks, so complete the boundary tie on this same reader before
+/// selecting the public-ID prefix used by both shard and local reductions.
+pub fn searchFusionText(a: Allocator, req: types.SearchRequest, term: types.TextQuery, executor: SearchTextQueryExecutor, exhaustive: bool) !types.SearchResult {
+    if (req.order_by.len != 0 or req.offset != 0 or req.limit == 0 or req.count_only or req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit)
+        return searchTextQuery(a, req, term, executor);
+    const ceiling = @max(req.limit, groupedCandidateBudget());
+    var candidate = req;
+    if (!exhaustive) candidate.limit = @min(ceiling, req.limit +| 1);
+    while (true) {
+        try checkSearchRequestDeadline(req);
+        var page = try searchTextQuery(a, candidate, term, executor);
+        errdefer page.deinit();
+        const complete = page.total_hits_relation == .exact and page.total_hits <= page.hits.len;
+        if (!exhaustive and !complete and page.hits.len >= req.limit and
+            page.hits[req.limit - 1].score == page.hits[page.hits.len - 1].score)
+        {
+            if (candidate.limit >= ceiling) return error.QueryCandidateBudgetExceeded;
+            candidate.limit = @min(ceiling, candidate.limit *| 2);
+            page.deinit();
+            continue;
+        }
+        std.mem.sort(types.SearchHit, page.hits, {}, struct {
+            fn less(_: void, lhs: types.SearchHit, rhs: types.SearchHit) bool {
+                const l = lhs.score orelse 0;
+                const r = rhs.score orelse 0;
+                return if (l == r) std.mem.lessThan(u8, lhs.id, rhs.id) else l > r;
+            }
+        }.less);
+        if (page.hits.len > req.limit) try pageCapturedWindow(&page, 0, req.limit);
+        return page;
+    }
+}
+
 pub fn searchTextQuery(
     alloc: Allocator,
     req: types.SearchRequest,
@@ -17486,7 +17750,7 @@ pub fn searchTextQuery(
         const entry = (try executor.text_index_entry(executor.ctx, effective_req.index_name)) orelse break :local_source null;
         entry.lockAnalysisShared();
         pinned_analysis = entry;
-        break :local_source @as(?PinnedTextSource, .{ .snapshot = entry.persistent.acquireSnapshot(), .name = entry.config.name, .text_analysis = entry.text_analysis, .runtime_schema = entry.runtime_schema, .value_projection_scope = entry.valueProjectionScope(), .owner = entry, .release_owner = PinnedTextSource.releaseLocal });
+        break :local_source @as(?PinnedTextSource, .{ .snapshot = entry.persistent.acquireQuerySnapshot(), .name = entry.config.name, .text_analysis = entry.text_analysis, .runtime_schema = entry.runtime_schema, .value_projection_scope = entry.valueProjectionScope(), .owner = entry, .release_owner = PinnedTextSource.releaseLocal });
     }) orelse return switch (text_query) {
         .match_all => executor.search_match_all(executor.ctx, alloc, effective_req),
         // Match-none is an index-independent empty relation. Requiring a text
@@ -17516,7 +17780,21 @@ pub fn searchTextQuery(
     // filter through to postprocess unresolved; applyStoredSearchPatternFilters
     // matches it against each hit's resolved parent id instead.
     const member_mode_for_filter = effective_req.return_mode == .member or effective_req.return_mode == .chunk;
-    const suppress_native_resolved_doc_filter = chunk_backed and member_mode_for_filter;
+    const suppress_native_resolved_doc_filter = chunk_backed and member_mode_for_filter and executor.pinned_parent_ordinal == null;
+    var selected_parent: doc_set.ResolvedDocFilter = .{};
+    var selected_ordinal: [1]u32 = undefined;
+    if (executor.pinned_parent_ordinal) |ordinal| {
+        // The selected parent and these members share an ordinal namespace.
+        // Keep ordinary member filters on their parent-aware residual path.
+        if (!chunk_backed or effective_req.return_mode != .chunk or
+            effective_req.resolved_doc_filter != null or effective_req.resolved_text_doc_filter != null or
+            effective_req.filter_query_json.len != 0 or effective_req.exclusion_query_json.len != 0 or
+            effective_req.filter_doc_ids_positive or effective_req.filter_doc_ids.len != 0 or effective_req.exclude_doc_ids.len != 0 or
+            !try text_source.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
+        selected_ordinal[0] = ordinal;
+        selected_parent.include = .{ .ordinals = &selected_ordinal };
+        effective_req.resolved_doc_filter = &selected_parent;
+    }
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -18580,10 +18858,60 @@ test "text doc id conversion resolves source ids to derived artifacts" {
     try std.testing.expectEqualSlices(u32, &.{0}, mapped);
 }
 
+/// Collect BM25 corpus statistics against the same retained postings,
+/// analyzer and deletion mask as the ranked statement. Only a resolved
+/// visibility filter can safely restrict the corpus without a live lookup.
+pub fn collectPinnedSearchRequestTextStats(
+    alloc: Allocator,
+    req: types.SearchRequest,
+    source: *const PinnedTextSource,
+) ![]const distributed_stats_mod.TextFieldStats {
+    try checkSearchRequestDeadline(req);
+    if (req.full_text_queries.len > 1 or (req.full_text_queries.len != 0 and req.full_text != null) or
+        req.resolved_text_doc_filter != null or req.native_key_predicate != null or req.value_search_scope != null or
+        req.filter_doc_ids_positive or req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0 or
+        req.filter_ids.len != 0 or req.exclude_ids.len != 0 or req.filter_prefix.len != 0 or req.doc_filter_bindings.len != 0 or
+        req.authorization_filter_query_json.len != 0 or req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or
+        req.filter_text != null or req.exclusion_text != null) return error.UnsupportedQueryRequest;
+    const index = if (req.full_text_queries.len == 1 and req.full_text_queries[0].index_name.len != 0)
+        req.full_text_queries[0].index_name
+    else
+        req.index_name orelse source.name;
+    if (index.len != 0 and !std.mem.eql(u8, index, source.name)) return error.UnsupportedQueryRequest;
+    if (req.resolved_doc_filter) |raw| {
+        const filter: *const doc_set.ResolvedDocFilter = @ptrCast(@alignCast(raw));
+        if (filter.hasLegacy()) return error.UnsupportedQueryRequest;
+        if ((filter.include == .ordinals or filter.include == .ordinal_bitmap or filter.exclude == .ordinals or filter.exclude == .ordinal_bitmap) and
+            !try source.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
+    }
+
+    const Control = struct {
+        request: *const types.SearchRequest,
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try checkSearchRequestDeadline(self.request.*);
+        }
+        fn noLookup(_: ?*anyopaque, _: ?[]const u8) anyerror!?*index_manager_mod.IndexManager.TextIndex {
+            return error.UnsupportedQueryRequest;
+        }
+    };
+    var control = Control{ .request = &req };
+    return collectRequestStats(alloc, req, .{ .ctx = null, .text_index_entry = Control.noLookup, .checkpoint = .{ .ptr = &control, .call = Control.check } }, source);
+}
+
 pub fn collectSearchRequestTextStats(
     alloc: Allocator,
     req: types.SearchRequest,
     executor: SearchTextStatsExecutor,
+) ![]const distributed_stats_mod.TextFieldStats {
+    return collectRequestStats(alloc, req, executor, null);
+}
+
+fn collectRequestStats(
+    alloc: Allocator,
+    req: types.SearchRequest,
+    executor: SearchTextStatsExecutor,
+    pinned: ?*const PinnedTextSource,
 ) ![]const distributed_stats_mod.TextFieldStats {
     var stats_map = std.StringHashMapUnmanaged(SearchRequestTextStatEntry){};
     defer {
@@ -18598,7 +18926,14 @@ pub fn collectSearchRequestTextStats(
         stats_map.deinit(alloc);
     }
 
-    if (req.full_text_queries.len == 0) {
+    if (pinned) |source| {
+        const query = if (req.full_text_queries.len == 1) req.full_text_queries[0].query else req.full_text;
+        if (query) |term| {
+            try collectTextQueryTerms(alloc, &stats_map, source.name, term, source.text_analysis, source.runtime_schema);
+        } else if (isTextQuery(req.query) and !isDefaultMatchAll(req.query)) {
+            try collectQueryTerms(alloc, &stats_map, source.name, req.query, source.text_analysis, source.runtime_schema);
+        }
+    } else if (req.full_text_queries.len == 0) {
         if (req.full_text) |text_query| {
             const text_entry = (try executor.text_index_entry(executor.ctx, req.index_name)) orelse return &.{};
             {
@@ -18647,13 +18982,22 @@ pub fn collectSearchRequestTextStats(
     if (req.resolved_doc_filter) |raw| {
         for (requests) |*request| request.resolved_doc_filter = @ptrCast(@alignCast(raw));
     }
-    return try collectExplicitTextStats(alloc, requests, executor);
+    return collectExplicitStatsAt(alloc, requests, executor, pinned);
 }
 
 pub fn collectExplicitTextStats(
     alloc: Allocator,
     requests: []const ExplicitTextStatRequest,
     executor: SearchTextStatsExecutor,
+) ![]const distributed_stats_mod.TextFieldStats {
+    return collectExplicitStatsAt(alloc, requests, executor, null);
+}
+
+fn collectExplicitStatsAt(
+    alloc: Allocator,
+    requests: []const ExplicitTextStatRequest,
+    executor: SearchTextStatsExecutor,
+    pinned: ?*const PinnedTextSource,
 ) ![]const distributed_stats_mod.TextFieldStats {
     if (requests.len == 0) return &.{};
     const out = try alloc.alloc(distributed_stats_mod.TextFieldStats, requests.len);
@@ -18664,9 +19008,12 @@ pub fn collectExplicitTextStats(
     }
 
     for (requests, 0..) |request, i| {
-        const text_entry = (try executor.text_index_entry(executor.ctx, request.index_name)) orelse return error.IndexNotFound;
-        const snapshot = text_entry.persistent.acquireSnapshot();
-        defer snapshot.release();
+        try executor.check();
+        const snapshot = if (pinned) |source| source.snapshot else current: {
+            const entry = (try executor.text_index_entry(executor.ctx, request.index_name)) orelse return error.IndexNotFound;
+            break :current entry.persistent.acquireQuerySnapshot();
+        };
+        defer if (pinned == null) snapshot.release();
         if (request.resolved_doc_filter) |filter| {
             out[i] = try collectFilteredExplicitTextStats(alloc, snapshot, request, filter, executor);
             initialized += 1;
@@ -18679,6 +19026,7 @@ pub fn collectExplicitTextStats(
             if (term_doc_freqs.len > 0) alloc.free(term_doc_freqs);
         }
         for (request.terms, 0..) |term, term_index| {
+            try executor.check();
             term_doc_freqs[term_index] = try text_stats_ownership.termDocFreq(alloc, snapshot, request.field, term);
             initialized_terms += 1;
         }
@@ -18690,6 +19038,7 @@ pub fn collectExplicitTextStats(
         };
         initialized += 1;
     }
+    try executor.check();
     return out;
 }
 
@@ -18721,30 +19070,32 @@ fn collectFilteredExplicitTextStats(
     var selected_doc_keys = std.ArrayListUnmanaged([]const u8).empty;
     defer freeDocIdArrayList(alloc, &selected_doc_keys);
     var doc_offset: u32 = 0;
-    for (snapshot.segments, 0..) |_, segment_index| {
-        var segment_lease = try snapshot.leaseSegment(segment_index);
-        defer segment_lease.deinit();
-        const seg = segment_lease.entry;
-        try executor.check();
-        {
-            seg.shared.lockDeletionShared();
-            defer seg.shared.unlockDeletionShared();
-            for (0..seg.reader.doc_count) |local_doc_usize| {
-                if (local_doc_usize % 256 == 0) try executor.check();
-                const local_doc: u32 = @intCast(local_doc_usize);
-                if (seg.shared.deleted) |deleted| {
-                    if (deleted.contains(local_doc)) continue;
+    if (executor.load_many_stored != null) {
+        for (snapshot.segments, 0..) |_, segment_index| {
+            var segment_lease = try snapshot.leaseSegment(segment_index);
+            defer segment_lease.deinit();
+            const seg = segment_lease.entry;
+            try executor.check();
+            {
+                seg.shared.lockDeletionShared();
+                defer seg.shared.unlockDeletionShared();
+                for (0..seg.reader.doc_count) |local_doc_usize| {
+                    if (local_doc_usize % 256 == 0) try executor.check();
+                    const local_doc: u32 = @intCast(local_doc_usize);
+                    if (seg.shared.deleted) |deleted| {
+                        if (deleted.contains(local_doc)) continue;
+                    }
+                    const doc_id = doc_offset + local_doc;
+                    identity_scratch.reset();
+                    if (!(try docAllowedByResolvedFilter(identity_scratch.allocator(), snapshot, doc_id, filter))) continue;
+                    global_doc_count += 1;
+                    identity_scratch.reset();
+                    const stored = .{ .id = (try snapshot.storedIdScoped(identity_scratch.allocator(), doc_id)) orelse continue };
+                    try appendOwnedDocIdUnchecked(alloc, &selected_doc_keys, stored.id);
                 }
-                const doc_id = doc_offset + local_doc;
-                identity_scratch.reset();
-                if (!(try docAllowedByResolvedFilter(identity_scratch.allocator(), snapshot, doc_id, filter))) continue;
-                global_doc_count += 1;
-                identity_scratch.reset();
-                const stored = .{ .id = (try snapshot.storedIdScoped(identity_scratch.allocator(), doc_id)) orelse continue };
-                try appendOwnedDocIdUnchecked(alloc, &selected_doc_keys, stored.id);
             }
+            doc_offset += seg.reader.doc_count;
         }
-        doc_offset += seg.reader.doc_count;
     }
 
     // Product text segments retain document IDs but intentionally omit the
@@ -18794,6 +19145,7 @@ fn collectFilteredExplicitTextStats(
                     }
                     identity_scratch.reset();
                     if (try docAllowedByResolvedFilter(identity_scratch.allocator(), snapshot, doc_offset + local_doc, filter)) {
+                        global_doc_count += 1;
                         try allowed_local_docs.add(local_doc);
                     }
                 }
@@ -18882,7 +19234,7 @@ pub fn collectExplicitBackgroundTextStats(
 
     for (requests, 0..) |request, i| {
         const text_entry = (try executor.text_index_entry(executor.ctx, request.index_name)) orelse return error.IndexNotFound;
-        const snapshot = text_entry.persistent.acquireSnapshot();
+        const snapshot = text_entry.persistent.acquireQuerySnapshot();
         defer snapshot.release();
         var background_result = try executeBackgroundQuery(alloc, snapshot, request.background_query);
         defer background_result.deinit();
@@ -23874,6 +24226,7 @@ fn sortAndPageMatchAllOrdinalDocValueCandidatesAlloc(
     var out = types.SearchResult{
         .alloc = alloc,
         .hits = selected,
+        .ordered_window_complete = true,
         .total_hits = total_hits,
         .total_hits_relation = .exact,
         .sort_profile = if (collect_sort_profile) sortResultProfile(effective_req, plan, true, profile) else null,
@@ -24284,7 +24637,7 @@ pub fn searchMatchAll(
             );
             return error.UnsupportedQueryRequest;
         };
-        const sort_snapshot = text_entry.persistent.acquireSnapshot();
+        const sort_snapshot = text_entry.persistent.acquireQuerySnapshot();
         defer sort_snapshot.release();
         if (sortedSegmentSelectiveFilterDocValuesDecision(postprocess_req, &native_constraints, sort_snapshot)) |cost_decision| {
             applySortCostModelDecision(&planned_sort, cost_decision);
@@ -24382,7 +24735,7 @@ pub fn searchMatchAll(
         };
         var ordinal_to_text_doc_id = std.AutoHashMapUnmanaged(doc_set.DocOrdinal, u32).empty;
         defer ordinal_to_text_doc_id.deinit(alloc);
-        const sort_snapshot = text_entry.persistent.acquireSnapshot();
+        const sort_snapshot = text_entry.persistent.acquireQuerySnapshot();
         defer sort_snapshot.release();
         const has_legacy = native_constraints.legacy_filter != .none or native_constraints.legacy_exclude != .none or
             native_constraints.filter_doc_ids.len != 0 or native_constraints.exclude_doc_ids.len != 0;
@@ -24557,6 +24910,9 @@ pub fn searchMatchAll(
 
         if (postprocess_req.order_by.len > 0) {
             try sortAndPageSearchResultInPlace(&filtered, postprocess_req, executor.ctx, executor.load_stored, sort_plan, native_sort_loader);
+            // The complete candidate set was filtered before paging. The
+            // corpus total still counts rows discarded by the cursor.
+            filtered.ordered_window_complete = filtered.total_hits_relation == .exact;
             filtered_owned = false;
             errdefer filtered.deinit();
             if (postprocess_req.include_stored) {
@@ -34989,6 +35345,271 @@ test "text score query exposes score top k sort profile" {
     try std.testing.expectEqualStrings("{\"body\":\"primary:doc:a\"}", source_result.hits[0].stored_data.?);
 }
 
+test "published text query pins documents during concurrent replacement" {
+    try testPublishedText(false);
+    try testPublishedText(true);
+}
+fn testPublishedText(comptime use_lite: bool) !void {
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/text-generation", .{tmp.sub_path});
+    defer alloc.free(path);
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+
+    var persistent = try persistent_mod.PersistentIndex.open(alloc, .{
+        .path = path_z.ptr,
+        .main_backend = .lsm_memory,
+    });
+    var persistent_owned = true;
+    errdefer if (persistent_owned) persistent.close();
+
+    const text_fields_alpha = [_]introducer_mod.TextField{.{ .field_name = "body", .text = "alpha" }};
+    const docs = [_]introducer_mod.TextDocument{
+        .{
+            .id = "doc:a",
+            .stored_data = "{\"body\":\"alpha\"}",
+            .text_fields = &text_fields_alpha,
+            .doc_ordinal = 101,
+        },
+        .{
+            .id = "doc:b",
+            .stored_data = "{\"body\":\"alpha\"}",
+            .text_fields = &text_fields_alpha,
+            .doc_ordinal = 102,
+        },
+    };
+    const segment = try introducer_mod.buildSegmentFromTextWithAnalysisOptions(alloc, &docs, &analysis_mod.default_analyzer, .{}, .{});
+    defer alloc.free(segment);
+    try persistent.writer.addSegment(segment);
+
+    var apply_mutex = std.atomic.Mutex.unlocked;
+    var text_entry = index_manager_mod.IndexManager.TextIndex{
+        .io = std.Options.debug_io,
+        .apply_mutex = &apply_mutex,
+        .config = .{ .name = "ft", .kind = .full_text, .config_json = "{}" },
+        .chunk_name = null,
+        .text_analysis = .{},
+        .runtime_schema = .{},
+        .rebuild_root_path = "",
+        .persistent = persistent,
+    };
+    persistent_owned = false;
+    defer text_entry.persistent.close();
+
+    const Harness = struct {
+        reader: *PublishedText.Reader = undefined,
+        store: *docstore_mod.DocStore,
+        persistent: *persistent_mod.PersistentIndex,
+        pool: *PublishedText.Pool,
+        advanced: bool = false,
+
+        fn bind(self: *@This(), reader: *PublishedText.Reader) !SearchTextQueryExecutor {
+            self.reader = reader;
+            return .{
+                .ctx = self,
+                .acquire_text_source = @This().acquireSource,
+                .text_index_entry = @This().noLocalEntry,
+                .text_index_is_chunk_backed = @This().textIndexIsChunkBacked,
+                .search_match_all = @This().searchMatchAll,
+                .project_stored_search = @This().projectStoredSearch,
+                .load_stored = @This().loadStored,
+                .postprocess = @This().postprocess,
+            };
+        }
+        fn unbind(self: *@This()) void {
+            self.reader = undefined;
+        }
+        fn acquireSource(ctx: ?*anyopaque, name: ?[]const u8) !?PinnedTextSource {
+            const h: *@This() = @ptrCast(@alignCast(ctx.?));
+            return try h.reader.acquireSource(name);
+        }
+        fn noLocalEntry(_: ?*anyopaque, _: ?[]const u8) !?*index_manager_mod.IndexManager.TextIndex {
+            return null;
+        }
+
+        fn textIndexIsChunkBacked(
+            _: ?*anyopaque,
+            _: Allocator,
+            _: ?[]const u8,
+        ) anyerror!bool {
+            return false;
+        }
+
+        fn searchMatchAll(
+            _: ?*anyopaque,
+            _: Allocator,
+            _: types.SearchRequest,
+        ) anyerror!types.SearchResult {
+            return error.UnexpectedTestCall;
+        }
+
+        fn projectStoredSearch(
+            _: ?*anyopaque,
+            project_alloc: Allocator,
+            _: types.SearchRequest,
+            _: []const u8,
+            raw: []const u8,
+        ) anyerror![]u8 {
+            return try project_alloc.dupe(u8, raw);
+        }
+
+        fn ingest(store: *docstore_mod.DocStore, pool: *PublishedText.Pool, index: *persistent_mod.PersistentIndex) !void {
+            var replay: PublishedText.Replay = .{ .pool = pool };
+            defer replay.close();
+            for (3..131) |revision| {
+                var buf: [32]u8 = undefined;
+                const value = try std.fmt.bufPrint(&buf, "version-{d}", .{revision});
+                try store.put("doc:a", value);
+                replay.committed(revision);
+                if (revision % 8 != 2) continue;
+                try replay.capture(store);
+                var source = try (PinnedTextSource{ .snapshot = try index.writer.acquireStatementSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = .{} }).share(std.testing.allocator);
+                errdefer source.deinit();
+                try std.testing.expect(!try replay.completed(source, revision));
+            }
+        }
+
+        fn replace(h: *@This()) !void {
+            var replay: PublishedText.Replay = .{ .pool = h.pool };
+            defer replay.close();
+            try h.store.putBatch(&.{.{ .key = "doc:a", .value = "changed" }}, &.{"doc:b"});
+            replay.committed(2);
+            try replay.capture(h.store);
+            try replay.capture(h.store);
+            _ = try h.persistent.writer.deleteById("doc:b");
+            var source = try (PinnedTextSource{ .snapshot = try h.persistent.writer.acquireStatementSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = .{} }).share(std.testing.allocator);
+            errdefer source.deinit();
+            try std.testing.expectError(error.IncompatibleReadRevision, replay.completed(source, 1));
+            try std.testing.expect(!try replay.completed(source, 2));
+        }
+        fn loadStored(ctx: ?*anyopaque, a: Allocator, key: []const u8) !?[]u8 {
+            const h: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (!h.advanced) {
+                h.advanced = true;
+                var writer = try std.testing.io.concurrent(@This().replace, .{h});
+                // Do not release the first reader until the writer has
+                // installed its successor on an independent thread.
+                try writer.await(std.testing.io);
+            }
+            return try a.dupe(u8, try h.reader.txn.get(key));
+        }
+
+        fn postprocess(
+            _: ?*anyopaque,
+            _: Allocator,
+            _: types.SearchRequest,
+            result: types.SearchResult,
+            _: bool,
+        ) anyerror!types.SearchResult {
+            return result;
+        }
+    };
+
+    const dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/primary", .{tmp.sub_path});
+    defer alloc.free(dir);
+    var backend = if (use_lite) try @import("../../lite/docstore.zig").Store.createWithOptions(alloc, dir, .{ .io = std.testing.io, .no_sync = true }) else try @import("../../lsm_backend.zig").Backend.open(alloc, dir, .{ .flush_threshold_bytes = 4096 });
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(alloc, if (use_lite) try backend.runtimeStore(alloc) else try backend.runtimeStore(alloc, .{}));
+    defer store.close();
+    try store.put("doc:a", "original");
+    try store.put("doc:b", "original");
+    const original = try text_entry.persistent.writer.acquireStatementSnapshot();
+    defer original.release();
+    {
+        const sibling = try text_entry.persistent.writer.acquireStatementSnapshot();
+        defer sibling.release();
+        try std.testing.expect(original.segments.len > 0);
+        for (original.segments, sibling.segments) |left, right| try std.testing.expect(left.shared == right.shared);
+    }
+    var pool: PublishedText.Pool = .{ .io = std.testing.io, .budget = 16 << 20 };
+    defer pool.drain();
+    try pool.publish(0, 1, .{ .source = try (PinnedTextSource{ .snapshot = try text_entry.persistent.writer.acquireStatementSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = .{} }).share(alloc), .primary = try store.beginReadTxn(), .text_revision = 1, .primary_revision = 1 }, 1);
+    var harness = Harness{ .pool = &pool, .persistent = &text_entry.persistent, .store = &store };
+    try std.testing.expectError(error.Timeout, PublishedText.query(&pool, alloc, .{ .index_name = "ft", .read_mode = .at_least, .minimum_revision = 2, .execution_deadline_ns = platform_time.monotonicNs() + std.time.ns_per_ms }, .match_all, null, &harness));
+    try std.testing.expectError(error.InvalidQueryRequest, PublishedText.query(&pool, alloc, .{ .index_name = "ft", .read_mode = .snapshot }, .match_all, null, &harness));
+    var read = try PublishedText.query(&pool, alloc, .{ .index_name = "ft", .include_stored = true, .limit = 10 }, .{ .term = .{ .field = "body", .term = "alpha" } }, null, &harness);
+    defer read.result.deinit();
+    try std.testing.expectEqual(@as(u64, 1), read.consistency.read_revision);
+    const remote = read.result;
+
+    try std.testing.expect(harness.advanced);
+    {
+        const updated = try text_entry.persistent.writer.acquireStatementSnapshot();
+        defer updated.release();
+        const sibling = try text_entry.persistent.writer.acquireStatementSnapshot();
+        defer sibling.release();
+        var changed: usize = 0;
+        for (original.segments, updated.segments, sibling.segments) |before, after, again| {
+            try std.testing.expect(after.shared == again.shared);
+            if (before.liveDocCount() != after.liveDocCount()) {
+                try std.testing.expect(before.shared != after.shared);
+                changed += 1;
+            } else try std.testing.expect(before.shared == after.shared);
+        }
+        try std.testing.expectEqual(@as(usize, 1), changed);
+    }
+    try std.testing.expect(pool.peak > pool.used and pool.used > @sizeOf(PublishedText));
+
+    try std.testing.expectEqual(@as(usize, 2), remote.hits.len);
+    for (remote.hits) |hit| try std.testing.expectEqualStrings("original", hit.stored_data.?);
+    var refreshed = try PublishedText.query(&pool, alloc, .{ .index_name = "ft", .read_mode = .at_least, .minimum_revision = 2, .include_stored = true, .limit = 10 }, .{ .term = .{ .field = "body", .term = "alpha" } }, null, &harness);
+    defer refreshed.result.deinit();
+    try std.testing.expectEqual(@as(u64, 2), refreshed.consistency.read_revision);
+    try std.testing.expect(refreshed.consistency.caught_up);
+    try std.testing.expectEqual(@as(usize, 1), refreshed.result.hits.len);
+    try std.testing.expectEqualStrings("changed", refreshed.result.hits[0].stored_data.?);
+    var next = try PublishedText.Reader.open(&pool, .{ .at_least = 2 }, .none);
+    defer next.close();
+    try std.testing.expectEqualStrings("changed", try next.txn.get("doc:a"));
+    try std.testing.expectError(error.NotFound, next.txn.get("doc:b"));
+
+    // Deliberately keep revision 2 pinned across the entire writer run.
+    const benchmark = getenv("ANTFLY_BENCH_PUBLISHED_READS") != null;
+    const req: types.SearchRequest = .{ .index_name = "ft", .include_stored = true, .limit = 10 };
+    const term: types.TextQuery = .{ .term = .{ .field = "body", .term = "alpha" } };
+    for ([_]enum { bound, published, mixed }{ .bound, .published, .mixed }) |mode| {
+        if (!benchmark and mode != .mixed) continue;
+        var writer = if (mode == .mixed) try std.testing.io.concurrent(Harness.ingest, .{ &store, &pool, &text_entry.persistent }) else null;
+        defer if (writer) |*task| {
+            _ = task.cancel(std.testing.io) catch {};
+        };
+        var latency: [512]u64 = undefined;
+        const samples = latency[0..if (benchmark) @as(usize, 512) else 32];
+        const start = platform_time.monotonicNs();
+        for (samples) |*ns| {
+            const before = platform_time.monotonicNs();
+            if (mode == .bound) {
+                const bound = try harness.bind(&next);
+                defer harness.unbind();
+                var result = try searchTextQuery(alloc, req, term, bound);
+                defer result.deinit();
+                try std.testing.expectEqualStrings("changed", result.hits[0].stored_data.?);
+            } else {
+                var page = try PublishedText.query(&pool, alloc, req, term, null, &harness);
+                defer page.result.deinit();
+                var expected: [32]u8 = undefined;
+                const value = if (page.consistency.read_revision == 2) "changed" else try std.fmt.bufPrint(&expected, "version-{d}", .{page.consistency.read_revision});
+                try std.testing.expectEqualStrings(value, page.result.hits[0].stored_data.?);
+            }
+            ns.* = platform_time.monotonicNs() - before;
+        }
+        const elapsed = platform_time.monotonicNs() - start;
+        if (writer) |*task| try task.await(std.testing.io);
+        if (benchmark) {
+            std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+            std.debug.print("published_read engine={s} mode={s} qps={d} p99_ns={d} peak_charge={d}\n", .{ if (use_lite) "lite" else "lsm", @tagName(mode), samples.len * std.time.ns_per_s / @max(1, elapsed), samples[(samples.len * 99 - 1) / 100], pool.peak });
+        }
+    }
+    try std.testing.expectEqualStrings("changed", try next.txn.get("doc:a"));
+    var tip = try PublishedText.Reader.open(&pool, .{ .at_least = 130 }, .none);
+    defer tip.close();
+    try std.testing.expect(tip.pin.observation.caught_up);
+    try std.testing.expectEqualStrings("version-130", try tip.txn.get("doc:a"));
+}
+
 test "text query drops hits with missing stored documents and lowers total_hits" {
     const alloc = std.testing.allocator;
 
@@ -35049,7 +35670,7 @@ test "text query drops hits with missing stored documents and lowers total_hits"
 
         fn acquireSource(ctx: ?*anyopaque, _: ?[]const u8) !?PinnedTextSource {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            return .{ .snapshot = self.text_entry.persistent.acquireSnapshot(), .name = "ft", .text_analysis = self.text_entry.text_analysis, .runtime_schema = self.text_entry.runtime_schema, .owner = self, .release_owner = releaseSource };
+            return .{ .snapshot = self.text_entry.persistent.acquireQuerySnapshot(), .name = "ft", .text_analysis = self.text_entry.text_analysis, .runtime_schema = self.text_entry.runtime_schema, .owner = self, .release_owner = releaseSource };
         }
         fn releaseSource(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -37266,6 +37887,39 @@ test "match_all native candidate sort applies cursor before admission" {
         .require_native = true,
         .runtime_schema = schema,
     };
+
+    // Exercise the real producer and coordinator together. The two
+    // matches after the cursor fit in a short window over three rows.
+    for ([_]bool{ false, true }) |backwards| {
+        var page_inputs = MatchAllCandidates{ .items = try alloc.alloc(MatchAllCandidate, 3) };
+        page_inputs.items[0] = .{ .id = try alloc.dupe(u8, "doc:a"), .ordinal = 1 };
+        page_inputs.items[1] = .{ .id = try alloc.dupe(u8, "doc:b"), .ordinal = 2 };
+        page_inputs.items[2] = .{ .id = try alloc.dupe(u8, "doc:c"), .ordinal = 3 };
+        defer page_inputs.deinit(alloc);
+        const request = types.SearchRequest{
+            .order_by = &order_by,
+            .include_stored = false,
+            .limit = 10,
+            .search_after = if (backwards) &.{} else &after_cursor,
+            .search_before = if (backwards) &before_cursor else &.{},
+        };
+        var page_loader = Loader{};
+        var page = try sortAndPageMatchAllCandidatesAlloc(alloc, request, &page_inputs, null, testUnexpectedLoadStoredCallback, plan, .{
+            .ctx = &page_loader,
+            .require_native = true,
+            .load = Loader.load,
+        });
+        defer page.deinit();
+        try std.testing.expectEqual(3, page.total_hits);
+        try std.testing.expect(page.ordered_window_complete);
+        const combined = try mergeDistributedSortedSearchResultsWithRuntimeSchemaAlloc(alloc, request, &.{page}, schema);
+        defer testFreeOwnedHits(alloc, combined.hits);
+        try std.testing.expectEqual(2, combined.hits.len);
+        try std.testing.expectEqualStrings(if (backwards) "doc:a" else "doc:b", combined.hits[0].id);
+        try std.testing.expectEqualStrings(if (backwards) "doc:b" else "doc:c", combined.hits[1].id);
+        try std.testing.expectEqual(2, try result_shape.dropSearchHitsWithMissingStoredData(alloc, &page));
+        try std.testing.expect(!page.ordered_window_complete);
+    }
 
     var after_candidates = MatchAllCandidates{
         .items = try alloc.alloc(MatchAllCandidate, 3),
@@ -41355,6 +42009,43 @@ fn attachMemberArtifactRefs(alloc: Allocator, hits: []types.SearchHit) !void {
     }
 }
 
+test "native text stats fallback retains the statement deletion mask and visibility filter" {
+    const a = std.testing.allocator;
+    const bytes = try introducer_mod.buildSegmentFromTextWithAnalysisOptions(a, &.{
+        .{ .id = "doc:a", .stored_data = "{}", .text_fields = &.{.{ .field_name = "body", .text = "alpha" }} },
+        .{ .id = "doc:b", .stored_data = "{}", .text_fields = &.{.{ .field_name = "body", .text = "alpha beta" }} },
+    }, &analysis_mod.default_analyzer, .{}, .{ .store_document_source = false });
+    defer a.free(bytes);
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    try writer.addSegmentWithIdData(1, .fromNative(.{ .contiguous = bytes }));
+    var pin = PinnedTextSource{ .snapshot = try writer.acquireStatementSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = null };
+    defer pin.deinit();
+    try std.testing.expect(try writer.deleteById("doc:b"));
+    const query = types.TextQuery{ .match = .{ .field = "body", .text = "BETA" } };
+    const req = types.SearchRequest{ .index_name = "ft", .full_text = query };
+    const stats = try collectPinnedSearchRequestTextStats(a, req, &pin);
+    defer distributed_stats_mod.deinitTextFieldStats(a, stats);
+    try std.testing.expectEqual(@as(usize, 1), stats.len);
+    try std.testing.expectEqual(@as(u32, 2), stats[0].global_doc_count);
+    try std.testing.expectEqual(@as(u64, 3), stats[0].global_total_field_len);
+    try std.testing.expectEqualStrings("beta", stats[0].term_doc_freqs[0].term);
+    try std.testing.expectEqual(@as(u32, 1), stats[0].term_doc_freqs[0].doc_freq);
+    var filter = doc_set.ResolvedDocFilter{ .exclude = try doc_set.cloneDocKeysAlloc(a, &.{"doc:b"}) };
+    defer filter.deinit(a);
+    const scoped = try collectPinnedSearchRequestTextStats(a, .{
+        .full_text_queries = &.{.{ .name = "lexical", .index_name = "ft", .query = query }},
+        .resolved_doc_filter = &filter,
+    }, &pin);
+    defer distributed_stats_mod.deinitTextFieldStats(a, scoped);
+    try std.testing.expectEqual(@as(u32, 1), scoped[0].global_doc_count);
+    try std.testing.expectEqual(@as(u64, 1), scoped[0].global_total_field_len);
+    try std.testing.expectEqual(@as(u32, 0), scoped[0].term_doc_freqs[0].doc_freq);
+    try std.testing.expectError(error.UnsupportedQueryRequest, collectPinnedSearchRequestTextStats(a, .{ .index_name = "other", .full_text = query }, &pin));
+    try std.testing.expectError(error.UnsupportedQueryRequest, collectPinnedSearchRequestTextStats(a, .{ .full_text = query, .filter_doc_ids_positive = true }, &pin));
+    try std.testing.expectError(error.Timeout, collectPinnedSearchRequestTextStats(a, .{ .full_text = query, .execution_deadline_ns = 0 }, &pin));
+}
+
 test "native text stats fallback supports range-backed segments and filters" {
     const a = std.testing.allocator;
     const bytes = try introducer_mod.buildSegmentFromTextWithAnalysisOptions(a, &.{
@@ -41598,6 +42289,53 @@ test "primary match_all stream retains ownership on consumer error (#1095)" {
     try std.testing.expectError(error.ConsumerFailure, testStreamPrimaryMatchAllCandidatesCallback(&source, std.testing.allocator, .{}, .{}, null, Consumer.fail));
     var alloc = std.testing.allocator;
     try std.testing.expectError(error.ConsumerFailure, testStreamPrimaryMatchAllCandidatesCallback(&source, alloc, .{}, .{}, &alloc, Consumer.takeAndFail));
+}
+
+test "published text query pins share native visibility without allocating an owner" {
+    var writer = try index_mod.IndexWriter.init(std.testing.allocator);
+    defer writer.deinit();
+    var deny: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    var pin = PinnedTextSource{ .snapshot = try writer.acquireStatementSnapshot(), .name = "text", .text_analysis = .{}, .runtime_schema = null };
+    var delivery = blk: {
+        defer pin.deinit();
+        try std.testing.expectError(error.InvalidArgument, pin.clone());
+        pin = try pin.share(deny.allocator());
+        var ranking = try pin.clone();
+        defer ranking.deinit();
+        break :blk try ranking.clone();
+    };
+    defer delivery.deinit();
+    try std.testing.expect(delivery.snapshot.private_visibility);
+    try std.testing.expectEqual(@as(u32, 1), @atomicLoad(u32, &delivery.snapshot.ref_count, .acquire));
+
+    // Private visibility by itself cannot waive the provider lease.
+    const Provider = struct {
+        releases: usize = 0,
+        fn release(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.releases += 1;
+        }
+    };
+    var provider: Provider = .{};
+    {
+        var scoped = PinnedTextSource{
+            .snapshot = delivery.snapshot.retain(),
+            .name = "scoped",
+            .text_analysis = .{},
+            .runtime_schema = null,
+            .owner = &provider,
+            .release_owner = Provider.release,
+        };
+        var last = blk: {
+            defer scoped.deinit();
+            try std.testing.expectError(error.OutOfMemory, scoped.share(deny.allocator()));
+            scoped = try scoped.share(std.testing.allocator);
+            break :blk try scoped.clone();
+        };
+        defer last.deinit();
+        try std.testing.expectEqual(@as(usize, 0), provider.releases);
+    }
+    try std.testing.expectEqual(@as(usize, 1), provider.releases);
 }
 
 test "external lake ranked delivery shares exact snapshot authority until its final owner closes" {

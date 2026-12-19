@@ -1,0 +1,272 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Shared leader admission for foreground mutations and background closes. Never called by query execution.
+const std = @import("std");
+const local = @import("antfly_local_sources");
+const Fence = local.metadata_catalog_route_contract.CatalogRouteFence;
+const Timeline = local.common_topology_records.TableRecord.StatementTimeline;
+const Receipt = local.storage_db_apply_receipts.OrderedApplyReceipt;
+const visibility = local.storage_db_apply_receipts.visibility;
+const Proof = local.storage_read_consistency.ReadSafetyBarrier.FrozenProof;
+const Time = @FieldType(visibility.Progress, "closed");
+
+/// Sample under proposal serialization after the storage probe. Use the
+/// shared installation/apply cursor, not the raw Raft applied cursor.
+pub const Admission = struct {
+    group_id: u64,
+    local_leader: bool,
+    incarnation: u128,
+    mount: ?u64,
+    term: u64,
+    committed: u64,
+    completed: u64,
+    current_term_barrier: ?Receipt,
+    /// From replicated owner activation. Catalog presence alone cannot opt in.
+    activation: ?Timeline,
+    /// Require stable ownership, no topology/restore fence, compatible
+    /// membership and active format. The normal write gate still applies.
+    maintenance_allowed: bool,
+    /// Accepted close for this group and term, even on a lost reply.
+    outstanding_index: ?u64,
+};
+
+/// Caller validates the authoritative route and takes a local leader proof
+/// with mount before probing Progress.load on the bound DB. Revalidate the
+/// route at acceptance. Only the resulting logical time enters the command.
+pub fn admitsProposal(
+    fence: *const Fence,
+    before: Proof,
+    binding: visibility.Binding,
+    progress: visibility.Progress,
+    now: Admission,
+) !bool {
+    if (progress.seal != null) return false;
+    const timeline = fence.statement_timeline orelse return false;
+    try fence.validate();
+    if (comptime @hasField(@TypeOf(fence.route), "execution")) {
+        if (fence.route.execution != .raft) return false;
+    }
+    if (!now.maintenance_allowed or now.group_id != fence.route.group_id or
+        !std.meta.eql(timeline, now.activation orelse return false)) return false;
+    if (before.incarnation == 0 or before.term == 0 or before.local_mount == null or
+        before.applied_index == 0 or now.completed != now.committed) return false;
+    try before.requireMount(now.mount);
+    try before.validate(now.incarnation, now.term, now.local_leader, now.committed);
+    const barrier = now.current_term_barrier orelse return false;
+    if (barrier.term != now.term or barrier.index == 0 or barrier.index > now.completed) return false;
+    if (now.outstanding_index) |index| if (index > now.completed) return false;
+
+    const ns = fence.route.identity_namespace;
+    if (!binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }) or
+        !std.meta.eql(progress.owner.lineage, timeline.lineage) or
+        !std.meta.eql(progress.owner.incarnation, binding.domain() orelse return error.InvalidTimelineOwner))
+        return error.InvalidTimelineOwner;
+    // A no-op barrier may advance Raft without writing a primary receipt.
+    if (progress.position.index == 0 or progress.position.term == 0 or
+        progress.position.index > now.completed or progress.position.term > now.term) return error.InvalidTimelinePosition;
+    return true;
+}
+
+pub fn eligibleThrough(
+    fence: *const Fence,
+    before: Proof,
+    binding: visibility.Binding,
+    progress: visibility.Progress,
+    now: Admission,
+    physical: u64,
+) !?Time {
+    if (!try admitsProposal(fence, before, binding, progress, now)) return null;
+    return progress.idleClose(physical);
+}
+
+/// The ordered entry carries the logical range identity. Physical root
+/// incarnations are replica-local, so the follower obtains its own binding
+/// under apply admission. No proposal may name a local root on its behalf.
+pub const Stamp = struct {
+    pub const Payload = union(enum) { rows: visibility.RowClock, close: Time, participant: [32]u8, seal: [32]u8 };
+    pub const Bytes = [128]u8;
+    const magic = "ATS1";
+
+    fn requireRange(fence: *const Fence) !Timeline {
+        try fence.validate();
+        if (comptime @hasField(@TypeOf(fence.route), "execution")) {
+            if (fence.route.execution != .raft) return error.InvalidTimelineOwner;
+        }
+        const ns = fence.route.identity_namespace;
+        if (fence.route.range_id == 0 or ns.shard_id == 0 or ns.range_id == 0)
+            return error.InvalidTimelineOwner;
+        return fence.statement_timeline orelse error.MissingTimelineBaseline;
+    }
+
+    /// Fixed-width fields preserve all logical bits through replay. This
+    /// header is internal to a capability-gated Raft entry. It is never an
+    /// optional extension of an ordinary public batch.
+    pub fn encode(fence: *const Fence, payload: Payload) !Bytes {
+        const timeline = try requireRange(fence);
+        var b: Bytes = @splat(0);
+        @memcpy(b[0..4], magic);
+        const ns = fence.route.identity_namespace;
+        @memcpy(b[8..24], &timeline.lineage);
+        const keys = [_]u64{ timeline.activation_epoch, fence.metadata_group_id, fence.table_id, fence.topology_epoch, fence.route.group_id, fence.route.range_id, ns.shard_id, ns.range_id };
+        for (keys, 0..) |key, n| std.mem.writeInt(u64, b[24 + n * 8 ..][0..8], key, .big);
+        switch (payload) {
+            .rows => |clock| {
+                if (!std.meta.eql(clock.lineage, timeline.lineage)) return error.IncompatibleTimeline;
+                if (clock.physical == 0 or @backingInt(clock.dependency) >= std.math.maxInt(u128) - 1) return error.InvalidInstant;
+                b[4] = 1;
+                std.mem.writeInt(u64, b[88..96], clock.physical, .big);
+                std.mem.writeInt(u128, b[96..112], @backingInt(clock.dependency), .big);
+                if (clock.history_commit_ns) |stamp| {
+                    if (stamp <= 0 or !@hasField(local.storage_db_selected_root.db.types.BatchRequest, "source_producer"))
+                        return error.UnsupportedTimelineEffect;
+                    std.mem.writeInt(i64, b[112..120], stamp, .big);
+                }
+            },
+            .seal => |hash| {
+                b[4] = 4;
+                @memcpy(b[88..120], &hash);
+            },
+            .participant => |hash| {
+                b[4] = 3;
+                @memcpy(b[88..120], &hash);
+            },
+            .close => |through| {
+                if (@backingInt(through) == 0 or @backingInt(through) == std.math.maxInt(u128)) return error.InvalidInstant;
+                b[4] = 2;
+                std.mem.writeInt(u128, b[96..112], @backingInt(through), .big);
+            },
+        }
+        std.mem.writeInt(u64, b[120..128], std.hash.XxHash64.hash(0, b[0..120]), .big);
+        return b;
+    }
+
+    /// Resolve only under the caller's descriptor lease. The owner rechecks
+    /// its physical incarnation and receipt during the primary commit.
+    pub fn apply(db: anytype, expected: *const Fence, receipt: Receipt, bytes: []const u8, rows: ?local.storage_db_selected_root.db.types.BatchRequest, bypass: bool) !void {
+        const payload = try decode(bytes, expected);
+        // The descriptor lease pins the mount. MetadataReceipt.prepareAt
+        // validates the durable lineage, physical domain and ordered position
+        // under apply admission, including on duplicate entries. A speculative
+        // progress probe here can race maintenance on a freshly opened owner.
+        const binding = db.statementBinding();
+        const ns = expected.route.identity_namespace;
+        if (!binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }))
+            return error.InvalidTimelineOwner;
+        switch (payload) {
+            .participant, .seal => return error.UnsupportedTimelineEffect,
+            .rows => |clock| try db.applyOrderedTimelineMutation(rows orelse return error.MissingTimelineRows, receipt, clock, bypass),
+            .close => |through| {
+                if (rows != null) return error.UnsupportedTimelineEffect;
+                try db.applyOrderedTimelineClose(receipt, .{
+                    .lineage = expected.statement_timeline.?.lineage,
+                    .incarnation = binding.domain() orelse return error.InvalidTimelineOwner,
+                }, through);
+            },
+        }
+    }
+
+    /// Use the replicated route for this position, never an HTTP header
+    /// or the most recent routing cache after a split.
+    pub fn decode(bytes: []const u8, expected: *const Fence) !Payload {
+        if (bytes.len != @sizeOf(Bytes) or !std.mem.eql(u8, bytes[0..4], magic) or
+            std.mem.readInt(u64, bytes[120..128], .big) != std.hash.XxHash64.hash(0, bytes[0..120]))
+            return error.InvalidTimelineRecord;
+        const logical: Time = @fromBackingInt(std.mem.readInt(u128, bytes[96..112], .big));
+        const history = std.mem.readInt(i64, bytes[112..120], .big);
+        const payload: Payload = switch (bytes[4]) {
+            1 => .{ .rows = .{ .lineage = bytes[8..24].*, .physical = std.mem.readInt(u64, bytes[88..96], .big), .dependency = logical, .history_commit_ns = if (history == 0) null else history } },
+            2 => .{ .close = logical },
+            4 => .{ .seal = bytes[88..120].* },
+            3 => .{ .participant = bytes[88..120].* },
+            else => return error.InvalidTimelineRecord,
+        };
+        // Re-encoding checks all reserved fields, the complete route and
+        // the logical epoch even when the table name has been reused.
+        if (!std.mem.eql(u8, bytes, &try encode(expected, payload))) return error.IncompatibleTimeline;
+        return payload;
+    }
+};
+
+pub fn planClose(fence: *const Fence, before: Proof, binding: visibility.Binding, progress: visibility.Progress, now: Admission, physical: u64) !?Stamp.Bytes {
+    const through = try eligibleThrough(fence, before, binding, progress, now, physical) orelse return null;
+    return try Stamp.encode(fence, .{ .close = through });
+}
+
+pub fn checkAdmission() !void { // idle close requires a stable activated leader and suppresses outstanding proposals
+    const realm: [32]u8 = @splat('a');
+    const timeline = try Timeline.derive(realm, 1, 3);
+    var fence: Fence = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = realm,
+        .catalog_revision = 10,
+        .table_id = 1,
+        .topology_epoch = 7,
+        .statement_timeline = timeline,
+        .route = .{ .group_id = 2, .range_id = 3, .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } },
+    };
+    const binding: visibility.Binding = .{ .root = 4, .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } };
+    const proof: Proof = .{ .incarnation = 5, .term = 6, .applied_index = 12, .local_mount = 7 };
+    var progress: visibility.Progress = .{
+        .owner = .{ .incarnation = binding.domain().?, .lineage = timeline.lineage },
+        .position = .{ .term = 5, .index = 11 },
+        .last = Time.tick(8),
+        .closed = Time.tick(8),
+    };
+    var now: Admission = .{
+        .group_id = 2,
+        .local_leader = true,
+        .incarnation = 5,
+        .mount = 7,
+        .term = 6,
+        .committed = 12,
+        .completed = 12,
+        .current_term_barrier = .{ .term = 6, .index = 12 },
+        .activation = timeline,
+        .maintenance_allowed = true,
+        .outstanding_index = 13,
+    };
+    try std.testing.expect(try eligibleThrough(&fence, proof, binding, progress, now, 9) == null);
+    now.outstanding_index = 12;
+    try std.testing.expectEqual(Time.tick(9), (try eligibleThrough(&fence, proof, binding, progress, now, 9)).?);
+    try std.testing.expect(try eligibleThrough(&fence, proof, binding, progress, now, 7) == null);
+    const stamp = (try planClose(&fence, proof, binding, progress, now, 9)).?;
+    try std.testing.expectEqual(Time.tick(9), (try Stamp.decode(&stamp, &fence)).close);
+    var successor = fence;
+    successor.topology_epoch += 1;
+    try std.testing.expectError(error.IncompatibleTimeline, Stamp.decode(&stamp, &successor));
+    successor = fence;
+    successor.route.identity_namespace.shard_id += 1;
+    try std.testing.expectError(error.IncompatibleTimeline, Stamp.decode(&stamp, &successor));
+    const clock: visibility.RowClock = .{ .lineage = timeline.lineage, .physical = (1 << 54) + 1, .dependency = try Time.tick(1 << 60).next() };
+    const rows = try Stamp.encode(&fence, .{ .rows = clock });
+    try std.testing.expectEqualDeep(clock, (try Stamp.decode(&rows, &fence)).rows);
+    try std.testing.expectError(error.InvalidTimelineRecord, Stamp.decode(rows[0..127], &fence));
+    for (0..rows.len) |i| {
+        var broken = rows;
+        broken[i] ^= 1;
+        try std.testing.expectError(error.InvalidTimelineRecord, Stamp.decode(&broken, &fence));
+    }
+    now.mount = 8;
+    try std.testing.expectError(error.NotLeader, eligibleThrough(&fence, proof, binding, progress, now, 9));
+    now.mount = 7;
+    now.activation = try Timeline.derive(realm, 1, 4);
+    try std.testing.expect(try eligibleThrough(&fence, proof, binding, progress, now, 9) == null);
+    now.activation = timeline;
+    progress.owner.incarnation[0] ^= 1;
+    try std.testing.expectError(error.InvalidTimelineOwner, eligibleThrough(&fence, proof, binding, progress, now, 9));
+    fence.statement_timeline = null;
+    try std.testing.expect(try eligibleThrough(&fence, proof, binding, progress, now, 9) == null);
+}

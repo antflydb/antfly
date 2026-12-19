@@ -44,6 +44,11 @@ const (
 )
 
 var ErrInvalidInput = errors.New("invalid source input")
+
+// These content-only failures allow a caller to record missing coverage
+// separately from credential, revision and provider failures.
+var ErrSourceByteLimit = fmt.Errorf("%w: source exceeds byte limit", ErrInvalidInput)
+var ErrExtractorRequired = fmt.Errorf("%w: text extractor required", ErrInvalidInput)
 var ErrInventoryIncomplete = errors.New("source inventory incomplete; start a new full run")
 
 type SourceConfig = json.RawMessage
@@ -222,7 +227,7 @@ func readBounded(r io.Reader) ([]byte, error) {
 		return nil, e
 	}
 	if len(b) > maxImportSourceObjectBytes {
-		return nil, fmt.Errorf("%w: source exceeds byte limit", ErrInvalidInput)
+		return nil, ErrSourceByteLimit
 	}
 	return b, nil
 }

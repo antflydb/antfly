@@ -493,6 +493,28 @@ Standalone profiles reject this mode until a host supplies those guarantees.
 4. Project allowed evidence, omitting parent directories and native match
    totals. Reconcile source and viewer fences before rank fusion, decisions
    and cited answers. No previous positive decision survives the request.
+5. Retain only the allowed file identities and revisions with the
+   request-scoped viewer callback. Recheck these after source fanout
+   and catalog reconciliation. Keep both components' checks through
+   hybrid fusion. If access changed, discard that source's page including
+   its freshness diagnostics. If a required source fails, fail the request.
+6. Repeat the checks after a decision or generation call. If any fails,
+   discard the entire derived response, including citations. This protects
+   the response boundary. It cannot recall a prompt already sent to a
+   model or detect changes after the final provider decision.
+
+Each recheck uses the same four-source concurrency bound and the request
+deadline. It can add up to one provider decision per admitted file per
+stage. A page with no admitted files needs no follow-up. Changes to an
+admitted file outside the final top results can invalidate its page.
+
+The local regression `TestViewerRevocationAtFederatedDelivery` changes a
+simulated viewer decision during catalog reconciliation while keeping
+the source fence stable. Both Google Workspace and Microsoft 365 used
+to return success. Run with `GREPAF_TEST_BINARY` set to the current
+executable to check terminal and JSON output too. `TestSourceInference`
+covers changes during the decision and generation calls. `TestHybridSearch`
+checks propagation through the hybrid merge.
 
 This is ranked retrieval. Up to 20 candidates per selected source are checked
 with at most four workers per source. Denied matches can leave a short or

@@ -1,0 +1,328 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// A maintenance hint owns no database lease and never determines the
+// outcome. Every phase is driven from current authenticated Raft reads.
+const std = @import("std");
+const Probe = @import("statement_entry.zig").ParticipantProbe;
+
+// The bitset coalesces hints, but the number of hash buckets is not a
+// worker budget. Keep at least half of a shared lane available to other
+// jobs during recovery after an outage. Skipped hints remain durable.
+pub fn reserveHint(slots: *std.atomic.Value(u64), slot: u64, workers: u32) !void {
+    const capacity = @max(1, workers / 2);
+    var used = slots.load(.acquire);
+    while (true) {
+        if (used & slot != 0 or @popCount(used) >= capacity) return error.ResourceBudgetExceeded;
+        used = slots.cmpxchgWeak(used, used | slot, .acq_rel, .acquire) orelse return;
+    }
+}
+
+test "retained read client search cohort bounds recovery fanout independently of hint hash" {
+    var slots = std.atomic.Value(u64).init(0);
+    try reserveHint(&slots, 1, 4);
+    try std.testing.expectError(error.ResourceBudgetExceeded, reserveHint(&slots, 1, 4));
+    try reserveHint(&slots, 1 << 63, 4);
+    try std.testing.expectError(error.ResourceBudgetExceeded, reserveHint(&slots, 2, 4));
+    _ = slots.fetchAnd(~@as(u64, 1), .release);
+    try reserveHint(&slots, 2, 4);
+    try std.testing.expectEqual(@as(u64, 1 << 63 | 2), slots.load(.acquire));
+}
+
+pub fn retryStatementObservation(err: anyerror) bool {
+    return switch (err) {
+        error.ReadUnavailable, error.StorageBusy, error.RaftApplyWriterUnavailable => true,
+        else => false,
+    };
+}
+
+/// Used only between read-only attempts after releasing owner and Raft
+/// locks. Never wrap an append, a delivery or a transaction in this loop.
+pub const ObservationBudget = struct {
+    deadline: u64,
+    pause: u64 = std.time.ns_per_ms,
+
+    pub fn delay(self: *@This(), err: anyerror, now: u64) !u64 {
+        const wait = self.pause;
+        if (!retryStatementObservation(err) or wait > 4 * std.time.ns_per_ms or self.deadline -| now <= wait) return err;
+        self.pause *= 2;
+        return wait;
+    }
+};
+
+test "retained read client search cohort bounds coordinator recapture without renewing observation deadline" {
+    const ms = std.time.ns_per_ms;
+    var b = ObservationBudget{ .deadline = 10 * ms };
+    try std.testing.expectError(error.NotLeader, b.delay(error.NotLeader, 0));
+    try std.testing.expectError(error.TopologyChanged, b.delay(error.TopologyChanged, 0));
+    try std.testing.expectError(error.Canceled, b.delay(error.Canceled, 0));
+    try std.testing.expectEqual(ms, try b.delay(error.ReadUnavailable, 0));
+    try std.testing.expectEqual(2 * ms, try b.delay(error.StorageBusy, ms));
+    try std.testing.expectEqual(4 * ms, try b.delay(error.RaftApplyWriterUnavailable, 3 * ms));
+    try std.testing.expectError(error.ReadUnavailable, b.delay(error.ReadUnavailable, 7 * ms));
+    var short = ObservationBudget{ .deadline = ms };
+    try std.testing.expectError(error.ReadUnavailable, short.delay(error.ReadUnavailable, 0));
+}
+
+// Recovery has at most three passes over a validated, fixed-size roster.
+// Bound each call independently so a completed prefix of slow, healthy
+// participants cannot consume every retry before the last participant.
+pub fn operationDeadline(now: u64) u64 {
+    return now +| 5 * std.time.ns_per_s;
+}
+
+const Proof = @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.FrozenProof;
+
+/// Recovery operations read a fresh durable decision and take independent
+/// proposal barriers. Their leader lease must survive their own completed
+/// seal and retirement entries. This is never an append or read proof.
+pub fn checkContinuation(previous: Proof, current: Proof) !void {
+    if (previous.local_mount == null or previous.incarnation == 0 or previous.applied_index == 0 or previous.term == 0)
+        return error.ReadUnavailable;
+    try previous.requireMount(current.local_mount);
+    if (previous.incarnation != current.incarnation or previous.term != current.term) return error.NotLeader;
+    if (current.applied_index < previous.applied_index) return error.ReadUnavailable;
+}
+
+test "retained read client search cohort recovery continues beyond its own seal on the same leader" {
+    const initial: Proof = .{ .incarnation = 2, .term = 3, .applied_index = 10, .local_mount = 5 };
+    var sealed = initial;
+    sealed.applied_index += 1;
+    try checkContinuation(initial, initial);
+    try checkContinuation(initial, sealed);
+    // Append barriers still require the exact sampled position.
+    try std.testing.expectError(error.ReadUnavailable, initial.validate(sealed.incarnation, sealed.term, true, sealed.applied_index));
+    try std.testing.expectError(error.ReadUnavailable, checkContinuation(sealed, initial));
+    var next = sealed;
+    next.applied_index += 1;
+    try checkContinuation(sealed, next);
+    next.local_mount = null;
+    try std.testing.expectError(error.NotLeader, checkContinuation(sealed, next));
+    next.local_mount = 6;
+    try std.testing.expectError(error.NotLeader, checkContinuation(sealed, next));
+    next = sealed;
+    next.incarnation += 1;
+    try std.testing.expectError(error.NotLeader, checkContinuation(sealed, next));
+    next = sealed;
+    next.term += 1;
+    try std.testing.expectError(error.NotLeader, checkContinuation(sealed, next));
+}
+
+pub const Action = enum { resolve, seal, retire, purge };
+
+fn sameDecision(a: Probe, b: Probe) bool {
+    return a.count == b.count and a.timestamp == b.timestamp and a.phase == b.phase and
+        std.meta.eql(a.logical, b.logical) and std.mem.eql(u64, a.groups[0..a.count], b.groups[0..b.count]);
+}
+
+fn coordinator(driver: anytype, hint: Probe) !Probe {
+    const current = try driver.coordinator();
+    try current.validate(hint.groups[0]);
+    if (current.ordinal != 0 or !sameDecision(hint, current)) return error.InvalidTimelineDecision;
+    return current;
+}
+
+fn follower(driver: anytype, first: Probe, ordinal: usize) !Probe {
+    const group = first.groups[ordinal];
+    try driver.beginOperation();
+    const observed = try driver.read(group);
+    try observed.validate(group);
+    if (observed.phase == .absent) return observed;
+    if (observed.ordinal != ordinal or observed.count != first.count or
+        !std.mem.eql(u64, observed.groups[0..observed.count], first.groups[0..first.count]))
+        return error.InvalidTimelineDecision;
+    if (observed.phase == .committed or observed.phase == .aborted) {
+        if (!sameDecision(first, observed)) return error.InvalidTimelineDecision;
+    }
+    return observed;
+}
+
+/// A failure at any send leaves a prefix of durable results. Restart
+/// from storage, including when the receiver applied a lost message.
+pub fn resumeDecision(driver: anytype, hint: Probe, retry_cut: u64) !void {
+    try hint.validate(hint.groups[0]);
+    if (hint.ordinal != 0 or (hint.phase != .aborted and hint.phase != .committed)) return error.InvalidTimelineDecision;
+    var first = try coordinator(driver, hint);
+    const leader = first.groups[0];
+    const others = first.groups[1..first.count];
+    if (first.certified == 0) {
+        for (others, 1..) |group, i| {
+            const member = try follower(driver, first, i);
+            if (member.retired != 0) return error.InvalidTimelineDecision;
+            if (member.phase == first.phase) continue;
+            if (first.phase == .committed and member.phase != .prepared) return error.IncompletePrepare;
+            try driver.send(group, .resolve);
+        }
+        try driver.send(leader, .seal);
+        first = try coordinator(driver, hint);
+        if (first.certified == 0) return error.IncompleteDelivery;
+    }
+    if (first.retired == 0) {
+        for (others, 1..) |group, i| {
+            const member = try follower(driver, first, i);
+            if (member.phase != first.phase) return error.IncompleteDelivery;
+            if (member.retired == 0) try driver.send(group, .retire);
+        }
+        try driver.send(leader, .retire);
+        first = try coordinator(driver, hint);
+        if (first.retired == 0) return error.IncompleteDelivery;
+    }
+    if (retry_cut == 0 or first.timestamp >= retry_cut) return;
+    for (others, 1..) |group, i| {
+        const member = try follower(driver, first, i);
+        if (member.phase == .absent) continue;
+        if (member.retired == 0) return error.IncompleteDelivery;
+        try driver.send(group, .purge);
+    }
+    try driver.send(leader, .purge);
+}
+
+test "retained read client search cohort recovers through a delayed completed prefix" {
+    const Fake = struct {
+        root: Probe,
+        now: u64 = 0,
+        expires: u64 = operationDeadline(0),
+        resolved: bool = false,
+        retired: u32 = 0,
+
+        pub fn coordinator(self: *@This()) !Probe {
+            return self.root;
+        }
+
+        pub fn beginOperation(self: *@This()) !void {
+            self.expires = operationDeadline(self.now);
+        }
+
+        pub fn read(self: *@This(), group: u64) !Probe {
+            self.now += 350 * std.time.ns_per_ms;
+            if (self.now >= self.expires) return error.Timeout;
+            if (group == 16 and !self.resolved) return .{};
+            var member = self.root;
+            member.ordinal = @intCast(group - 1);
+            member.certified = 0;
+            return member;
+        }
+
+        pub fn send(self: *@This(), group: u64, action: Action) !void {
+            switch (action) {
+                .resolve => {
+                    try std.testing.expectEqual(16, group);
+                    self.resolved = true;
+                },
+                .seal => {
+                    try std.testing.expect(self.resolved and group == 1);
+                    self.root.certified = 1;
+                },
+                .retire => if (group == 1) {
+                    try std.testing.expectEqual(15, self.retired);
+                    self.root.retired = 1;
+                } else {
+                    self.retired += 1;
+                },
+                .purge => return error.UnexpectedPurge,
+            }
+        }
+    };
+    var hint = Probe{ .phase = .aborted, .timestamp = 9, .count = 16 };
+    for (hint.groups[0..16], 1..) |*group, i| group.* = i;
+    var driver = Fake{ .root = hint };
+    try resumeDecision(&driver, hint, 0);
+    try std.testing.expect(driver.root.retired == 1 and driver.now > operationDeadline(0));
+}
+
+test "retained read client search cohort restarts every completion phase from durable state" {
+    const Fake = struct {
+        root: Probe,
+        other: Probe = .{},
+        sends: u32 = 0,
+        drop: u32,
+
+        pub fn beginOperation(_: *@This()) !void {}
+
+        pub fn coordinator(self: *@This()) !Probe {
+            return self.root;
+        }
+        pub fn read(self: *@This(), group: u64) !Probe {
+            try std.testing.expectEqual(2, group);
+            return self.other;
+        }
+        pub fn send(self: *@This(), group: u64, action: Action) !void {
+            const local = if (group == 1) &self.root else &self.other;
+            switch (action) {
+                .resolve => {
+                    try std.testing.expect(group == 2 and self.root.certified == 0 and self.other.phase == .absent);
+                    self.other = self.root;
+                    self.other.ordinal = 1;
+                },
+                .seal => {
+                    try std.testing.expect(group == 1 and self.other.phase == .aborted and self.root.certified == 0);
+                    self.root.certified = 1;
+                },
+                .retire => {
+                    try std.testing.expect(self.root.certified == 1 and local.retired == 0);
+                    if (group == 1) try std.testing.expectEqual(1, self.other.retired);
+                    local.retired = 1;
+                },
+                .purge => {
+                    try std.testing.expect(self.root.retired == 1 and local.retired == 1);
+                    if (group == 1) try std.testing.expect(self.other.phase == .absent);
+                    local.* = .{};
+                },
+            }
+            self.sends += 1;
+            if (self.sends == self.drop) return error.LostReply;
+        }
+    };
+    var hint = Probe{ .phase = .aborted, .timestamp = 9, .count = 2 };
+    hint.groups[0] = 1;
+    hint.groups[1] = 2;
+    for (1..7) |drop| {
+        var durable = Fake{ .root = hint, .drop = @intCast(drop) };
+        try std.testing.expectError(error.LostReply, resumeDecision(&durable, hint, 10));
+        if (durable.root.phase != .absent) try resumeDecision(&durable, hint, 10);
+        try std.testing.expectEqual(6, durable.sends);
+        try std.testing.expect(durable.root.phase == .absent and durable.other.phase == .absent);
+    }
+    var fresh = Fake{ .root = hint, .drop = 0 };
+    try resumeDecision(&fresh, hint, 9);
+    try std.testing.expectEqual(4, fresh.sends);
+    try resumeDecision(&fresh, hint, 0);
+    try std.testing.expectEqual(4, fresh.sends);
+    fresh.root.timestamp = 10;
+    try std.testing.expectError(error.InvalidTimelineDecision, resumeDecision(&fresh, hint, 11));
+    try std.testing.expectEqual(4, fresh.sends);
+}
+
+/// Wall time only permits proposing an abort. It never decides visibility.
+/// A changed vote, roster, identity or begin timestamp cancels the attempt.
+pub fn requireExpired(expected: Probe, current: Probe, now: u64, timeout: u64) !void {
+    try current.validate(current.groups[0]);
+    if (current.ordinal != 0 or (current.phase != .begun and current.phase != .prepared) or
+        !std.meta.eql(expected, current) or timeout == 0 or current.created_at == 0 or current.created_at >= now -| timeout)
+        return error.InvalidTimelineDecision;
+}
+
+test "retained read client search cohort only expires unchanged coordinator reservations" {
+    var state = Probe{ .phase = .begun, .timestamp = 10, .created_at = 20, .count = 2 };
+    state.groups[0] = 1;
+    state.groups[1] = 2;
+    try std.testing.expectError(error.InvalidTimelineDecision, requireExpired(state, state, 30, 10));
+    try requireExpired(state, state, 31, 10);
+    var changed = state;
+    changed.timestamp += 1;
+    try std.testing.expectError(error.InvalidTimelineDecision, requireExpired(state, changed, 31, 10));
+    changed.ordinal = 1;
+    try std.testing.expectError(error.InvalidTimelineDecision, requireExpired(changed, changed, 31, 10));
+}

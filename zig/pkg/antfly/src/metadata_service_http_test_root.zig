@@ -70,3 +70,9 @@ test "index alias metadata HTTP discovery" {
     _ = http_server;
     _ = http_client;
 }
+
+pub const qualify_statement_timeline = true;
+
+test "statement frontier legacy replay discovery" {
+    _ = service;
+}

@@ -184,16 +184,6 @@ fn executeSearch(
     @import("antfly_local_sources").api_local_query_contract.checkQueryDeadline(owned.req) catch |err|
         return fail(err, executeOperation(request.dialect), out_failure);
 
-    // The owner has already established read safety. Keep aggregation's page
-    // selection and complete collection inside one physical read generation;
-    // an ABI round trip between them cannot retain that ownership.
-    const finalize_aggregations = owned.req.aggregations_json.len != 0 and
-        !(request.execution_options.enabled != 0 and request.execution_options.raw_search_result != 0);
-    var lease: ?db_mod.DB.QueryReadLease = if (finalize_aggregations)
-        db.beginQueryReadLease() catch |err| return fail(err, executeOperation(request.dialect), out_failure)
-    else
-        null;
-    defer if (lease) |*held| held.release();
     var execution_req = owned.req;
     if (db.open_mode == .query_readonly) if (execution_req.remote_snapshot) |token| if (std.mem.startsWith(u8, token, "native2:")) {
         // This DB already owns the authenticated retained generation. Public
@@ -203,7 +193,23 @@ fn executeSearch(
         execution_req.native_query_cut = null;
         execution_req.identity_read_generation = null;
     };
-    const captured: db_mod.SearchWithDenseProfileResult = if (lease) |*held|
+    // Raw worker pages are reduced by their coordinator. A final page
+    // and its aggregates must come from one native statement, even when
+    // the caller crossed the storage ABI.
+    const finalize_aggregations = execution_req.aggregations_json.len != 0 and
+        !(request.execution_options.enabled != 0 and request.execution_options.raw_search_result != 0);
+    const statement = if (finalize_aggregations)
+        db.tryStatementAggregation(alloc, execution_req) catch |err| return fail(err, executeOperation(request.dialect), out_failure)
+    else
+        null;
+    var lease: ?db_mod.DB.QueryReadLease = if (finalize_aggregations and statement == null)
+        db.beginQueryReadLease() catch |err| return fail(err, executeOperation(request.dialect), out_failure)
+    else
+        null;
+    defer if (lease) |*held| held.release();
+    const captured: db_mod.SearchWithDenseProfileResult = if (statement) |page|
+        .{ .request = page.request, .result = page.result }
+    else if (lease) |*held|
         held.search(alloc, execution_req) catch |err| return fail(err, executeOperation(request.dialect), out_failure)
     else if (owned.req.profile)
         db.searchWithDenseProfile(alloc, execution_req) catch |err|
@@ -223,7 +229,10 @@ fn executeSearch(
             null,
     };
     defer meta.deinit(alloc);
-    if (lease) |*held| {
+    if (statement != null) {
+        if (!meta.takeStatementAggregations(&result))
+            return fail(error.UnsupportedQueryRequest, executeOperation(request.dialect), out_failure);
+    } else if (lease) |*held| {
         applyAggregations(alloc, db, held, captured.request, result, &meta) catch |err|
             return fail(err, executeOperation(request.dialect), out_failure);
         held.release();

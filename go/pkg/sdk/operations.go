@@ -616,7 +616,7 @@ func (c *AntflyClient) LookupKey(ctx context.Context, tableName, key string) (ma
 func (c *AntflyClient) LookupKeyWithFields(ctx context.Context, tableName, key, fields string) (map[string]any, error) {
 	var params *oapi.LookupKeyParams
 	if fields != "" {
-		params = &oapi.LookupKeyParams{Fields: fields}
+		params = oapi.DefaultLookupKeyParams(fields)
 	}
 	resp, err := c.client.LookupKey(ctx, tableName, key, params)
 	if err != nil {

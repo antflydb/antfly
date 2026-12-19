@@ -212,6 +212,7 @@ pub const VTable = struct {
     importCohortPortableFileIntoUnpublishedEmpty: *const fn (self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, proof: @import("portable_backup.zig").CohortProof, cancellation: types.CancellationToken) Outcome(void),
     openRelationalReadSession: *const fn (self: *DB, alloc: std.mem.Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions) Outcome(session_contract.Handle),
     search: *const fn (self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) Outcome(types.SearchResult),
+    tryStatementAggregation: *const fn (self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) Outcome(?db.SearchWithCapturedRequestResult),
     searchWithCapturedRequest: *const fn (self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) Outcome(db.SearchWithCapturedRequestResult),
     preflightSearchRequest: *const fn (self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest, max_work: u32) Outcome(@import("db/query/search_exec.zig").RuntimePreflightSummary),
     sourceVectorStats: *const fn (*DB) Outcome(?@import("vector_payload_store.zig").Stats),
@@ -437,11 +438,13 @@ pub const VTable = struct {
     openDocumentReadSession: *const fn (self: *DB, alloc: std.mem.Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions) Outcome(session_contract.Handle),
     openRelationalReadSessionAtSnapshot: *const fn (self: *DB, alloc: std.mem.Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions, statement: ?session_contract.Handle) Outcome(session_contract.Handle),
     tryStatementReadFence: *const fn (self: *DB) Outcome(?@import("read_session_contract.zig").Handle),
+    tryRankedStatementReadFence: *const fn (self: *DB) Outcome(?@import("read_session_contract.zig").Handle),
     tryEmbeddedBackupReadFence: *const fn (self: *DB) Outcome(?@import("read_session_contract.zig").Handle),
     captureRelationalStatementSnapshotWithGraphs: *const fn (self: *DB, names: []const []const u8) Outcome(session_contract.Statement),
     relationalGraphSnapshotPage: *const fn (self: *DB, snapshot: session_contract.Handle, alloc: Allocator, request: @import("graph_read_snapshot.zig").Request) Outcome(@import("graph_read_snapshot.zig").Page),
     openDocumentReadSessionAtSnapshot: *const fn (self: *DB, alloc: Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions, statement: ?session_contract.Handle) Outcome(session_contract.Handle),
     statementFenceSequence: *const fn (self: *DB, fence: session_contract.Handle) Outcome(u64),
+    captureRankedReadAtFence: *const fn (*DB, std.mem.Allocator, session_contract.Handle, @import("statement_read_fence.zig").RankedInput) Outcome(@import("statement_read_fence.zig").RankedRead),
     catchUpPendingDerivedReplay: *const fn (self: *DB) Outcome(void),
     derivedAsyncAppendDerivedBatchRecord: *const fn (self: *DB, derived_batch: @import("db/derived/derived_types.zig").DerivedBatch) Outcome(u64),
     runDerivedUntil: *const fn (self: *DB, sequence: u64) Outcome(void),
@@ -691,7 +694,9 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 85 includes durable retry diagnostics and extraction receipt publication fencing.
 /// Version 86 carries resumable progress across repair result layouts.
 /// Version 87 adds optional, combined LSM status sampling.
-pub const descriptor_version: u32 = 87;
+/// Version 90 binds ranked readers to the captured physical key range.
+/// Version 92 adds temporal reduction to the pinned statement callback table.
+pub const descriptor_version: u32 = 92;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,

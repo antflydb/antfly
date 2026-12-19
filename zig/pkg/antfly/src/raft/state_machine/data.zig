@@ -66,7 +66,11 @@ pub const DataStateMachine = struct {
         }
         const RaftRequest = @import("../../replication/request_identity.zig").RaftRequest;
         const apply_owned_projection = for (committed_entries) |entry| {
-            if (entry.entry_type == .normal and RaftRequest.isEnvelope(entry.data)) break true;
+            // The raw projection holds only the current route. When a
+            // follower catches up across a handoff, alternate projection and
+            // native execution so earlier entries still see their own route.
+            if (entry.entry_type == .normal and (RaftRequest.isEnvelope(entry.data) or
+                @import("../../common/data_raft_protocol.zig").changesStatementRoute(entry.data))) break true;
         } else false;
         const ordered_apply = if (apply_owned_projection)
             (self.delegate orelse return error.StorageKernelOwnerUnavailable).vtable.apply_ready_with_projection orelse

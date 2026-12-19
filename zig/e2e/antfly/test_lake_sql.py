@@ -2046,8 +2046,12 @@ def test_native_remote_signed_timestamp_index(tmp_path, covering):
         server.stop(test_failed=failed)
 
 
+@pytest.mark.parametrize(
+    "append_pressure", [False, True], ids=["replacement", "concurrent"]
+)
 def test_native_remote_incremental_generations_keep_public_identity_and_file_artifacts(
     tmp_path,
+    append_pressure,
 ):
     """Append, replace, remove, and reintroduce real Parquet through all native consumers."""
     pa = pytest.importorskip("pyarrow")
@@ -2076,15 +2080,17 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
             data_page_version="2.0",
         )
         payload = path.read_bytes()
-        (objects / name).write_bytes(
+        staged = tmp_path / ("upload-" + name)
+        staged.write_bytes(
             b"AFOBJ001"
             + struct.pack("<QI", len(payload), 0)
             + hashlib.sha256(payload).hexdigest().encode()
             + payload
         )
+        staged.replace(objects / name)
 
     put_file("part.parquet", 1)
-    server = StandaloneAntflyServer(binary, "127.0.0.1", 0)
+    server = StandaloneAntflyServer(binary, "127.0.0.1", 0, metrics=True)
     failed = True
     try:
 
@@ -2096,6 +2102,20 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
                 auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
                 timeout=60,
             )
+            if response.status_code == 503 and server.health_url:
+                # Preserve the failing response. Report the storage reason
+                # before shutdown discards the process-local counters.
+                try:
+                    import time
+
+                    # The health server refreshes its cache every five seconds.
+                    time.sleep(5.1)
+                    metrics = requests.get(server.health_url + "/metrics", timeout=3)
+                    for line in metrics.text.splitlines():
+                        if line.startswith("antfly_lake_query_unavailable_"):
+                            print(line)
+                except requests.RequestException:
+                    pass
             assert response.ok, response.text + "\n" + server.debug_logs()
             value = response.json() if response.content else None
             return (
@@ -2212,7 +2232,40 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
             "limit": 20,
         }
 
+        def hybrid_observation(limit, token=None):
+            # Score native text and vector lists against one publication.
+            # A one-row page still needs both rows in the reduction.
+            request = dict(
+                dense_request,
+                full_text_search=text_request["full_text_search"],
+                full_text_index="body_text",
+                fields=["body", "amount"],
+                limit=limit,
+                aggregations={"total": {"type": "sum", "field": "amount"}},
+            )
+            if token is not None:
+                request["remote_snapshot"] = token
+            result = call("POST", "/tables/incremental/query", request)
+            assert result["status"] == 200, result
+            hits = result["hits"]["hits"]
+            amounts = []
+            for hit in hits:
+                row = hit["_source"]
+                assert row["body"] == f"needle marker{row['amount']}", result
+                amounts.append(row["amount"])
+            return (
+                result["remote_snapshot"],
+                sorted(amounts),
+                result["aggregations"]["total"]["value"],
+            )
+
+        def hybrid(expected):
+            snapshot, amounts, total = hybrid_observation(1)
+            assert snapshot and len(amounts) == 1 and amounts[0] in expected
+            assert total == sum(expected)
+
         def verify(expected):
+            hybrid(expected)
             results = [
                 call("POST", "/tables/incremental/query", request)
                 for request in (text_request, dense_request, sparse_request)
@@ -2429,8 +2482,71 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
             for file in root_document.get("file_states", []):
                 retained.update(ref["artifact_id"] for ref in file["docs"])
         assert len(retained) >= 2
-        put_file("part2.parquet", 2)
-        rebuild(1)
+        # Keep the old object available as a second file enters the
+        # manifest. Each statement must return one complete generation,
+        # including the matching publication token, rows and sum.
+        from concurrent.futures import ThreadPoolExecutor
+
+        before = hybrid_observation(20)
+        assert before[1:] == ([1], 1)
+        # The new key sorts before the indexed file. A matching count or
+        # position is not evidence that the old object still exists.
+        put_file("a-part2.parquet", 2)
+        # No declaration mutation or retry on query errors. The first
+        # read should wake publication while the previous cut is usable.
+        # Tokens carry independent lease expirations. Prove their meaning
+        # by reopening them, without assuming equal token bytes per cut.
+        observed = []
+        deadline = time.monotonic() + 90
+        while True:
+            page = hybrid_observation(20)
+            assert page[0] and page[1:] in (([1], 1), ([1, 2], 3)), page
+            if len(observed) < 8:
+                observed.append(page)
+            if page[1:] == ([1, 2], 3):
+                after = page
+                break
+            assert time.monotonic() < deadline, server.debug_logs()
+            # Probe admission while publication is changing, then ease off
+            # for slow builds. Query failures are never retried.
+            time.sleep(0.001 if len(observed) < 8 else 0.05)
+        assert before[0] != after[0]
+        for page in [before, *observed, after]:
+            assert hybrid_observation(20, page[0]) == page
+        if append_pressure:
+            # A file becomes visible atomically. Every possible publication
+            # therefore contains a prefix, even if replay coalesces writes.
+            from threading import Barrier
+
+            barrier = Barrier(3, timeout=15)
+
+            def reader():
+                barrier.wait()
+                samples = 0
+                while True:
+                    token, rows, total = hybrid_observation(20)
+                    assert token and 2 <= len(rows) <= 18
+                    assert rows == list(range(1, len(rows) + 1)), rows
+                    assert total == sum(rows), (rows, total)
+                    samples += 1
+                    if len(rows) == 18:
+                        return samples
+                    assert time.monotonic() < deadline, server.debug_logs()
+
+            deadline = time.monotonic() + 90
+            with ThreadPoolExecutor(max_workers=2) as readers:
+                tasks = [readers.submit(reader) for _ in range(2)]
+                barrier.wait()
+                for n in range(3, 19):
+                    put_file(f"append-{n:02}.parquet", n)
+                    time.sleep(0.05)
+                samples = [task.result(timeout=95) for task in tasks]
+            assert min(samples) > 1, samples
+            assert hybrid_observation(20, before[0]) == before
+            assert hybrid_observation(20, after[0]) == after
+            print("concurrent Lake hybrid reads", samples)
+            failed = False
+            return
         appended = verify([1, 2])
         assert appended[0]["remote_snapshot"] != initial[0]["remote_snapshot"]
         reused = set()
@@ -2452,17 +2568,49 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
         assert len(retained & reused) >= 2, (
             "Unchanged text and dense/sparse document-list artifacts were rebuilt"
         )
-        put_file("part2.parquet", 3)
+        # Replace the immutable index generation while queries are active.
+        # Keep input files available here so a stale external object cannot
+        # be mistaken for a serving failure. Change the corpus separately.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            replacement = executor.submit(rebuild, 20)
+            for _ in range(4):
+                hybrid([1, 2])
+            replacement.result(timeout=100)
+
+        def assert_unavailable():
+            response = requests.post(
+                server.api_url + "/tables/incremental/query",
+                json=dict(
+                    dense_request,
+                    full_text_search=text_request["full_text_search"],
+                    full_text_index="body_text",
+                ),
+                auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+                timeout=60,
+            )
+            assert response.status_code == 503, response.text
+            assert "hits" not in response.json()
+
+        # Growth cannot mask a same-size replacement or a missing object.
+        put_file("a-part2.parquet", 3)
+        put_file("extra.parquet", 4)
+        assert_unavailable()
+        (objects / "extra.parquet").unlink()
         rebuild(2)
         verify([1, 3])
         (objects / "part.parquet").unlink()
+        put_file("extra.parquet", 4)
+        put_file("other.parquet", 5)
+        assert_unavailable()
+        (objects / "extra.parquet").unlink()
+        (objects / "other.parquet").unlink()
         rebuild(3)
         verify([3])
         put_file("part.parquet", 1)
         rebuild(4)
         verify([1, 3])
         # A previously cached selected first file becomes the full corpus.
-        (objects / "part2.parquet").unlink()
+        (objects / "a-part2.parquet").unlink()
         rebuild(5)
         before_restart = verify([1])
         server.restart()

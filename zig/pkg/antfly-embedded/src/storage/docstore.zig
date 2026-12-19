@@ -920,6 +920,21 @@ pub const DocStore = struct {
             };
         }
 
+        /// Parallel statement readers share the MVCC cut and the backing
+        /// payload store, but must not share the payload decoding arena.
+        pub fn forkStatementRead(self: *Txn) !Txn {
+            var child = try self.forkRead();
+            errdefer child.abort();
+            if (child.payload_session) |session| {
+                const private = try artifact_payload.Session.create(self.alloc, session.store);
+                private.capture_inline = session.capture_inline;
+                private.migration_allowance = session.migration_allowance;
+                child.payload_session = private;
+                session.release();
+            }
+            return child;
+        }
+
         /// Preserve the immutable visibility cut through the erased Store
         /// adapter too. The returned handle retains its payload session and
         /// import-reader admission independently; it may outlive this handle.
@@ -3914,8 +3929,15 @@ pub const DocStore = struct {
         if (from_sequence >= through) return false;
         var txn = try self.beginReadTxn();
         defer txn.abort();
-        if (!(try replay_journal_format.state(&txn)).isCurrent()) return null;
-        if (try replay_journal_format.baseWroteSince(&txn)) return null;
+        return replayHintRecordBetweenAtCut(&txn, hint, from_sequence, through);
+    }
+
+    /// Check only the journal owned by this statement. Unknown coverage
+    /// cannot certify a reader, even when a newer store view has caught up.
+    pub fn replayHintRecordBetweenAtCut(txn: *Txn, hint: change_journal_mod.TargetHint, from_sequence: u64, through: u64) !?bool {
+        if (from_sequence >= through) return false;
+        if (!(try replay_journal_format.state(txn)).isCurrent()) return null;
+        if (try replay_journal_format.baseWroteSince(txn)) return null;
         const floor_raw = txn.get(internal_keys.replay_hint_index_floor_key[0..]) catch |err| switch (err) {
             error.NotFound => null,
             else => return err,
@@ -5675,6 +5697,115 @@ test "docstore committed history consumer epochs fence stale cursors and protect
     const value = try store.get(alloc, row);
     defer alloc.free(value);
     try std.testing.expectEqualStrings("event", value);
+}
+
+test "docstore statement timeline retains debt and decisions across abort and reopen" {
+    const receipts = @import("db/apply_receipts.zig");
+    const owner_state = receipts.visibility;
+    const timeline = @import("statement_timeline.zig");
+    const T = timeline.Time;
+    const owner = owner_state.Owner{ .lineage = @splat(1), .incarnation = @splat(2) };
+    const Harness = struct {
+        fn entry(n: u64) owner_state.Entry {
+            return .{ .owner = owner, .term = 3, .index = n, .predecessor = n - 1 };
+        }
+        fn apply(store: *DocStore, n: u64, command: owner_state.Command) !void {
+            var txn = try store.beginWriteTxn();
+            errdefer txn.abort();
+            try std.testing.expectEqual(receipts.OrderedApplyDisposition.apply, try receipts.stageVisibility(&txn, entry(n), command));
+            try txn.commit();
+        }
+        fn rejected(store: *DocStore, n: u64, command: owner_state.Command, expected: anyerror) !void {
+            var txn = try store.beginWriteTxn();
+            defer txn.abort();
+            try std.testing.expectError(expected, receipts.stageVisibility(&txn, entry(n), command));
+        }
+        fn check(txn: *DocStore.Txn, index: u64, debt: ?T, expected: T) !void {
+            const history = [_]timeline.Interval{.{ .since = T.tick(1), .upper = try T.tick(6).next() }};
+            const marker = (try receipts.readOrderedApplyReceiptTxn(txn)).?;
+            try std.testing.expectEqual(index, marker.index);
+            const observed = try owner_state.component(txn, owner, marker, &history);
+            try std.testing.expectEqual(debt, observed.unresolved_min);
+            var scratch: [1]usize = undefined;
+            try std.testing.expectEqual(@as(?T, expected), try timeline.select(&.{observed}, T.tick(1), &scratch));
+        }
+    };
+    const id: [16]u8 = @splat(10);
+    const other: [16]u8 = @splat(11);
+    const baseline = T.tick(1);
+    const vote = try baseline.next();
+    const later = try vote.next();
+    const resolution = owner_state.Command{ .resolve = .{ .id = id, .commit = T.tick(3) } };
+    var path_buf: [256]u8 = undefined;
+    const path = tmpPath(&path_buf);
+    defer cleanupTmp(path);
+    {
+        var store = try DocStore.open(std.testing.allocator, path, .{});
+        defer store.close();
+        try Harness.apply(&store, 1, .{ .baseline = baseline });
+        try Harness.apply(&store, 2, .{ .prepare = .{ .id = id, .vote = .{ .physical = 1, .proposed = vote, .dependency = baseline } } });
+        try Harness.apply(&store, 3, .{ .prepare = .{ .id = other, .vote = .{ .physical = 1, .proposed = later, .dependency = baseline } } });
+        try Harness.apply(&store, 4, .{ .commit = .{ .physical = 2, .proposed = T.tick(2), .dependency = baseline } });
+        try Harness.apply(&store, 5, .{ .close = T.tick(6) });
+        try Harness.rejected(&store, 6, .{ .commit = .{ .physical = 1, .proposed = T.tick(5), .dependency = baseline } }, error.StaleTimelineAssignment);
+        try Harness.rejected(&store, 6, .{ .resolve = .{ .id = id, .commit = baseline } }, error.InvalidTimelineDecision);
+        try Harness.rejected(&store, 6, .{ .close = T.tick(5) }, error.StaleTimelineClose);
+        {
+            // Losing the smallest key cannot advance safety to vote two.
+            var damaged = try store.beginWriteTxn();
+            defer damaged.abort();
+            const family = internal_keys.globalReplayPrefix(.statement_timeline);
+            var encoded: [16]u8 = undefined;
+            std.mem.writeInt(u128, &encoded, @backingInt(vote), .big);
+            try damaged.delete(&(family ++ [_]u8{2} ++ encoded ++ id));
+            try std.testing.expectError(error.InvalidTimelineRecord, owner_state.component(&damaged, owner, .{ .term = 3, .index = 5 }, &.{}));
+        }
+        var txn = try store.beginWriteTxn();
+        defer txn.abort();
+        _ = try receipts.stageVisibility(&txn, Harness.entry(6), resolution);
+        try txn.put("row", "aborted");
+    }
+    {
+        var store = try DocStore.open(std.testing.allocator, path, .{});
+        defer store.close();
+        {
+            var before = try store.beginReadTxn();
+            defer before.abort();
+            try Harness.check(&before, 5, vote, baseline);
+            try std.testing.expectError(error.NotFound, before.get("row"));
+            var wrong = owner;
+            wrong.incarnation = @splat(9);
+            try std.testing.expectError(error.IncompatibleTimeline, owner_state.component(&before, wrong, .{ .term = 3, .index = 5 }, &.{}));
+            try std.testing.expectError(error.CloseNotApplied, owner_state.component(&before, owner, .{ .term = 3, .index = 4 }, &.{}));
+        }
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try std.testing.expectEqual(receipts.OrderedApplyDisposition.apply, try receipts.stageVisibility(&txn, Harness.entry(6), resolution));
+        try txn.put("row", "committed");
+        try txn.commit();
+    }
+    {
+        var store = try DocStore.open(std.testing.allocator, path, .{});
+        defer store.close();
+        {
+            var read = try store.beginReadTxn();
+            defer read.abort();
+            try Harness.check(&read, 6, later, vote);
+            try std.testing.expectEqualStrings("committed", try read.get("row"));
+        }
+        {
+            var dup = try store.beginWriteTxn();
+            defer dup.abort();
+            try std.testing.expectEqual(receipts.OrderedApplyDisposition.already_applied, try receipts.stageVisibility(&dup, Harness.entry(6), resolution));
+            var foreign = Harness.entry(6);
+            foreign.owner.lineage = @splat(55);
+            try std.testing.expectError(error.IncompatibleTimeline, receipts.stageVisibility(&dup, foreign, resolution));
+        }
+        try Harness.apply(&store, 7, .{ .resolve = .{ .id = other, .commit = null } });
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        try Harness.check(&read, 7, null, T.tick(6));
+    }
 }
 
 test "docstore put/get/delete" {

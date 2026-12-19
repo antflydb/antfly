@@ -23767,6 +23767,7 @@ pub const GlobalStatefulQueryRequest = struct {
     graph: ?GraphQueries = null,
     /// Antfly query for full-text search. Supports all Antfly query types. See specs/openapi/antfly/query.yaml for complete type definitions. Examples: - Simple: `{"query": "computer"}` - Field-specific: `{"query": "body:computer"}` - Boolean: `{"query": "+artificial +intelligence"}` - Range: `{"query": "year:>2020"}` - Phrase: `{"query": "\"exact phrase\""}`
     full_text_search: ?RawQuery = null,
+    consistency: ?SearchReadRequirement = null,
     /// Full-text index used by `full_text_search` and by scoring text clauses in `query`. Use this to query a named document- or artifact-backed full-text index. The selected index must exist and have type `full_text`. Omit this field to use the table's active schema full-text index, preserving v0.2 behavior. Structured document filters continue to use the active schema index even when retrieval uses a named artifact index. This selector is invalid without `full_text_search` or a scoring text clause in `query` and receives HTTP 422. This semantic relationship is enforced after the recursive query AST is normalized; OpenAPI presence checks cannot accurately distinguish scoring clauses from filter-only or exclusion-only trees.
     full_text_index: ?[]const u8 = null,
     /// Natural language query for vector similarity search. Results are ranked by semantic similarity to the query and can be combined with full_text_search using Reciprocal Rank Fusion (RRF). The semantic_search string is automatically embedded using the configured embedding model for the specified indexes. UTF-8 input is limited to 1 MiB. Use `embedding_template` for multimodal queries.
@@ -23857,6 +23858,7 @@ pub const GlobalStatefulQueryRequest = struct {
         .{ "post_filter", "post_filter", true },
         .{ "graph", "graph", true },
         .{ "full_text_search", "full_text_search", true },
+        .{ "consistency", "consistency", true },
         .{ "full_text_index", "full_text_index", true },
         .{ "semantic_search", "semantic_search", true },
         .{ "embedding_template", "embedding_template", true },
@@ -23968,6 +23970,10 @@ pub const GlobalStatefulQueryRequest = struct {
         }
         if (self.full_text_search) |value| {
             try jw.objectField("full_text_search");
+            try jw.write(value);
+        }
+        if (self.consistency) |value| {
+            try jw.objectField("consistency");
             try jw.write(value);
         }
         if (self.full_text_index) |value| {
@@ -50154,6 +50160,7 @@ pub const QueryRequest = struct {
     graph: ?GraphQueries = null,
     /// Antfly query for full-text search. Supports all Antfly query types. See specs/openapi/antfly/query.yaml for complete type definitions. Examples: - Simple: `{"query": "computer"}` - Field-specific: `{"query": "body:computer"}` - Boolean: `{"query": "+artificial +intelligence"}` - Range: `{"query": "year:>2020"}` - Phrase: `{"query": "\"exact phrase\""}`
     full_text_search: ?RawQuery = null,
+    consistency: ?SearchReadRequirement = null,
     /// Full-text index used by `full_text_search` and by scoring text clauses in `query`. Use this to query a named document- or artifact-backed full-text index. The selected index must exist and have type `full_text`. Omit this field to use the table's active schema full-text index, preserving v0.2 behavior. Structured document filters continue to use the active schema index even when retrieval uses a named artifact index. This selector is invalid without `full_text_search` or a scoring text clause in `query` and receives HTTP 422. This semantic relationship is enforced after the recursive query AST is normalized; OpenAPI presence checks cannot accurately distinguish scoring clauses from filter-only or exclusion-only trees.
     full_text_index: ?[]const u8 = null,
     /// Natural language query for vector similarity search. Results are ranked by semantic similarity to the query and can be combined with full_text_search using Reciprocal Rank Fusion (RRF). The semantic_search string is automatically embedded using the configured embedding model for the specified indexes. UTF-8 input is limited to 1 MiB. Use `embedding_template` for multimodal queries.
@@ -50239,6 +50246,7 @@ pub const QueryRequest = struct {
         .{ "post_filter", "post_filter", true },
         .{ "graph", "graph", true },
         .{ "full_text_search", "full_text_search", true },
+        .{ "consistency", "consistency", true },
         .{ "full_text_index", "full_text_index", true },
         .{ "semantic_search", "semantic_search", true },
         .{ "embedding_template", "embedding_template", true },
@@ -50347,6 +50355,10 @@ pub const QueryRequest = struct {
         }
         if (self.full_text_search) |value| {
             try jw.objectField("full_text_search");
+            try jw.write(value);
+        }
+        if (self.consistency) |value| {
+            try jw.objectField("consistency");
             try jw.write(value);
         }
         if (self.full_text_index) |value| {
@@ -50565,6 +50577,12 @@ pub const QueryResult = struct {
     next_source_cursor: ?[]const u8 = null,
     /// Opaque snapshot to echo with ordered pagination. Native tokens retain the complete physical generation; lake tokens retain the archive publication, metadata and accepted WAL cut, for the configured retention period (default five minutes; maximum one hour). Every use rechecks access, incarnation and recipe. Unavailable retained generations return 409.
     remote_snapshot: ?[]const u8 = null,
+    consistency: ?SearchReadObservation = null,
+    freshness: ?SearchReadFreshness = null,
+    /// Opaque lower bound for subsequent reads on this table. Does not pin storage. A change in revision domain can invalidate the token.
+    revision_token: ?[]const u8 = null,
+    /// Published observations for a coordinated read across independent shard revision spaces. Replaces top-level consistency and freshness. Revisions are comparable only within the same shard. A scalar minimum_revision cannot describe this frontier.
+    shard_reads: ?[]const SearchShardRead = null,
     /// True when an ordered query read live state because this deployment's storage (Lite) cannot retain a snapshot. No remote_snapshot is returned, so the page cannot be continued with search_after or search_before.
     live_read: ?bool = null,
     /// Function evaluation scope, population, usage, and scoped aggregations.
@@ -50592,6 +50610,10 @@ pub const QueryResult = struct {
         .{ "source_ranking", "source_ranking", true },
         .{ "next_source_cursor", "next_source_cursor", true },
         .{ "remote_snapshot", "remote_snapshot", true },
+        .{ "consistency", "consistency", true },
+        .{ "freshness", "freshness", true },
+        .{ "revision_token", "revision_token", true },
+        .{ "shard_reads", "shard_reads", true },
         .{ "live_read", "live_read", true },
         .{ "evaluation", "evaluation", true },
         .{ "hits", "hits", true },
@@ -50629,6 +50651,22 @@ pub const QueryResult = struct {
         }
         if (self.remote_snapshot) |value| {
             try jw.objectField("remote_snapshot");
+            try jw.write(value);
+        }
+        if (self.consistency) |value| {
+            try jw.objectField("consistency");
+            try jw.write(value);
+        }
+        if (self.freshness) |value| {
+            try jw.objectField("freshness");
+            try jw.write(value);
+        }
+        if (self.revision_token) |value| {
+            try jw.objectField("revision_token");
+            try jw.write(value);
+        }
+        if (self.shard_reads) |value| {
+            try jw.objectField("shard_reads");
             try jw.write(value);
         }
         if (self.live_read) |value| {
@@ -50685,6 +50723,12 @@ pub const QueryResultBase = struct {
     next_source_cursor: ?[]const u8 = null,
     /// Opaque snapshot to echo with ordered pagination. Native tokens retain the complete physical generation; lake tokens retain the archive publication, metadata and accepted WAL cut, for the configured retention period (default five minutes; maximum one hour). Every use rechecks access, incarnation and recipe. Unavailable retained generations return 409.
     remote_snapshot: ?[]const u8 = null,
+    consistency: ?SearchReadObservation = null,
+    freshness: ?SearchReadFreshness = null,
+    /// Opaque lower bound for subsequent reads on this table. Does not pin storage. A change in revision domain can invalidate the token.
+    revision_token: ?[]const u8 = null,
+    /// Published observations for a coordinated read across independent shard revision spaces. Replaces top-level consistency and freshness. Revisions are comparable only within the same shard. A scalar minimum_revision cannot describe this frontier.
+    shard_reads: ?[]const SearchShardRead = null,
     /// True when an ordered query read live state because this deployment's storage (Lite) cannot retain a snapshot. No remote_snapshot is returned, so the page cannot be continued with search_after or search_before.
     live_read: ?bool = null,
     /// Function evaluation scope, population, usage, and scoped aggregations.
@@ -50711,6 +50755,10 @@ pub const QueryResultBase = struct {
         .{ "source_ranking", "source_ranking", true },
         .{ "next_source_cursor", "next_source_cursor", true },
         .{ "remote_snapshot", "remote_snapshot", true },
+        .{ "consistency", "consistency", true },
+        .{ "freshness", "freshness", true },
+        .{ "revision_token", "revision_token", true },
+        .{ "shard_reads", "shard_reads", true },
         .{ "live_read", "live_read", true },
         .{ "evaluation", "evaluation", true },
         .{ "hits", "hits", true },
@@ -50747,6 +50795,22 @@ pub const QueryResultBase = struct {
         }
         if (self.remote_snapshot) |value| {
             try jw.objectField("remote_snapshot");
+            try jw.write(value);
+        }
+        if (self.consistency) |value| {
+            try jw.objectField("consistency");
+            try jw.write(value);
+        }
+        if (self.freshness) |value| {
+            try jw.objectField("freshness");
+            try jw.write(value);
+        }
+        if (self.revision_token) |value| {
+            try jw.objectField("revision_token");
+            try jw.write(value);
+        }
+        if (self.shard_reads) |value| {
+            try jw.objectField("shard_reads");
             try jw.write(value);
         }
         if (self.live_read) |value| {
@@ -60536,6 +60600,103 @@ pub const ScoreDecisionQuestion = struct {
     name: []const u8,
     instructions: []const u8,
     levels: []const DecisionLevel,
+};
+
+pub const SearchReadFreshness = struct {
+    target_revision: u64,
+    caught_up: bool,
+};
+
+pub const SearchReadObservation = struct {
+    mode: []const u8,
+    read_revision: u64,
+    /// Opaque identity of a composite read frontier. Never a bearer credential.
+    revision_token: ?[]const u8 = null,
+    index: ?[]const u8 = null,
+    /// Public retrieval projection observed by this query.
+    config: ?std.json.ArrayHashMap(std.json.Value) = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "mode", "mode", false },
+        .{ "read_revision", "read_revision", false },
+        .{ "revision_token", "revision_token", true },
+        .{ "index", "index", true },
+        .{ "config", "config", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("mode");
+        try jw.write(self.mode);
+        try jw.objectField("read_revision");
+        try jw.write(self.read_revision);
+        if (self.revision_token) |value| {
+            try jw.objectField("revision_token");
+            try jw.write(value);
+        }
+        if (self.index) |value| {
+            try jw.objectField("index");
+            try jw.write(value);
+        }
+        if (self.config) |value| {
+            try jw.objectField("config");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const SearchReadRequirement = struct {
+    mode: []const u8,
+    /// Minimum visible revision for at_least. Use remote_snapshot for snapshot mode.
+    minimum_revision: ?u64 = null,
+    /// Opaque revision_token returned by a query on this table. Use with at_least instead of a numeric minimum_revision. Does not retain a snapshot or convey permissions.
+    minimum_revision_token: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "mode", "mode", false },
+        .{ "minimum_revision", "minimum_revision", true },
+        .{ "minimum_revision_token", "minimum_revision_token", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("mode");
+        try jw.write(self.mode);
+        if (self.minimum_revision) |value| {
+            try jw.objectField("minimum_revision");
+            try jw.write(value);
+        }
+        if (self.minimum_revision_token) |value| {
+            try jw.objectField("minimum_revision_token");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const SearchShardRead = struct {
+    group_id: u64,
+    consistency: SearchReadObservation,
+    freshness: SearchReadFreshness,
 };
 
 pub const SecretEntry = struct {

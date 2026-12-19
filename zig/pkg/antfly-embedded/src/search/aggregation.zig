@@ -248,6 +248,7 @@ pub const TermsFacet = struct {
     pub fn collect(self: *TermsFacet, value: []const u8) !void {
         const gop = try self.counts.getOrPut(self.alloc, value);
         if (!gop.found_existing) {
+            errdefer _ = self.counts.remove(value);
             gop.key_ptr.* = try self.alloc.dupe(u8, value);
             gop.value_ptr.* = 0;
         }
@@ -424,6 +425,7 @@ pub const GeohashGridAgg = struct {
         const key = hash[0..self.precision];
         const gop = try self.counts.getOrPut(self.alloc, key);
         if (!gop.found_existing) {
+            errdefer _ = self.counts.remove(key);
             gop.key_ptr.* = try self.alloc.dupe(u8, key);
             gop.value_ptr.* = 0;
         }

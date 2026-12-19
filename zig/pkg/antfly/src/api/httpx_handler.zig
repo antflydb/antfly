@@ -636,7 +636,7 @@ test "internal capabilities advertise only the serving history apply profile" {
     var handler: AntflyApiHandler = undefined;
     var response = try handler.internalCapabilities(&context);
     defer response.deinit();
-    const Parsed = struct { data_raft_batch_protocol_version: u16, catalog_route_fence_protocol_version: u16 };
+    const Parsed = struct { data_raft_batch_protocol_version: u16, catalog_route_fence_protocol_version: u16, statement_v1: u16 };
     var parsed = try std.json.parseFromSlice(Parsed, a, response.body.?, .{});
     defer parsed.deinit();
     const protocol = @import("../common/data_raft_protocol.zig");
@@ -644,6 +644,7 @@ test "internal capabilities advertise only the serving history apply profile" {
     try std.testing.expect(protocol.maximumForHistoryApply(false) < protocol.batch_history_control_protocol_version);
     const expected = if (@import("storage_source_options").control_only) protocol.batch_protocol_version else protocol.batch_history_control_protocol_version - 1;
     try std.testing.expectEqual(expected, parsed.value.data_raft_batch_protocol_version);
+    try std.testing.expectEqual(protocol.advertised_statement_v1, parsed.value.statement_v1);
     try std.testing.expectEqual(metadata_api.catalog_route_fence_protocol_current, parsed.value.catalog_route_fence_protocol_version);
 }
 
@@ -1533,7 +1534,7 @@ pub const AntflyApiHandler = struct {
 
     fn establishInternalTxnStatusDeadline(ctx: *httpx.Context) void {
         if (ctx.application_deadline_invalid) return;
-        if (routes.matchGroupTxnStatus(ctx.request.uri.path) == null) return;
+        if (routes.matchGroupTxnStatus(ctx.request.uri.path) == null and routes.matchGroupStatementInstall(ctx.request.uri.path) == null) return;
         const raw = ctx.header(distributed_txn_contract.status_remaining_ms_header) orelse return;
         const budget_ms = std.fmt.parseUnsigned(u32, raw, 10) catch {
             ctx.application_deadline_invalid = true;
@@ -2134,6 +2135,7 @@ pub const AntflyApiHandler = struct {
         try server.post(table_prefix ++ routes.txn_begin_suffix, httpx.Handler.bind(self, internalTxnBegin));
         try server.post(table_prefix ++ routes.txn_prepare_suffix, httpx.Handler.bind(self, internalTxnPrepare));
         try server.post(table_prefix ++ routes.txn_resolve_suffix, httpx.Handler.bind(self, internalTxnResolve));
+        try server.post(table_prefix ++ routes.statement_install_suffix, httpx.Handler.bind(self, internalStatementInstall));
         try server.post(table_prefix ++ routes.txn_status_suffix, httpx.Handler.bind(self, internalTxnStatus));
         try server.post(table_prefix ++ routes.txn_acknowledge_suffix, httpx.Handler.bind(self, internalTxnAcknowledge));
         try server.post(table_prefix ++ routes.txn_acknowledge_many_suffix, httpx.Handler.bind(self, internalTxnAcknowledgeMany));
@@ -5327,6 +5329,7 @@ pub const AntflyApiHandler = struct {
 
     fn internalCapabilities(_: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         return ctx.json(.{
+            .statement_v1 = @import("../common/data_raft_protocol.zig").advertised_statement_v1,
             .data_raft_batch_protocol_version = @import("../common/data_raft_protocol.zig").maximumForHistoryApply(@import("storage_source_options").control_only),
             .catalog_route_fence_protocol_version = metadata_api.catalog_route_fence_protocol_current,
         });
@@ -6024,10 +6027,60 @@ pub const AntflyApiHandler = struct {
         return ctx.json(struct {}{});
     }
 
+    fn internalStatementInstall(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        // A migration allowance for unauthenticated legacy routes is never
+        // authority to request a replicated installation.
+        const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var node = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
+        defer node.deinit(self.api_server.alloc);
+        if (!node.is_internal_service) return unauthorizedResponse(ctx);
+        if (ctx.application_deadline_invalid or ctx.header(distributed_txn_contract.status_remaining_ms_header) == null or
+            routes.matchGroupStatementInstall(ctx.request.uri.path) == null)
+            return textResponse(ctx, 400, "invalid installation request");
+        const deadline_ns = @import("../request_deadline.zig").platformDeadline(ctx) orelse
+            return textResponse(ctx, 400, "missing installation deadline");
+        var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
+        defer params.deinit(ctx.allocator);
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing installation request");
+        const installer = self.api_server.cfg.statement_install orelse return textResponse(ctx, 503, "installation unavailable");
+        const ack = distributed_txn.installStatement(installer, ctx.allocator, params.group_id, params.table_name, body, deadline_ns) catch |err| {
+            if (comptime @hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0)
+                std.log.warn("statement installation deferred err={s}", .{@errorName(err)});
+            switch (err) {
+                error.InvalidInstallRequest => return textResponse(ctx, 400, "invalid installation request"),
+                error.TopologyChanged, error.CatalogGenerationChanged, error.InvalidTableTransitionFence => return textResponse(ctx, 409, "topology changed"),
+                else => return textResponse(ctx, 503, "installation unavailable"),
+            }
+        };
+        return ctx.json(ack);
+    }
+
     fn internalTxnStatus(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "invalid transaction request");
+        if (ctx.header(@import("http_client.zig").ApiHttpClient.statement_participant_header)) |version| {
+            // A legacy migration allowance or end-user identity is never authority
+            // to observe durable transaction participants.
+            const node_token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+            var node = self.api_server.authenticateInternalServiceRequest(node_token) catch return unauthorizedResponse(ctx);
+            defer node.deinit(self.api_server.alloc);
+            if (!node.is_internal_service) return unauthorizedResponse(ctx);
+            if (!std.mem.eql(u8, version, "1") or ctx.application_deadline_invalid or
+                ctx.header(distributed_txn_contract.status_remaining_ms_header) == null)
+                return textResponse(ctx, 400, "invalid participant request");
+            const deadline_ns = @import("../request_deadline.zig").platformDeadline(ctx) orelse
+                return textResponse(ctx, 400, "missing participant deadline");
+            const reader = self.api_server.cfg.statement_participant orelse
+                return textResponse(ctx, 503, "statement participant unavailable");
+            const result = distributed_txn.readStatementParticipant(reader, ctx.allocator, params.group_id, params.table_name, body, deadline_ns) catch |err| switch (err) {
+                error.InvalidParticipantRequest => return textResponse(ctx, 400, "invalid participant request"),
+                error.TopologyChanged, error.CatalogGenerationChanged => return textResponse(ctx, 409, "topology changed"),
+                error.RaftApplyWriterUnavailable, error.StorageBusy, error.ReadUnavailable => return textResponse(ctx, 503, @import("http_client.zig").ApiHttpClient.statement_participant_busy),
+                else => return textResponse(ctx, 503, "statement participant unavailable"),
+            };
+            return ctx.json(result);
+        }
         const input = distributed_txn.parseTxnStatusRequestWithScope(ctx.allocator, body) catch return textResponse(ctx, 400, "invalid transaction request");
         if (input.route_fence != null) self.requireNativeNodeAuthority(ctx) catch |err| return textResponse(ctx, 403, @errorName(err));
         const status = self.internalGroupOperations().txnStatusWithRequest(ctx.allocator, operationContext(ctx, null), params.group_id, params.table_name, input) catch |err|

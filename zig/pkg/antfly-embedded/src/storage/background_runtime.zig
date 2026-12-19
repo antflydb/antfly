@@ -695,6 +695,8 @@ pub const Job = struct {
 
     owner_id: u64,
     class: Class,
+    /// Static operation label for diagnostics. Never include user data.
+    operation: []const u8 = "unspecified",
     ptr: *anyopaque,
     run: *const fn (ptr: *anyopaque) anyerror!void,
     deinit: *const fn (ptr: *anyopaque) void,
@@ -2196,9 +2198,10 @@ const NativeDurableJobLane = struct {
 
     fn runEntry(entry: *Entry) void {
         entry.job.execute() catch |err| {
-            std.log.warn("background durable job failed owner={} class={s} err={s}", .{
+            std.log.warn("background durable job failed owner={} class={s} operation={s} err={s}", .{
                 entry.job.owner_id,
                 @tagName(entry.job.class),
+                entry.job.operation,
                 @errorName(err),
             });
         };

@@ -67,6 +67,79 @@ fn decodeOrderedReceipt(raw: []const u8) !OrderedApplyReceipt {
     return identity;
 }
 
+pub const visibility = @import("../statement_range.zig");
+
+/// Call before staging user effects in the same primary transaction. A
+/// duplicate has no effects. Once activated, every ordered operation must
+/// participate, so a skipped legacy receipt cannot extend the timeline.
+pub fn stageVisibility(txn: anytype, entry: visibility.Entry, command: visibility.Command) !OrderedApplyDisposition {
+    return stageCommand(txn, entry, command, null);
+}
+
+fn stageCommand(txn: anytype, entry: visibility.Entry, command: visibility.Command, successor: ?*const visibility.SuccessorRecord) !OrderedApplyDisposition {
+    const marker = OrderedApplyReceipt{ .term = entry.term, .index = entry.index };
+    const prior = try readOrderedApplyReceiptTxn(txn);
+    if (try orderedApplyDisposition(prior, marker) == .already_applied) {
+        try visibility.verifyHead(txn, entry.owner, prior.?);
+        if (command == .baseline) try visibility.verifyInstall(txn, entry, command.baseline, successor);
+        return .already_applied;
+    }
+    if (prior) |last| {
+        if (entry.term < last.term or last.index != entry.predecessor)
+            return error.InvalidTimelinePosition;
+    } else if (command != .baseline or entry.predecessor != 0) return error.MissingTimelineBaseline;
+    try visibility.stage(txn, entry, command, successor);
+    return writeMarker(txn, marker);
+}
+
+pub fn stageSeal(txn: anytype, entry: visibility.Entry, prior_term: u64, action: visibility.SealAction, seal: visibility.SourceSeal) !OrderedApplyDisposition {
+    const marker = OrderedApplyReceipt{ .term = entry.term, .index = entry.index };
+    const prior = (try readOrderedApplyReceiptTxn(txn)) orelse return error.MissingTimelineBaseline;
+    const disposition = try orderedApplyDisposition(prior, marker);
+    // The Raft delegate verified the exact persisted command identity
+    // before dispatch. A crash can leave the native head several commands
+    // ahead of its watermark, even past a release and a new prepare. Do
+    // not require the later head to be drained or hold this old seal.
+    if (prior.index > marker.index) {
+        if (prior.term < marker.term) return error.InvalidTimelinePosition;
+        try visibility.verifyHead(txn, entry.owner, prior);
+        return .already_applied;
+    }
+    try visibility.stageSeal(txn, entry, prior_term, action, seal, disposition == .already_applied);
+    if (disposition == .already_applied) return disposition;
+    return writeMarker(txn, marker);
+}
+
+/// Only called during a fenced cutover after validating the complete
+/// source cover. A retained receiver must name its own parent explicitly.
+/// Never adopt a remote receipt as the local ordered cursor.
+pub fn stageSuccessor(txn: anytype, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: visibility.Receiver) !OrderedApplyDisposition {
+    const floor = try visibility.successorFloor(entry.owner, parents);
+    const record = try visibility.successorRecord(entry, bounds, parents, receiver);
+    const slot = switch (receiver) {
+        .split_destination => return stageCommand(txn, entry, .{ .baseline = floor }, &record),
+        .retained => |ordinal| ordinal,
+    };
+    const parent = parents[slot];
+    if (entry.predecessor != parent.position.index) return error.InvalidTimelinePosition;
+    const marker = OrderedApplyReceipt{ .term = entry.term, .index = entry.index };
+    const prior = (try readOrderedApplyReceiptTxn(txn)) orelse return error.MissingTimelineBaseline;
+    if (try orderedApplyDisposition(prior, marker) == .already_applied) {
+        try visibility.verifyHead(txn, entry.owner, prior);
+        try visibility.verifyInstall(txn, entry, floor, &record);
+        return .already_applied;
+    }
+    try visibility.rebindParent(txn, entry, parent, floor, &record);
+    return writeMarker(txn, marker);
+}
+
+fn writeMarker(txn: anytype, marker: OrderedApplyReceipt) !OrderedApplyDisposition {
+    var buf: [ordered_apply_receipt_value_len]u8 = undefined;
+    const write = orderedApplyReceiptWrite(marker, &buf);
+    try txn.put(write.key, write.value);
+    return .apply;
+}
+
 pub const OrderedApplyDisposition = enum { apply, already_applied };
 
 pub fn orderedApplyDisposition(

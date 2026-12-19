@@ -134,8 +134,9 @@ pub fn stableRandomSeed(group_id: u64, local_node_id: u64) u64 {
 }
 
 pub const HostDeps = struct {
-    /// Installed on each data group, including groups restored from catalog.
+    /// Each role uses its own admission policy, including on catalog restore.
     /// Runs under the same owner serialization as all Raft append paths.
+    metadata_proposal_admission: ?raft_engine.core.ProposalAdmission = null,
     data_proposal_admission: ?raft_engine.core.ProposalAdmission = null,
     /// Borrowed synchronization and monotonic clock authority; must outlive the host. The default
     /// supports blocking mutex waits without allocating a worker pool.
@@ -594,7 +595,7 @@ pub const Host = struct {
         const factory = self.deps.descriptor_factory orelse return error.MissingReplicaDescriptorFactory;
         var descriptor = try factory.buildDescriptor(record);
         errdefer factory.freeDescriptor(self.alloc, &descriptor);
-        try self.configureDataProposalAdmission(record.group_id, &descriptor.group.raft_config);
+        try self.configureProposalAdmission(record.group_id, &descriptor.group.raft_config);
         // A descriptor factory may attach a scenario-local trace sink (for
         // example, VOPR's in-memory TLA export). Host configuration overrides
         // that sink explicitly; the build-wide stderr logger is only the
@@ -654,8 +655,14 @@ pub const Host = struct {
         return self.admission_conflicts.get(group_id);
     }
 
-    fn configureDataProposalAdmission(self: *Host, group_id: u64, cfg: *raft_engine.core.Config) !void {
-        if (self.cfg.metadata_group_id == group_id) return;
+    fn configureProposalAdmission(self: *Host, group_id: u64, cfg: *raft_engine.core.Config) !void {
+        if (self.cfg.metadata_group_id == group_id) {
+            if (self.deps.metadata_proposal_admission) |guard| {
+                if (cfg.proposal_admission != null) return error.ConflictingMetadataAdmission;
+                cfg.proposal_admission = guard;
+            }
+            return;
+        }
         const admission = self.deps.data_proposal_admission orelse return;
         if (returned.Guard.fromAdmission(cfg.proposal_admission)) |guard| {
             if (!std.meta.eql(guard.downstream, @as(?raft_engine.core.ProposalAdmission, admission)))
@@ -672,7 +679,7 @@ pub const Host = struct {
         const factory = self.deps.descriptor_factory orelse return error.MissingReplicaDescriptorFactory;
         var descriptor = try factory.buildDescriptor(record);
         errdefer factory.freeDescriptor(self.alloc, &descriptor);
-        try self.configureDataProposalAdmission(record.group_id, &descriptor.group.raft_config);
+        try self.configureProposalAdmission(record.group_id, &descriptor.group.raft_config);
         if (self.cfg.trace_logger) |trace_logger| {
             descriptor.group.raft_config.trace_logger = trace_logger;
         } else if (descriptor.group.raft_config.trace_logger == null and comptime build_options.with_tla) {

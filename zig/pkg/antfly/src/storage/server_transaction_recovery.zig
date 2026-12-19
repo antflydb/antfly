@@ -38,6 +38,53 @@ fn resolveParticipant(config: Config, txn: transactions_mod.TxnSummary, particip
     }
 }
 
+fn recoverTimeline(alloc: Allocator, manager: *transactions_mod.TxnManager, config: Config, txn: transactions_mod.TxnSummary, summary: *RunSummary, now_ns: u64) !bool {
+    const owner = switch (txn.timeline_recovery) {
+        .decision => |proof| proof.owner,
+        .invalid => return error.InvalidTimelineDecision,
+        .participant => return false,
+        .pending => |candidate| {
+            const authority = candidate orelse return false;
+            const submit = config.recover_pending_fn orelse return false;
+            if (!config.replicated_metadata or txn.created_at == 0 or txn.created_at >= now_ns -| config.cutoff_ns)
+                return false;
+            const pending = try manager.readRecoveryPending(alloc, txn);
+            defer pending.deinit(alloc);
+            const context = config.resolver_ctx orelse return error.MissingParticipantResolver;
+            const is_owner = config.owns_recovery_fn orelse return error.MissingReplicatedRecoveryHooks;
+            if (!is_owner(context, pending.members[0])) return false;
+            summary.notification_attempts += 1;
+            submit(context, authority.owner, txn.txn_id, pending) catch |err| {
+                summary.notification_failures += 1;
+                return err;
+            };
+            // Pending work remains outstanding until a decision is durable.
+            return false;
+        },
+        .legacy => unreachable,
+    };
+    if (!config.replicated_metadata) return false;
+    const recover = config.recover_timeline_fn orelse return false;
+    const decision = try manager.readRecoveryDecision(alloc, txn);
+    defer decision.deinit(alloc);
+    const retry_cut = @min(now_ns -| config.cutoff_ns, now_ns -| config.retained_terminal_ns);
+    // Retirement is certified by the local durable decision and all member
+    // acknowledgements. Until ordered purge is eligible, replay would only
+    // launch a redundant leader probe for every retained transaction. Leave
+    // the record in the normal scan so GC can resume after a restart.
+    if (decision.retired and decision.resolutionTimestamp() >= retry_cut) return true;
+    const scope = RecordScope.open(config, decision.participants[0], summary) orelse return false;
+    defer scope.deinit();
+    const ctx = scope.config.resolver_ctx orelse return error.MissingParticipantResolver;
+    summary.notification_attempts += 1;
+    const done = recover(ctx, owner, decision, retry_cut) catch |err| {
+        summary.notification_failures += 1;
+        return err;
+    };
+    if (done) summary.notification_successes += 1;
+    return done;
+}
+
 const AcknowledgementWindow = struct {
     members: [64][]const u8 = undefined,
     count: usize = 0,
@@ -196,6 +243,15 @@ fn runRecoveryPageWithConfig(
     transaction: for (page.items) |txn| {
         defer last_visited = txn.txn_id;
         summary.recovery.scanned_records += 1;
+        if (txn.timeline_recovery != .legacy) {
+            completion_scanned += 1;
+            const done = recoverTimeline(alloc, &manager, config, txn, &summary, now_ns) catch blk: {
+                summary.record_failures += 1;
+                break :blk false;
+            };
+            if (!done) summary.recovery.deferred_unresolved += 1;
+            continue :transaction;
+        }
         if (try manager.getCompletionAdmission(alloc, txn.txn_id)) |saved| {
             completion_scanned += 1;
             var retained = saved;
@@ -403,6 +459,112 @@ fn runRecoveryPageWithConfig(
 }
 
 const initRuntimeStore = driver.initRuntimeStore;
+
+test "transaction recovery never sends a timeline abort through a version-only resolver" {
+    const a = std.testing.allocator;
+    const native = @import("antfly_local_sources").storage_statement_read_fence;
+    const receipts = native.test_receipts;
+    const identity = transactions_mod.RecoveryOwner{ .lineage = @splat(6), .incarnation = @splat(7) };
+    var backend = mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var store = try backend.runtimeStore(a, .{ .name = "timeline-recovery" });
+    defer store.deinit();
+    var manager = try transactions_mod.TxnManager.init(a, &store);
+    defer manager.deinit();
+    {
+        var write = try store.beginWrite();
+        errdefer write.abort();
+        _ = try receipts.stageVisibility(&write, .{ .owner = identity, .term = 1, .index = 1, .predecessor = 0 }, .{ .baseline = native.timeline.Time.tick(1) });
+        try write.commit();
+    }
+    const id: transactions_mod.TxnId = @splat(11);
+    try manager.initTransactionWithParticipantsCreatedAtAndRole(id, 100, 100, &.{ "A", "B" }, true);
+    const Recorder = struct {
+        legacy: usize = 0,
+        delivered: usize = 0,
+        hints: usize = 0,
+        fn hint(ptr: *anyopaque, owner: transactions_mod.RecoveryOwner, key: transactions_mod.TxnId, state: transactions_mod.ParticipantState) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(identity, owner);
+            try std.testing.expectEqual(id, key);
+            try std.testing.expect(state.phase == .begun and state.ordinal == 0 and state.created_at == 100 and state.timestamp == 100);
+            try std.testing.expectEqualStrings("B", state.members[1]);
+            self.hints += 1;
+        }
+        fn owns(_: *anyopaque, locator: []const u8) bool {
+            return std.mem.eql(u8, locator, "A");
+        }
+        fn old(ptr: *anyopaque, _: transactions_mod.TxnId, _: []const u8, _: transactions_mod.TxnStatus, _: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.legacy += 1;
+            return error.InvalidTimelineDecision;
+        }
+        fn deliver(ptr: *anyopaque, owner: transactions_mod.RecoveryOwner, decision: transactions_mod.CoordinatorDecision, retry_cut: u64) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(identity, owner);
+            try std.testing.expectEqual(id, decision.id);
+            try std.testing.expectEqual(transactions_mod.TxnStatus.aborted, decision.status);
+            try std.testing.expect(decision.logical == null);
+            try std.testing.expectEqual(@as(u64, 0), decision.version);
+            try std.testing.expectEqual(@as(u64, 200), decision.resolutionTimestamp());
+            try std.testing.expectEqual(2, decision.participants.len);
+            try std.testing.expectEqualStrings("B", decision.participants[1]);
+            try std.testing.expectEqual(@as(u64, if (self.delivered == 0) 0 else 300), retry_cut);
+            try std.testing.expectEqual(self.delivered != 0, decision.retired);
+            self.delivered += 1;
+            return true;
+        }
+    };
+    var recorder = Recorder{};
+    var cfg = Config{ .enabled = true, .cutoff_ns = 1, .replicated_metadata = true, .resolver_ctx = &recorder, .owns_recovery_fn = Recorder.owns, .resolve_participant_fn = Recorder.old };
+    const pending = try runRecoveryPageWithConfig(a, store, cfg, 500, null, 1);
+    try std.testing.expectEqual(1, pending.recovery.deferred_unresolved);
+    cfg.recover_pending_fn = Recorder.hint;
+    _ = try runRecoveryPageWithConfig(a, store, cfg, 101, null, 1);
+    try std.testing.expectEqual(0, recorder.hints);
+    const expired = try runRecoveryPageWithConfig(a, store, cfg, 102, null, 1);
+    try std.testing.expectEqual(1, recorder.hints);
+    try std.testing.expectEqual(1, expired.recovery.deferred_unresolved);
+    const scanned = try manager.listTransactionsPage(a, null, 1);
+    defer a.free(scanned.items);
+    var stale = scanned.items[0];
+    stale.created_at += 1;
+    try std.testing.expectError(error.InvalidTimelineDecision, manager.readRecoveryPending(a, stale));
+    _ = try manager.resolveIntentsWithExtraBatch(id, .aborted, 200, .{
+        .timeline_decision = .{ .entry = .{ .owner = identity, .term = 1, .index = 2, .predecessor = 1 }, .commit = null },
+    });
+    try std.testing.expectError(error.InvalidTimelineDecision, manager.readRecoveryPending(a, scanned.items[0]));
+    const missing = try runRecoveryPageWithConfig(a, store, cfg, 500, null, 1);
+    try std.testing.expectEqual(1, missing.recovery.deferred_unresolved);
+    cfg.recover_timeline_fn = Recorder.deliver;
+    const delivered = try runRecoveryPageWithConfig(a, store, cfg, 500, null, 1);
+    try std.testing.expectEqual(1, delivered.notification_successes);
+    try std.testing.expectEqual(1, recorder.delivered);
+
+    // Model a fully retired coordinator. A fresh scan must still surface
+    // the durable decision after all participant ACKs were installed.
+    try manager.markParticipantsResolvedExtraBatch(id, &.{ "A", "B" }, .{});
+    {
+        var write = try store.beginWrite();
+        errdefer write.abort();
+        var buf: [29]u8 = undefined;
+        const outcome = receipts.visibility.Outcome{ .commit = null, .ordinal = 0, .certified = true };
+        try write.put(&receipts.visibility.decisionKey(id), outcome.encode(id, &buf));
+        try write.commit();
+    }
+    cfg.retained_terminal_ns = 200;
+    for ([_]u64{ 201, 399, 400 }) |now| {
+        const retained = try runRecoveryPageWithConfig(a, store, cfg, now, null, 1);
+        try std.testing.expectEqual(1, retained.recovery.scanned_records);
+        try std.testing.expectEqual(0, retained.notification_attempts);
+        try std.testing.expectEqual(0, retained.recovery.deferred_unresolved);
+        try std.testing.expectEqual(1, recorder.delivered);
+    }
+    const retired = try runRecoveryPageWithConfig(a, store, cfg, 500, null, 1);
+    try std.testing.expectEqual(1, retired.notification_successes);
+    try std.testing.expectEqual(2, recorder.delivered);
+    try std.testing.expectEqual(0, recorder.legacy);
+}
 
 const TestResolver = struct {
     fn resolve(_: *anyopaque, _: transactions_mod.TxnId, _: []const u8, _: transactions_mod.TxnStatus, _: u64) !void {}

@@ -83,6 +83,32 @@ pub const batch_split_finalize_ack_protocol_version: u16 = 80;
 pub const batch_split_cancel_protocol_version: u16 = 81;
 /// Version 82 qualifies the private split destination's typed apply results.
 pub const batch_split_destination_protocol_version: u16 = 82;
+// Independent of numeric batch versions, which differ across release lines.
+// Enable only when this binary can install, replay and restore the format.
+// This profile fences unwrapped Raft entries after installation. Establish
+// the complete batch language for this profile before draining, including
+// transaction prepare, document revisions, resolution and bulk retirement.
+// Freeze the floor with the profile across future batch codec upgrades.
+pub const statement_v1_batch_floor: u16 = batch_split_destination_protocol_version;
+// Drain and install bytes are durable and must survive a process upgrade.
+// The negotiated profile additionally covers ordered freeze, release,
+// retained seal snapshots and decoding the split predecessor term.
+/// Only classify here. Strict decoding and authorization belong to the
+/// data owner. A route change cannot be projected ahead of prior rows.
+pub fn isStatementInstall(bytes: []const u8) bool {
+    return @import("std").mem.startsWith(u8, bytes, "{\"statement_v1\":\"install\",");
+}
+
+pub fn changesStatementRoute(bytes: []const u8) bool {
+    return isStatementInstall(bytes) or @import("std").mem.startsWith(u8, bytes, "{\"statement_v1\":\"successor\",");
+}
+
+pub const statement_install_format: u16 = 5;
+pub const statement_v1_profile: u16 = 6;
+pub const statement_v1_ready = (@import("builtin").is_test and @hasDecl(@import("root"), "qualify_statement_timeline")) or
+    (@hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0);
+pub const advertised_statement_v1: u16 = if (statement_v1_ready) statement_v1_profile else 0;
+
 /// Every replica must decode recovery-bearing document units before
 /// installing the corresponding ordered catalog.
 pub const batch_ocr_recovery_protocol_version: u16 = 83;

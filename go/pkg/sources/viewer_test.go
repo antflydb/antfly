@@ -30,6 +30,9 @@ func TestViewerRankedCandidates(t *testing.T) {
 	check := func(_ context.Context, items []ViewerItem) ([]bool, error) {
 		require.Equal(t, "file", items[0].FileID)
 		require.Equal(t, "1", items[0].Revision)
+		if len(items) == 1 {
+			return []bool{true}, nil
+		}
 		require.Equal(t, "hidden", items[1].FileID)
 		return []bool{true, false}, nil
 	}
@@ -37,6 +40,9 @@ func TestViewerRankedCandidates(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, p.Hits, 1)
 	require.Equal(t, "visible", p.Hits[0].Title)
+	require.Len(t, p.proofs, 1)
+	require.Len(t, p.proofs[0].items, 1)
+	require.Nil(t, p.verifyViewers(t.Context()))
 	require.False(t, p.Truncated)
 	result, _ := json.Marshal(p)
 	require.NotContains(t, string(result), "secret")

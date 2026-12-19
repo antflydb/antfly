@@ -29,15 +29,25 @@ const A = std.mem.Allocator;
 const FenceOwner = struct {
     alloc: A,
     value: Backend.StatementReadFence,
+    ranked_only: bool,
     db: *anyopaque,
     capture: *const fn (*FenceOwner) anyerror!contract.Statement,
 };
 pub fn tryFence(db: anytype, allow_unresolved: bool) !?contract.Handle {
-    var value = (try if (allow_unresolved) db.tryEmbeddedBackupReadFence() else db.tryStatementReadFence()) orelse return null;
+    return issueFence(db, try if (allow_unresolved) db.tryEmbeddedBackupReadFence() else db.tryStatementReadFence(), false);
+}
+
+pub fn tryRankedFence(db: anytype) !?contract.Handle {
+    return issueFence(db, try db.tryRankedStatementReadFence(), true);
+}
+
+fn issueFence(db: anytype, acquired: ?Backend.StatementReadFence, ranked_only: bool) !?contract.Handle {
+    var value = acquired orelse return null;
     errdefer value.release();
     const owner = try db.alloc.create(FenceOwner);
     const Capture = struct {
         fn run(held: *FenceOwner) !contract.Statement {
+            if (held.ranked_only) return error.UnsupportedQueryRequest;
             const database: *@TypeOf(db.*) = @ptrCast(@alignCast(held.db));
             const retained = try database.alloc.create(StatementOwner);
             errdefer database.alloc.destroy(retained);
@@ -45,10 +55,15 @@ pub fn tryFence(db: anytype, allow_unresolved: bool) !?contract.Handle {
             return .{ .handle = issue(.statement, retained), .schema_version = retained.value.schema_version, .document = retained.value.document };
         }
     };
-    owner.* = .{ .alloc = db.alloc, .value = value, .db = db, .capture = Capture.run };
+    owner.* = .{ .alloc = db.alloc, .value = value, .db = db, .capture = Capture.run, .ranked_only = ranked_only };
     return issue(.statement_fence, owner);
 }
 pub fn resolveFence(handle: contract.Handle, db: *const anyopaque) !*const Backend.StatementReadFence {
+    const owner = try handle.resolve(.statement_fence, FenceOwner);
+    if (owner.ranked_only) return error.UnsupportedQueryRequest;
+    return resolveRankedFence(handle, db);
+}
+pub fn resolveRankedFence(handle: contract.Handle, db: *const anyopaque) !*const Backend.StatementReadFence {
     const owner = try handle.resolve(.statement_fence, FenceOwner);
     if (owner.db != db) return error.InvalidArgument;
     return &owner.value;
@@ -78,7 +93,7 @@ pub fn graphSnapshotPage(db: anytype, handle: contract.Handle, a: A, request: Ty
     return db.relationalGraphSnapshotPage(&owner.value, a, request);
 }
 pub fn fenceSequence(db: anytype, handle: contract.Handle) !u64 {
-    return db.statementFenceSequence(try resolveFence(handle, db));
+    return db.statementFenceSequence(try resolveRankedFence(handle, db));
 }
 pub fn openDocumentAtSnapshot(db: anytype, alloc: A, from: []const u8, to: []const u8, opts: types.ScanOptions, snapshot: ?contract.Handle) !contract.Handle {
     const cut = if (snapshot) |handle| blk: {

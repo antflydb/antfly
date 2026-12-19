@@ -17,12 +17,15 @@ package sources
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	"github.com/stretchr/testify/require"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestPublicationProofRestoreAdaptsToResponseBudget(t *testing.T) {
@@ -94,4 +97,125 @@ func TestPublicationProofRestoreDoesNotSplitUnrelatedFailures(t *testing.T) {
 			require.Empty(t, writer.verified)
 		})
 	}
+}
+
+func TestSyncIDPagesSplitOnlyRecognizedCandidateLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name, payload string
+		split         bool
+	}{
+		{"candidate", `{"error":"query_candidate_budget_exceeded"}`, true},
+		{"unsupported", `{"error":"unsupported_query_request","message":"query_candidate_budget_exceeded"}`, false},
+		{"malformed", `{"error":"query_candidate_budget_exceeded"}{}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct{ Limit int }
+				if json.NewDecoder(r.Body).Decode(&req) != nil || req.Limit == 0 {
+					http.Error(w, "invalid query", 400)
+					return
+				}
+				if req.Limit > 2 {
+					w.WriteHeader(422)
+					fmt.Fprint(w, tc.payload)
+					return
+				}
+				fmt.Fprint(w, `{"responses":[{"status":200,"live_read":true,"hits":{"hits":[]}}]}`)
+			}))
+			defer server.Close()
+			client := &Publisher{Endpoint: server.URL}
+			page := idReadPages{ids: []string{"a", "b", "c", "d", "e"}, limit: 5}
+			var batches [][]string
+			for len(page.ids) > 0 {
+				keys, _, err := page.next(t.Context(), client.Query, "docs", []string{"_id"})
+				if !tc.split {
+					var status *PublishHTTPError
+					require.ErrorAs(t, err, &status)
+					require.Equal(t, 422, status.Status)
+					require.Len(t, page.ids, 5)
+					require.Equal(t, 5, page.limit)
+					return
+				}
+				require.NoError(t, err)
+				batches = append(batches, keys)
+			}
+			require.Equal(t, [][]string{{"a", "b"}, {"c", "d"}, {"e"}}, batches)
+		})
+	}
+}
+
+func TestSyncIDPagesRejectCrossPageResponseAndCancel(t *testing.T) {
+	page := idReadPages{ids: []string{"a", "b"}, limit: 2}
+	calls := 0
+	query := func(context.Context, string, []byte) ([]byte, error) {
+		calls++
+		if calls == 1 {
+			return nil, &ResponseBudgetError{LimitBytes: 100}
+		}
+		return []byte(`{"responses":[{"status":200,"live_read":true,"hits":{"hits":[{"_id":"b"}]}}]}`), nil
+	}
+	_, _, err := page.next(t.Context(), query, "docs", []string{"_id"})
+	require.ErrorContains(t, err, "outside requested page")
+	require.Len(t, page.ids, 2)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, err = page.next(ctx, query, "docs", nil)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 2, calls)
+}
+
+type limitedSyncClient struct {
+	SyncClient
+	writes    int
+	oversized int
+}
+
+func (c *limitedSyncClient) Query(ctx context.Context, table string, body []byte) ([]byte, error) {
+	var request struct{ Limit int }
+	if err := json.Unmarshal(body, &request); err != nil {
+		return nil, err
+	}
+	if request.Limit > 1 {
+		c.oversized++
+		return nil, fmt.Errorf("query: %w", &candidateBudgetError{&PublishHTTPError{Status: 422}})
+	}
+	return c.SyncClient.Query(ctx, table, body)
+}
+func (c *limitedSyncClient) Merge(ctx context.Context, table string, body []byte) ([]byte, error) {
+	c.writes++
+	return c.SyncClient.Merge(ctx, table, body)
+}
+
+func TestSourceMergeAdaptsIdentityReadsWithoutReplayingWrite(t *testing.T) {
+	runner, connector, _ := runnerFixture(t)
+	client := &limitedSyncClient{SyncClient: runner.Publisher}
+	var items []Item
+	var keys []string
+	docs := map[string]Document{}
+	for i := 0; i < 3; i++ {
+		item := connector.inventory.Objects[0]
+		item.ID = fmt.Sprintf("s3://job/%s/docs/item%d.txt", testSourceID, i)
+		item.Path = fmt.Sprintf("item%d.txt", i)
+		items = append(items, item)
+		doc, err := Normalize(testSourceID, item, []byte("retry budget\n"), Permissions{Public: true}, time.Now())
+		require.NoError(t, err)
+		key, err := RecordKey(testSourceID, item.ID)
+		require.NoError(t, err)
+		docs[key] = doc
+		keys = append(keys, key)
+	}
+	writer, err := NewSyncWriterWithIdentity(client, "sources", testSourceID, "", items, true)
+	require.NoError(t, err)
+	writer.TrackPublicationProofs()
+	_, err = writer.Upsert(t.Context(), docs)
+	require.NoError(t, err)
+	require.Equal(t, 2, client.oversized)
+	require.NoError(t, writer.verifyRetainedIDs(t.Context(), keys))
+	resumed, err := NewSyncWriterWithIdentity(client, "sources", testSourceID, "", items, true)
+	require.NoError(t, err)
+	restored, err := resumed.RestorePublicationProofs(t.Context(), writer.PublicationProofs())
+	require.NoError(t, err)
+	require.True(t, restored)
+	require.Equal(t, 4, client.oversized)
+	require.Equal(t, 1, client.writes)
 }

@@ -241,20 +241,30 @@ pub const Repository = struct {
     fn budgetStore(self: *Repository, a: A) !retention_budget.Store {
         return .{ .client = self.store.opened.client, .bucket = self.store.opened.bucket, .key = try std.fmt.allocPrint(a, "{s}{s}native-query-budget-v1.json", .{ self.store.opened.prefix, if (self.store.opened.prefix.len == 0) "" else "/" }), .limits = self.retained_limits };
     }
-    fn reserveInventory(self: *Repository, a: A, request: cut.Request, namespace: Namespace, files: anytype, linked: bool, cancellation: Cancellation) !void {
+    const Reservation = enum { linked, downgrade, chunked };
+    fn reserveInventory(self: *Repository, a: A, request: cut.Request, namespace: Namespace, files: anytype, mode: Reservation, cancellation: Cancellation) !void {
         try request.validate(cut.nowMs());
         try self.register(a, namespace, cancellation);
         var bytes: u64 = 0;
         for (files) |file| bytes = std.math.add(u64, bytes, file.size) catch return error.QueryCandidateBudgetExceeded;
         const identity = try std.json.Stringify.valueAlloc(a, .{ namespace, files }, .{});
         const store = try self.budgetStore(a);
-        try store.reserve(self.a, .{ .id = request.id[0..64].*, .namespace = namespace, .expires_ms = request.expires_ms, .bytes = bytes, .inventory = manifestChecksum(identity), .linked = linked }, cancellation);
+        // Linked admission and downgrade already hold the namespace lock.
+        // Serialize the independent chunk charge with first-page cleanup,
+        // releasing before any upload or manifest work.
+        var guard: ?cut.Guard = null;
+        defer if (guard) |*held| held.deinit();
+        if (mode == .chunked and request.requires_pending) {
+            const client = self.store.opened.fs_client orelse return error.CatalogGenerationChanged;
+            guard = try self.lockGeneration(a, client.io, request, namespace, try self.linkedNamespace(a, namespace), cancellation);
+        }
+        try store.reserve(self.a, .{ .id = request.id[0..64].*, .namespace = namespace, .expires_ms = request.expires_ms, .bytes = bytes, .inventory = manifestChecksum(identity), .linked = mode == .linked }, cancellation);
     }
-    fn reserveLocal(self: *Repository, a: A, io: std.Io, root: []const u8, request: cut.Request, namespace: Namespace, linked: bool, cancellation: Cancellation) !void {
+    fn reserveLocal(self: *Repository, a: A, io: std.Io, root: []const u8, request: cut.Request, namespace: Namespace, mode: Reservation, cancellation: Cancellation) !void {
         const path = try std.fs.path.join(a, &.{ root, "query-cut.json" });
         const bytes = try local.storage_db_native_backup.readFileAlloc(a, io, path, max_manifest_bytes);
         const manifest = try std.json.parseFromSliceLeaky(cut.Manifest, a, bytes, .{});
-        try self.reserveInventory(a, request, namespace, manifest.files, linked, cancellation);
+        try self.reserveInventory(a, request, namespace, manifest.files, mode, cancellation);
     }
     /// Filesystem repositories retain sealed files by inode, without hashing or
     /// copying the corpus on the query path. This is a second durable owner,
@@ -274,13 +284,174 @@ pub const Repository = struct {
         defer a.free(parent);
         return std.fmt.allocPrint(a, "{s}/{d:0>20}/{s}", .{ parent, request.expires_ms, request.id });
     }
+    fn lockGeneration(self: *Repository, a: A, io: std.Io, request: cut.Request, namespace: Namespace, parent: []const u8, cancellation: Cancellation) !cut.Guard {
+        var guard = try linkedLock(a, io, parent, cancellation);
+        errdefer guard.deinit();
+        try self.requireLive(a, io, request, namespace);
+        if (request.requires_pending) {
+            const root = try self.linkedRoot(a, request, namespace);
+            if (!try markerExists(io, try std.fmt.allocPrint(a, "{s}.pending", .{root}))) return error.CatalogGenerationChanged;
+        }
+        return guard;
+    }
+
+    fn markerExists(io: std.Io, path: []const u8) !bool {
+        std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        return true;
+    }
+
+    fn requireLive(self: *Repository, a: A, io: std.Io, request: cut.Request, namespace: Namespace) !void {
+        const root = try self.linkedRoot(a, request, namespace);
+        if (try markerExists(io, try std.fmt.allocPrint(a, "{s}.abandoned", .{root}))) return error.CatalogGenerationChanged;
+    }
+
+    /// Only the minting owner can enter this scope, before dispatch. A
+    /// suspended first page must never become the target of a shared alias.
+    pub fn beginFirstPage(self: *Repository, request: cut.Request, cancellation: Cancellation) !cut.Request {
+        const io = (self.store.opened.fs_client orelse return request).io;
+        if (!request.create) return error.InvalidQueryRequest;
+        try request.validate(cut.nowMs());
+        var marked: usize = 0;
+        // Only unwind the prefix we created. Cancellation of the query
+        // must not cancel cleanup or remove a colliding request's marker.
+        errdefer self.finishBindings(io, request, marked, true);
+        for (request.cover) |range| {
+            var arena = std.heap.ArenaAllocator.init(self.a);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const selected = try request.forGroup(range.group_id);
+            var guard = try linkedLock(a, io, try self.linkedNamespace(a, range.namespace), cancellation);
+            defer guard.deinit();
+            try self.requireLive(a, io, selected, range.namespace);
+            const root = try self.linkedRoot(a, selected, range.namespace);
+            if (try markerExists(io, root) or try markerExists(io, try std.fmt.allocPrint(a, "{s}.alias", .{root}))) return error.CatalogGenerationChanged;
+            try fs.createDirPathPortable(io, std.fs.path.dirname(root).?);
+            const marker = try std.fmt.allocPrint(a, "{s}.pending", .{root});
+            const file = try std.Io.Dir.cwd().createFile(io, marker, .{ .exclusive = true });
+            file.close(io);
+            marked += 1;
+        }
+        var admitted = request;
+        admitted.requires_pending = true;
+        return admitted;
+    }
+
+    /// A busy lease, ambiguous publication or cleanup fault stays charged
+    /// until expiry. Never let cleanup replace the original query failure.
+    pub fn finishFirstPage(self: *Repository, request: cut.Request, exposed: bool) void {
+        const io = (self.store.opened.fs_client orelse return).io;
+        self.finishBindings(io, request, request.cover.len, exposed);
+    }
+
+    fn finishBindings(self: *Repository, io: std.Io, request: cut.Request, count: usize, exposed: bool) void {
+        // validatePartition caps covers at 4096 ranges. Never allocate a
+        // cleanup queue on a path that may be unwinding an allocation error.
+        const max_ranges = 4096;
+        if (count == 0 or count > max_ranges) return;
+        var done: std.StaticBitSet(max_ranges) = .empty;
+        const deadline = @import("antfly_platform").time.monotonicNs() +| std.time.ns_per_s;
+        const control: cut.Control = .{ .parent = .none, .deadline_ns = deadline };
+        // One deadline across all shards. Only retry contention before
+        // entering the critical section. A later error can be ambiguous.
+        while (true) {
+            var busy = false;
+            for (request.cover[0..count], 0..) |range, i| {
+                if (done.isSet(i)) continue;
+                control.token().check() catch return;
+                const selected = request.forGroup(range.group_id) catch return;
+                self.finishBinding(io, selected, range.namespace, exposed, control.token()) catch |err| {
+                    if (err == error.NativeBindingLockBusy) {
+                        busy = true;
+                        continue;
+                    }
+                    std.log.warn("native first-page cleanup deferred cause={s}", .{@errorName(err)});
+                };
+                done.set(i);
+            }
+            if (!busy) return;
+            io.sleep(.fromMilliseconds(1), .awake) catch return;
+        }
+    }
+
+    fn finishBinding(self: *Repository, io: std.Io, request: cut.Request, namespace: Namespace, exposed: bool, cancellation: Cancellation) !void {
+        var arena = std.heap.ArenaAllocator.init(self.a);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var guard = try acquireLinkedLock(a, io, try self.linkedNamespace(a, namespace), cancellation, false);
+        var held_lock = true;
+        defer if (held_lock) guard.deinit();
+        const root = try self.linkedRoot(a, request, namespace);
+        const marker = try std.fmt.allocPrint(a, "{s}.pending", .{root});
+        if (exposed) return std.Io.Dir.cwd().deleteFile(io, marker);
+        if (!try markerExists(io, marker)) return;
+        const dir = std.fs.path.dirname(root).?;
+        const alias = try std.fmt.allocPrint(a, "{s}.alias", .{root});
+        if (!try markerExists(io, root) and !try markerExists(io, alias)) {
+            // reserveLocal precedes both directory creation and linking.
+            // A cancellation between them can leave a charged, empty slot.
+            // Chunk upload downgrades the ledger under this same lock before
+            // releasing it. Never reclaim a possible out-of-lock upload.
+            const ledger = try self.budgetStore(a);
+            for (try ledger.snapshot(a, cancellation)) |entry| {
+                if (entry.expires_ms != request.expires_ms or !namespace.eql(entry.namespace) or !std.mem.eql(u8, request.id, &entry.id)) continue;
+                if (!entry.linked) return;
+                _ = try local.storage_db_native_backup.writeFileDurable(io, try std.fmt.allocPrint(a, "{s}.abandoned", .{root}), "");
+                try std.Io.Dir.cwd().deleteTree(io, try std.fmt.allocPrint(a, "{s}.staging", .{root}));
+                try fs.syncDirPortable(io, dir);
+                try ledger.release(self.a, entry, cancellation);
+                break;
+            }
+            // Removing the positive grant fences even a publisher waiting
+            // to reserve its first slot. A rejected admission leaves no debt.
+            try std.Io.Dir.cwd().deleteFile(io, marker);
+            std.Io.Dir.cwd().deleteDir(io, dir) catch {};
+            return;
+        }
+        // Fence delayed linked retries under the same lock as admission.
+        // Expiry collection removes these siblings with the bucket.
+        _ = try local.storage_db_native_backup.writeFileDurable(io, try std.fmt.allocPrint(a, "{s}.abandoned", .{root}), "");
+        const lease = try std.Io.Dir.cwd().createFile(io, try std.fs.path.join(a, &.{ dir, ".lease" }), .{ .truncate = false });
+        defer lease.close(io);
+        if (!try lease.tryLock(io, .exclusive)) return;
+        if (try markerExists(io, alias)) {
+            // This binding only references an existing charged generation.
+            try std.Io.Dir.cwd().deleteFile(io, alias);
+            try fs.syncDirPortable(io, dir);
+            return;
+        }
+        if (!try markerExists(io, root)) return;
+        try cut.validate(a, io, root, request, namespace, cancellation);
+        const store = try self.budgetStore(a);
+        for (try store.snapshot(a, cancellation)) |entry| {
+            if (!entry.linked or entry.expires_ms != request.expires_ms or !namespace.eql(entry.namespace) or !std.mem.eql(u8, request.id, &entry.id)) continue;
+            try cancellation.check();
+            const retired = try std.fmt.allocPrint(a, "{s}.retired", .{root});
+            try std.Io.Dir.rename(.cwd(), root, .cwd(), retired, io);
+            try fs.syncDirPortable(io, dir);
+            guard.deinit();
+            held_lock = false;
+            try std.Io.Dir.cwd().deleteTree(io, retired);
+            try fs.syncDirPortable(io, dir);
+            try store.release(self.a, entry, cancellation);
+            return;
+        }
+    }
+
     fn linkedLock(a: A, io: std.Io, parent: []const u8, cancellation: Cancellation) !cut.Guard {
+        return acquireLinkedLock(a, io, parent, cancellation, true);
+    }
+
+    fn acquireLinkedLock(a: A, io: std.Io, parent: []const u8, cancellation: Cancellation, wait: bool) !cut.Guard {
         try fs.createDirPathPortable(io, parent);
         const path = try std.fs.path.join(a, &.{ parent, ".lock" });
         defer a.free(path);
         const file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
         errdefer file.close(io);
         while (!try file.tryLock(io, .exclusive)) {
+            if (!wait) return error.NativeBindingLockBusy;
             try cancellation.check();
             try io.sleep(.fromMilliseconds(1), .awake);
         }
@@ -354,7 +525,7 @@ pub const Repository = struct {
         const a = arena.allocator();
         try cut.validate(a, io, root, request, namespace, cancellation);
         const parent = try self.linkedNamespace(a, namespace);
-        var guard = try linkedLock(a, io, parent, cancellation);
+        var guard = try self.lockGeneration(a, io, request, namespace, parent, cancellation);
         var guarded = true;
         defer if (guarded) guard.deinit();
         const target = try self.linkedRoot(a, request, namespace);
@@ -371,7 +542,7 @@ pub const Repository = struct {
             };
             return true;
         }
-        try self.reserveLocal(a, io, root, request, namespace, true, cancellation);
+        try self.reserveLocal(a, io, root, request, namespace, .linked, cancellation);
         var durable: objectstore.durable_directory.Cache = .{};
         defer durable.deinit(a);
         try durable.ensure(a, io, std.fs.path.dirname(target).?);
@@ -381,6 +552,9 @@ pub const Repository = struct {
                     // A separately mounted filesystem artifact root retains
                     // the chunked transport rather than failing valid queries.
                     error.CrossDevice, error.OperationUnsupported, error.LinkQuotaExceeded => {
+                        // Change the reclamation proof before a failed
+                        // first page can inspect the missing link.
+                        try self.reserveLocal(a, io, root, request, namespace, .downgrade, cancellation);
                         // Chunk publication has its own immutable commit. Do
                         // not serialize unrelated cursors behind payload I/O.
                         guard.deinit();
@@ -486,7 +660,20 @@ pub const Repository = struct {
     /// Local deployments write an alias and extend its physical bucket's
     /// retention as needed. The generation's budget entry stays until GC.
     fn reuseLinked(self: *Repository, a: A, io: std.Io, previous: cut.Request, request: cut.Request, namespace: Namespace, proof: port.ReuseProof, cancellation: Cancellation) !?port.ReuseProof {
-        var guard = try linkedLock(a, io, try self.linkedNamespace(a, namespace), cancellation);
+        if (previous.expires_ms <= cut.nowMs()) return null;
+        const original = self.linkedRoot(a, previous, namespace) catch |err| switch (err) {
+            error.CatalogGenerationChanged => return null,
+            else => return err,
+        };
+        const pending_path = try std.fmt.allocPrint(a, "{s}.pending", .{original});
+        var guard = try self.lockGeneration(a, io, request, namespace, try self.linkedNamespace(a, namespace), cancellation);
+        if (markerExists(io, pending_path) catch |err| {
+            guard.deinit();
+            return err;
+        }) {
+            guard.deinit();
+            return null;
+        }
         defer guard.deinit();
         const source = (self.resolveLinked(a, io, previous, namespace) catch |err| switch (err) {
             error.CatalogGenerationChanged => return null,
@@ -517,7 +704,7 @@ pub const Repository = struct {
         // rolling upgrade. Those peers require a direct linked generation and
         // their collectors do not understand alias retention.
         if (!self.linked_aliases) {
-            try self.reserveLocal(a, io, source.root, request, namespace, true, cancellation);
+            try self.reserveLocal(a, io, source.root, request, namespace, .linked, cancellation);
             try durable.ensure(a, io, std.fs.path.dirname(target).?);
             linkGenerationAs(a, io, source.root, target, source.request, request, namespace, source.retained_until_ms, cancellation) catch |err| {
                 try cancellation.check();
@@ -555,7 +742,7 @@ pub const Repository = struct {
         const now = @import("antfly_platform").time.monotonicNs();
         const expiry = now +| (request.expires_ms -| cut.nowMs()) * std.time.ns_per_ms;
         const control: cut.Control = .{ .parent = cancellation, .deadline_ns = if (request.timeout_ms) |value| @min(expiry, now +| value *| std.time.ns_per_ms) else expiry };
-        var guard = try linkedLock(a, io, try self.linkedNamespace(a, namespace), control.token());
+        var guard = try self.lockGeneration(a, io, request, namespace, try self.linkedNamespace(a, namespace), control.token());
         var guarded = true;
         defer if (guarded) guard.deinit();
         const own = try self.linkedRoot(a, request, namespace);
@@ -605,7 +792,7 @@ pub const Repository = struct {
         var arena = std.heap.ArenaAllocator.init(self.a);
         defer arena.deinit();
         const a = arena.allocator();
-        var guard = try linkedLock(a, io, try self.linkedNamespace(a, namespace), cancellation);
+        var guard = try self.lockGeneration(a, io, request, namespace, try self.linkedNamespace(a, namespace), cancellation);
         var guarded = true;
         defer if (guarded) guard.deinit();
         const source: ?LinkedGeneration = resolved: {
@@ -633,6 +820,10 @@ pub const Repository = struct {
         var arena = std.heap.ArenaAllocator.init(self.a);
         defer arena.deinit();
         const a = arena.allocator();
+        // Local retention still excludes active physical readers. A
+        // tombstone proves no undisclosed cursor needs this cache copy.
+        const physical = try self.linkedRoot(a, request, namespace);
+        if (try markerExists(receiver.io(), try std.fmt.allocPrint(a, "{s}.abandoned", .{physical}))) return true;
         const generation = (self.resolveLinked(a, receiver.io(), request, namespace) catch |err| switch (err) {
             error.CatalogGenerationChanged => null,
             else => return err,
@@ -710,7 +901,7 @@ pub const Repository = struct {
         linked_check: {
             const filesystem = self.store.opened.fs_client orelse break :linked_check;
             const io = filesystem.io;
-            linked_guard = try linkedLock(a, io, try self.linkedNamespace(a, namespace), cancellation);
+            linked_guard = try self.lockGeneration(a, io, request, namespace, try self.linkedNamespace(a, namespace), cancellation);
             const root = try self.linkedRoot(a, request, namespace);
             if (try linkedAliasExists(a, io, root)) return error.CatalogGenerationChanged;
             std.Io.Dir.cwd().access(io, try std.fs.path.join(a, &.{ root, "query-cut.json" }), .{}) catch |err| switch (err) {
@@ -1177,7 +1368,7 @@ pub const Repository = struct {
         const a = arena.allocator();
         try cancellation.check();
         try cut.validate(a, io, root, request, namespace, cancellation);
-        try self.reserveLocal(a, io, root, request, namespace, false, cancellation);
+        try self.reserveLocal(a, io, root, request, namespace, .chunked, cancellation);
         if (try self.localCommit(a, io, root, request, namespace)) {
             try cancellation.check();
             return true;
@@ -1312,6 +1503,7 @@ pub const Repository = struct {
         var arena = std.heap.ArenaAllocator.init(self.a);
         defer arena.deinit();
         const a = arena.allocator();
+        if (self.store.opened.fs_client) |client| try self.requireLive(a, client.io, request, namespace);
         // Creation is idempotent: a committed generation is authoritative,
         // even when its local cache/hint disappeared or live rows changed.
         if (self.store.opened.fs_client != null) {
@@ -1343,7 +1535,7 @@ pub const Repository = struct {
             const scope = (try artifacts.uploadScopeFromArtifactId(chunk.artifact_id)) orelse return error.CatalogGenerationChanged;
             if (!std.mem.eql(u8, &scope.domain, &authority) or scope.fencingToken() < request.expires_ms or scope.fencingToken() > request.expires_ms +| 3 * cache_window_ms) return error.CatalogGenerationChanged;
         };
-        try self.reserveInventory(a, request, namespace, checkpoint.files, false, cancellation);
+        try self.reserveInventory(a, request, namespace, checkpoint.files, .chunked, cancellation);
         var published = self.commitChunkedManifest(a, request, namespace, manifest, cancellation) catch |err| {
             try cancellation.check();
             if (err != error.PreconditionFailed and err != error.ConditionalCheckFailed) return err;
@@ -1443,7 +1635,7 @@ pub const Repository = struct {
             if (!std.mem.eql(u8, &scope.domain, &authority)) return error.CatalogGenerationChanged;
             if (scope.fencingToken() <= request.expires_ms or scope.fencingToken() > request.expires_ms +| 3 * cache_window_ms) return null;
         };
-        try self.reserveInventory(a, request, namespace, manifest.files, false, cancellation);
+        try self.reserveInventory(a, request, namespace, manifest.files, .chunked, cancellation);
         const replacement = try std.json.Stringify.valueAlloc(a, Manifest{ .request = request, .namespace = namespace, .sequence = proof.sequence, .files = manifest.files }, .{});
         if (replacement.len > max_manifest_bytes) return error.QueryCandidateBudgetExceeded;
         _ = try checkedManifest(a, replacement, request, namespace);
@@ -1698,6 +1890,10 @@ test "external lake native reuse avoids capture and invalidates writes metadata 
         const bytes = (try frozen.get(a, "doc")).?;
         defer a.free(bytes);
         try std.testing.expect(std.mem.indexOf(u8, bytes, "\"amount\":1") != null);
+        const checkpoint = try frozen.core.loadProjectionCheckpoint(a, "body_text");
+        try std.testing.expectEqual(.clean, checkpoint.status);
+        try std.testing.expectEqual(frozen.core.nextDerivedSequence(), checkpoint.applied_sequence);
+        try std.testing.expectEqual(checkpoint.applied_sequence, try frozen.core.loadAppliedSequence(a, "body_text"));
         var matches = try frozen.search(a, .{ .index_name = "body_text", .full_text = .{ .match = .{ .field = "body", .text = "original" } } });
         defer matches.deinit();
         try std.testing.expectEqual(@as(u32, 1), matches.total_hits);
@@ -3288,6 +3484,96 @@ test "external lake native durable budget spans namespaces and survives owner re
     _ = try repository.releaseReclaimedBudget(io, first.namespace, first.expires_ms + 30_001, 8, null, .none);
     try std.testing.expectEqual(@as(usize, 0), (try other.snapshot(scratch, .none)).len);
     try other.reserve(a, next, .none);
+}
+
+test "external lake native failed first page releases later reservations behind a busy namespace" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = try local.common_test_directory.TestDirectory.init("native-busy-first-page");
+    defer directory.cleanup();
+    var repository = try Repository.init(a, null, null, .standalone, directory.path());
+    defer repository.deinit();
+    repository.retained_limits.max_cuts = 1;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const busy: Namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 1 };
+    const free: Namespace = .{ .table_id = 7, .shard_id = 2, .range_id = 2 };
+    const request = try repository.beginFirstPage(.{
+        .id = &@as([64]u8, @splat('a')),
+        .table_id = 7,
+        .expires_ms = cut.nowMs() + 300000,
+        .create = true,
+        .cover = &.{
+            .{ .group_id = 1, .namespace = busy, .start_key = "", .end_key = "m" },
+            .{ .group_id = 2, .namespace = free, .start_key = "m" },
+        },
+        .recipe = .{ .schema_json = "{}", .read_schema_json = "{}", .indexes_json = "{}" },
+    }, .none);
+    const ledger = try repository.budgetStore(scratch);
+    const entry: retention_budget.Entry = .{ .id = request.id[0..64].*, .namespace = free, .expires_ms = request.expires_ms, .bytes = 1, .inventory = @splat(1), .linked = true };
+    try ledger.reserve(a, entry, .none);
+    {
+        var guard = try Repository.linkedLock(scratch, io, try repository.linkedNamespace(scratch, busy), .none);
+        defer guard.deinit();
+        repository.finishFirstPage(request, false);
+        try std.testing.expectError(error.CatalogGenerationChanged, repository.requireLive(scratch, io, try request.forGroup(2), free));
+        const root = try repository.linkedRoot(scratch, try request.forGroup(1), busy);
+        try std.testing.expect(try Repository.markerExists(io, try std.fmt.allocPrint(scratch, "{s}.pending", .{root})));
+        var next = entry;
+        next.id = @splat('b');
+        try ledger.reserve(a, next, .none);
+    }
+}
+
+test "external lake native failed first page rolls back an unlinked reservation and fences late publication" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = try local.common_test_directory.TestDirectory.init("native-rollback-admission");
+    defer directory.cleanup();
+    var repository = try Repository.init(a, null, null, .standalone, directory.path());
+    defer repository.deinit();
+    repository.retained_limits.max_cuts = 1;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const ns: Namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 1 };
+    const first: cut.Request = .{ .id = &@as([64]u8, @splat('a')), .table_id = 7, .expires_ms = cut.nowMs() + 300000, .create = true, .cover = &.{.{ .group_id = 1, .namespace = ns, .start_key = "" }}, .recipe = .{ .schema_json = "{}", .read_schema_json = "{}", .indexes_json = "{}" } };
+    var delayed = first;
+    delayed.id = &@as([64]u8, @splat('c'));
+    delayed = try repository.beginFirstPage(delayed, .none);
+    {
+        var accepted = try repository.lockGeneration(scratch, io, try delayed.forGroup(1), ns, try repository.linkedNamespace(scratch, ns), .none);
+        accepted.deinit();
+    }
+    repository.finishFirstPage(delayed, false);
+    try std.testing.expectError(error.CatalogGenerationChanged, repository.lockGeneration(scratch, io, try delayed.forGroup(1), ns, try repository.linkedNamespace(scratch, ns), .none));
+    const denied = try delayed.forGroup(1);
+    const chunks = [_]struct { size: u64 }{.{ .size = 12 }};
+    try std.testing.expectError(error.CatalogGenerationChanged, repository.reserveInventory(scratch, denied, ns, &chunks, .chunked, .none));
+    const expired_root = try repository.linkedRoot(scratch, denied, ns);
+    for ([_][]const u8{ ".abandoned", ".pending" }) |suffix| {
+        try std.testing.expect(!try Repository.markerExists(io, try std.mem.concat(scratch, u8, &.{ expired_root, suffix })));
+    }
+
+    const admitted = try repository.beginFirstPage(first, .none);
+    const bound = try admitted.forGroup(1);
+    const ledger = try repository.budgetStore(scratch);
+    const entry: retention_budget.Entry = .{ .id = first.id[0..64].*, .namespace = ns, .expires_ms = first.expires_ms, .bytes = 1, .inventory = @splat(1), .linked = true };
+    try ledger.reserve(a, entry, .none);
+    repository.finishFirstPage(first, false);
+    try std.testing.expectError(error.CatalogGenerationChanged, repository.requireLive(scratch, io, bound, ns));
+    var next = entry;
+    next.id = @splat('b');
+    next.linked = false;
+    var fallback = first;
+    fallback.id = &next.id;
+    fallback = try repository.beginFirstPage(fallback, .none);
+    try ledger.reserve(a, next, .none);
+    repository.finishFirstPage(fallback, false);
+    const retained = try ledger.snapshot(scratch, .none);
+    try std.testing.expectEqual(@as(usize, 1), retained.len);
+    try std.testing.expectEqualDeep(next, retained[0]);
 }
 
 test "external lake native durable admission preserves issued cursors at capacity and waits for reader GC" {

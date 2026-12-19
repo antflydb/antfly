@@ -954,8 +954,18 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const lib_db_text_query_tests = b.addTest(.{
         .root_module = antfly_test_mod,
         .filters = &.{
+            "nested statement histogram",
             "text late visibility",
             "text query drops hits",
+            "published text query pins",
+            "match_all native candidate sort applies cursor before admission",
+            "distributed cursor windows retain corpus totals",
+            "distributed merge rejects provably incomplete exact shard windows",
+            "published text query pins primary",
+            "dense scoped snapshot keeps two tenant rankings",
+            "passage replacement distinguishes a prior primary acknowledgement",
+            "published view survives",
+            "concurrent writes between ranking",
             "text live visibility",
         },
         .test_runner = .{
@@ -1072,6 +1082,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.db.test.db native FK generation receipts survive restart without Raft watermark",
             "storage.db.db.test.db recoverTransactions",
             "storage.db.db.test.db participant recovery",
+            "transaction protocol fences begin prepare snapshot and idempotent resolution",
             "storage.db.db.test.db batch enforces optimistic version predicates",
             "coordinator recovery durably aborts a stale prepared transaction",
             "idempotent begin upgrades a legacy transaction coordinator role",
