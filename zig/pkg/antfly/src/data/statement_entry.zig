@@ -86,6 +86,7 @@ pub const SourceRollback = struct {
     destination: u64,
     prior: [32]u8,
     boundary: []const u8,
+    allow_unprepared: bool = false,
 
     const Envelope = struct { identity: SourceRollback, command: []const u8 };
     const Sealed = struct { statement_rollback_release: Envelope };
@@ -109,6 +110,7 @@ pub const SourceRollback = struct {
         var owned = try decodeCommand(a, target, command);
         errdefer owned.deinit(a);
         if (sealed) {
+            if (self.allow_unprepared) return error.InvalidTimelineRecord;
             const control = owned.seal orelse return error.InvalidTimelineRecord;
             const copy = control.split orelse return error.InvalidTimelineRecord;
             if (control.action != .release or !std.meta.eql(control.prior_cut, self.prior) or

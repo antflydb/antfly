@@ -4323,6 +4323,9 @@ test "compiled timeline owner metadata adapter distinguishes absent decisions fr
     var store = try @import("metadata_raft_apply_client.zig").RaftApplyStore.init(a, .{ .root_dir = root });
     defer store.deinit();
     var after: u64 = 0;
+    var cover: [1]@import("../metadata/storage/statement_frontier.zig").Base.Range = undefined;
+    try std.testing.expect(try store.statementSplitBase(group, 9, &.{303}, &cover, .{}) == null);
+    try std.testing.expect(try store.pendingStatementFreeze(a, group, 9, .{}) == null);
     try std.testing.expect(try store.nextDecidedStatementSplit(group, &after, .{}) == null);
     try std.testing.expect(try store.decidedStatementSplit(a, group, 9, .{}) == null);
     try std.testing.expectError(error.InvalidTableTransitionFence, store.statementSplitDelivery(a, group, 9, 303, @splat(1), .{}));

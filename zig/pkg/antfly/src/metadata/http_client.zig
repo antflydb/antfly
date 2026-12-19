@@ -494,8 +494,8 @@ pub const MetadataHttpClient = struct {
         defer reply.deinit();
         const bytes = try reply.value.decode(a, group, retire);
         if (!std.meta.eql(Freeze.identity(bytes), digest)) return error.InvalidTableTransitionFence;
-        const descriptor = try Freeze.read(a, bytes);
-        if (descriptor.prior.table != table) return error.InvalidTableTransitionFence;
+        const descriptor = try @import("storage/statement_activation.zig").Split.ParentDescriptor.read(a, bytes, retire);
+        if (descriptor.cover().table != table) return error.InvalidTableTransitionFence;
         try ensureRoutingBudget(budget);
         return .{ .descriptor = descriptor, .retirement = reply.value.retirement };
     }

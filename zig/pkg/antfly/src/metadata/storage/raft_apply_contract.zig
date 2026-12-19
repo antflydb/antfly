@@ -438,7 +438,17 @@ pub const StatementProtocolObservation = struct {
 
 pub const PendingStatementPage = struct { after: u64, table: ?u64 };
 
+/// Read-only discovery for a pending activated split. Placement comes
+/// from the current voters. Neither this hint nor a route cache grants
+/// permission to mutate an owner.
+pub const StatementSplitBase = struct {
+    receipt: [124]u8,
+    fence_generation: u64,
+    ranges: []const @import("statement_frontier.zig").Base.Range,
+};
+
 pub const StatementSplitStepCheck = struct {
+    require_unfrozen: bool = false,
     freeze: ?[32]u8 = null,
     table: u64,
     transition: u64,
@@ -642,6 +652,7 @@ pub const CatalogProjectionRequest = union(enum) {
     statement_split_page: u64,
     // Return raw SSD1 bytes, empty if absent. Delivery prefixes the
     // historical 32-byte public key. Partition keys need not be UTF-8.
+    statement_split_base: struct { table: u64, ids: []const u64 },
     statement_split_freeze: u64,
     statement_split_decision: u64,
     statement_split_delivery: struct { table: u64, receiver: u64, expected: [32]u8 },

@@ -104,9 +104,10 @@ pub fn changesStatementRoute(bytes: []const u8) bool {
 }
 
 pub const statement_install_format: u16 = 5;
+// Profile 10 orders source cancellation before raw prepare delivery.
 // Profile 9 restores the raw source range in the retirement barrier.
 // Profile 8 supports atomic narrowing but cannot replay a source abort.
-pub const statement_v1_profile: u16 = 9;
+pub const statement_v1_profile: u16 = 10;
 pub const statement_v1_ready = (@import("builtin").is_test and @hasDecl(@import("root"), "qualify_statement_timeline")) or
     (@hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0);
 pub const advertised_statement_v1: u16 = if (statement_v1_ready) statement_v1_profile else 0;

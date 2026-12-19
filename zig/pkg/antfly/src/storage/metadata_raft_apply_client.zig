@@ -456,6 +456,22 @@ pub const RaftApplyStore = struct {
 
     const StatementSplit = @import("../metadata/storage/statement_activation.zig").Split;
 
+    pub fn statementSplitBase(self: *RaftApplyStore, group: u64, table: u64, ids: []const u64, ranges: []StatementBase.Range, budget: ProjectionBudget) !?contract.StatementSplitBase {
+        if (ids.len == 0 or ids.len > 4096 or ids.len != ranges.len) return null;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const input = contract.CatalogProjectionRequest{ .statement_split_base = .{ .table = table, .ids = ids } };
+        var base = try self.controlledProjection(?contract.StatementSplitBase, arena.allocator(), group, input, budget) orelse return null;
+        if (base.ranges.len != ids.len) return error.StorageKernelFailure;
+        for (ids, base.ranges) |id, item| if (item.group != id or item.previous != null) return error.StorageKernelFailure;
+        const activation = @import("../metadata/storage/statement_activation.zig");
+        const receipt = try activation.Receipt.read(&base.receipt) orelse return error.StorageKernelFailure;
+        if (receipt.table != table or !std.meta.eql(receipt.digest, activation.Intent.cutDigest(receipt.incarnation, receipt.definition, group, table, receipt.generation, receipt.baseline, base.ranges))) return error.StorageKernelFailure;
+        @memcpy(ranges, base.ranges);
+        base.ranges = ranges;
+        return base;
+    }
+
     pub fn pendingStatementFreeze(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64, budget: ProjectionBudget) !?[]u8 {
         var response = try self.controlledProjection(abi.OwnedBytes, self.alloc, group, .{ .statement_split_freeze = table }, budget);
         defer abi.antfly_storage_owner_buffer_destroy(&response);

@@ -69,6 +69,29 @@ validation as separate gates.
 
 ### Main qualification checkpoints
 
+- [x] On `e6d7692eae`, run the activated hourly procedure with
+  `ANTFLY_STATEMENT_PHASES=1 ANTFLY_HOURLY_RETIREMENT=1` and `-k tagged`.
+  Set `ANTFLY_HOURLY_CRASH_DECISION` to `prepare`, `commit` and `seal`
+  separately. All six 960-row cases passed on four and 16 shards.
+  The four readers completed 616 reads during the ten-batch workloads.
+  After PREPARE, another 61 and 59 reads succeeded during unresolved
+  votes before expiry, abort and retirement. All recoveries completed
+  without client resubmission. With crash injection unset, both
+  `-k 'restart_indexed or distributed_fallback'` cases passed with
+  117 and 36 reads respectively and zero pending retirements.
+  These runs predate profile 10. They do not exercise online splits.
+- [x] Restore original raw bounds on ordered source retirement. At
+  `39a2e17a8f`, `zig build antfly-data-storage-test -Dstrip=true -j1`
+  passed 137 checks. Admission and runtime protocol preflight passed 15.
+- [x] Check main profile 10 cancellation. The frontier, worker and
+  runtime preflight suites passed 26 tests. The worker lost a reply,
+  released the delivery buffer and rebuilt the round from the active
+  row. The 137 storage tests covered a PREPARE snapshot before START,
+  stale ACK cleanup, delayed PREPARE after cancellation and restore.
+- [ ] Qualify rollback before freeze. Require cold owner discovery,
+  refusal of stale terms and remounted signers, replay after cancellation
+  before PREPARE and a restorable snapshot before START. Exercise an
+  actual leader change with an active split before enabling the driver.
 - [x] Verify pending split recovery under the main V4 metadata decoder.
   At `a14e747ccd` the metadata, live voter and compiled storage owner
   suites passed 8, 8 and 2 tests respectively. At `79bfd6e962`, 25

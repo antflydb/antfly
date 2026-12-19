@@ -2876,7 +2876,7 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.statementBase(group_id, input.incarnation, input.table, input.ids, ranges, budget) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
-                .statement_pending_page, .statement_activation_matches, .statement_split_page, .statement_split_freeze, .statement_split_decision, .statement_split_delivery, .statement_split_matches, .statement_split_published => {
+                .statement_split_base, .statement_pending_page, .statement_activation_matches, .statement_split_page, .statement_split_freeze, .statement_split_decision, .statement_split_delivery, .statement_split_matches, .statement_split_published => {
                     if (request.control.version != kernel_owner_abi.query_abi_version) break :blk .invalid_abi;
                     const budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget = .{
                         .deadline_ns = if (request.control.has_execution_deadline != 0) request.control.execution_deadline_ns else null,
@@ -2892,6 +2892,12 @@ pub fn metadataApplyStoreProjection(
                             var after = start;
                             const table = handle.store.nextDecidedStatementSplit(group_id, &after, budget) catch |err| break :blk storageOwnerStatusFromError(err);
                             break :blk metadataProjectionJson(alloc, out_json, contract.PendingStatementPage{ .after = after, .table = table });
+                        },
+                        .statement_split_base => |input| {
+                            if (input.ids.len == 0 or input.ids.len > 4096) break :blk .invalid_argument;
+                            const ranges = a.alloc(@import("../metadata/storage/statement_frontier.zig").Base.Range, input.ids.len) catch |err| break :blk storageOwnerStatusFromError(err);
+                            const value = handle.store.statementSplitBase(group_id, input.table, input.ids, ranges, budget) catch |err| break :blk storageOwnerStatusFromError(err);
+                            break :blk metadataProjectionJson(alloc, out_json, value);
                         },
                         .statement_split_freeze => |table| {
                             const value = handle.store.pendingStatementFreeze(a, group_id, table, budget) catch |err| break :blk storageOwnerStatusFromError(err);

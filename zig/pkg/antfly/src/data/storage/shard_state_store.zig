@@ -111,6 +111,7 @@ pub const SplitTransition = struct {
     new_shard_id: u64,
     split_key: []u8,
     allow_unprepared: bool = false,
+    statement_cancel: bool = false,
 };
 
 pub const MergeSourceTransition = struct {
@@ -1375,7 +1376,9 @@ fn validateGroupStateSnapshotEntryBounds(
         null;
 
     if (state) |active| {
-        if (sequence == null) return error.InvalidGroupStateSnapshot;
+        // PREPARE preserves the full range. START creates the delta
+        // counter, so a snapshot in between can legitimately omit it.
+        if (sequence == null and (active.phase != .prepare or delta_count != 0 or acknowledgement != null)) return error.InvalidGroupStateSnapshot;
         if (terminal) |completed| {
             if (active.attempt_epoch <= completed.attempt_epoch) return error.InvalidGroupStateSnapshot;
         }
@@ -1998,6 +2001,10 @@ fn checkStatementRollbackTxn(tx: *docstore.DocStore.Txn, a: std.mem.Allocator, g
     if (active) |state| {
         try validateSplitIdentity(state, rollback.transition, rollback.attempt, rollback.destination, rollback.boundary);
         if (terminal) |prior| if (prior.attempt_epoch >= state.attempt_epoch) return error.ConflictingSplitTransition;
+    } else if (rollback.allow_unprepared and !sealed and (terminal == null or terminal.?.attempt_epoch < rollback.attempt)) {
+        // Persist an ordered cancellation even if the command to prepare
+        // was never delivered. A delayed prepare cannot resurrect it.
+        try shard_mod.validatePrepareSplit(routed, null, rollback.boundary);
     } else {
         const done = terminal orelse return error.ConflictingSplitTransition;
         try validateSplitTerminalIdentity(done, rollback.transition, rollback.attempt, rollback.destination, rollback.boundary);
@@ -4130,6 +4137,13 @@ pub fn appendOperationEffects(
                 if (rollback.allow_unprepared and (split_state == null or split_state.?.phase == .none)) {
                     if (rollback.transition_id == 0 or rollback.new_shard_id == 0 or rollback.new_shard_id == group_id or rollback.split_key.len == 0)
                         return error.InvalidSplitState;
+                    // A finalized predecessor can retain its source ACK.
+                    // It cannot accompany the new cancellation tombstone.
+                    // Preserve historical legacy entry replay.
+                    if (rollback.statement_cancel) {
+                        try appendSplitAcknowledgementClear(alloc, group_id, writes, deletes);
+                        split_acknowledgement = null;
+                    }
                     try shard_mod.validatePrepareSplit(byte_range, null, rollback.split_key);
                     try appendSplitTerminal(alloc, group_id, terminal, &split_terminal, writes, deletes);
                     continue;
@@ -5139,6 +5153,11 @@ test "shard state store persists split lifecycle and ownership" {
     defer freeSplitState(std.testing.allocator, prepared);
     try std.testing.expectEqual(SplitPhase.prepare, prepared.phase);
     try std.testing.expectEqual(@as(u64, 42), prepared.new_shard_id);
+    {
+        const snapshot = try buildSnapshot(&store, std.testing.allocator, 23);
+        defer std.testing.allocator.free(snapshot);
+        try validateGroupStateSnapshotStream(std.testing.allocator, 23, try GroupStateSnapshotStream.init(snapshot));
+    }
     try std.testing.expectEqualStrings("doc:m", prepared.split_key);
 
     try appendOperationEffects(&store, std.testing.allocator, 23, &prepare_ops, &writes, &deletes);
@@ -5823,6 +5842,18 @@ test "shard state snapshot recovers the installed statement route after owner re
                     try tx.put(key, try encodeSplitStateAlloc(scratch, bad));
                     try std.testing.expectError(error.InvalidTimelineOwner, checkStatementRollbackTxn(&tx, scratch, 91, abort_id, recovered.value.bounds, false));
                 }
+                {
+                    var tx = try aborted.beginWriteTxn();
+                    defer tx.abort();
+                    try tx.delete(try groupSplitStateKeyAlloc(scratch, 91));
+                    try tx.delete(try groupSplitTerminalKeyAlloc(scratch, 91));
+                    try tx.put(try groupRangeKeyAlloc(scratch, 91), try range_state.encodeRangeAlloc(scratch, .{ .start = "", .end = "" }));
+                    try std.testing.expectError(error.ConflictingSplitTransition, checkStatementRollbackTxn(&tx, scratch, 91, abort_id, recovered.value.bounds, false));
+                    var early = abort_id;
+                    early.allow_unprepared = true;
+                    try checkStatementRollbackTxn(&tx, scratch, 91, early, recovered.value.bounds, false);
+                    try std.testing.expectError(error.ConflictingSplitTransition, checkStatementRollbackTxn(&tx, scratch, 91, early, recovered.value.bounds, true));
+                }
                 try @import("raft_apply_store.zig").checkStatementRetirement(&aborted, &recovered.value, request);
                 {
                     var tx = try aborted.beginWriteTxn();
@@ -6276,6 +6307,7 @@ test "shard state store finalize split reclaims right-hand document range" {
     const split_ops = [_]DataOperation{
         .{ .prepare_split = .{ .transition_id = 76, .attempt_epoch = 1, .new_shard_id = 77, .split_key = @constCast("doc:m") } },
         .{ .start_split = .{ .transition_id = 76, .attempt_epoch = 1, .new_shard_id = 77, .split_key = @constCast("doc:m") } },
+        .{ .acknowledge_split = .{ .transition_id = 76, .attempt_epoch = 1, .destination_group_id = 77, .delta_sequence = 0 } },
         .{ .finalize_split = .{ .transition_id = 76, .attempt_epoch = 1, .new_shard_id = 77, .split_key = @constCast("doc:m") } },
         .{ .prepare_split = .{ .transition_id = 76, .attempt_epoch = 1, .new_shard_id = 77, .split_key = @constCast("doc:m") } },
     };
@@ -6297,6 +6329,23 @@ test "shard state store finalize split reclaims right-hand document range" {
     const finalized = (try currentSplitTerminal(&store, std.testing.allocator, 31)) orelse
         return error.MissingSplitTerminal;
     defer freeSplitTerminal(std.testing.allocator, finalized);
+    try std.testing.expect(try currentSplitAcknowledgement(&store, std.testing.allocator, 31) != null);
+    freeOwnedWrites(std.testing.allocator, &writes);
+    writes = .empty;
+    for (deletes.items) |key| std.testing.allocator.free(key);
+    deletes.clearRetainingCapacity();
+    const cancel = SplitTransition{ .transition_id = 78, .attempt_epoch = 2, .new_shard_id = 79, .split_key = @constCast("doc:f"), .allow_unprepared = true, .statement_cancel = true };
+    try appendOperationEffects(&store, std.testing.allocator, 31, &.{ .{ .rollback_split = cancel }, .{ .rollback_split = cancel }, .{ .prepare_split = cancel } }, &writes, &deletes);
+    try putOwnedBatch(&store, std.testing.allocator, writes.items, deletes.items);
+    try std.testing.expect(try currentSplitAcknowledgement(&store, std.testing.allocator, 31) == null);
+    const encoded = try buildSnapshot(&store, std.testing.allocator, 31);
+    defer std.testing.allocator.free(encoded);
+    try installSnapshot(&store, std.testing.allocator, 31, encoded);
+    try std.testing.expect(try currentSplitState(&store, std.testing.allocator, 31) == null);
+    const cancelled = (try currentSplitTerminal(&store, std.testing.allocator, 31)).?;
+    defer freeSplitTerminal(std.testing.allocator, cancelled);
+    try std.testing.expectEqual(SplitTerminalOutcome.rolled_back, cancelled.outcome);
+    try std.testing.expectEqual(cancel.attempt_epoch, cancelled.attempt_epoch);
     try std.testing.expectEqual(SplitTerminalOutcome.finalized, finalized.outcome);
 }
 

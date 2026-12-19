@@ -1241,6 +1241,24 @@ binds the actual store, replica, placement version and primary root. The
 terminal metadata check verifies those mounts under the unchanged logical
 cut. A committed SSD1 continues through successor installation instead.
 
+Rollback can start before any parent received a freeze. In this case
+the leader recovers the logical cut from the activation receipt, ordered
+range cover and current transition fence in one metadata transaction.
+Each serving voter proves its current mount against that cut. SAR1 carries
+the resulting cover, exact rolling-back row digest, attempt and binary
+boundary for a single delivery round. It has no successor or seal
+authority. The leader serves these bytes only in the originating term
+and rechecks the durable transition under a linearizable read for every
+grant. Losing the bytes or changing a signer requires fresh discovery.
+No read or recovery probe writes publication history.
+
+Profile 10 lets the source record an ordered cancellation when PREPARE
+never arrived. Require the original full range, no seal and no conflicting
+attempt. Clear any earlier finalized attempt's acknowledgment when
+recording the cancellation. Delayed PREPARE then observes the terminal
+record. Between PREPARE and START a snapshot may omit the delta counter
+only if there are no deltas or acknowledgments.
+
 After metadata enters rolling back, every original owner needs a new
 ordered barrier. Release a matching seal or append a close at the current
 floor if unsealed. Both consume a position. An earlier freeze either

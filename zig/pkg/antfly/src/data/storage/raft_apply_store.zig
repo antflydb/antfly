@@ -3153,7 +3153,7 @@ pub const RaftApplyStore = struct {
                             // exact attempt already rolled back before signing.
                             try shard_state_store.checkStatementRollback(owner.store, alloc, owner.group, rollback, record.bounds, stamped.seal != null);
                             try operations.ensureUnusedCapacity(alloc, 1);
-                            operations.appendAssumeCapacity(.{ .rollback_split = .{ .transition_id = rollback.transition, .attempt_epoch = rollback.attempt, .new_shard_id = rollback.destination, .split_key = try alloc.dupe(u8, rollback.boundary) } });
+                            operations.appendAssumeCapacity(.{ .rollback_split = .{ .transition_id = rollback.transition, .attempt_epoch = rollback.attempt, .new_shard_id = rollback.destination, .allow_unprepared = rollback.allow_unprepared, .statement_cancel = rollback.allow_unprepared, .split_key = try alloc.dupe(u8, rollback.boundary) } });
                         }
                         if (stamped.seal) |cmd| {
                             if (!std.meta.eql(cmd.prior_cut, record.logical_digest) or !std.meta.eql(cmd.seal.bounds, record.bounds))

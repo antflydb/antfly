@@ -344,8 +344,66 @@ pub const Split = struct {
     /// Resolved after capturing the data-leader prefix. Only rollback
     /// carries a challenge for an unsealed acknowledgment.
     pub const ParentGrant = struct {
-        descriptor: Freeze,
+        descriptor: ParentDescriptor,
         retirement: ?[32]u8,
+    };
+
+    // An early abort has no successor topology or seal sequence. Bind
+    // the current owner cover to the exact rolling-back Raft row. The
+    // split key lives outside JSON because range keys need not be UTF-8.
+    pub const EarlyAbort = struct {
+        prior: Intent,
+        generation: u64,
+        transition: u64,
+        attempt: u64,
+        source: u64,
+        destination: u64,
+        row: [32]u8,
+    };
+
+    pub const ParentDescriptor = union(enum) {
+        frozen: Freeze,
+        aborting: struct { header: EarlyAbort, boundary: []const u8 },
+
+        pub fn cover(self: @This()) Intent {
+            return switch (self) {
+                .frozen => |value| value.prior,
+                .aborting => |value| value.header.prior,
+            };
+        }
+
+        pub fn generation(self: @This()) u64 {
+            return switch (self) {
+                .frozen => |value| value.split.fence_generation,
+                .aborting => |value| value.header.generation,
+            };
+        }
+
+        pub fn encode(self: @This(), a: std.mem.Allocator) ![]u8 {
+            if (self == .frozen) return self.frozen.encode(a);
+            const value = self.aborting;
+            const json = try std.json.Stringify.valueAlloc(a, value.header, .{});
+            defer a.free(json);
+            if (value.boundary.len == 0 or 8 + json.len + value.boundary.len > Decision.limit) return error.InvalidTableTransitionFence;
+            const bytes = try a.alloc(u8, 8 + json.len + value.boundary.len);
+            @memcpy(bytes[0..4], "SAR1");
+            std.mem.writeInt(u32, bytes[4..8], @intCast(json.len), .big);
+            @memcpy(bytes[8..][0..json.len], json);
+            @memcpy(bytes[8 + json.len ..], value.boundary);
+            return bytes;
+        }
+
+        pub fn read(a: std.mem.Allocator, bytes: []const u8, retire: bool) !@This() {
+            if (!std.mem.startsWith(u8, bytes, "SAR1")) return .{ .frozen = try Freeze.read(a, bytes) };
+            if (!retire or bytes.len <= 8 or bytes.len > Decision.limit) return error.InvalidTableTransitionFence;
+            const n: usize = std.mem.readInt(u32, bytes[4..8], .big);
+            if (n >= bytes.len - 8) return error.InvalidTableTransitionFence;
+            const h = try decode(a, EarlyAbort, bytes[8..][0..n]);
+            if (h.transition == 0 or h.attempt == 0 or h.source == 0 or h.destination == 0 or h.source == h.destination)
+                return error.InvalidTableTransitionFence;
+            _ = try h.prior.digest(a);
+            return .{ .aborting = .{ .header = h, .boundary = bytes[8 + n ..] } };
+        }
     };
 
     pub const Freeze = struct {

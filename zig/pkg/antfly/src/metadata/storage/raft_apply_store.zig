@@ -35685,6 +35685,28 @@ pub const RaftApplyStore = struct {
         return observation;
     }
 
+    /// Reconstruct the pre-decision logical cover even if the metadata
+    /// leader changed before the first copy or freeze. Verify membership,
+    /// table incarnation and the activation digest on the same storage cut.
+    pub fn statementSplitBase(self: *RaftApplyStore, group: u64, table: u64, ids: []const u64, ranges: []statement_frontier.Base.Range, budget: StatementBudget) !?apply_contract.StatementSplitBase {
+        if (ids.len == 0 or ids.len > 4096 or ids.len != ranges.len) return null;
+        try budget.checkpoint();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var buf: [192]u8 = undefined;
+        const bytes = try stagingGet(&txn, try statementActivationKey(&buf, group, table)) orelse return null;
+        const active = try StatementActivationReceipt.read(bytes) orelse return null;
+        if (active.table != table) return error.InvalidTableTransitionFence;
+        if (try stagingGet(&txn, try statementSplitDecisionKey(&buf, group, table)) != null) return null;
+        if (try stagingGet(&txn, try statementSplitFreezeKey(&buf, group, table)) != null) return null;
+        const timeline = try metadata.TableRecord.StatementTimeline.derive(active.incarnation, table, active.generation + 1);
+        const base = try statementCoverTxn(self.alloc, &txn, group, active.incarnation, table, ids, ranges, budget, true, timeline, null) orelse return null;
+        const digest = statement_activation.Intent.cutDigest(active.incarnation, active.definition, group, table, active.generation, active.baseline, ranges);
+        if (!std.meta.eql(active.digest, digest)) return error.InvalidTableTransitionFence;
+        try budget.checkpoint();
+        return .{ .receipt = active.encode(), .fence_generation = base.generation, .ranges = ranges };
+    }
+
     pub fn statementBase(self: *RaftApplyStore, group: u64, incarnation: [32]u8, table_id: u64, ids: []const u64, ranges: []statement_frontier.Base.Range, budget: StatementBudget) !?statement_frontier.Base {
         if (ids.len == 0 or ids.len > 4096 or ids.len != ranges.len) return null;
         try budget.checkpoint();
@@ -35973,6 +35995,7 @@ pub const RaftApplyStore = struct {
         if (try stagingGet(&txn, try statementSplitDecisionKey(&buf, group, expected.table)) != null) return false;
         const fence = try self.loadTableTransitionFenceTxn(&txn, group, expected.table);
         if (fence.generation != expected.generation or fence.active_count != @as(u32, @intFromBool(expected.active))) return false;
+        if (expected.require_unfrozen and try stagingGet(&txn, try statementSplitFreezeKey(&buf, group, expected.table)) != null) return false;
         if (expected.freeze) |required| {
             const saved = try stagingGet(&txn, try statementSplitFreezeKey(&buf, group, expected.table)) orelse return false;
             if (!std.meta.eql(required, statement_activation.Split.Freeze.identity(saved))) return false;

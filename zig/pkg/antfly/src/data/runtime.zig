@@ -7668,7 +7668,7 @@ pub const DataServer = struct {
             .ptr = self,
             .node = registration.node_id,
             .deliver = receiveStatementParent,
-        }) else {};
+        }, .{ .ptr = self, .deliver = LocalInstallation.deliver, .inspect_local = LocalInstallation.inspect }) else {};
         const split_result = svc.resumeStatementSplit(&self.statement_split_after, .{ .ptr = self, .deliver = LocalInstallation.deliverSplit });
         try svc.resumePreparedStatement(&self.statement_activation_after, .{ .ptr = self, .deliver = LocalInstallation.deliver, .inspect_local = LocalInstallation.inspect });
         try split_result;
@@ -14987,7 +14987,9 @@ pub const DataServer = struct {
         defer scratch.deinit();
         const a = scratch.allocator();
         const fence = try self.statementGroupFence(a, table, group, deadline);
-        if (fence.table_id != table_id or fence.statement_timeline != null) return error.InvalidTimelineOwner;
+        // A signed discovery on an activated route is read-only. Never
+        // permit a legacy drain or protocol raise through this path.
+        if (fence.table_id != table_id or (drain and fence.statement_timeline != null)) return error.InvalidTimelineOwner;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         const before = try self.captureStatementProof(group, deadline);
         const apply = try self.readTransactionBarrier(group, deadline);
@@ -15054,13 +15056,17 @@ pub const DataServer = struct {
         }
         if (store.installedStatementRoute(a, group)) |record| {
             defer record.deinit();
-            // Metadata still exposes the pre-activation route. Reconstruct
-            // the prepared epoch before comparing the installed descriptor.
-            const prepared = try self.projectStatementGroupFence(a, table, group, deadline, record.value.fence.statement_timeline);
+            // Before activation reconstruct the prepared epoch. Afterwards
+            // require the exact installed cut and actual mounted primary.
+            const prepared = if (fence.statement_timeline) |timeline| installed: {
+                if (!std.meta.eql(record.value.logical_digest, digest)) return error.InvalidTableTransitionFence;
+                _ = try verifier.rollbackHead(timeline.lineage, record.value.bounds, binding);
+                break :installed fence;
+            } else try self.projectStatementGroupFence(a, table, group, deadline, record.value.fence.statement_timeline);
             const target = @import("statement_entry.zig").Target{ .table = table, .fence = &prepared, .descriptor = descriptor.view() };
             if (!std.meta.eql(try record.value.target().admissionDigest(a), try target.admissionDigest(a))) return error.InvalidTimelineOwner;
         } else |err| {
-            if (err != error.MissingTimelineBaseline) return err;
+            if (err != error.MissingTimelineBaseline or fence.statement_timeline != null) return err;
             _ = try verifier.predecessor();
         }
         const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
@@ -15447,7 +15453,7 @@ pub const DataServer = struct {
                         continue;
                     },
                 };
-                const prior = grant.descriptor.prior;
+                const prior = grant.descriptor.cover();
                 try source.acceptMetadataIdentityWithBudget(prior.metadata_group, prior.incarnation, budget);
                 try request.ensureActive();
                 source.noteMetadataAuthoritySuccess(index);
@@ -15472,7 +15478,7 @@ pub const DataServer = struct {
         const before = try self.captureStatementProof(group, deadline);
         const grant = try input.load(self, a, group, request);
         const authorization = grant.descriptor;
-        const prior = authorization.prior;
+        const prior = authorization.cover();
         const ordinal = for (prior.ranges, 0..) |r, i| {
             if (r.group == group) break i;
         } else return error.InvalidTimelineOwner;
@@ -15505,8 +15511,11 @@ pub const DataServer = struct {
         var mounted = route;
         mounted.placement = placement;
         mounted.primary_root = binding.root;
-        const plan = try authorization.split.prepare(a, ActivationControl.Receipt.from(prior), prior);
-        try record.value.verifySplitSide(a, &plan, .prior);
+        const early = authorization == .aborting;
+        if (early and !retire) return error.InvalidTableTransitionFence;
+        if (early and !std.meta.eql(mounted, route)) return error.StatementPlacementChanged;
+        const plan = if (early) null else try authorization.frozen.split.prepare(a, ActivationControl.Receipt.from(prior), prior);
+        if (plan) |*prepared| try record.value.verifySplitSide(a, prepared, .prior);
         if (!retire and !std.meta.eql(mounted, route)) {
             // Never reinterpret a seal against a replacement plan. A
             // signed leadership change can only initiate ordered abort.
@@ -15524,25 +15533,28 @@ pub const DataServer = struct {
             !std.meta.eql(head.seal, point.seal)) return error.ReadUnavailable;
         if (!std.meta.eql(observed.statement_target orelse return error.InvalidTimelineOwner, digest)) return error.InvalidTimelineOwner;
         const sealing = !retire;
+        // An early abort has no authority to release any seal.
+        if (early and point.seal != null) return error.InvalidTableTransitionFence;
         const already_sealed = sealing and point.seal != null;
         const permit = SplitPermit{ .term = before.term, .index = before.applied_index + 1, .bytes = if (already_sealed) "" else blk: {
             const inner = if (retire and point.seal == null)
                 try entries.encode(a, target, .{ .close = point.closed }, null)
             else
-                try (try entries.SealCommand.forMountedSplit(&plan, group, authorization.sequence, point, if (sealing) .freeze else .release, if (retire) binding.root else null)).encode(a, target);
-            const source_abort = retire and group == authorization.split.source;
+                try (try entries.SealCommand.forMountedSplit(&plan.?, group, authorization.frozen.sequence, point, if (sealing) .freeze else .release, if (retire) binding.root else null)).encode(a, target);
+            const source_abort = retire and group == (if (early) authorization.aborting.header.source else authorization.frozen.split.source);
             const encoded = if (source_abort) try (entries.SourceRollback{
-                .transition = authorization.split.transition,
-                .attempt = authorization.split.attempt,
-                .destination = authorization.split.destination.group,
+                .transition = if (early) authorization.aborting.header.transition else authorization.frozen.split.transition,
+                .attempt = if (early) authorization.aborting.header.attempt else authorization.frozen.split.attempt,
+                .destination = if (early) authorization.aborting.header.destination else authorization.frozen.split.destination.group,
                 .prior = prior.logicalDigest(),
-                .boundary = authorization.split.boundary,
+                .boundary = if (early) authorization.aborting.boundary else authorization.frozen.split.boundary,
+                .allow_unprepared = early,
             }).encode(a, inner) else inner;
             if (source_abort or point.seal != null or sealing)
                 try store.checkStatementHandoff(group, before.term, before.applied_index + 1, encoded);
             break :blk encoded;
         }, .previous = digest, .kind = if (sealing) .freeze else if (point.seal != null) .release else .close };
-        const challenge = if (sealing) plan.plan else try Retirement.mountedChallenge(grant.retirement orelse return error.InvalidTableTransitionFence, route, mounted);
+        const challenge = if (sealing) plan.?.plan else try Retirement.mountedChallenge(grant.retirement orelse return error.InvalidTableTransitionFence, route, mounted);
         if (!already_sealed) {
             const bytes = permit.bytes;
             const preflight = try self.preflightStatementInstall(a, group, deadline);
@@ -15569,7 +15581,7 @@ pub const DataServer = struct {
             const still = (try input.load(self, a, group, request)).descriptor;
             if (!std.mem.eql(u8, try still.encode(a), try authorization.encode(a))) return error.InvalidTableTransitionFence;
             try request.ensureActive();
-            return .{ .frozen = try ActivationControl.Split.Frozen.sign(&plan, ordinal, placement, native, raw, authorization.sequence, signer) };
+            return .{ .frozen = try ActivationControl.Split.Frozen.sign(&plan.?, ordinal, placement, native, raw, authorization.frozen.sequence, signer) };
         }
         // A later close or write can overtake readback. Resample only
         // the two heads under the original deadline. Never propose twice.
