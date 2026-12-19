@@ -7107,6 +7107,14 @@ row or a range cursor. A role covering two columns cannot widen a
 one-column projection. Each range page checks the signed selection
 again, including after a grant refresh.
 
+The local six-process [managed enrollment tests](e2e/antfly/test_managed_enrollment.py)
+exercise these projections with shared and separate decrypt roles. The document
+cases check HTTP and CLI selections and reject an in-flight projected read
+when a role is revoked and regranted before release. The SQL cases inspect
+the owner's reply for each signed column mask and repeat prepared point and
+range reads after leader replacement and a cold restart. These five cases
+passed with the stripped Debug binary built from `5524259cb9`.
+
 Embedded proof issuers can use the same claims for a named table with
 `policy.proof_binding`. Use one of these optional claims on a read grant
 and pass `decrypt=True` to the protected table API.

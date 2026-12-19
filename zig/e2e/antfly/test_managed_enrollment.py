@@ -203,8 +203,12 @@ def _document_confirmation_cluster(resources):
                 assert replay.status_code == 403, replay.text
 
             def check_release(url, allowed_status, *, regrant):
+                params = {"decrypt": "true"}
+                if regrant:
+                    params["fields"] = "notes"
+
                 def fetch():
-                    return session.get(url, params={"decrypt": "true"}, timeout=5)
+                    return session.get(url, params=params, timeout=5)
 
                 assert fetch().status_code == allowed_status
                 start = len(traffic)
@@ -261,7 +265,9 @@ def _document_confirmation_cluster(resources):
                 fresh = fetch()
                 assert fresh.status_code == allowed_status, fresh.text
                 if allowed_status == 200:
-                    assert fresh.json() == expected
+                    assert fresh.json() == (
+                        {"notes": expected["notes"]} if regrant else expected
+                    )
 
             for regrant in (False, True):
                 check_release(endpoint, 200, regrant=regrant)
@@ -833,7 +839,9 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         response.raise_for_status()
         return response.json()
 
-    def managed_relational_grant(self, route, access, operation=None):
+    def managed_relational_grant(
+        self, route, access, operation=None, *, projection=None
+    ):
         scope = route["scope"]
         enrollment = scope["managed_table"]
         authority = route["grant_authority"]
@@ -858,6 +866,12 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             "access": access,
             "expires": int(time.time()) + 30,
         }
+        if projection is not None:
+            decrypt = authority.get("decrypt_roles") or [authority["decrypt_role"]]
+            roles = sorted({role, *decrypt})
+            payload["sql_roles"] = roles
+            payload["roles"] = [f"$antfly.sql.role:{item}" for item in roles]
+            payload["sql_projection"] = projection
         if operation is not None:
             payload["managed_principal_instance"] = operation["principal"]
         encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).rstrip(b"=")
@@ -1439,6 +1453,19 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             assert public.json() == public_row
             assert public.headers["Cache-Control"] == "private, no-store"
             assert int(public.headers["X-Antfly-Version"]) > 0
+
+            def check_projection(fields, expected, endpoint=document):
+                response = session.get(
+                    endpoint, params={"decrypt": "true", "fields": fields}, timeout=5
+                )
+                assert response.status_code == 200, response.text
+                assert response.json() == expected
+                assert response.headers["Cache-Control"] == "private, no-store"
+                assert (
+                    response.headers["X-Antfly-Version"]
+                    == public.headers["X-Antfly-Version"]
+                )
+
             assert (
                 session.get(document, params={"decrypt": "true"}, timeout=5).status_code
                 == 403
@@ -1450,6 +1477,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             assert private.status_code == 200
             if diagnosis_roles:
                 assert private.json() == {**public_row, "notes": notes}
+                check_projection("patient.*", {"patient": {"ward": 14}})
                 requests.post(
                     membership, auth=admin, json={"role": diagnosis_roles[0]}, timeout=5
                 ).raise_for_status()
@@ -1459,6 +1487,59 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 )
             else:
                 assert private.json() == private_row
+            check_projection("visits", {"visits": 7})
+            check_projection("notes", {"notes": notes})
+            if diagnosis is not None:
+                for endpoint in (
+                    document,
+                    api + "/tables/enrolled_records/documents/visit-a",
+                ):
+                    check_projection(
+                        "patient.*,-patient.ward",
+                        {"patient": {"diagnosis": diagnosis}},
+                        endpoint,
+                    )
+                for fields in ("", ["visits", "notes"]):
+                    malformed = session.get(
+                        document,
+                        params={"decrypt": "true", "fields": fields},
+                        timeout=5,
+                    )
+                    assert malformed.status_code == 400
+                    assert notes not in malformed.text
+                env = os.environ.copy()
+                for name in ("ANTFLY_TOKEN", "ANTFLY_TLS_CA_FILE"):
+                    env.pop(name, None)
+                env.update(
+                    ANTFLY_URL=api.removesuffix("/db/v1"),
+                    ANTFLY_USERNAME=reader,
+                    ANTFLY_PASSWORD=password,
+                )
+                result = subprocess.run(
+                    [
+                        self.binary,
+                        "--no-agent",
+                        "--output",
+                        "json",
+                        "lookup",
+                        "--table",
+                        "enrolled_records",
+                        "--key",
+                        "visit-a",
+                        "--decrypt",
+                        "--fields",
+                        "visits,patient.*,-patient.ward",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                assert result.returncode == 0, result.stderr
+                assert json.loads(result.stdout) == {
+                    "visits": 7,
+                    "patient": {"diagnosis": diagnosis},
+                }
             if hasattr(self, "point_proxies"):
                 self.check_remote_revocation(
                     session,
@@ -1539,6 +1620,9 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             if diagnosis_roles:
                 remaining = session.get(document, params={"decrypt": "true"}, timeout=5)
                 assert remaining.status_code == 200
+                check_projection(
+                    "notes,patient.diagnosis", {"patient": {"diagnosis": diagnosis}}
+                )
                 assert remaining.json() == {
                     **public_row,
                     "patient": {"ward": 14, "diagnosis": diagnosis},
@@ -1553,6 +1637,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 session.get(document, params={"decrypt": "true"}, timeout=5).status_code
                 == 403
             )
+            revoked = session.get(
+                document, params={"decrypt": "true", "fields": "notes"}, timeout=5
+            )
+            assert revoked.status_code == 403
+            assert notes not in revoked.text
             assert session.get(document, timeout=5).json() == public_row
             if checkpoint_table_id is not None:
                 activation_request, activated = self.start_checkpoint_rollout(
@@ -5619,19 +5708,6 @@ def test_clustered_relational_column_replacement(
         "key_hex": row_key.encode().hex(),
         "require_serving": True,
     }
-    route = wait_until(
-        lambda: cluster.catalog_read(
-            {
-                "managed_table_point_route": {
-                    **lookup,
-                    "include_data_urls": True,
-                    "include_grant_authority": True,
-                }
-            }
-        ),
-        timeout_s=30,
-    )
-    assert route is not None, cluster.debug_logs()
     readback = "SELECT notes, attachment, visits FROM column_records WHERE _id = %s"
     readback_filter = readback + " AND visits >= %s"
     public_filter = "SELECT visits FROM column_records WHERE _id = %s AND visits >= %s"
@@ -5788,12 +5864,75 @@ def test_clustered_relational_column_replacement(
             (notes_marker, attachment, 2)
         ]
 
+        # Sign the owner probes at the current grant revision, after
+        # the separate-role case has revoked and restored membership.
+        route = wait_until(
+            lambda: cluster.catalog_read(
+                {
+                    "managed_table_point_route": {
+                        **lookup,
+                        "include_data_urls": True,
+                        "include_grant_authority": True,
+                    }
+                }
+            ),
+            timeout_s=30,
+        )
+        assert route is not None, cluster.debug_logs()
         index = wait_until(
             lambda: cluster.managed_row_leader(route, lookup),
             timeout_s=20,
             ready_when=lambda value: value is not None,
         )
         assert index is not None, cluster.debug_logs()
+
+        def check_projection(expected_attachment):
+            for field, expected in (
+                ("notes", notes_marker),
+                ("attachment", expected_attachment),
+            ):
+                assert reads.execute(
+                    f"SELECT {field} FROM column_records WHERE _id = %s",
+                    (row_key,),
+                    prepare=True,
+                ).fetchall() == [(expected,)]
+            assert reads.execute(
+                "SELECT notes FROM column_records WHERE _id >= %s AND _id <= %s",
+                (row_key, row_key),
+                prepare=True,
+            ).fetchall() == [(notes_marker,)]
+
+        check_projection(attachment)
+        # Give the reader both roles. Only the signed mask should limit
+        # which protected bytes leave the owner, before SQL sees the row.
+        for mask, name, value in (
+            (2, b"notes", notes_marker),
+            (1, b"attachment", attachment),
+        ):
+            response = requests.post(
+                cluster.data_api_urls[index].removesuffix("/db/v1")
+                + "/internal/v1/managed/point-read-v1",
+                headers=internal_service_headers(),
+                json={
+                    "lookup": lookup,
+                    "expected": route["range"],
+                    "grant": cluster.managed_relational_grant(
+                        route, "read", projection=mask
+                    ),
+                    "decrypt": True,
+                },
+                timeout=5,
+            )
+            assert response.status_code == 200, response.status_code
+            magic, size, private_size, version = struct.unpack_from(
+                ">8sIIQ", response.content
+            )
+            assert magic == b"AFMREAD2" and version > 0
+            assert json.loads(response.content[24 : 24 + size]) == {"visits": 2}
+            frame = b"AFPC1" + struct.pack(">BH", len(name), len(value)) + name + value
+            assert private_size == len(frame)
+            assert response.content[24 + size :] == frame
+
         leader = cluster.data_procs[index]
         leader.kill()
         leader.wait(timeout=10)
@@ -5809,6 +5948,7 @@ def test_clustered_relational_column_replacement(
 
         recovered = wait_until(read_from_successor, timeout_s=20, interval_s=0.25)
         assert recovered == [(notes_marker, attachment, 2)], cluster.debug_logs()
+        check_projection(attachment)
         assert reads.execute(public_filter, (row_key, 2), prepare=True).fetchall() == [
             (2,)
         ]
@@ -5837,6 +5977,7 @@ def test_clustered_relational_column_replacement(
         assert wait_until(read_from_successor, timeout_s=45, interval_s=0.25) == [
             (notes_marker, b"", 2)
         ], cluster.debug_logs()
+        check_projection(b"")
         cold_decision = sql("observe", ticket)
         assert cold_decision.status_code == 200, cold_decision.text
         assert cold_decision.json()["managed_write"] == decision.json()["managed_write"]
