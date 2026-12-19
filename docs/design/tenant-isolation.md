@@ -279,6 +279,15 @@ other tests active during some measurements. They do not establish
 production capacity, per-tenant latency guarantees or performance under
 a saturated writer. No physical host or zone failed during these runs.
 
+A [follow-up](https://github.com/antflydb/antfly/commit/074512f7f88a27e31326e30be49f6a234d26be47)
+added per-endpoint measurements. During development the same 10,000-tenant
+SQL workload returned 30,000 correct results with zero retries. The uniform
+pass averaged 112.9 reads/s with endpoint p99 latencies of 109.8, 113.9
+and 117.1 ms. The skewed pass averaged 111.3 reads/s with endpoint p99
+latencies of 111.3, 121.6 and 121.3 ms. Concurrent builds ran on the
+same host. The sweep measures signed HTTP SELECTs. Separate functional
+cases cover writes, indexed queries, change delivery and pgwire.
+
 A separate mounted SDK probe used 10,000 contributions in one collection.
 Ten approximate searches recovered 98 of the 100 exact top results while
 scoring 49,526 candidates across 99,980 eligible inputs. Withdrawing 257

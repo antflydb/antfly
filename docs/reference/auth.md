@@ -1204,8 +1204,9 @@ Choose an unused loopback port for `ANTFLY_TENANT_ACL_TEST_PORT`.
 Setting it enables the version 5 SDK probe with two batches, a live
 upstream denial, a policy change during release, a local withdrawal while
 the upstream reply is pending and a service outage. The SDK probe also
-copies a manifest across two private tables, reopens the checkpoint and
-checks that a stale writer cannot commit after sealing.
+copies a manifest across two private tables, reopens the checkpoint,
+repairs direct source updates and tombstones, and checks that a stale
+writer cannot commit after sealing.
 
 Run `zig test pkg/antfly-embedded/src/sql/tenant_resolution.zig` from
 `zig/` for the spelling and permission tests. The `db-index-race-vopr-test`
@@ -1227,9 +1228,14 @@ tenant must receive HTTP 403 without rows, and the quota ledger must show
 a new committed version with no outstanding lease. The test runs on
 loopback and covers process loss on one host. A separate case checks a
 document query and point lookup on a custom `account` column, rejects a
-foreign key cursor and a gateway mutation,
-then withdraws a grant and resumes the query and change poll at each
-API server. Another tenant retains its authorized results.
+cursor from another tenant and a gateway mutation, then withdraws a grant
+and resumes the query and change poll at each API server. Another tenant
+retains its authorized results.
+
+The pgwire case reuses a prepared SELECT before and after revocation. The
+write case uses one API server for SQL mutations, another for job delivery
+and a third for acknowledgment. It checks image freshness, delete redaction
+and remote indexed queries over both new and backfilled documents.
 
 #### Replicated tenant capacity
 
