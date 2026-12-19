@@ -61,6 +61,36 @@ lineage validation as separate gates.
 
 ## Release evidence and remaining cases
 
+- December 18, main after `b47ab949ac`. Extended the election scenario
+  to replace the metadata leader and require advancement under the
+  surviving majority. Three of four paired runs failed with HTTP 500.
+  The diagnostic rerun captured an acknowledged 503 ReadUnavailable
+  during ranked_pin becoming RetainedReadRestartRequired. Reclassify
+  only explicit pre-execution refusals, destroy the failed handle and
+  reacquire the entire cohort within the original deadline. Never
+  retry ambiguous RPCs, scoring, temporal folding or validation at
+  delivery. Five paired runs then passed, including six busy pin
+  responses in four traced runs. Startup probes still encountered
+  TopologyChanged during admit. This remains a distinct open case.
+  The ranked cohort suite passed 62 tests. The retained snapshot and
+  owner authorization suites passed 50 tests after correcting the
+  filter name to include canonical error handling. Two rerank cleanup
+  cases and seven Python workload controls passed.
+
+
+- December 18, main `b47ab949ac`. The activated main binary passed
+  `-k 'tagged or restart_indexed or distributed_fallback'` with
+  `ANTFLY_HOURLY_RETIREMENT=1` (4 cases, 347 concurrent reads).
+  With the same flags, `ANTFLY_HOURLY_BATCHES=400` and
+  `-k distributed-120000`, the first attempt returned HTTP 504 on a
+  primary /documents scan verifying a committed-pending seed batch
+  after 110k rows. **Open**. The timed rerun passed 943 concurrent
+  histogram reads, 400 rotations, 424 retired transactions, zero
+  pending. Mixed throughput was 3.32 reads/s, read p99 3013 ms,
+  batch p99 1111 ms. No measured primary scan exceeded 250 ms in
+  that rerun. This does not resolve the earlier scan failure.
+
+
 - December 18, main `84eb4db2a4`. The three-store fixture returned HTTP
   400 on the first at-least read after losing the leader. Its physical
   token depended on replica-local identities. With the table timeline

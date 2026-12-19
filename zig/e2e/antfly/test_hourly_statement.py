@@ -81,16 +81,25 @@ def pending_primary_rows(api, name, docs, deadline):
         inclusive = True
         while True:
             assert time.monotonic() < deadline, ("primary scan", len(remaining))
-            rows = api.scan_keys(
-                name,
-                {
-                    "from": lo,
-                    "to": hi,
-                    "inclusive_from": inclusive,
-                    "limit": 512,
-                    "fields": ["at", "other"],
-                },
-            )
+            started = time.monotonic()
+            try:
+                rows = api.scan_keys(
+                    name,
+                    {
+                        "from": lo,
+                        "to": hi,
+                        "inclusive_from": inclusive,
+                        "limit": 512,
+                        "fields": ["at", "other"],
+                    },
+                )
+            except requests.RequestException as exc:
+                elapsed_ms = round((time.monotonic() - started) * 1000)
+                exc.add_note(
+                    f"pending primary scan elapsed_ms={elapsed_ms} "
+                    f"remaining={len(remaining)} inclusive={inclusive}"
+                )
+                raise
             assert time.monotonic() < deadline, ("primary scan", len(remaining))
             if not rows:
                 break
@@ -140,6 +149,22 @@ def confirm_batch(api, name, docs, *, indexed):
             ):
                 break
             time.sleep(0.02)
+
+
+def test_pending_seed_preserves_scan_failure_without_resubmission():
+    calls = []
+
+    class Primary:
+        def scan_keys(self, name, payload):
+            calls.append(name)
+            raise requests.HTTPError("primary scan timed out")
+
+    with pytest.raises(requests.HTTPError) as error:
+        pending_primary_rows(
+            Primary(), "docs", {str(i): {} for i in range(1000)}, time.monotonic() + 10
+        )
+    assert calls == ["docs"]
+    assert "remaining=1000" in error.value.__notes__[0]
 
 
 def test_pending_seed_checks_every_row_with_gaps_and_short_pages():

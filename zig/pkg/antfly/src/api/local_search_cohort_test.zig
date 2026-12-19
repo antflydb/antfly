@@ -1080,6 +1080,8 @@ const WirePeer = struct {
     publish_before_score: bool = false,
     revoke_at_delivery: bool = false,
     reject_pin: bool = false,
+    decline_pin: bool = false,
+
     lose_pin_reply: bool = false,
     lose_alignment_reply: bool = false,
     db: *db_mod.DB,
@@ -1148,6 +1150,18 @@ const WirePeer = struct {
             thread.join();
             if (writer.failure) |err| return err;
         }
+        if (self.decline_pin and packet.value.operation == .ranked_pin) {
+            self.decline_pin = false;
+            const headers = try a.alloc(http.Header, 1);
+            errdefer a.free(headers);
+            const name = try a.dupe(u8, metadata.catalog_route_fence_ack_header);
+            errdefer a.free(name);
+            const ack = try a.dupe(u8, metadata.catalog_route_fence_ack_value);
+            errdefer a.free(ack);
+            headers[0] = .{ .name = name, .value = ack };
+            return .{ .status = 503, .body = try a.dupe(u8, "ReadUnavailable"), .headers = headers };
+        }
+
         const bytes = try rpc.execute(a, .{ .registry = self.lifetime, .source = .{ .route_fence = route, .remote_statement_fences_safe = true, .ptr = self, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .try_statement_read_fence_group_local_routed = capture } } }, scope, "docs", packet.value);
         errdefer a.free(bytes);
         if (self.lose_alignment_reply and packet.value.operation == .ranked_align) {
@@ -1334,6 +1348,11 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
     // The owner accepted the pin, but the coordinator never received its
     // evidence. Every resource must still be closed, in either route order.
     for ([_]bool{ true, false }) |remote_first| {
+        peer.decline_pin = true;
+        try std.testing.expectError(error.ReadUnavailable, Owner.acquire(&coordinator, alloc, shard, remote_first));
+        try std.testing.expect(!peer.decline_pin and local.held == null and peer.held == null);
+        for (registry.slots) |slot| try std.testing.expect(slot.entry == null);
+
         peer.lose_pin_reply = true;
         try std.testing.expectError(error.ConnectionResetByPeer, Owner.acquire(&coordinator, alloc, shard, remote_first));
         try std.testing.expect(!peer.lose_pin_reply and local.held == null and peer.held == null);

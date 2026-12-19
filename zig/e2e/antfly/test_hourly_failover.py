@@ -182,4 +182,24 @@ def test_hourly_owner_replacement(replicated_cluster):
             assert issued[updated] > issued[survivor]
         finally:
             cluster.restart_crashed_node(metadata=False, index=victim)
-        verify(victim, second, updated)
+        reopened = verify(victim, second, updated)
+
+        # Replace the catalog authority too. The replacement must serve
+        # the same timeline without recording another activation or
+        # consulting the old coordinator for a witnessed combination.
+        metadata_id = cluster.metadata_leader_id(timeout_s=30)
+        assert metadata_id in (1, 2, 3)
+        coordinator = cluster.metadata_procs[metadata_id - 1]
+        coordinator.kill()
+        coordinator.wait(timeout=10)
+        try:
+            successor = cluster.metadata_leader_id(timeout_s=60)
+            assert successor in {1, 2, 3} - {metadata_id}
+            after_election = verify((victim + 1) % 3, second, reopened)
+            third = "2026-12-01T10:00:00Z"
+            write((victim + 2) % 3, third)
+            newest = verify(victim, third, after_election)
+            assert issued[newest] > issued[after_election]
+        finally:
+            cluster.restart_crashed_node(metadata=True, index=metadata_id - 1)
+        verify((victim + 2) % 3, third, newest)

@@ -22,13 +22,17 @@ const metadata = @import("../metadata/api.zig");
 const http = @import("antfly_local_sources").common_http_http_common;
 const time = @import("antfly_platform").time;
 
+// A negative prepare or pin still precedes execution. Poison and
+// release that handle. Only the enclosing admission loop may acquire
+// a fresh cohort, never resend an RPC on the existing handle.
+
 fn unpublishedAdmissionBusy(operation: @FieldType(rpc.Request, "operation"), status: u16, acknowledged: bool, body: []const u8) bool {
     if (status != 503 or !acknowledged or !std.mem.eql(u8, body, "ReadUnavailable")) return false;
     return switch (operation) {
-        .admit, .admit_graph, .capture, .ranked_fence, .validate, .snapshot, .open => true,
+        .admit, .admit_graph, .capture, .ranked_prepare, .ranked_fence, .ranked_pin, .validate, .snapshot, .open => true,
         // These operations can run after query evaluation/row delivery. A
         // negative reply never authorizes replay of an advanced cursor.
-        .open_snapshot, .open_frozen, .next, .normalize, .range_proofs, .close, .cancel, .renew_snapshot, .graph_page, .graph_snapshot, .graph_invoke, .graph_open, .ranked_prepare, .ranked_pin, .ranked_stats, .ranked_search, .ranked_temporal, .ranked_validate, .ranked_align, .ranked_placement, .ranked_background => false,
+        .open_snapshot, .open_frozen, .next, .normalize, .range_proofs, .close, .cancel, .renew_snapshot, .graph_page, .graph_snapshot, .graph_invoke, .graph_open, .ranked_stats, .ranked_search, .ranked_temporal, .ranked_validate, .ranked_align, .ranked_placement, .ranked_background => false,
     };
 }
 
@@ -702,7 +706,7 @@ fn consumerTests() type {
             const Operation = @FieldType(rpc.Request, "operation");
             for (std.meta.tags(Operation)) |operation| {
                 const expected = switch (operation) {
-                    .admit, .admit_graph, .capture, .ranked_fence, .validate, .snapshot, .open => true,
+                    .admit, .admit_graph, .capture, .ranked_prepare, .ranked_fence, .ranked_pin, .validate, .snapshot, .open => true,
                     else => false,
                 };
                 try std.testing.expectEqual(expected, unpublishedAdmissionBusy(operation, 503, true, "ReadUnavailable"));
@@ -914,7 +918,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 1), fixture.calls);
         }
 
-        test "retained graph client preserves only canonical acknowledged normalization and graph failures without replay" {
+        test "retained read client preserves canonical admission, normalization and graph failures without replay" {
             const Fixture = struct {
                 status: u16,
                 body: []const u8,
@@ -945,6 +949,12 @@ fn consumerTests() type {
                 .{ .status = 409 },
                 .{ .body = "RelationalCheckViolation\n" },
                 .{ .body = "PrivateProviderSecret" },
+                .{ .operation = .ranked_prepare, .status = 503, .body = "ReadUnavailable", .expected = error.ReadUnavailable },
+                .{ .operation = .ranked_pin, .status = 503, .body = "ReadUnavailable", .expected = error.ReadUnavailable },
+                .{ .operation = .ranked_pin, .status = 503, .body = "ReadUnavailable", .ack = false },
+                .{ .operation = .ranked_temporal, .status = 503, .body = "ReadUnavailable" },
+                .{ .operation = .ranked_validate, .status = 503, .body = "ReadUnavailable" },
+
                 .{ .operation = .graph_page, .status = 403, .body = "Forbidden", .expected = error.Forbidden },
                 .{ .operation = .graph_page, .status = 503, .body = "ReadUnavailable", .expected = error.ReadUnavailable },
                 .{ .operation = .graph_page, .status = 500, .body = "OutOfMemory", .expected = error.OutOfMemory },
