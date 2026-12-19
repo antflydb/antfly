@@ -36,6 +36,11 @@ results apply only to the tested revision. **Activation is disabled.**
   Gmail, Calendar and Slack. Run positive, cross-account and revocation
   checks with AJ and Boris before declaring production ready.
 
+Main split acceptance requires a preserved document namespace, independent
+child root, full physical routing epochs, and rejection of old seals after
+abort and restart. Exercise the metadata check on an admitted transition
+and the actual leader path. Keep the gate open until both pass.
+
 ### Activated qualification procedure
 
 Use a disposable local cluster per case. In `zig`, build with
@@ -62,8 +67,56 @@ client retries after election. Keep online split and restore lineage
 validation as separate gates.
 
 
+### Main qualification checkpoints
+
+- [x] Reopen a pending split and reject signed parents after rollback.
+  Eight metadata checks and 137 data storage checks passed on December 18
+  after `87c7a10cec` with `zig build antfly-statement-frontier-test antfly-data-storage-test -Dstrip=true -j1`.
+- [x] Repeat scoped search after restore with a pinned replay gap and
+  query a managed vector immediately after full-index acknowledgment.
+  `zig build antfly-api-table-writes-lifecycle-test -Dstrip=true -j1`
+  passed 63 local, 103 implementation and 79 lifecycle tests without
+  leaks at `ea007e03be`, including deletion of the final vector. Sustained
+  contention remains part of qualification.
+- [x] Verify compiled owner successor installation, exact replay and
+  rejection of changed proof after restart. At `0784de770b` the compiled
+  owner rejected an unresolved transaction and a changed parent.
+  Run `zig build history-resolution-routed-test -Dstorage-owner-source-test-filter='compiled timeline owner' -Dstrip=true -j1`.
+- [x] Verify durable split decision, cold install, changed signature,
+  omitted decision and mixed-voter rejection. At `bff2720e13` the
+  metadata suite passed eight tests and the worker suite passed six.
+  Run `zig build antfly-statement-frontier-test antfly-statement-frontier-worker-test -Dstrip=true -j1`.
+- [x] Verify owner attestations, atomic publication, cold installation,
+  a lagging replica consuming its decision, and rejection of a rollback.
+  At `aedb4f916b` the same metadata and worker commands passed 8 and 6
+  tests. The synthetic two-step case also checked a skipped intermediate
+  cover, truncated lineage and altered physical routes. These are metadata
+  tests. They do not simulate two live splits.
+- [ ] Deliver successor installs through data Raft. Project each entry in
+  order when a follower receives both freeze and install in one batch.
+  Validate the old route, seal and copy before replacing the drain, route
+  and head together. Recheck the native receipt before acknowledging.
+- [ ] Drive freeze, decision, installation and atomic publication through
+  real leaders. Interrupt each phase and verify a fresh coordinator
+  needs no local witness. Block release until this and the gates above pass.
+
 ## Release evidence and remaining cases
 
+- December 18, main after `87c7a10cec`. Ran
+  `zig build antfly-data-storage-test -Dstrip=true -j1` (137 passed)
+  and `zig build antfly-data-runtime-test -Dtest-filter="protocol preflight" -Dstrip=true -j1`
+  (6 passed). The split projection restored a right-hand row with a
+  left-hand routing boundary. Missing parents, wrong attempts, changed
+  receipts and a mismatched copy sequence failed verification. A replica
+  advertising only profile 5 blocked admission. No live split was issued.
+- December 18, main `87c7a10cec`. Passed 208 tests with zero leaks.
+  Run `zig build antfly-statement-apply-test antfly-data-storage-test antfly-api-ranked-cohort-test history-resolution-routed-test -Dstorage-owner-source-test-filter='compiled timeline owner' -Dstrip=true -j1`.
+  Covered stale predecessor terms, inherited unapplied controls, combined
+  close and freeze replay after reopening, mismatched lineage, missing
+  and lagging split acknowledgments, unchanged neighboring ranges and
+  replay after a later prepared transaction on the compiled storage owner.
+  Still require leader-driven proposals, atomic successor publication and
+  a live failover exercise during split. Keep activation disabled.
 - December 18, main `33c8a44b07` and `770431d828`. The 70 statement
   apply and cohort checks and 137 data storage checks passed without
   leaks, respectively. The native freeze survives remount. Release

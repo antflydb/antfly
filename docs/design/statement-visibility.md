@@ -1086,9 +1086,20 @@ itself cannot authorize a child after rollback.
 Derive a split from the active Raft receipt and the original ordered
 range cover. Replace exactly one range by its left and right intervals.
 Preserve the activation lineage and the identities of all other ranges.
-Bind both complete preparations, the transition, the attempt and the
-source and destination groups in the plan digest. Obtain fresh authority
-after a placement change. Every survivor must advance its route fence,
+A split preserves the parent document namespace on the right. A distinct
+database root and group identify its new owner. Bind both complete
+preparations, the transition, attempt, source and destination groups,
+active table fence generation and both topology epochs in the plan
+digest. Compute the epochs with the same ordered range hash as routing.
+A physical range ID change can move that epoch even when the logical
+document namespace survives unchanged.
+
+Before consuming frozen proofs, read the active split record, source
+attempt, table contract, complete range cover and signer enrollments
+in the same metadata transaction. Require cutover pending with a single
+active transition. Releasing a seal after rollback must retire the
+attempt. A new attempt needs new signatures even on unchanged routes.
+Obtain fresh authority after a placement change. Every survivor must advance its route fence,
 because the topology epoch covers the entire table. Deriving this plan
 does not grant permission to propose it.
 
@@ -1106,6 +1117,62 @@ before dispatching it. Equal positions require the exact same seal bytes.
 A newer verified native head may already contain a subsequent release and
 another transaction. Replaying the older prefix must leave that head alone
 and cannot require the newer transaction to drain.
+
+During a split, the routing boundary and document boundary differ. A
+checkpoint must restore the original document span through finalization
+while keeping the raw left-hand route intact. Losing right-hand documents
+would make resumed transfers incomplete even with a valid sequence.
+
+Require one signed frozen position for every group in the previous cover.
+The next cover gains a destination which cannot substitute for a parent.
+The enrolled signer attests the plan, namespace, physical root, original
+bounds, copy digest, Raft term and index, last assignment and closed time.
+Verify these in cover order using enrollment keys resolved at metadata
+apply. A changed attempt, parent or delta invalidates collection.
+A complete frozen cover is necessary for preparing successors. Publication
+also needs evidence of their installation and a committed metadata decision.
+
+Store one decision per table while a split is committed and unpublished.
+The SSD1 command binds the old activation, ordered placements, copied
+sequence, transition boundaries and signed parent positions. Decode keys
+as bytes. Recompute ownership, seals and the successor from those inputs.
+Resolve live placement keys on admission and immutable root enrollments
+on a cold snapshot. A failed or competing command cannot overwrite a
+decision. A committed decision requires forward recovery.
+
+Keep the current routing receipt until the successor cover is complete.
+No reader writes this record. The decision authorizes installation only.
+The final publication must atomically replace the routing receipt and
+range membership, consume the decision and retire the split. Snapshot
+replacement must reject a missing or changed in-flight decision unless
+it can prove that publication. Keep online split admission disabled until
+the full leader and failover path passes qualification.
+
+Publication requires the enrolled receiving owners to attest the same
+decision at their mounted positions. The applied metadata index alone
+cannot confirm success because a stale proposal can apply as a no-op.
+The leader reads back the decision identity from the installed receipt.
+
+SAC3 extends the current activation with one fixed 104-byte record per
+additional live range. It binds the decision digest, predecessor cut,
+transition fence, two group IDs and both physical topology epochs.
+On snapshot installation, walk daughter ranges back into adjacent
+parents and recompute the physical and logical cuts. Existing lineage
+must be an exact prefix. The first new record must consume any local
+decision. A cold replica validates the partition and the lineage from
+Raft state alone. The size is bounded by the 4096-range cover limit.
+These records cover split-only growth. Merges require separate lineage
+handling. No query or ordinary write creates a topology record.
+
+Metadata commands 119 and 120 require the split decoder on all voters. Version
+seven of the metadata incarnation record carries decoder bits 7, even
+when an admitted command proves stale at apply. This protects a later
+leader from replaying undecodable commands.
+
+The stored drain and installation commands retain decoder format 5.
+Negotiated peer profile 6 includes freeze and release support. Check the
+whole applying membership again before any transition. The qualification
+build alone advertises this capability.
 
 The successor starts at the greatest logical assignment or close of every
 parent. A child receives no history before this instant. A retained parent
