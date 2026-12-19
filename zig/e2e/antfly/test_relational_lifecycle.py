@@ -388,7 +388,7 @@ def test_distributed_index_repair_proof_survives_restart(
     def ready(client, address):
         def poll():
             response = client._request("GET", address)
-            if response.status_code in (404, 409, 503):
+            if response.status_code in (404, 409, 503, 504):
                 return None
             response.raise_for_status()
             status = response.json()["status"]["relational_index"]
@@ -461,7 +461,7 @@ def test_distributed_failed_index_retry(three_by_three_backup_cluster, replicate
 
     def failed():
         response = api._request("GET", path)
-        if response.status_code in (404, 409, 503):
+        if response.status_code in (404, 409, 503, 504):
             return None
         response.raise_for_status()
         status = response.json()["status"]["relational_index"]
