@@ -4087,7 +4087,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     // A planned step's frames belong to the plan, and its routes never miss
     // (they stay on the device), so it takes neither the frame nor a checkpoint.
     const frame_needed = cb.kind() == .metal and isDecodeStep(decode_context) and
-        decode_context.?.plain_kv == null and
+        decode_context.?.plain_kv == null and decode_context.?.plain_kv_batch == null and
         gemma4_runtime.isQualifiedA4bArchitecture(config) and
         !@import("../util/resident_experts.zig").scheduleOff("layer_frame") and
         !@import("../util/resident_experts.zig").scheduleOff("forward_frame");
@@ -9213,7 +9213,14 @@ fn getenvUsize(comptime name: [*:0]const u8) ?usize {
 
 fn isDecodeStep(decode_context: ?*const DecodeContext) bool {
     const dc = decode_context orelse return false;
+    // A row-batched plain-KV step (`plain_kv_batch`) carries each sequence's
+    // real length in its own cache, not in `kv_sequence_len`/
+    // `total_sequence_len` (those stay 1, one query row per sequence): it is
+    // still a decode step and must take the same one-planned-frame path as
+    // a single plain-KV decode, or the mid-stack eval-stride fallback below
+    // mistakes it for prefill and splits it into per-layer-group segments.
     return dc.attention_mode == .paged_decode or
+        dc.plain_kv_batch != null or
         (dc.query_sequence_len == 1 and dc.kv_sequence_len > dc.query_sequence_len);
 }
 
@@ -9282,10 +9289,10 @@ fn applyQwen3VlDeepstack(
 
 fn decoderLayerEvalStride(config: Config, decode_context: ?*const DecodeContext) usize {
     if (isDecodeStep(decode_context)) {
-        // A plain-KV step routes experts on the device and runs as one
-        // planned frame; evaluating mid-step would split it into
-        // submit-and-wait pieces.
-        if (config.usesMoe() and decode_context.?.plain_kv == null) {
+        // A plain-KV step (single or row-batched) routes experts on the
+        // device and runs as one planned frame; evaluating mid-step would
+        // split it into submit-and-wait pieces.
+        if (config.usesMoe() and decode_context.?.plain_kv == null and decode_context.?.plain_kv_batch == null) {
             const stride = getenvUsize("ANTFLY_MOE_DECODE_EVAL_STRIDE") orelse default_moe_decode_eval_stride;
             return @max(@as(usize, 1), stride);
         }
@@ -9298,6 +9305,45 @@ fn decoderLayerEvalStride(config: Config, decode_context: ?*const DecodeContext)
 fn shouldEvalDecoderLayer(eval_stride: usize, layer: usize, num_hidden_layers: usize) bool {
     if (eval_stride == 0) return false;
     return layer % eval_stride == eval_stride - 1 or layer == num_hidden_layers - 1;
+}
+
+test "a row-batched plain-KV decode step is recognized as decode, same as a single plain-KV step" {
+    const fixture = @import("../execution/testing/decoder.zig");
+    const dense_cfg = fixture.config();
+    try std.testing.expect(!dense_cfg.usesMoe());
+    var moe_cfg = dense_cfg;
+    moe_cfg.num_local_experts = 8;
+    moe_cfg.num_experts_per_tok = 2;
+    try std.testing.expect(moe_cfg.usesMoe());
+
+    var cache: PlainKvCache = undefined;
+    const solo = DecodeContext{ .total_sequence_len = 5, .query_sequence_len = 1, .kv_sequence_len = 5, .plain_kv = &cache };
+    const views = [_]*const PlainKvCache{&cache};
+    // Mirrors `PlannedBatch.forward`/`checkPlainKvBatchSteps`: the batch's
+    // scalar lengths stay 1 (one query row per sequence); each sequence's
+    // real length lives in its own cache, not here.
+    const batched = DecodeContext{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1, .plain_kv_batch = &views };
+
+    try std.testing.expect(isDecodeStep(&solo));
+    try std.testing.expect(isDecodeStep(&batched));
+
+    // Dense: both stay unbounded (eval_stride 0) so a guided decode step
+    // keeps the whole stack lazy and stays one plan segment.
+    try std.testing.expectEqual(@as(usize, 0), decoderLayerEvalStride(dense_cfg, &solo));
+    try std.testing.expectEqual(@as(usize, 0), decoderLayerEvalStride(dense_cfg, &batched));
+
+    // MoE: both take the same bounded mid-stack eval stride, since expert
+    // routing on a plain-KV step (solo or row-batched) stays on the device
+    // either way.
+    try std.testing.expectEqual(
+        decoderLayerEvalStride(moe_cfg, &solo),
+        decoderLayerEvalStride(moe_cfg, &batched),
+    );
+
+    // A step with no plain-KV cache at all (ordinary prefill/non-decode)
+    // keeps the old "not yet known to be one planned frame" fallback.
+    const prefill = DecodeContext{ .total_sequence_len = 8, .query_sequence_len = 8, .kv_sequence_len = 8 };
+    try std.testing.expect(!isDecodeStep(&prefill));
 }
 
 fn disableSlidingAttentionDebug() bool {

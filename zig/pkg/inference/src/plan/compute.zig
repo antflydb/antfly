@@ -3320,6 +3320,19 @@ fn Wrapper(comptime op: Op) type {
     };
 }
 
+test "row-batched cache-attention classifies the same as its single-row counterpart" {
+    // `cacheAttentionRows`/`cacheAppendAttentionRows` take the same kinds of
+    // operands (tensors, tensor arrays, plain slices of scalars) as
+    // `cacheAttention`/`cacheAppendAttention`, so they must stay `.lazy`
+    // too: a guided batched decode step only stays one segment if these
+    // calls defer like their single-row counterparts rather than forcing an
+    // eager call (which would flush the segment) on every row-batch step.
+    try std.testing.expectEqual(Class.lazy, comptime classify(.cacheAttention));
+    try std.testing.expectEqual(Class.lazy, comptime classify(.cacheAppendAttention));
+    try std.testing.expectEqual(Class.lazy, comptime classify(.cacheAttentionRows));
+    try std.testing.expectEqual(Class.lazy, comptime classify(.cacheAppendAttentionRows));
+}
+
 test "device-only MoE routing records as plan nodes" {
     // Route selection returns its routes as tensors and the routed experts
     // take them as tensors, so a planned step defers both without a readback.
