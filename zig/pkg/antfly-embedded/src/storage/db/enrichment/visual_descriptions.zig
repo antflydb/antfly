@@ -56,9 +56,11 @@ const Captions = struct {
 
     fn add(self: *Captions, a: std.mem.Allocator, block: Block, body: []const u8, w: u32, h: u32) !void {
         const value = std.mem.trim(u8, body, &std.ascii.whitespace);
-        if (value.len == 0) return error.InvalidVisualDescription;
-        if (!block.visual) return;
-        if (value.len > 2048 or !document.hasMeaningfulOcrContent(value) or std.mem.indexOf(u8, value, "![") != null) return error.InvalidVisualDescription;
+        if (value.len == 0 or std.mem.indexOf(u8, value, "![") != null) return error.InvalidVisualDescription;
+        // Some models retain the requested prefix or box when abstaining.
+        // The sentinel is never searchable, even among other valid regions.
+        if (!block.visual or std.ascii.eqlIgnoreCase(value, "NONE")) return;
+        if (value.len > 2048 or !document.hasMeaningfulOcrContent(value)) return error.InvalidVisualDescription;
         var lines = std.mem.tokenizeScalar(u8, value, '\n');
         var count: usize = 0;
         while (lines.next() != null) {
@@ -101,7 +103,7 @@ pub fn filter(a: std.mem.Allocator, parsed: anytype, unit: document.Unit, page: 
         for (out.regions.items) |r| a.free(r.text);
         out.regions.deinit(a);
     }
-    if (!std.mem.eql(u8, std.mem.trim(u8, text, &std.ascii.whitespace), "NONE")) {
+    if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, text, &std.ascii.whitespace), "NONE")) {
         if (page) {
             const body = std.mem.trim(u8, text, &std.ascii.whitespace);
             const prefix = "CAPTION:";

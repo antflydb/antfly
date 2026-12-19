@@ -61448,6 +61448,7 @@ test "visual descriptions only publish visual bodies and map their exact spans" 
         "![image](0,0,1,1)",
         "![bad](1,1,2,2) Test",
         "![image](0,0,1,1) foo foo foo foo foo",
+        "![text](0,0,1,1) Label ![image](0,0,2,2) broken",
     }, 0..) |raw, i| {
         var unit = try cloneDocumentExtractionUnit(a, fixture);
         defer unit.deinit(a);
@@ -61464,6 +61465,19 @@ test "visual descriptions only publish visual bodies and map their exact spans" 
                 try std.testing.expectEqual([2]u32{ 11, 21 }, unit.text_regions[1].span);
             }
         }
+    }
+}
+
+test "visual descriptions discard prefixed and boxed abstentions" {
+    const a = std.testing.allocator;
+    const visual = @import("visual_descriptions.zig");
+    const fixture = document_extraction_mod.Unit{ .unit_id = @constCast("page:000001"), .unit_type = @constCast("page"), .text = @constCast(""), .method = @constCast("visual_pending"), .page_number = 1, .page_bbox = .{ 0, 0, 100, 100 }, .ocr_effective_render_dpi = 72, .ocr_rendered_width = 100, .ocr_rendered_height = 100 };
+    for ([_][]const u8{ "CAPTION: NONE", "![image](0,0,500,500) None", "none" }, 0..) |raw, i| {
+        var unit = try cloneDocumentExtractionUnit(a, fixture);
+        defer unit.deinit(a);
+        try applyRuntimeGeneratedUnitText(a, a, &unit, try a.dupe(u8, raw), "ocr_text", "completed", .ocr, .plain_or_generator_object, .{}, if (i == 0) visual.page_prompt else visual.prompt);
+        try std.testing.expectEqualStrings("visual_abstained", unit.method);
+        try std.testing.expect(unit.ocr_attempted and !unit.ocr_used and unit.text.len == 0 and unit.text_regions.len == 0);
     }
 }
 
