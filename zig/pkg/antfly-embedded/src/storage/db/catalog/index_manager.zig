@@ -1589,6 +1589,9 @@ pub const IndexManager = struct {
     /// Prepared batches compare this scalar instead of rereading and hashing
     /// the serialized catalog under the DB apply lock.
     write_plan_generation: @import("antfly_platform").atomic.Value(u64) = .init(1),
+    // Volatile evidence, serialized by apply. Never infer an append window
+    // from live counts at open, after restore, or across a sequence gap.
+    dense_append_window: DenseAppendWindow = .{},
     write_plan_cache_mutex: std.Io.Mutex = .init,
     /// Non-zero while one request is constructing the immutable plan for a
     /// cold generation. Publication is rare; acquisitions remain lock-free
@@ -1930,6 +1933,7 @@ pub const IndexManager = struct {
         // per attempt after such a failure so the next merge builds faster
         // and has a narrower window to accumulate deltas in, and let it grow
         // back on success so steady state is unaffected.
+        merge_io_deferred: bool = false, // guarded by apply_mutex
         merge_segment_cap: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
 
         /// Default projections retain a native identity for every primary row,
@@ -2372,6 +2376,28 @@ pub const IndexManager = struct {
         bytes: u64 = 0,
     };
 
+    pub const DenseAppendWindow = struct {
+        floor: u64 = 0,
+        through: u64 = 0,
+        catalog: u64 = 0,
+
+        pub fn record(window: *@This(), sequence: u64, catalog: u64, inserts: bool) void {
+            if (!inserts or sequence == 0) {
+                window.* = .{};
+                return;
+            }
+            if (window.through != sequence - 1 or window.catalog != catalog)
+                window.floor = sequence - 1;
+            window.through = sequence;
+            window.catalog = catalog;
+        }
+
+        pub fn covers(window: @This(), ann: u64, primary: u64, catalog: u64) bool {
+            return ann != 0 and ann < primary and window.through == primary and
+                window.catalog == catalog and window.floor <= ann;
+        }
+    };
+
     // A source/posting pair may be shared by any number of concurrent queries.
     // Two slots allow a checkpoint to publish while a cold reader is paused.
     // Newer cuts use synchronized search when old readers exhaust the budget.
@@ -2429,6 +2455,7 @@ pub const IndexManager = struct {
 
     pub const DenseIndex = struct {
         snapshot_pins: DenseSnapshotPins = .{},
+        append_snapshot_reported: std.atomic.Value(bool) = .init(false),
         apply_mutex: *std.atomic.Mutex,
         capture_incarnation: u64 = 0,
         /// A certificate is checked against the resident HBC generation once.
@@ -3072,6 +3099,8 @@ pub const IndexManager = struct {
                 return self.getManySorted(store, keys, values);
             const txn = try self.getTxn(store);
             const owned = try alloc.alloc(?[]u8, keys.len);
+            var permit = try resource_manager_mod.StorageIo.acquireFor(self.context.manager.resource_manager, resource_manager_mod.StorageIo.current, self.context.manager.io);
+            defer permit.release();
             try txn.getManySortedOwnedScoped(alloc, keys, owned);
             for (owned, values) |value, *raw| raw.* = value;
             self.raw_batch_reads += 1;
@@ -3116,6 +3145,8 @@ pub const IndexManager = struct {
             if (self.txn_override) |txn| {
                 if (debug_timing) txn_opened = false;
                 const read_start_ns = if (debug_timing) platform_time.monotonicNs() else 0;
+                var permit = try resource_manager_mod.StorageIo.acquireFor(self.context.manager.resource_manager, resource_manager_mod.StorageIo.current, self.context.manager.io);
+                defer permit.release();
                 try txn.getManySorted(miss_keys[0..miss_count], miss_values);
                 if (debug_timing and miss_count >= 32) {
                     std.log.debug(
@@ -3128,6 +3159,8 @@ pub const IndexManager = struct {
                 const txn = try self.getTxn(store);
                 txn_opened = !had_txn;
                 const read_start_ns = if (debug_timing) platform_time.monotonicNs() else 0;
+                var permit = try resource_manager_mod.StorageIo.acquireFor(self.context.manager.resource_manager, resource_manager_mod.StorageIo.current, self.context.manager.io);
+                defer permit.release();
                 try txn.getManySorted(miss_keys[0..miss_count], miss_values);
                 if (debug_timing and miss_count >= 32) {
                     std.log.debug(
@@ -12059,11 +12092,10 @@ pub const IndexManager = struct {
                 continue;
             }
             defer entry.apply_mutex.unlock();
-            if (!entry.index.experimentalPostingCheckpointBuildCompleted()) continue;
-            if (try entry.index.publishReadyExperimentalPostingCheckpointForRecovery()) {
-                result.published += 1;
-            } else if (entry.index.experimentalPostingCheckpointBuildPresent()) {
-                result.deferred = true;
+            switch (try entry.index.tryPublishPostingCheckpoint()) {
+                .idle => {},
+                .published => result.published += 1,
+                .deferred => result.deferred = true,
             }
         }
         return result;
@@ -12072,31 +12104,22 @@ pub const IndexManager = struct {
     pub fn runDensePostingMaintenance(self: *IndexManager, options: DensePostingMaintenanceOptions) !usize {
         var total_steps: usize = 0;
         for (self.dense_indexes.items) |*entry| {
-            // Capture ownership is protected by the same per-index apply
-            // mutex as replay. Without this fence, catch-up can observe an
-            // active maintenance capture, decline to start its own capture,
-            // then mutate after maintenance has published and released it.
-            // Holding the mutex through maintenance publication makes the two
-            // legal cases explicit: maintenance either joins an already active
-            // source window or fully finishes before that window starts. Under
-            // foreground pressure, probe rather than queue behind a mutation;
-            // a completed builder still publishes at the next gap without
-            // adding head-of-line latency to the writer it is meant to yield to.
-            const foreground_busy = entry.index.shouldDeferOptionalPostingMaintenance();
-            if (foreground_busy) {
-                if (!entry.apply_mutex.tryLock()) continue;
-            } else {
-                self.lockAtomicWithBackoff(entry.apply_mutex);
-            }
+            // This idle turn already owns DB apply. Never queue behind a
+            // backup, replay capture or another publisher while holding it.
+            // Required drains use drainDensePostingMaintenance separately.
+            if (!entry.apply_mutex.tryLock()) continue;
             defer entry.apply_mutex.unlock();
-
-            // A completed immutable builder is already past its expensive
-            // work. Publish it before optional-maintenance deferral so a full
-            // WAL cannot remain wedged behind a continuous foreground stream.
-            // This is a bounded CURRENT/read-generation handoff, not a corpus
-            // compaction on the maintenance caller.
-            if (try entry.index.publishReadyExperimentalPostingCheckpointForRecovery()) {
-                total_steps += 1;
+            {
+                if (!self.native_backup_pin_mu.tryLock()) continue;
+                defer self.native_backup_pin_mu.unlock();
+                // A full WAL can have a committed suffix after the seal.
+                // Let the checkpoint worker prepare it before we admit
+                // optional repairs or start another maintenance capture.
+                switch (try entry.index.tryPublishPostingCheckpoint()) {
+                    .idle => {},
+                    .published => total_steps += 1,
+                    .deferred => continue,
+                }
             }
             if (entry.index.shouldDeferOptionalPostingMaintenance()) continue;
 
@@ -12295,6 +12318,36 @@ pub const IndexManager = struct {
 
     pub fn refreshDensePostingPayloadPage(self: *IndexManager, allow_mutation: bool) !hbc_mod.HBCIndex.PostingRefreshProgress {
         var total: hbc_mod.HBCIndex.PostingRefreshProgress = .{};
+        // The server's periodic sweep is separate from runUntilIdle.
+        // Offer at most one physical rewrite per clean inspection. Keep
+        // backup -> apply ordering and skip busy owners without setting
+        // payload-repair debt or lengthening the retry cadence.
+        if (!allow_mutation) if (self.resource_manager) |manager| {
+            // Completion notifications are hints. A resident owner may be
+            // skipped by the notification sweep (for example during exclusive
+            // admission). Reconcile outstanding builders here even after all
+            // replay has stopped. The count includes completed, unpublished
+            // work until handoff or cancellation. Never wait for a builder or
+            // start new consolidation in the same turn.
+            if (manager.dense_checkpoint_builders.load(.acquire) != 0) {
+                _ = try self.publishCompletedDensePostingCheckpoints();
+            } else if (manager.dense_idle_row_gc or (manager.dense_adaptive_row_idle and manager.dense_batch_row_repack)) {
+                for (self.dense_indexes.items) |*entry| {
+                    if (!entry.native_physical_v2 or self.repairUnavailable(entry.config.name)) continue;
+                    if (!self.native_backup_pin_mu.tryLock()) break;
+                    defer self.native_backup_pin_mu.unlock();
+                    if (!entry.apply_mutex.tryLock()) continue;
+                    defer entry.apply_mutex.unlock();
+                    const started = entry.index.startIdleRowReclamation() catch |err| {
+                        // Failure to start an optional rewrite must not starve
+                        // posting payload repair below, including other indexes.
+                        std.log.warn("idle posting reclamation deferred index={s} err={s}", .{ entry.config.name, @errorName(err) });
+                        break;
+                    };
+                    if (started) break;
+                }
+            }
+        };
         for (self.dense_indexes.items) |*entry| {
             if (!entry.apply_mutex.tryLock()) {
                 total.pending = true;
@@ -12552,22 +12605,36 @@ pub const IndexManager = struct {
         // plane. Schedule its first full base without joining the builder
         // under any apply fence. Later WAL/delta consolidation is optional
         // and must not make readiness flap on every source mutation.
-        if (entry.native_physical_v2 and
-            (!entry.index.nativePostingBaseHasVectors() or entry.index.nativePostingAccelerationPending()))
-        {
-            if (!entry.apply_mutex.tryLock()) {
-                deferred = true;
-                return .{ .published = published, .deferred = deferred };
+        const acceleration = if (entry.native_physical_v2) entry.index.inspectNativeAcceleration() else null;
+        if (acceleration) |inspection| {
+            // Release the old generation after both fences, including when
+            // publication removes the last other reference.
+            {
+                defer inspection.release();
+                if (!self.native_backup_pin_mu.tryLock()) return .{ .deferred = true };
+                defer self.native_backup_pin_mu.unlock();
+                if (!entry.apply_mutex.tryLock()) return .{ .deferred = true };
+                defer entry.apply_mutex.unlock();
+                switch (try entry.index.tryPublishForNativeAcceleration()) {
+                    .deferred => return .{ .deferred = true },
+                    .published => published += 1,
+                    .idle => {
+                        if (try entry.index.requestInspectedNativeAcceleration(inspection))
+                            return .{ .published = 1, .deferred = true };
+                        // A stale inspection or projection backoff needs
+                        // another pass. Empty indexes have no base to build.
+                        if (entry.index.publishedActiveCount() != 0)
+                            return .{ .deferred = true };
+                    },
+                }
             }
-            defer entry.apply_mutex.unlock();
-            if (try entry.index.publishReadyExperimentalPostingCheckpointForRecovery()) published += 1;
-            if (try entry.index.requestNativePostingAcceleration()) published += 1;
-            // Backoff means waiting for projection inputs, not ready.
-            // Keep the scheduler/lifecycle obligation alive even when
-            // there is intentionally no worker or publication in flight.
-            if (entry.index.experimentalPostingCheckpointBuildPresent() or
-                entry.index.nativePostingAccelerationPending()) deferred = true;
-            return .{ .published = published, .deferred = deferred };
+            // Publication invalidates the inspection. Verify remaining
+            // obligations outside both fences, even on a cold successor.
+            return .{
+                .published = published,
+                .deferred = entry.index.experimentalPostingCheckpointBuildPresent() or
+                    entry.index.nativePostingAccelerationPending(),
+            };
         }
         if (entry.index.experimentalPostingDurableAppliedSequence() == sequence and
             self.vectorBlockReadyAtSequenceAndCount(sequence, entry, entry.index.stats().active_count))
@@ -19302,6 +19369,7 @@ pub const IndexManager = struct {
         /// unrelated enrichment or repair writer must never infer ownership
         /// merely from observing an open HBC session.
         borrow_active_source: bool = false,
+        replay_window: bool = false,
         /// Construction-only capability for a complete pinned backfill. The
         /// fresh posting base is empty at sequence zero, while the shared exact-
         /// vector authority may already be certified at the snapshot sequence.
@@ -19354,6 +19422,34 @@ pub const IndexManager = struct {
                 .none => return error.ExperimentalPostingCaptureOwnershipInvalid,
             }
         }
+        if (options.replay_window) switch (entry.index.postingReplayAdmission()) {
+            .capture => {},
+            .fence_busy => return error.PostingPublicationFenceBusy,
+            .preparing => return error.PostingCheckpointInFlight,
+            .publish, .publish_if_ready => |action| {
+                // Completion normally takes backup then apply. We already
+                // own apply, so never block acquiring the backup fence here.
+                // Capture must choose its mutation base *after* the swap.
+                const required = action == .publish;
+                if (self.native_backup_pin_mu.tryLock()) {
+                    defer self.native_backup_pin_mu.unlock();
+                    if (required) {
+                        // Avoid waiting on a concurrent publisher under apply.
+                        // A required tail rebase can also take a second turn.
+                        try entry.index.publishRequiredReplayCheckpoint();
+                    } else {
+                        try entry.index.tryAdvanceReplayCheckpoint();
+                    }
+                } else if (required) {
+                    // A completed checkpoint needs the same fence as a
+                    // backup or another index's publication. No publication
+                    // was attempted. Release apply and recheck the current
+                    // builder on the next turn, without joining the owner.
+                    _ = entry.index.posting_publication_lock_deferrals.fetchAdd(1, .monotonic);
+                    return error.PostingPublicationFenceBusy;
+                }
+            },
+        };
         var capture_exact_vectors = false;
         if (self.vector_block_storage != null) {
             if (entry.index.experimentalPostingDurableAppliedSequence()) |posting_sequence| {
@@ -19518,6 +19614,37 @@ pub const IndexManager = struct {
         });
     }
 
+    const ExactVectorCommit = struct {
+        manager: *IndexManager,
+        entry: *DenseIndex,
+        mutations: []const hbc_mod.ExperimentalExactVectorMutation,
+        sequence: u64,
+        published: bool = false,
+
+        fn publish(ctx: *anyopaque) void {
+            const commit: *@This() = @ptrCast(@alignCast(ctx));
+            const manager = commit.manager;
+            manager.lockAtomicWithBackoff(&manager.vector_block_build_mu);
+            defer manager.vector_block_build_mu.unlock();
+            commit.published = manager.publishVectorBlockMutationWal(
+                commit.entry,
+                commit.mutations,
+                commit.sequence,
+            ) catch |err| blk: {
+                std.log.warn("shared vector-block mutation WAL deferred index={s} sequence={} mutations={} err={s}", .{
+                    commit.entry.config.name, commit.sequence, commit.mutations.len, @errorName(err),
+                });
+                break :blk false;
+            };
+            // Primary artifacts remain authoritative. Fence under the
+            // publication mutex even if the subsequent posting append fails.
+            if (!commit.published) {
+                manager.vector_block_projection_dirty.store(true, .release);
+                manager.clearVectorBlockGeneration();
+            }
+        }
+    };
+
     const DensePostingPersistOptions = struct {
         consume_owned_source_capture: bool = false,
         capture_lease: ?hbc_mod.ExperimentalPostingCaptureLease = null,
@@ -19590,40 +19717,29 @@ pub const IndexManager = struct {
             for (exact_vector_mutations) |*mutation| mutation.deinit(self.alloc);
             self.alloc.free(exact_vector_mutations);
         }
-        var vector_mutations_published = false;
+        // Publishing the vector WAL before posting admission lets a
+        // capacity rejection roll back only the postings. On retry the two
+        // source cuts then differ, disabling exact capture until a rebuild.
+        // Keep vector-before-posting durability order, but only after the
+        // encoded posting transaction fits. No vector mutex is held during
+        // posting patch construction or checkpoint capacity recovery.
+        var exact = ExactVectorCommit{
+            .manager = self,
+            .entry = entry,
+            .mutations = exact_vector_mutations,
+            .sequence = applied_sequence,
+        };
+        var append: hbc_mod.ExperimentalPostingWalAppendOptions = .{};
         if (self.vector_block_storage != null and exact_vector_mutations.len != 0) {
-            self.lockAtomicWithBackoff(&self.vector_block_build_mu);
-            vector_mutations_published = self.publishVectorBlockMutationWal(
-                entry,
-                exact_vector_mutations,
-                applied_sequence,
-            ) catch |err| blk: {
-                // The primary artifact transaction has already committed and
-                // remains exact. Fence the stale projection below and let
-                // quiescent maintenance rebuild it; an optional acceleration
-                // failure must not reject or expose a partial source write.
-                std.log.warn("shared vector-block mutation WAL deferred index={s} sequence={} mutations={} err={s}", .{
-                    name,
-                    applied_sequence,
-                    exact_vector_mutations.len,
-                    @errorName(err),
-                });
-                break :blk false;
-            };
-            if (!vector_mutations_published) {
-                // Fence immediately, while still holding the publication
-                // mutex. Authoritative posting publication can also fail and
-                // return below; deferring this fence until after that call
-                // would leave stale exact vectors available on the double-
-                // failure path.
-                self.vector_block_projection_dirty.store(true, .release);
-                self.clearVectorBlockGeneration();
+            if (capture_active and entry.index.experimentalPostingWalAuthoritative()) {
+                append.on_admitted = .{ .ctx = &exact, .run = ExactVectorCommit.publish };
+            } else {
+                ExactVectorCommit.publish(&exact);
             }
-            self.vector_block_build_mu.unlock();
         }
         entry.index.persistExperimentalPostingSidecarAtAppliedSequenceWithLease(
             applied_sequence,
-            .{},
+            append,
             options.capture_lease,
         ) catch |err| {
             if (entry.index.experimentalPostingWalAuthoritative()) {
@@ -19651,14 +19767,14 @@ pub const IndexManager = struct {
             {
                 self.lockAtomicWithBackoff(&self.vector_block_build_mu);
                 defer self.vector_block_build_mu.unlock();
-                if (posting_capture_has_mutations and !vector_mutations_published) {
+                if (posting_capture_has_mutations and !exact.published) {
                     // Never let an older exact-vector generation answer across a
                     // source transaction that changed HBC state. Primary
                     // artifacts remain the safe authority until quiescent
                     // maintenance publishes the replacement snapshot.
                     self.vector_block_projection_dirty.store(true, .release);
                     self.clearVectorBlockGeneration();
-                } else if (!vector_mutations_published) {
+                } else if (!exact.published) {
                     _ = self.advanceVectorBlockCoverage(applied_sequence) catch |err| blk: {
                         // The posting transaction is already durable. Coverage
                         // acceleration is optional because primary artifacts are
@@ -19888,6 +20004,7 @@ pub const IndexManager = struct {
     pub const DenseReadSnapshot = struct {
         entry: *DenseIndex,
         pin_slot: usize,
+        append_lag: u64,
         ann: hbc_mod.HBCIndex.QuerySnapshot,
         source: DenseVectorLoadSession,
         previous: ?*DenseVectorLoadSession = null,
@@ -19941,6 +20058,8 @@ pub const IndexManager = struct {
             while (start < ids.len) {
                 const end = start + @min(values.len, ids.len - start);
                 const batch = values[0 .. end - start];
+                var permit = try resource_manager_mod.StorageIo.acquireFor(self.source.context.manager.resource_manager, resource_manager_mod.StorageIo.current, self.source.context.manager.io);
+                defer permit.release();
                 try readDenseOrdinalMappings(alloc, txn, self.entry.config.name, ordinals[start..end], batch);
                 for (ids[start..end], batch) |*id, raw| {
                     const bytes = raw orelse return error.DenseSnapshotNeedsPrimary;
@@ -19966,20 +20085,33 @@ pub const IndexManager = struct {
     /// Candidate authority requires the committed primary snapshot as part of
     /// the generation bundle even when native vector reads need no primary IO.
     pub fn captureDenseReadSnapshotWithPrimary(self: *IndexManager, entry: *DenseIndex, sequence: u64, require_primary: bool) !?DenseReadSnapshot {
+        return self.captureDenseReadSnapshotForSearch(entry, sequence, require_primary, .exact);
+    }
+
+    pub fn captureDenseReadSnapshotForSearch(self: *IndexManager, entry: *DenseIndex, sequence: u64, require_primary: bool, mode: enum { exact, append_only, either }) !?DenseReadSnapshot {
         if (active_dense_vector_load_session != null) return declineSnapshotCapture("nested_session", sequence);
         const store = self.primary_store orelse return declineSnapshotCapture("no_primary", sequence);
         const context = entry.vector_loader_context orelse return declineSnapshotCapture("no_loader", sequence);
         var ann = entry.index.captureQuerySnapshot() orelse return declineSnapshotCapture("no_posting_generation", sequence);
         var ann_owned = true;
         defer if (ann_owned) ann.deinit();
-        if (ann.sourceSequence() != sequence) {
+        if (mode == .append_only and ann.sourceSequence() == sequence) return null;
+        const append = mode != .exact and !require_primary and
+            self.dense_append_window.covers(ann.sourceSequence(), sequence, self.writePlanGeneration());
+        if (ann.sourceSequence() != sequence and !append) {
             if (benchMetricsEnabled()) std.log.info("antfly_bench_snapshot_cut reason=ann target={d} actual={d}", .{ sequence, ann.sourceSequence() });
             return null;
         }
         const generation = self.acquireVectorBlockGeneration() orelse return declineSnapshotCapture("no_vector_generation", sequence);
         var generation_owned = true;
         defer if (generation_owned) generation.release();
-        if (!vectorBlockGenerationExactAtSequence(generation, sequence) or
+        // No existing member changed between the ANN cut and the primary
+        // snapshot. Still require an authoritative exact vector cut within
+        // that same interval. Never borrow a future or older generation.
+        const vector_cut = generation.opened.store.covered_source_sequence;
+        const compatible = append and vector_cut >= ann.sourceSequence() and vector_cut <= sequence;
+        if (append and self.vector_block_projection_dirty.load(.acquire)) return declineSnapshotCapture("dirty_append_source", sequence);
+        if (!vectorBlockGenerationExactAtSequence(generation, if (compatible) vector_cut else sequence) or
             generation.opened.scorePrecision() != .authoritative_float32)
         {
             if (benchMetricsEnabled()) std.log.info("antfly_bench_snapshot_cut reason=vector target={d} actual={d} precision={s}", .{ sequence, generation.opened.store.covered_source_sequence, @tagName(generation.opened.scorePrecision()) });
@@ -20007,6 +20139,7 @@ pub const IndexManager = struct {
         return .{
             .entry = entry,
             .pin_slot = pin_slot,
+            .append_lag = sequence - ann.sourceSequence(),
             .ann = ann,
             .source = .{
                 .context = context,
@@ -27296,6 +27429,18 @@ pub const IndexManager = struct {
         const snap = entry.persistent.acquireSnapshot();
         defer snap.release();
         if (snap.segments.len < 2) return null;
+        const pressure = snap.segments.len >= text_backfill_compact_segment_threshold;
+        // Recheck before touching deletion maps or reserving buffers.
+        // Preserve the pending bit and let a producer at its cap run.
+        // Even a continuously busy device must not starve consolidation.
+        // Skip at most one planning turn per index.
+        if (!pressure and !entry.merge_io_deferred) if (self.resource_manager) |manager| {
+            if (manager.storage_io.readPressure()) {
+                entry.merge_io_deferred = true;
+                return error.ResourceBudgetExceeded;
+            }
+        };
+        entry.merge_io_deferred = false;
         const now_ns = platform_time.monotonicNs();
 
         var infos = std.ArrayListUnmanaged(merger_mod.SegmentInfo).empty;
@@ -31684,6 +31829,13 @@ pub const IndexManager = struct {
         logBenchHbcWrite(self.alloc, "batch_apply", entry, items.len, batch_options, all_vector_ids_new, before_stats, before_profile, before_lsm_stats, started);
     }
 
+    /// Exercise the replay options actually used for newly assigned external
+    /// vectors. Avoid a second, drifting copy of the HBC replay defaults.
+    pub fn externalReplayOptionsForTest() hbc_mod.BatchInsertOptions {
+        if (!builtin.is_test) @compileError("test-only replay options");
+        return denseHbcBatchOptions(.{ .mode = .bulk_ingest }, true, true);
+    }
+
     fn denseHbcBatchOptions(batch_options: StoreBatchOptions, all_vector_ids_new: bool, skip_vector_store: bool) hbc_mod.BatchInsertOptions {
         const bulk_ingest = batch_options.mode == .bulk_ingest;
         return .{
@@ -33575,7 +33727,7 @@ pub const IndexManager = struct {
             var request_count: usize = 0;
             for (locations, 0..) |maybe_location, pos| {
                 const location = maybe_location orelse continue;
-                requests[request_count] = .{ .located = location, .scratch = payload[pos * stride ..][0..stride], .result_position = pos };
+                requests[request_count] = .{ .serving = true, .located = location, .scratch = payload[pos * stride ..][0..stride], .result_position = pos };
                 request_count += 1;
             }
             if (resources.dense_physical_rerank_order and request_count > 1) {
@@ -33851,6 +34003,7 @@ pub const IndexManager = struct {
                 const location = generation.opened.bindSourceRow(row) catch continue;
                 requests[request_count] = .{
                     .located = location,
+                    .serving = true,
                     .scratch = payload[request_count * stride ..][0..stride],
                     .result_position = begin + i,
                 };
@@ -34341,7 +34494,7 @@ pub const IndexManager = struct {
                             }
                         }
                     }
-                    exact_requests[request_count] = .{ .located = location, .scratch = payload, .result_position = artifact_pos };
+                    exact_requests[request_count] = .{ .serving = true, .located = location, .scratch = payload, .result_position = artifact_pos };
                 }
                 request_count += 1;
             }
@@ -52514,6 +52667,14 @@ test "text merge resource pressure defers background merges" {
     const pending_stats = manager.textMergeStats();
     try std.testing.expect(pending_stats.pending_bytes > 1);
 
+    resource_manager.storage_io.enabled = true;
+    resource_manager.storage_io.waiting_reads.store(1, .monotonic);
+    const entry = &manager.text_indexes.items[0];
+    try std.testing.expectError(error.ResourceBudgetExceeded, manager.beginTextMergeTaskForEntry(entry));
+    var urgent = (try manager.beginTextMergeTaskForEntry(entry)) orelse return error.TestUnexpectedResult;
+    manager.cancelTextMergeTask(&urgent);
+    urgent.deinit(alloc);
+    resource_manager.storage_io.waiting_reads.store(0, .monotonic);
     var maybe_task = try manager.beginTextMergeTask();
     if (maybe_task) |*task| {
         manager.cancelTextMergeTask(task);
@@ -53101,7 +53262,7 @@ test "authoritative posting capture starts inside an existing replay session" {
     );
 }
 
-test "completed native publication defers to capture ownership without starting maintenance" {
+test "posting capacity rejection preserves exact vector capture through retry and reopen" {
     const alloc = std.testing.allocator;
     var runtime = std.Io.Threaded.init(alloc, .{});
     defer runtime.deinit();
@@ -53115,7 +53276,9 @@ test "completed native publication defers to capture ownership without starting 
     defer alloc.free(path_z);
     var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
     defer store.close();
-    var manager = try IndexManager.init(alloc, path);
+    var memory = lsm_backend_mod.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    var manager = try IndexManager.initWithOptions(alloc, path, .{ .resource_manager = &resources });
     defer manager.deinit();
     manager.setIo(runtime.io());
     manager.updateRange(.{ .start = "", .end = "" });
@@ -53125,7 +53288,113 @@ test "completed native publication defers to capture ownership without starting 
         .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true}",
     }});
     const entry = manager.denseIndex("completion").?;
-    entry.index.attachResourceManager(&resources);
+    try std.testing.expect(entry.index.resource_manager == &resources);
+    const Loader = struct {
+        fn load(_: *anyopaque, a: Allocator, _: u64, _: []const u8) ![]f32 {
+            return a.dupe(f32, &.{ 1, 0 });
+        }
+    };
+    var context: u8 = 0;
+    entry.index.setExternalVectorLoader(&context, Loader.load);
+    entry.index.setExperimentalPostingAuthorityTransitionPermitted(true);
+    try entry.index.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
+    try entry.index.beginExperimentalPostingMutationCapture();
+    try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = 1, .vector = &.{ 1, 0 }, .metadata = "doc:1" }}, .{ .skip_vector_store = true });
+    try entry.index.persistExperimentalPostingSidecarAtAppliedSequence(1, .{});
+
+    manager.primary_store = &store;
+    manager.setVectorBlockStorage(memory.storage());
+    const root = try manager.vectorBlockRootAlloc();
+    defer alloc.free(root);
+    const old = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc:1", "completion");
+    defer alloc.free(old);
+    const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc:2", "completion");
+    defer alloc.free(key);
+    const artifact = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, null, &.{ 0, 1 });
+    defer alloc.free(artifact);
+    try store.put(key, artifact);
+    {
+        var writer = try vector_block_store_mod.Store.open(alloc, memory.storage(), root);
+        defer writer.deinit();
+        try writer.publishEmptyBase(1, 0, .{ .encoding = IndexManager.denseVectorBlockPreferredEncoding() });
+        try writer.appendBatch(1, &.{.{ .kind = .upsert, .key = old, .source_sequence = 1, .revision = 1, .vector = &.{ 1, 0 } }}, 1, .{});
+    }
+    const opened = try vector_block_store_mod.Store.openWithBlocks(alloc, memory.storage(), root);
+    manager.installVectorBlockGeneration(try manager.createVectorBlockGeneration(opened));
+    const pinned = manager.acquireVectorBlockGeneration().?;
+    defer pinned.release();
+    const name = entry.config.name;
+    const write = [_]hbc_mod.BatchInsertItem{.{ .vector_id = 2, .vector = &.{ 0, 1 }, .metadata = "doc:2" }};
+    const first = (try manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions(name, .{})).?;
+    try entry.index.batchInsertWithMetadataOptions(&write, .{ .skip_vector_store = true });
+    try std.testing.expect(entry.index.exactVectorReplayMutation(2) != null);
+    const saved = entry.index.experimental_posting_write_store.?.wal_committed_bytes;
+    entry.index.experimental_posting_write_store.?.test_wal_capacity = saved;
+    @import("antfly_test_error_logs").expectErrorLogs(1);
+    try std.testing.expectError(error.PostingWalTooLarge, manager.finishDensePostingSidecarCaptureLeaseByName(name, first, 2));
+    try std.testing.expectEqual(saved, entry.index.experimental_posting_write_store.?.wal_committed_bytes);
+    entry.index.experimental_posting_write_store.?.test_wal_capacity = posting_segment_store_mod.max_wal_bytes;
+    try std.testing.expectEqual(@as(?u64, 1), entry.index.experimentalPostingDurableAppliedSequence());
+    {
+        const live = manager.acquireVectorBlockGeneration() orelse return error.MissingVectorGeneration;
+        defer live.release();
+        try std.testing.expectEqual(@as(u64, 1), live.opened.store.covered_source_sequence);
+        try std.testing.expect(live == pinned);
+    }
+    const deadline = platform_time.monotonicNs() +| 10 * std.time.ns_per_s;
+    while (!entry.index.experimentalPostingCheckpointBuildCompleted()) {
+        if (platform_time.monotonicNs() >= deadline) return error.TestUnexpectedResult;
+        try runtime.io().sleep(.fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(try entry.index.publishReadyExperimentalPostingCheckpointForRecovery());
+    const retry = (try manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions(name, .{})).?;
+    try entry.index.batchInsertWithMetadataOptions(&write, .{ .skip_vector_store = true });
+    try std.testing.expect(entry.index.exactVectorReplayMutation(2) != null);
+    try manager.finishDensePostingSidecarCaptureLeaseByName(name, retry, 2);
+    try std.testing.expectEqual(@as(?u64, 2), entry.index.experimentalPostingDurableAppliedSequence());
+    try std.testing.expectEqual(@as(u64, 1), pinned.opened.store.covered_source_sequence);
+    var reopened = try vector_block_store_mod.Store.openWithBlocks(alloc, memory.storage(), root);
+    defer reopened.deinit();
+    try std.testing.expectEqual(@as(u64, 2), reopened.store.covered_source_sequence);
+    try std.testing.expectEqual(@as(?u64, 2), reopened.store.last_committed_batch);
+    try std.testing.expect((try pinned.opened.get(key, 1, null)) == .missing);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 0 }, (try reopened.get(old, 2, null)).vector.vectorView().?);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 1 }, (try reopened.get(key, 2, null)).vector.vectorView().?);
+}
+
+test "completed native publication defers to capture ownership without starting maintenance" {
+    try exerciseNativePublication(false);
+}
+
+test "completed native publication defers to capture and stages the WAL tail from idle maintenance" {
+    try exerciseNativePublication(true);
+}
+
+fn exerciseNativePublication(idle_first: bool) !void {
+    const alloc = std.testing.allocator;
+    var runtime = std.Io.Threaded.init(alloc, .{});
+    defer runtime.deinit();
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(alloc);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+    var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
+    defer store.close();
+    var manager = try IndexManager.initWithOptions(alloc, path, .{ .resource_manager = &resources });
+    defer manager.deinit();
+    manager.setIo(runtime.io());
+    manager.updateRange(.{ .start = "", .end = "" });
+    try manager.addAllNoBackfill(&store, &.{.{
+        .name = "completion",
+        .kind = .dense_vector,
+        .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true}",
+    }});
+    const entry = manager.denseIndex("completion").?;
+    try std.testing.expect(entry.index.resource_manager == &resources);
     const Loader = struct {
         fn load(_: *anyopaque, a: Allocator, _: u64, _: []const u8) ![]f32 {
             return a.dupe(f32, &.{ 1, 0 });
@@ -53153,6 +53422,22 @@ test "completed native publication defers to capture ownership without starting 
         const busy = try manager.publishCompletedDensePostingCheckpoints();
         try std.testing.expect(busy.deferred);
         try std.testing.expectEqual(@as(usize, 0), busy.published);
+        try std.testing.expectEqual(@as(usize, 0), try manager.runDensePostingMaintenance(.{}));
+    }
+    // A builder join can outlive a sweep. Keep the completion pending and
+    // release both outer leases even when build ownership is contended.
+    {
+        try std.testing.expect(entry.index.experimental_posting_checkpoint_build_mu.tryLock());
+        defer entry.index.experimental_posting_checkpoint_build_mu.unlock();
+        const busy = try manager.publishCompletedDensePostingCheckpoints();
+        try std.testing.expect(busy.deferred);
+        try std.testing.expectEqual(@as(usize, 0), busy.published);
+        try std.testing.expectEqual(@as(usize, 0), try manager.runDensePostingMaintenance(.{}));
+        try std.testing.expectEqual(build, entry.index.experimental_posting_checkpoint_build.?);
+        try std.testing.expect(entry.apply_mutex.tryLock());
+        entry.apply_mutex.unlock();
+        try std.testing.expect(manager.native_backup_pin_mu.tryLock());
+        manager.native_backup_pin_mu.unlock();
     }
     try entry.index.beginExperimentalPostingMutationCapture();
     const capturing = try manager.publishCompletedDensePostingCheckpoints();
@@ -53188,9 +53473,17 @@ test "completed native publication defers to capture ownership without starting 
     var pinned = try manager.pinNativeBackupCheckpoints(runtime.io(), pin_root, 1, .none);
     defer pinned.deinit();
     try std.testing.expect(probe.called);
-    const published = try manager.publishCompletedDensePostingCheckpoints();
-    try std.testing.expectEqual(@as(usize, 1), published.published);
-    try std.testing.expect(!published.deferred);
+    // Drop the completion wakeup. Only the ordinary periodic sweep can
+    // publish now, with no new WAL traffic or foreground request.
+    try std.testing.expectEqual(1, resources.dense_checkpoint_builders.load(.acquire));
+    {
+        try std.testing.expect(manager.native_backup_pin_mu.tryLock());
+        defer manager.native_backup_pin_mu.unlock();
+        _ = try manager.refreshDensePostingPayloadPage(false);
+        try std.testing.expectEqual(build, entry.index.experimental_posting_checkpoint_build.?);
+    }
+    _ = try manager.refreshDensePostingPayloadPage(false);
+    try std.testing.expectEqual(0, resources.dense_checkpoint_builders.load(.acquire));
     try std.testing.expectEqual(@as(?u64, 1), entry.index.experimentalPostingDurableAppliedSequence());
     const idle = try manager.publishCompletedDensePostingCheckpoints();
     try std.testing.expectEqual(@as(usize, 0), idle.published);
@@ -53204,6 +53497,181 @@ test "completed native publication defers to capture ownership without starting 
     const captured_current = try native_backup.readFileAlloc(alloc, runtime.io(), current_path, 1024 * 1024);
     defer alloc.free(captured_current);
     try std.testing.expectEqualStrings(generation.current_bytes, captured_current);
+
+    // A replay window arrives after a capacity deferral. The completed
+    // checkpoint has lost its notification and no maintenance turn runs.
+    // A backup in the CURRENT-to-hardlink gap must keep ownership first.
+    try entry.index.beginExperimentalPostingMutationCapture();
+    try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = 2, .vector = &.{ 1, 0 }, .metadata = "doc:2" }}, .{ .skip_vector_store = true });
+    try entry.index.persistExperimentalPostingSidecarAtAppliedSequence(2, .{});
+    resources.dense_checkpoint_during_capture = true;
+    try std.testing.expect(try entry.index.requestExperimentalPostingFullCheckpointForReadiness());
+    const pending = entry.index.experimental_posting_checkpoint_build.?;
+    const stop_at = platform_time.monotonicNs() +| 10 * std.time.ns_per_s;
+    while (!pending.completed.load(.acquire)) {
+        if (platform_time.monotonicNs() >= stop_at) return error.TestUnexpectedResult;
+        try runtime.io().sleep(.fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(pending.flattened_wal_bytes > 0);
+    try std.testing.expect(pending.staged_readers != null);
+    resources.dense_checkpoint_during_capture = false;
+    // Hold completion until another vector is durable on the old root.
+    pending.completed.store(false, .release);
+    {
+        defer pending.completed.store(true, .release);
+        try entry.index.beginExperimentalPostingMutationCapture();
+        try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = 3, .vector = &.{ 1, 0 }, .metadata = "doc:3" }}, .{ .skip_vector_store = true });
+        try entry.index.persistExperimentalPostingSidecarAtAppliedSequence(3, .{});
+    }
+    const tail = entry.index.experimental_posting_write_store.?.wal_committed_bytes - pending.flattened_wal_bytes;
+    try std.testing.expect(tail > 0);
+    // A failed append must force publication even with predictive
+    // headroom disabled. Inject a capacity rejection after completion,
+    // retaining the previously sealed file and committed vector state.
+    resources.dense_replay_headroom = false;
+    resources.dense_checkpoint_yield = false;
+    try entry.index.beginExperimentalPostingMutationCapture();
+    try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = 4, .vector = &.{ 1, 0 }, .metadata = "doc:4" }}, .{ .skip_vector_store = true });
+    const wal_store = &entry.index.experimental_posting_write_store.?;
+    const committed = wal_store.wal_committed_bytes;
+    const capacity = committed + tail / 2;
+    wal_store.test_wal_capacity = capacity;
+    try std.testing.expectError(error.PostingWalTooLarge, entry.index.persistExperimentalPostingSidecarAtAppliedSequence(4, .{}));
+    try std.testing.expectEqual(committed, wal_store.wal_committed_bytes);
+    {
+        var reopened = try posting_segment_store_mod.Store.openReadOnly(alloc, wal_store.storage, wal_store.root_dir);
+        defer reopened.deinit();
+        try std.testing.expectEqual(committed, reopened.wal_committed_bytes);
+        try std.testing.expectEqual(@as(u64, 3), reopened.covered_source_sequence);
+    }
+    try std.testing.expect(entry.index.posting_wal_rejected.load(.acquire));
+    try std.testing.expectEqual(@as(?u64, 3), entry.index.experimentalPostingDurableAppliedSequence());
+    const replay: IndexManager.DensePostingCaptureOptions = .{ .replay_window = true };
+    if (idle_first) {
+        {
+            try std.testing.expect(manager.native_backup_pin_mu.tryLock());
+            defer manager.native_backup_pin_mu.unlock();
+            try std.testing.expectEqual(@as(usize, 0), try manager.runDensePostingMaintenance(.{}));
+            try std.testing.expectEqual(pending, entry.index.experimental_posting_checkpoint_build.?);
+            try std.testing.expect(!pending.replay_prepared);
+        }
+        try std.testing.expectEqual(@as(usize, 0), try manager.runDensePostingMaintenance(.{}));
+        try std.testing.expectEqual(pending, entry.index.experimental_posting_checkpoint_build.?);
+        try std.testing.expect(pending.replay_prepared and pending.future != null);
+    }
+    try std.testing.expect(entry.apply_mutex.tryLock());
+    defer entry.apply_mutex.unlock();
+    {
+        try std.testing.expect(manager.native_backup_pin_mu.tryLock());
+        defer manager.native_backup_pin_mu.unlock();
+        const blocked = manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay);
+        if (blocked) |lease| {
+            if (lease) |owned| try manager.cancelDensePostingSidecarCaptureLeaseByName("completion", owned);
+            return error.ReplayReenteredBeforeWalHandoff;
+        } else |err| {
+            // A rebase started by the idle turn can still be running.
+            // Once it finishes, the held backup fence blocks publication.
+            try std.testing.expect(err == error.PostingPublicationFenceBusy or
+                (idle_first and err == error.PostingCheckpointInFlight));
+        }
+        try std.testing.expect(!entry.index.experimentalPostingMutationCaptureActive());
+        try std.testing.expectEqual(pending, entry.index.experimental_posting_checkpoint_build.?);
+    }
+    if (!idle_first) {
+        {
+            try std.testing.expect(entry.index.experimental_posting_read_generation_mu.tryLock());
+            defer entry.index.experimental_posting_read_generation_mu.unlock();
+            try std.testing.expectError(error.PostingPublicationFenceBusy, manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay));
+        }
+        try std.testing.expectError(error.PostingCheckpointInFlight, manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay));
+    }
+    try std.testing.expect(pending.replay_prepared and pending.future != null);
+    try std.testing.expect(!entry.index.experimentalPostingMutationCaptureActive());
+    const rebase_deadline = platform_time.monotonicNs() +| 10 * std.time.ns_per_s;
+    while (!pending.completed.load(.acquire)) {
+        if (platform_time.monotonicNs() >= rebase_deadline) return error.TestUnexpectedResult;
+        try runtime.io().sleep(.fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(pending.staged_rebase != null);
+    {
+        try std.testing.expect(entry.index.experimental_posting_checkpoint_build_mu.tryLock());
+        defer entry.index.experimental_posting_checkpoint_build_mu.unlock();
+        try std.testing.expectError(error.PostingPublicationFenceBusy, manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay));
+        try std.testing.expectError(error.PostingPublicationFenceBusy, entry.index.publishRequiredReplayCheckpoint());
+    }
+    {
+        // Now the builder is definitely complete. Repeated failed fence
+        // probes cannot re-enter capture or discard the rebased suffix.
+        try std.testing.expect(manager.native_backup_pin_mu.tryLock());
+        defer manager.native_backup_pin_mu.unlock();
+        const deferrals = entry.index.posting_publication_lock_deferrals.load(.monotonic);
+        for (0..40) |_| {
+            try std.testing.expectError(error.PostingPublicationFenceBusy, manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay));
+            try std.testing.expect(!entry.index.experimentalPostingMutationCaptureActive());
+            try std.testing.expectEqual(pending, entry.index.experimental_posting_checkpoint_build.?);
+            try std.testing.expectEqual(committed, wal_store.wal_committed_bytes);
+        }
+        try std.testing.expectEqual(deferrals + 40, entry.index.posting_publication_lock_deferrals.load(.monotonic));
+    }
+    {
+        const fresh = (try manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay)).?;
+        defer manager.cancelDensePostingSidecarCaptureLeaseByName("completion", fresh) catch unreachable;
+        try std.testing.expect(fresh.ownsLifecycle());
+        try std.testing.expectEqual(@as(u64, 3), fresh.capture.base_coverage);
+    }
+    try std.testing.expect(entry.index.experimental_posting_checkpoint_build == null);
+    try std.testing.expectEqual(tail, entry.index.experimental_posting_write_store.?.wal_committed_bytes);
+    try std.testing.expectEqual(@as(?u64, 3), entry.index.experimentalPostingDurableAppliedSequence());
+
+    // The worker finishes before the next replay samples the notification
+    // epoch. No second notification, maintenance tick or WAL pressure follows.
+    resources.dense_replay_headroom = false;
+    resources.dense_checkpoint_during_capture = true;
+    try entry.index.beginExperimentalPostingMutationCapture();
+    try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = 4, .vector = &.{ 1, 0 }, .metadata = "doc:4" }}, .{ .skip_vector_store = true });
+    try std.testing.expectEqual(capacity, wal_store.test_wal_capacity);
+    try entry.index.persistExperimentalPostingSidecarAtAppliedSequence(4, .{});
+    try std.testing.expect(wal_store.wal_committed_bytes <= capacity);
+    try std.testing.expect(wal_store.wal_committed_bytes - tail > capacity - committed);
+    {
+        var reopened = try posting_segment_store_mod.Store.openReadOnly(alloc, wal_store.storage, wal_store.root_dir);
+        defer reopened.deinit();
+        try std.testing.expectEqual(wal_store.wal_committed_bytes, reopened.wal_committed_bytes);
+        try std.testing.expectEqual(@as(u64, 4), reopened.covered_source_sequence);
+    }
+    wal_store.test_wal_capacity = posting_segment_store_mod.max_wal_bytes;
+    const before = resources.dense_checkpoint_ready.snapshot();
+    try std.testing.expect(try entry.index.requestExperimentalPostingFullCheckpointForReadiness());
+    const ready = entry.index.experimental_posting_checkpoint_build.?;
+    const until = platform_time.monotonicNs() +| 10 * std.time.ns_per_s;
+    while (!ready.completed.load(.acquire) or resources.dense_checkpoint_ready.snapshot() == before) {
+        if (platform_time.monotonicNs() >= until) return error.TestUnexpectedResult;
+        try runtime.io().sleep(.fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(ready.staged_readers != null);
+    try std.testing.expect(!entry.index.experimental_posting_write_store.?.replayNeedsHeadroom());
+    resources.dense_checkpoint_yield = false;
+    try std.testing.expect(entry.index.postingReplayAdmission() == .capture);
+    resources.dense_checkpoint_yield = true;
+    {
+        try std.testing.expect(entry.index.experimental_posting_read_generation_mu.tryLock());
+        defer entry.index.experimental_posting_read_generation_mu.unlock();
+        try std.testing.expect(entry.index.postingReplayAdmission() == .capture);
+    }
+    {
+        // No mandatory pressure, so a busy backup cannot stop this replay.
+        try std.testing.expect(manager.native_backup_pin_mu.tryLock());
+        defer manager.native_backup_pin_mu.unlock();
+        const lease = (try manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay)).?;
+        defer manager.cancelDensePostingSidecarCaptureLeaseByName("completion", lease) catch unreachable;
+        try std.testing.expectEqual(ready, entry.index.experimental_posting_checkpoint_build.?);
+    }
+    const next = (try manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions("completion", replay)).?;
+    defer manager.cancelDensePostingSidecarCaptureLeaseByName("completion", next) catch unreachable;
+    if (entry.index.experimental_posting_checkpoint_build != null) return error.MissedReadyCheckpointBeforeReplay;
+    try std.testing.expectEqual(@as(u64, 0), entry.index.experimental_posting_write_store.?.wal_committed_bytes);
+    try std.testing.expectEqual(@as(u64, 4), next.capture.base_coverage);
+    try std.testing.expectEqual(@as(?u64, 4), entry.index.experimentalPostingDurableAppliedSequence());
 }
 
 test "read-only vector generation load preserves unpublished writer files" {
@@ -54705,6 +55173,46 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
         var result = try db.searchDenseProfiledWithCapturedRequest(alloc, .{ .index_name = "dense_idx", .include_stored = false, .limit = 1, .document_authority_mode = req.document_authority_mode, .document_authority_group = req.document_authority_group }, dense);
         defer result.profiled.result.deinit();
         try std.testing.expectEqualStrings(expected_route, result.profiled.profile.search_route);
+    }
+    if (text_scope) {
+        const Probe = struct {
+            db: *DB,
+            calls: usize = 0,
+            unlocked: bool = false,
+            invalidate: bool = false,
+            fn pause(ctx: *anyopaque) void {
+                const probe: *@This() = @ptrCast(@alignCast(ctx));
+                probe.calls += 1;
+                probe.unlocked = probe.db.core.tryLockApplyExclusive();
+                if (probe.unlocked) probe.db.core.unlockApplyExclusive();
+                if (probe.invalidate) {
+                    var mutation = probe.db.core.snapshot_replay_admission.acquireMutation();
+                    mutation.release();
+                }
+            }
+        };
+        var hybrid = req;
+        hybrid.index_name = "text";
+        hybrid.full_text = .{ .term = .{ .field = "body", .term = "original" } };
+        hybrid.filter_doc_ids = &.{"doc:a"};
+        hybrid.filter_doc_ids_positive = true;
+        var baseline = try db.searchWithExecutionContext(alloc, hybrid, .{ .max_parallelism = 1 });
+        defer baseline.deinit();
+        try std.testing.expectEqual(1, baseline.hits.len);
+        resources.hybrid_query_snapshot = true;
+        defer resources.hybrid_query_snapshot = false;
+        for ([_]bool{ false, true }) |change| {
+            var probe = Probe{ .db = &db, .invalidate = change };
+            DB.test_snapshot_before_scoring = .{ .ctx = &probe, .pause = Probe.pause };
+            defer DB.test_snapshot_before_scoring = null;
+            var result = try db.searchWithExecutionContext(alloc, hybrid, .{ .max_parallelism = 1 });
+            defer result.deinit();
+            try std.testing.expectEqual(1, probe.calls);
+            try std.testing.expect(probe.unlocked);
+            try std.testing.expectEqual(1, result.hits.len);
+            try std.testing.expectEqualStrings("doc:a", result.hits[0].id);
+            try std.testing.expectEqual(baseline.hits[0].score, result.hits[0].score);
+        }
     }
     if (with_scope) {
         // Exercise the production scoped default with the broad experiment off.

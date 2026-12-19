@@ -34,7 +34,7 @@ const current_name = "CURRENT";
 pub const authority_name = "AUTHORITY";
 pub const authority_value = "antfly-hbc-native-v1\n";
 const max_control_bytes = posting_wal.Checkpoint.encoded_len;
-const max_wal_bytes: usize = 512 * 1024 * 1024;
+pub const max_wal_bytes: usize = 512 * 1024 * 1024;
 const max_segment_bytes: usize = if (@sizeOf(usize) >= 8) 4 * 1024 * 1024 * 1024 else std.math.maxInt(usize);
 
 pub fn checkpointCurrentPathAlloc(alloc: Allocator, root_dir: []const u8) ![]u8 {
@@ -198,12 +198,7 @@ pub const RetainedSegment = union(enum) {
     }
 };
 
-pub const BatchRecord = struct {
-    kind: posting_wal.RecordKind,
-    posting_id: posting_wal.PostingId,
-    source_sequence: u64,
-    payload: []const u8,
-};
+pub const BatchRecord = posting_wal.BatchRecord;
 
 fn testSharedSegmentOwnership(alloc: Allocator) !void {
     var payload = RetainedSegment{ .heap = try alloc.dupe(u8, "immutable segment") };
@@ -268,6 +263,13 @@ test "storage.posting retired segment owns deletion storage past provider shutdo
 
 pub const AppendOptions = struct {
     sync: bool = true,
+    // Synchronous, non-reentrant dependency of this append. The writer
+    // exclusively owns the WAL from admission through commit. No other
+    // append can consume the capacity just checked.
+    on_admitted: ?struct {
+        ctx: *anyopaque,
+        run: *const fn (*anyopaque) void,
+    } = null,
 };
 
 pub const ReclaimStats = struct {
@@ -293,6 +295,21 @@ pub const StagedCheckpointSegment = struct {
     admission_checksum: u32,
 };
 
+// Reader staging immediately consumes a small, freshly published segment.
+// Keep this below the smallest native writeback window (16 MiB) so a
+// qualifying stream has no earlier drains. Pages remain freely reclaimable.
+fn keepSmallPostingOutput(bytes: u64, enabled: bool) bool {
+    return enabled and bytes != 0 and bytes <= 8 * 1024 * 1024;
+}
+
+test "posting output cache advice is opt-in and bounded by completed size" {
+    const cap = 8 * 1024 * 1024;
+    try std.testing.expect(!keepSmallPostingOutput(1, false));
+    try std.testing.expect(!keepSmallPostingOutput(0, true));
+    try std.testing.expect(keepSmallPostingOutput(cap, true));
+    try std.testing.expect(!keepSmallPostingOutput(cap + 1, true));
+}
+
 /// Crash-safe file-backed checkpoint construction. The temporary sibling is
 /// invisible until `finish`, and the finished generation remains an orphan
 /// until CURRENT is published. `deinit` aborts any unfinished write.
@@ -314,6 +331,10 @@ pub const StagedCheckpointWriter = struct {
             try sink.crc32Prefix(sink.len())
         else
             0;
+        // Decide only once the actual encoded size is known. The usual
+        // fsync, rename, parent sync and publication fences still apply.
+        if (builtin.os.tag == .linux and keepSmallPostingOutput(bytes, @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_KEEP_SMALL_POSTINGS")))
+            sink.setCacheIntent(.cached_sequential);
         sink.finish() catch |err| {
             self.output_sink = null;
             return err;
@@ -384,6 +405,23 @@ pub const Store = struct {
     covered_source_sequence: u64,
     segment_bytes: u64,
     poisoned: bool,
+    // Volatile admission estimate only. Reopening starts without a sample.
+    last_state_batch_bytes: u64 = 0,
+    // Exercise the actual pre-append rejection and retry without forging
+    // committed offsets or allocating a format-sized WAL in each test.
+    test_wal_capacity: if (builtin.is_test) u64 else void = if (builtin.is_test) max_wal_bytes else {},
+
+    fn walCapacity(self: *const Store) u64 {
+        return if (builtin.is_test) @min(self.test_wal_capacity, max_wal_bytes) else max_wal_bytes;
+    }
+
+    pub fn replayNeedsHeadroom(self: *const Store) bool {
+        // Leave room for two similar windows, capped at an eighth of the
+        // format limit so a single bulk write cannot throttle a fresh tail.
+        const capacity = self.walCapacity();
+        const reserve = @min(self.last_state_batch_bytes *| 2, capacity / 8);
+        return reserve > capacity -| self.wal_committed_bytes;
+    }
 
     pub fn open(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8) !Store {
         return try openInternal(alloc, storage, root_dir, null, .writer);
@@ -563,6 +601,18 @@ pub const Store = struct {
     /// checkpoint preparation can subsequently drop covered extents by name.
     /// The caller owns the writer lane. An ambiguous CURRENT write poisons it.
     pub fn sealWalForCheckpoint(self: *Store) !bool {
+        return self.sealWalForCheckpointMeasured(null);
+    }
+
+    pub const SealTimings = struct {
+        sync_ns: u64 = 0,
+        next_ns: u64 = 0,
+        current_ns: u64 = 0,
+    };
+
+    pub fn sealWalForCheckpointMeasured(self: *Store, timings: ?*SealTimings) !bool {
+        const clock = @import("antfly_platform").time;
+        if (timings) |t| t.* = .{};
         if (self.read_only) return error.ReadOnly;
         if (self.poisoned) return error.PostingStoreRequiresReopen;
         var checkpoint = self.checkpoint orelse return error.MissingPostingCheckpoint;
@@ -576,8 +626,12 @@ pub const Store = struct {
         defer self.alloc.free(next_path);
         const current_path = try self.currentPathAlloc();
         defer self.alloc.free(current_path);
+        const syncing = if (timings != null) clock.monotonicNs() else 0;
         try self.storage.syncFileContentsAbsolute(old_path);
+        const synced = if (timings != null) clock.monotonicNs() else 0;
+        if (timings) |t| t.sync_ns = synced -| syncing;
         try atomicReplace(self.alloc, self.storage, next_path, &.{});
+        if (timings) |t| t.next_ns = clock.monotonicNs() -| synced;
         checkpoint.sealed_wals[checkpoint.sealed_wal_count] = .{
             .generation = self.wal_generation,
             .committed_bytes = self.wal_committed_bytes - sealed_bytes,
@@ -588,10 +642,12 @@ pub const Store = struct {
         checkpoint.wal_generation = next_generation;
         checkpoint.wal_committed_bytes = self.wal_committed_bytes;
         const encoded = checkpoint.encode();
+        const publishing = if (timings != null) clock.monotonicNs() else 0;
         generation_publication.publishControlFile(self.alloc, self.storage, current_path, &encoded) catch |err| {
             self.poisoned = true;
             return err;
         };
+        if (timings) |t| t.current_ns = clock.monotonicNs() -| publishing;
         self.checkpoint = checkpoint;
         self.wal_generation = next_generation;
         return true;
@@ -633,48 +689,42 @@ pub const Store = struct {
         const started = if (trace) @import("antfly_platform").time.monotonicNs() else 0;
         if (self.poisoned) return error.PostingStoreRequiresReopen;
         if (self.checkpoint == null) return error.MissingPostingCheckpoint;
-        if (records.len == 0) return error.EmptyPostingWalBatch;
-        for (records) |record| {
-            if (record.source_sequence < self.covered_source_sequence) return error.PostingWalOverlapsCheckpoint;
-            if (record.source_sequence > covered_source_sequence) return error.InvalidPostingWalCommit;
-        }
-        var writer = posting_wal.Writer.initAfterCommitted(
+        const encoded = try posting_wal.encodeBatchAlloc(
             self.alloc,
             self.last_committed_batch,
             self.covered_source_sequence,
+            batch_id,
+            records,
+            covered_source_sequence,
+            self.walCapacity() -| self.wal_committed_bytes,
         );
-        defer writer.deinit();
-        for (records) |record| {
-            try writer.append(record.kind, batch_id, record.posting_id, record.source_sequence, record.payload);
-        }
-        try writer.commit(batch_id, covered_source_sequence);
-        const next_committed_bytes = std.math.add(u64, self.wal_committed_bytes, writer.bytes().len) catch
-            return error.PostingWalTooLarge;
-        if (next_committed_bytes > max_wal_bytes) return error.PostingWalTooLarge;
+        defer self.alloc.free(encoded);
+        const next_committed_bytes = self.wal_committed_bytes + encoded.len;
 
         const wal_path = try self.walPathAlloc(self.wal_generation);
         defer self.alloc.free(wal_path);
         const encoded_at = if (trace) @import("antfly_platform").time.monotonicNs() else 0;
+        if (options.on_admitted) |action| action.run(action.ctx);
+        const admitted_at = if (trace and options.on_admitted != null) @import("antfly_platform").time.monotonicNs() else encoded_at;
         var may_have_appended: bool = undefined;
-        self.storage.appendFileAbsoluteChecked(self.alloc, wal_path, writer.bytes(), options.sync, &may_have_appended) catch |err| {
+        self.storage.appendFileAbsoluteChecked(self.alloc, wal_path, encoded, options.sync, &may_have_appended) catch |err| {
             // An uncertain append must be reconciled against the durable WAL.
             self.poisoned = may_have_appended;
             return err;
         };
         self.wal_committed_bytes = next_committed_bytes;
-        if (!self.wal_has_state_records) {
-            for (records) |record| {
-                if (record.kind != .coverage) {
-                    self.wal_has_state_records = true;
-                    break;
-                }
+        for (records) |record| {
+            if (record.kind != .coverage) {
+                self.wal_has_state_records = true;
+                self.last_state_batch_bytes = encoded.len;
+                break;
             }
         }
         self.last_committed_batch = batch_id;
         self.covered_source_sequence = covered_source_sequence;
         if (trace) std.log.info("dense WAL stages batch={} sequence={} records={} bytes={} encode_ns={} append_sync_ns={} sync={}", .{
-            batch_id,              covered_source_sequence,                                     records.len,  writer.bytes().len,
-            encoded_at -| started, @import("antfly_platform").time.monotonicNs() -| encoded_at, options.sync,
+            batch_id,              covered_source_sequence,                                      records.len,  encoded.len,
+            encoded_at -| started, @import("antfly_platform").time.monotonicNs() -| admitted_at, options.sync,
         });
     }
 
@@ -784,7 +834,11 @@ pub const Store = struct {
         const path = try self.segmentPathAlloc(segment_generation);
         errdefer self.alloc.free(path);
         var output_sink = try self.storage.beginAtomicWrite(self.alloc, path);
-        output_sink.setCacheIntent(.cold_sequential);
+        // Only the unpublished posting stream participates. WAL and verified
+        // vector builders retain their own durability and readback policies.
+        const small = @import("builtin").os.tag == .linux and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SMALL_POSTING_WRITEBACK");
+        output_sink.setCacheIntent(if (small) .cold_sequential_small else .cold_sequential);
         return .{
             .alloc = self.alloc,
             .storage = self.storage,
@@ -1346,36 +1400,46 @@ pub const Store = struct {
             if (active.len > max_wal_bytes) return error.PostingWalTooLarge;
             return .{ .alloc = self.alloc, .bytes = active, .replay = try posting_wal.Replay.parse(self.alloc, active) };
         }
-        defer self.alloc.free(active);
-        var combined = std.ArrayListUnmanaged(u8).empty;
-        defer combined.deinit(self.alloc);
-        if (self.checkpoint) |checkpoint| {
-            const sealed_bytes = checkpoint.sealedWalBytes();
+        const checkpoint = self.checkpoint.?;
+        const sealed = checkpoint.sealed_wals[0..checkpoint.sealed_wal_count];
+        const sealed_bytes = checkpoint.sealedWalBytes();
+        const bytes = blk: {
+            defer self.alloc.free(active);
             if (sealed_bytes > max_wal_bytes or active.len > max_wal_bytes - sealed_bytes) return error.PostingWalTooLarge;
-            try combined.ensureTotalCapacity(self.alloc, @intCast(sealed_bytes + active.len));
-            for (checkpoint.sealed_wals[0..checkpoint.sealed_wal_count]) |extent| {
-                const path = try self.walPathAlloc(extent.generation);
-                defer self.alloc.free(path);
-                const bytes = self.storage.readFileAlloc(self.alloc, path, @intCast(extent.committed_bytes + 1)) catch |err| switch (err) {
-                    error.FileNotFound => return error.MissingPostingWal,
-                    else => return err,
-                };
-                defer self.alloc.free(bytes);
-                if (bytes.len != extent.committed_bytes) return error.InvalidPostingWalBoundary;
-                var replay = try posting_wal.Replay.parse(self.alloc, bytes);
-                defer replay.deinit();
-                if (replay.committed_bytes != bytes.len or replay.covered_source_sequence != extent.covered_source_sequence or
-                    replay.last_committed_batch != extent.last_batch) return error.InvalidPostingWalBoundary;
-                combined.appendSliceAssumeCapacity(bytes);
-            }
-        }
-        try combined.appendSlice(self.alloc, active);
-        const bytes = try combined.toOwnedSlice(self.alloc);
+            const joined = try self.alloc.alloc(u8, @intCast(sealed_bytes + active.len));
+            @memcpy(joined[@intCast(sealed_bytes)..], active);
+            break :blk joined;
+        };
         errdefer self.alloc.free(bytes);
+        var offset: usize = 0;
+        for (sealed) |extent| {
+            const path = try self.walPathAlloc(extent.generation);
+            defer self.alloc.free(path);
+            const size = self.storage.fileSize(path) catch |err| return switch (err) {
+                error.FileNotFound => error.MissingPostingWal,
+                else => err,
+            };
+            if (size != extent.committed_bytes) return error.InvalidPostingWalBoundary;
+            const dest = bytes[offset..][0..@intCast(size)];
+            // Immutable after rotation. Read straight into replay-owned
+            // memory and bound temporary storage on emulated range reads.
+            const chunk = if (self.storage.vtable.read_file_range_into != null) dest.len else 1024 * 1024;
+            var pos: usize = 0;
+            while (pos < dest.len) {
+                const end = pos + @min(chunk, dest.len - pos);
+                self.storage.readFileRangeInto(self.alloc, path, pos, dest[pos..end]) catch |err| return switch (err) {
+                    error.FileNotFound => error.MissingPostingWal,
+                    error.EndOfStream => error.InvalidPostingWalBoundary,
+                    else => err,
+                };
+                pos = end;
+            }
+            offset += dest.len;
+        }
         return .{
             .alloc = self.alloc,
             .bytes = bytes,
-            .replay = try posting_wal.Replay.parse(self.alloc, bytes),
+            .replay = try posting_wal.Replay.parseWithSealedPrefix(self.alloc, bytes, sealed),
         };
     }
 
@@ -1599,6 +1663,42 @@ test "storage.posting segment store reclaims crash orphans from CURRENT" {
     try std.testing.expectError(error.FileNotFound, storage.fileSize("/posting-gc/wal-99.afpw"));
     try std.testing.expectEqual(@as(u64, 0), try storage.fileSize("/posting-gc/wal-1.afpw"));
     try std.testing.expectEqual(@as(u64, "keep".len), try storage.fileSize("/posting-gc/unmanaged"));
+}
+
+test "storage.posting sealed batch checks capacity before allocating and preserves frame bytes" {
+    const alloc = std.testing.allocator;
+    const payload: [4096]u8 = @splat(0xab);
+    var records: [128]BatchRecord = undefined;
+    var reference_alloc = std.testing.FailingAllocator.init(alloc, .{ .resize_fail_index = 0 });
+    var reference = posting_wal.Writer.initAfterCommitted(reference_alloc.allocator(), 7, 10);
+    defer reference.deinit();
+    for (&records, 0..) |*record, i| {
+        record.* = .{ .kind = .mutation, .posting_id = i + 1, .source_sequence = 11, .payload = &payload };
+    }
+    records[125].kind = .base;
+    records[126] = .{ .kind = .tombstone, .posting_id = 12, .source_sequence = 12, .payload = "" };
+    records[127] = .{ .kind = .coverage, .posting_id = 0, .source_sequence = 13, .payload = "" };
+    for (records) |r| try reference.append(r.kind, 8, r.posting_id, r.source_sequence, r.payload);
+    try reference.commit(8, 14);
+    const needed = reference.bytes().len;
+    var counter = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1, .resize_fail_index = 0 });
+    const limited = counter.allocator();
+    try std.testing.expectError(error.PostingWalTooLarge, posting_wal.encodeBatchAlloc(limited, 7, 10, 8, &records, 14, needed - 1));
+    try std.testing.expectError(error.OutOfOrderPostingWalBatch, posting_wal.encodeBatchAlloc(limited, 8, 10, 8, &records, 14, 0));
+    try std.testing.expectError(error.PostingWalOverlapsCheckpoint, posting_wal.encodeBatchAlloc(limited, 7, 12, 8, &records, 14, 0));
+    try std.testing.expectError(error.InvalidPostingWalCommit, posting_wal.encodeBatchAlloc(limited, 7, 10, 8, &records, 12, 0));
+    try std.testing.expectError(error.OutOfOrderPostingWalSequence, posting_wal.encodeBatchAlloc(limited, 7, 10, 8, &.{ records[126], records[0] }, 14, 0));
+    var malformed = records[127];
+    malformed.posting_id = 1;
+    try std.testing.expectError(error.InvalidPostingWalRecord, posting_wal.encodeBatchAlloc(limited, 7, 10, 8, &.{malformed}, 14, 0));
+    try std.testing.expectEqual(0, counter.alloc_index);
+    const encoded = try posting_wal.encodeBatchAlloc(limited, 7, 10, 8, &records, 14, needed);
+    defer limited.free(encoded);
+    try std.testing.expectEqualSlices(u8, reference.bytes(), encoded);
+    try std.testing.expectEqual(1, counter.alloc_index);
+    try std.testing.expectEqual(needed, counter.allocated_bytes);
+    try std.testing.expect(reference_alloc.alloc_index > 1);
+    std.debug.print("posting_wal_batch bytes={} incremental_allocations={} incremental_bytes={} batch_allocations={} batch_bytes={}\n", .{ needed, reference_alloc.alloc_index, reference_alloc.allocated_bytes, counter.alloc_index, counter.allocated_bytes });
 }
 
 test "storage.posting segment store publishes checkpoint and committed WAL generations" {
@@ -2124,7 +2224,11 @@ test "storage.posting sealed WAL handoff reuses the active file and recovers sam
     try store.appendBatch(try store.nextBatchId(), &.{.{ .kind = .base, .posting_id = 3, .source_sequence = 11, .payload = "sealed" }}, 11);
     const prefix_bytes = store.wal_committed_bytes;
     const sealed_generation = store.wal_generation;
-    try std.testing.expect(try store.sealWalForCheckpoint());
+    var timings: Store.SealTimings = .{};
+    try std.testing.expect(try store.sealWalForCheckpointMeasured(&timings));
+    timings.sync_ns = 10;
+    try std.testing.expect(!try store.sealWalForCheckpointMeasured(&timings));
+    try std.testing.expectEqualDeep(Store.SealTimings{}, timings);
     const active_generation = store.wal_generation;
     try std.testing.expectEqual(@as(u8, 1), store.checkpoint.?.sealed_wal_count);
     // Crash/reopen before checkpoint publication must retain the old base and

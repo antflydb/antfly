@@ -100,7 +100,7 @@ class ProbeTest(unittest.TestCase):
             active_row=row,
             replacement_row=dict(row, id="last", vec=[1.0]),
         )
-        dispatch = Mock()
+        dispatch = Mock(preflight_absent_ids=("first",))
         with patch("urllib.request.urlopen", side_effect=get):
             with self.assertRaisesRegex(ValueError, "already exists"):
                 run_http(
@@ -111,7 +111,7 @@ class ProbeTest(unittest.TestCase):
                     replacement_auth="b",
                     writer_auth="w",
                     write_schedule=dispatch,
-                    preflight_absent_ids=("first",),
+                    preflight_absent_ids=("another",),
                 )
         self.assertEqual(seen, ["last", "first"])
         dispatch.assert_not_called()
