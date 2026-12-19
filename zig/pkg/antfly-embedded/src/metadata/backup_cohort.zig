@@ -106,6 +106,9 @@ pub const State = struct {
 pub const Observation = struct { fence: ?topology.Fence, drained: bool };
 
 pub const TableProof = struct {
+    pub const Policy = struct { generation: u64, catalog_epoch: u64 };
+
+    required_policy: ?Policy = null,
     schema_only: bool = false,
     table_id: u64,
     name: []const u8,
@@ -115,7 +118,8 @@ pub const TableProof = struct {
     /// Immutable backups cannot remap trigger dependencies by forged ordinals.
     trigger_source_columns_digest: ?[32]u8 = null,
     pub fn nativeJsonSkipField(self: @This(), comptime name: []const u8) bool {
-        return (std.mem.eql(u8, name, "schema_only") and !self.schema_only) or (std.mem.eql(u8, name, "trigger_source_columns_digest") and self.trigger_source_columns_digest == null);
+        return (std.mem.eql(u8, name, "required_policy") and self.required_policy == null) or
+            (std.mem.eql(u8, name, "schema_only") and !self.schema_only) or (std.mem.eql(u8, name, "trigger_source_columns_digest") and self.trigger_source_columns_digest == null);
     }
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
         try writer.beginObject();
@@ -179,6 +183,8 @@ pub const Job = struct {
         for (self.tables, 0..) |table, i| {
             if (table.table_id == 0 or table.name.len == 0 or table.name.len > 4096 or
                 (i != 0 and std.mem.order(u8, self.tables[i - 1].name, table.name) != .lt)) return error.InvalidBackupCohort;
+            if (table.required_policy) |policy| if (self.artifact_format != .native or table.schema_only or
+                policy.generation == 0 or policy.catalog_epoch == 0) return error.InvalidBackupCohort;
             if (table.trigger_source_columns_digest) |digest| if (std.mem.allEqual(u8, &digest, 0)) return error.InvalidBackupCohort;
             const start = owner_index;
             while (owner_index < self.state.owners.len and std.mem.eql(u8, self.state.owners[owner_index].table_name, table.name)) : (owner_index += 1) {
@@ -556,6 +562,10 @@ fn consumerTests() type {
             var proof = TableProof{ .schema_only = true, .table_id = 9, .name = "rows", .definition = @splat(4) };
             var job: Job = .{ .id = 700, .revision = 1, .backup_id = "daily", .location = "file:///archive", .connection = "reader", .tables = &.{proof}, .state = .{ .phase = .exporting, .metadata_digest = @splat(3), .owners = &.{} } };
             try job.validate();
+            proof.required_policy = .{ .generation = 1, .catalog_epoch = 2 };
+            job.tables = &.{proof};
+            try std.testing.expectError(error.InvalidBackupCohort, job.validate());
+            proof.required_policy = null;
             proof.schema_only = false;
             job.tables = &.{proof};
             try std.testing.expectError(error.IncompleteBackupCohort, job.validate());

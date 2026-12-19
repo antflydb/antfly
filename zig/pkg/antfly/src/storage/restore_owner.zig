@@ -288,7 +288,7 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
         const handle = try target.captureFrozenImage(binding, context.cancellation, deadline);
         try handle.requireScope(input.scope);
         try context.ensureActive();
-        return .{ .phase = before.value.phase, .rows = before.value.rows, .receipt = before.value.receipt(), .population = before.value.population, .frozen_image = handle };
+        return .{ .phase = before.value.phase, .rows = before.value.rows, .receipt = before.value.receipt(), .required_row_policy = before.value.required_row_policy, .population = before.value.population, .frozen_image = handle };
     }
     // Metadata/owner receipts survive restart; physical index coverage belongs
     // to this replica. Recheck it before acknowledging recovered readiness.
@@ -312,14 +312,14 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
             defer transition.deinit();
             break :blk try @import("antfly_local_sources").storage_rewrite_tail_spool.resumeOffset(alloc, env.io, env.cache_path, input.scope, progress.sequence);
         } else 0;
-        return .{ .phase = before.value.phase, .rows = before.value.rows, .receipt = before.value.receipt(), .population = before.value.population, .generation_admission_receipt = admission_digest, .native_empty_receipt = if (native_empty) |receipt| receipt.install_digest else null, .native_empty_commit = native_empty, .rewrite = before.value.rewrite, .tail_next = resume_offset };
+        return .{ .phase = before.value.phase, .rows = before.value.rows, .receipt = before.value.receipt(), .required_row_policy = before.value.required_row_policy, .population = before.value.population, .generation_admission_receipt = admission_digest, .native_empty_receipt = if (native_empty) |receipt| receipt.install_digest else null, .native_empty_commit = native_empty, .rewrite = before.value.rewrite, .tail_next = resume_offset };
     }
     if (input.action == .install_native_empty) {
         if (try nativeEmptyReceipt(target, input.native_empty_install.?)) |receipt| {
             const command = input.native_empty_install.?;
             if (!std.mem.eql(u8, &receipt.scope, &input.scope.digest()) or receipt.origin_kind != command.origin.kind() or !std.mem.eql(u8, &receipt.origin_digest, &try command.origin.digest()) or
                 !std.mem.eql(u8, &receipt.install_digest, &try command.digest())) return error.RestoreStagingScopeChanged;
-            return .{ .phase = before.value.phase, .rows = before.value.rows, .receipt = before.value.receipt(), .population = before.value.population, .native_empty_receipt = receipt.install_digest, .native_empty_commit = receipt };
+            return .{ .phase = before.value.phase, .rows = before.value.rows, .receipt = before.value.receipt(), .required_row_policy = before.value.required_row_policy, .population = before.value.population, .native_empty_receipt = receipt.install_digest, .native_empty_commit = receipt };
         }
         if (before.value.phase != .validated) return error.RestoreStagingInProgress;
     }
@@ -329,7 +329,7 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
             if (!std.mem.eql(u8, &receipt.scope, &command.scope) or
                 !std.mem.eql(u8, &receipt.logical_digest, &try @import("antfly_local_sources").storage_db_restore_staging_contract.admissionReceiptDigest(command)))
                 return error.RestoreStagingScopeChanged;
-            return .{ .phase = before.value.phase, .rows = before.value.rows, .receipt = before.value.receipt(), .population = before.value.population, .generation_admission_receipt = receipt.logical_digest };
+            return .{ .phase = before.value.phase, .rows = before.value.rows, .receipt = before.value.receipt(), .required_row_policy = before.value.required_row_policy, .population = before.value.population, .generation_admission_receipt = receipt.logical_digest };
         }
         if (before.value.phase != .validated) return error.RestoreStagingInProgress;
     }
@@ -346,7 +346,7 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
         target.rewrite_tail_cache.clear();
         target.rewrite_tail_cache.mutex.unlock(env.io);
         if (phase == .published or phase == .canceled) if (input.scope.population == null) try releaseSource(alloc, env, input.scope);
-        return .{ .phase = phase, .rows = before.value.rows, .receipt = before.value.receipt(), .population = before.value.population };
+        return .{ .phase = phase, .rows = before.value.rows, .receipt = before.value.receipt(), .required_row_policy = before.value.required_row_policy, .population = before.value.population };
     };
     if (before.value.phase == .canceled or before.value.phase == .published) return error.RestoreStagingScopeChanged;
     // Snapshot import is an idempotent advance operation, not a read followed
@@ -359,7 +359,7 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
         before.value.rewrite != null and before.value.rewrite.?.snapshot_complete)
     {
         target.restore_decoder_cache.retire(env.io);
-        return .{ .phase = before.value.phase, .rows = before.value.rows, .receipt = before.value.receipt(), .population = before.value.population, .rewrite = before.value.rewrite };
+        return .{ .phase = before.value.phase, .rows = before.value.rows, .receipt = before.value.receipt(), .required_row_policy = before.value.required_row_policy, .population = before.value.population, .rewrite = before.value.rewrite };
     }
     if (input.action == .begin and before.value.phase != .reserved) {
         // The caller already obtained a ReadIndex barrier and an exact owner
@@ -367,7 +367,7 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
         // original reply was lost. Re-proposing begin would only append another
         // Raft entry/outbox record for every bounded snapshot page.
         if (!input.scope.target_namespace.eql(target.core.identity_namespace)) return error.RestoreStagingScopeChanged;
-        return .{ .phase = before.value.phase, .rows = before.value.rows, .receipt = before.value.receipt(), .population = before.value.population, .rewrite = before.value.rewrite };
+        return .{ .phase = before.value.phase, .rows = before.value.rows, .receipt = before.value.receipt(), .required_row_policy = before.value.required_row_policy, .population = before.value.population, .rewrite = before.value.rewrite };
     }
     var tail_next: u32 = 0;
     var source_next_offset: u64 = 0;
@@ -480,7 +480,7 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
                 cache.expireLocked(env.io);
                 if (cache.getLocked(cache_key) == null) {
                     cache.clearLocked();
-                    if (!try ensureSource(alloc, env, input, target.core.byteRange(), context, &source_next_offset, program)) return .{ .phase = before.value.phase, .rows = before.value.rows, .receipt = before.value.receipt(), .population = before.value.population, .rewrite = before.value.rewrite, .source_next_offset = source_next_offset };
+                    if (!try ensureSource(alloc, env, input, target.core.byteRange(), context, &source_next_offset, program)) return .{ .phase = before.value.phase, .rows = before.value.rows, .receipt = before.value.receipt(), .required_row_policy = before.value.required_row_policy, .population = before.value.population, .rewrite = before.value.rewrite, .source_next_offset = source_next_offset };
                     // The owner cache outlives this request arena. Both the
                     // wrapper and its LSM allocations belong to the resident
                     // target allocator, including one-shot fallback cleanup.
@@ -538,7 +538,7 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
     }
     const admission_receipt = if (input.action == .install_generation_admissions) try target.restoreGenerationAdmissionReceipt() else null;
     const native_empty = if (input.action == .install_native_empty) try nativeEmptyReceipt(target, input.native_empty_install.?) else null;
-    return .{ .phase = after.value.phase, .rows = after.value.rows, .receipt = after.value.receipt(), .population = after.value.population, .generation_admission_receipt = if (admission_receipt) |receipt| receipt.logical_digest else null, .native_empty_receipt = if (native_empty) |receipt| receipt.install_digest else null, .native_empty_commit = native_empty, .rewrite = after.value.rewrite, .tail_next = tail_next, .source_next_offset = source_next_offset };
+    return .{ .phase = after.value.phase, .rows = after.value.rows, .receipt = after.value.receipt(), .required_row_policy = after.value.required_row_policy, .population = after.value.population, .generation_admission_receipt = if (admission_receipt) |receipt| receipt.logical_digest else null, .native_empty_receipt = if (native_empty) |receipt| receipt.install_digest else null, .native_empty_commit = native_empty, .rewrite = after.value.rewrite, .tail_next = tail_next, .source_next_offset = source_next_offset };
 }
 
 test "restore owner verified decoder rewrite history compiles once across production tail pages" {

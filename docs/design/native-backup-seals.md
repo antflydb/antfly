@@ -1,5 +1,28 @@
 # Durable native backup seals
 
+## Protected native images
+
+Coordinated native backup of a tenant-managed table requires the active
+policy generation and catalog epoch in the table proof. Admission compares
+the proof with the durable publication stamp before taking the cohort lock.
+The owner accepts only isolated replicated backup controls and holds a
+policy reader lease while sealing. The sealed primary records the SHA-256
+digest of the schema-bound policy program alongside the original primary
+checkpoint. Export uses the sealed value even after writes resume.
+
+The native generation manifest uses version 7 when
+`primary.row_policy_digest` is present. Version 7 requires the digest and
+older versions reject the field when set. Ordinary captures still emit
+version 6. Older binaries cannot consume protected images. A portable
+export or historical-table import cannot carry this binding. Restore uses
+the read-only source decoder to verify the installed policy against the
+manifest before any logical import.
+
+The digest binds the definitions to the primary. The repository and its
+manifests remain privileged cluster data. Follow the
+[recovery procedure](../reference/auth.md#recovering-the-cluster-with-private-grants)
+to publish policy at the destination.
+
 ## Hidden restore owners and hot standby continuity
 
 Restore placement travels through a node-scoped private provisioning snapshot,

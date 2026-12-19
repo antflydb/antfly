@@ -817,16 +817,32 @@ clean destination. Verify the resulting data before redirecting readers.
 Only a cluster operator should restore shared tables and private control
 state. Restoring a previously enabled grant can undo a later withdrawal.
 
-The online table and cluster backup endpoints cannot transfer a managed
-table's policy publication to a different owner. When the selection
-includes a policy-bound table in the tenant profile, the server returns
-HTTP 409 before freezing owners or writing an attempt marker. This
-applies to implicit and explicit selections. It never silently drops the
-table from the backup. An explicit backup of an eligible private control
-table alone is incomplete for tenant recovery.
+For online recovery to a fresh cluster, use an operator account with
+the coordinated table or cluster backup endpoint. Set `"format": "native"`
+explicitly. Upgrade all owners and coordinators first. The default
+portable format returns HTTP 409 for a managed table, even when it is
+one of several selected tables. The server checks the full selection
+before creating an attempt marker. A protected table needs an active
+policy matching the profile and a logged storage generation. A backup
+of the private grant table alone is incomplete for tenant recovery.
 
-Use the tenant snapshot and incremental log procedure above for a fresh
-destination. For a whole stopped deployment, the local Raft test exercises
+1. Store the native repository privately. It contains data for all
+   tenants in each selected table. Keep the exact policy definitions,
+   settings and current permission records separately.
+2. Keep the destination closed to clients. Restore into fresh tables
+   with `restore_mode` set to `fail_if_exists`. Wait for job success and
+   look up the destination table IDs. Protected tables still deny reads
+   and writes, including raw administrator reads.
+3. Recreate the original policies and settings and enable row security
+   on each protected table. A program mismatch blocks activation.
+   Wait for the new policy publications to become active.
+4. Reconcile the grants with current records, including every withdrawal
+   since the backup. Rotate credentials, configure the new grants table
+   ID and policy pins and test both allowed and denied access before
+   reopening ingress.
+
+For a single tenant use the snapshot and incremental log procedure above.
+For a whole stopped deployment, the local Raft test exercises
 the following procedure with unchanged node identities and storage paths.
 
 1. Close client access and pause all writers and background jobs.
@@ -1740,7 +1756,7 @@ native transform, incremental backup, multiple insert pages, lost client
 progress, duplicate resumption and a complete readback. The streaming
 test saves an encrypted base and a two-fragment increment, shuts down
 the source and restores to a fresh cluster with a new local credential.
-Run `-k "operator_cluster_restore or online_backup_admission"` for
+Run `-k "operator_cluster_restore or online_backup_admission or native_policy_transfer"` for
 [operator recovery](#recovering-the-cluster-with-private-grants) and
 the backup admission checks.
 

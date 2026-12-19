@@ -194,6 +194,17 @@ pub const Gate = struct {
         return lease;
     }
 
+    /// For the authenticated native cohort protocol only. Hold the same
+    /// publication barrier as an active reader for the entire capture/export.
+    pub fn enterBackupRead(self: *Gate) !Lease {
+        if (self.currentPhase() == .disabled) return self.enterRawRead();
+        if (self.currentPhase() != .active) return error.RowPolicyCatalogChanged;
+        _ = self.readers.fetchAdd(1, .acq_rel);
+        errdefer _ = self.readers.fetchSub(1, .acq_rel);
+        if (self.currentPhase() != .active) return error.RowPolicyCatalogChanged;
+        return .{ .gate = self, .read_phase = .active };
+    }
+
     /// Search/aggregation needs owner-side candidate filtering before top-k,
     /// not a caller-side post-filter. Report this as unsupported rather than
     /// suggesting that supplying an authentication token alone would help.
@@ -428,4 +439,60 @@ test "row-policy gate publishes initial schema version zero" {
     try gate.publishCommitted(.{ .mode_initialized = true, .storage_mode = .relational, .active_schema_version = 0, .row_policy_phase = .active, .row_policy_generation = 1, .row_policy_catalog_epoch = 9 });
     try std.testing.expectEqual(@as(u32, 0), gate.schema_version.load(.acquire));
     try std.testing.expectError(error.RowPolicyAuthenticationRequired, gate.enterRawRead());
+}
+
+test "row-policy gate native cohort cannot outlive its active generation" {
+    var gate = Gate.init(.{ .mode_initialized = true, .row_policy_phase = .active, .row_policy_generation = 2, .row_policy_catalog_epoch = 3 });
+    try std.testing.expectError(error.RowPolicyAuthenticationRequired, gate.enterRawRead());
+    var lease = try gate.enterBackupRead();
+    try lease.checkAt(1);
+    try gate.beginPreparing(.active);
+    try std.testing.expect(!gate.quiesced());
+    try std.testing.expectError(error.RowPolicyCatalogChanged, lease.checkAt(1));
+    try std.testing.expectError(error.RowPolicyCatalogChanged, gate.enterBackupRead());
+    lease.release();
+    try std.testing.expect(gate.quiesced());
+}
+
+test "row-policy gate protected restore survives catalog reopen and rejects a missing barrier" {
+    const state: catalog.Catalog = .{ .mode_initialized = true, .storage_mode = .document, .row_policy_phase = .preparing, .restore_policy_required = true };
+    const bytes = try state.encodeDurable();
+    var reopened = Gate.init(try catalog.Catalog.decode(bytes.slice()));
+    try std.testing.expectError(error.RowPolicyAuthenticationRequired, reopened.enterRawRead());
+    try std.testing.expectError(error.RowPolicyCatalogChanged, reopened.enterBackupRead());
+    var corrupt = state.encode();
+    corrupt[48] = @backingInt(catalog.RowPolicyPhase.disabled);
+    corrupt[49] = 0;
+    try std.testing.expectError(error.InvalidTableCatalog, catalog.Catalog.decode(&corrupt));
+    corrupt = state.encode();
+    corrupt[50] = 0;
+    try std.testing.expectError(error.InvalidTableCatalog, catalog.Catalog.decode(&corrupt));
+}
+
+test "row-policy gate restore binds program semantics across reassigned identities" {
+    const alloc = std.testing.allocator;
+    var records = [_]policies.Record{
+        .{ .id = 7, .generation = 2, .table_id = 5, .schema_version = 1, .schema_digest = @splat(1), .name = "access", .roles = &.{"reader"}, .commands = .{ .select = true } },
+        .{ .id = 8, .generation = 3, .table_id = 5, .schema_version = 1, .schema_digest = @splat(1), .name = "boundary", .roles = &.{}, .commands = .{ .select = true }, .permissive = false, .document_fields = &.{"tenant_id"} },
+    };
+    var source: policies.InstallSnapshot = .{ .table_id = 5, .schema_version = 1, .schema_digest = @splat(1), .policy_generation = 4, .catalog_epoch = 6, .phase = .active, .records = &records, .settings = &.{} };
+    const expected = try policies.restoreDigest(alloc, source);
+    std.mem.swap(policies.Record, &records[0], &records[1]);
+    source.table_id = 23;
+    source.phase = .pending_install;
+    source.catalog_epoch = 9;
+    source.policy_generation = 1;
+    for (&records) |*record| {
+        record.table_id = 23;
+        record.id += 11;
+        record.generation = 1;
+    }
+    try std.testing.expectEqual(expected, try policies.restoreDigest(alloc, source));
+    records[0].permissive = true;
+    try std.testing.expect(!std.mem.eql(u8, &expected, &try policies.restoreDigest(alloc, source)));
+    records[0].permissive = false;
+    records[0].document_fields = &.{"label"};
+    try std.testing.expect(!std.mem.eql(u8, &expected, &try policies.restoreDigest(alloc, source)));
+    source.phase = .pending_disable;
+    try std.testing.expectError(error.RowPolicyCatalogChanged, policies.restoreDigest(alloc, source));
 }

@@ -407,18 +407,50 @@ revocations and credential revisions and verify the destination's table
 IDs and active policy publications. Fail closed for permissions whose
 current state cannot be established.
 
-A backup cohort freezes an owner and seals a physical generation.
-These operations cannot republish the compiled policy at a different
-owner. The storage gate rejects the topology operation. Check the full
-resolved selection against profile table IDs at the coordinator before
-creating a repository marker or taking a fence. Report HTTP 409 for
-a policy-bound participant, including one in a mixed selection. Leave
-the owner checks in place. Shared references and the private grants
-table remain subject to ordinary operator backup admission. The local test
-rejected a default cluster backup, a mixed explicit selection and a
-single protected table with an empty repository after each attempt.
-The operator then used the same backup ID for the private grant table
-alone and verified the completed selection.
+An operator can select `format=native` on a coordinated table or cluster
+backup. Before creating a repository marker, the coordinator checks the
+full selection against the configured policy generation and epoch. The
+metadata transaction that grants the cohort lock rechecks those versions
+and requires an active publication. Schema-only UNLOGGED images cannot
+meet this requirement. The replicated backup fence accepts only the
+existing isolated begin, release and cancel commands. A native seal
+takes a read lease at the active policy epoch. Policy publication drains
+that lease. The seal and v7 native manifest commit to the schema and
+compiled policy program at the same cut as the primary store. Older
+readers reject v7. A sealed protected image cannot be exported as
+portable rows, even if the live table subsequently disables its policy.
+The default portable selection of a managed table still returns
+HTTP 409 before a marker or freeze, including mixed backups. Private
+control tables alone retain their ordinary operator admission.
+
+The read-only source decoder checks the manifest against the installed
+bundle and its source catalog. Import pages, including pages for an empty
+table, bind the requirement into replicated progress and completion
+receipts. Every range of a table must agree. Publication durably sets the
+new owner to `preparing` with a restore marker in the same transaction
+as its published receipt. Readers that predate this marker reject the
+catalog. The owner closes raw admission before releasing the hidden
+restore barrier. A successful restore job means data is installed.
+The protected tables still need policy publication.
+
+An administrator recreates the definitions on the destination. The
+comparison ignores table and policy IDs, policy revisions, publication
+epochs and definition order. It covers the schema version and digest,
+policy names, commands, roles, permissive flags, read and write programs,
+document mappings and settings. The coordinator checks before proposing
+ENABLE and metadata checks again when freezing the install snapshot.
+Owners independently verify both the pending and serving installs. Only
+a matching serving install clears the owner marker. Fresh owner receipts
+and target policy pins are required before serving tenants.
+
+The local native test backed up a three-shard document table and a
+single-shard relational table in separate runs. Each had 140 tenants
+and a private grants table. It restored into a fresh cluster after
+shutting down the source, checked denial before and after restarting
+all three data processes, rejected an empty policy set, then published
+the matching program. After the operator replayed a later withdrawal,
+all three ingresses denied the revoked and ungranted tenants. Two
+other tenants each read only their own row.
 
 The cold recovery test stopped all six processes before copying the
 files. It restarted the source, withdrew a grant and verified denial on
@@ -428,7 +460,8 @@ An administrator verified that the restored grant was still enabled.
 The old assertion failed on every ingress. Reapplying the independent
 withdrawal kept the revoked and ungranted tenants out, while another
 tenant could read its own row. This exercises the original Raft identities
-and paths. A fresh cluster uses logical tenant recovery instead.
+and paths. Native cohort recovery and logical tenant snapshots support
+a fresh cluster.
 
 ### Server-managed SQL, index and replica jobs
 

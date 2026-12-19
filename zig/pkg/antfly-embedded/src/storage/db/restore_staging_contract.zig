@@ -645,9 +645,11 @@ test "sealed portable bootstrap requires source proof even without mapped admiss
 
 pub const Progress = struct {
     pub fn nativeJsonSkipField(self: @This(), comptime name: []const u8) bool {
-        return std.mem.eql(u8, name, "population") and self.population == null;
+        return (std.mem.eql(u8, name, "population") and self.population == null) or
+            (std.mem.eql(u8, name, "required_row_policy") and self.required_row_policy == null);
     }
     scope: Scope,
+    required_row_policy: ?Digest = null,
     phase: Phase = .importing,
     source_generation_proofs_complete: bool = false,
     population: ?@import("relational/schema_change/population_contract.zig").Cursor = null,
@@ -687,6 +689,8 @@ pub const Progress = struct {
         return parsed;
     }
     fn validateRewrite(self: Progress) !void {
+        if (self.required_row_policy != null and (self.scope.population != null or self.scope.rewrite != null or
+            self.scope.empty_generation or self.phase == .reserved)) return error.InvalidRestoreStagingCommand;
         if (self.scope.population) |binding| {
             if (self.phase != .reserved and !(self.phase == .canceled and self.population == null)) {
                 const cursor = self.population orelse return error.InvalidRestoreStagingCommand;
@@ -714,6 +718,10 @@ pub const Progress = struct {
         hash.update(&self.scope.digest());
         hash.update(@tagName(self.phase));
         hash.update(&self.logical_digest);
+        if (self.required_row_policy) |required| {
+            hash.update("row-policy-v1");
+            hash.update(&required);
+        }
         if (self.population) |cursor| {
             hash.update("query-population-v1");
             hash.update(&cursor.binding);

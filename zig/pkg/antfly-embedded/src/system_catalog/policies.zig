@@ -509,6 +509,38 @@ pub const SchemaPair = struct {
     }
 };
 
+/// A restored owner gets fresh policy IDs, revisions and publication receipts.
+/// Commit to the actual schema-bound program, including settings, field maps
+/// and every read/write predicate. Definition order is not authoritative.
+pub fn restoreDigest(alloc: std.mem.Allocator, snapshot: InstallSnapshot) ![32]u8 {
+    switch (snapshot.phase) {
+        .pending_install, .serving_install, .active => {},
+        else => return error.RowPolicyCatalogChanged,
+    }
+    const records = try alloc.dupe(Record, snapshot.records);
+    defer alloc.free(records);
+    for (records) |*record| {
+        record.id = 0;
+        record.generation = 0;
+        record.table_id = 0;
+    }
+    std.mem.sort(Record, records, {}, struct {
+        fn byName(_: void, lhs: Record, rhs: Record) bool {
+            return std.mem.lessThan(u8, lhs.name, rhs.name);
+        }
+    }.byName);
+    const bytes = try std.json.Stringify.valueAlloc(alloc, .{
+        .schema_version = snapshot.schema_version,
+        .schema_digest = snapshot.schema_digest,
+        .records = records,
+        .settings = snapshot.settings,
+    }, .{});
+    defer alloc.free(bytes);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return digest;
+}
+
 pub const InstallSnapshot = struct {
     table_id: u64,
     schema_version: u32,

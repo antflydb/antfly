@@ -19589,8 +19589,8 @@ pub const ApiHttpServer = struct {
         return error.NotFound;
     }
 
-    // A physical table backup cannot republish a tenant's policy on a
-    // different owner. The storage gate independently rejects such a cut.
+    // A protected cut needs a coordinated native seal and a fresh policy
+    // publication on restore. Uncoordinated table exports cannot supply it.
     fn requiresTenantPolicyBackup(self: *const ApiHttpServer, table_id: u64) bool {
         const profile = self.tenantProfile() orelse return false;
         const entry = profile.lookup(table_id) catch return false;
@@ -23010,9 +23010,30 @@ pub const ApiHttpServer = struct {
         // Check the complete selection before any attempt marker or owner
         // freeze. Silently omitting a protected table would publish a partial
         // recovery point, including potentially stale private grant state.
-        if (self.tenantProfile() != null) for (table_names) |name| {
+        var policy_pins: backup_cohort_driver.PolicyPins = .empty;
+        defer policy_pins.deinit(op_alloc);
+        if (self.tenantProfile()) |profile| for (table_names) |name| {
             const record = tables_api.findTableByName(&authoritative_snapshot, name) orelse continue;
-            if (self.requiresTenantPolicyBackup(record.table_id)) return error.TenantPolicyBackupConflict;
+            const entry = profile.lookup(record.table_id) catch continue;
+            if (entry.shared_reference) continue;
+            if (req.format != .native or self.source.vtable.compare_and_set_backup_cohort == null or
+                (if (record.sql_persistence) |native| native.kind == .unlogged else false))
+                return error.TenantPolicyBackupConflict;
+            var internal = operation_request;
+            internal.row_policy_install_authority = true;
+            const bytes = self.source.systemCatalog(op_alloc, internal, .{ .policy_publication_status = record.table_id }) catch |err| switch (err) {
+                error.Canceled, error.Cancelled => return error.Canceled,
+                error.DeadlineExceeded => return error.DeadlineExceeded,
+                else => return error.MetadataCapabilityUnavailable,
+            };
+            defer op_alloc.free(bytes);
+            const Stamp = @import("antfly_local_sources").system_catalog_policies.PublicationStamp;
+            var stamp = std.json.parseFromSlice(Stamp, op_alloc, bytes, .{ .ignore_unknown_fields = true }) catch return error.TenantPolicyBackupConflict;
+            defer stamp.deinit();
+            stamp.value.validateShape() catch return error.TenantPolicyBackupConflict;
+            if (stamp.value.table_id != record.table_id or stamp.value.phase != .active) return error.TenantPolicyBackupConflict;
+            entry.requireServing(stamp.value.generation, stamp.value.catalog_epoch) catch return error.TenantPolicyBackupConflict;
+            policy_pins.put(op_alloc, record.table_id, .{ .generation = stamp.value.generation, .catalog_epoch = stamp.value.catalog_epoch }) catch return error.InternalFailure;
         };
         const statuses = op_alloc.alloc(backups_api.ClusterTableBackupStatus, table_names.len) catch |err|
             return trace.internal(err) catch |zig017_err| {
@@ -23347,7 +23368,7 @@ pub const ApiHttpServer = struct {
             }, self.table_writes orelse return zig017_failure: {
                 zig017_return_error = error.MetadataCapabilityUnavailable;
                 break :zig017_failure error.MetadataCapabilityUnavailable;
-            }, operation_request, router, self.catalogSource(), &authoritative_snapshot, cohort_marker, req.location, connection) catch |err| switch (err) {
+            }, operation_request, router, self.catalogSource(), &authoritative_snapshot, cohort_marker, &policy_pins, req.location, connection) catch |err| switch (err) {
                 error.TableTopologyProtocolUpgradeRequired => return zig017_failure: {
                     zig017_return_error = error.MetadataCapabilityUnavailable;
                     break :zig017_failure error.MetadataCapabilityUnavailable;
@@ -25012,7 +25033,7 @@ pub const ApiHttpServer = struct {
                     .validating => .validated,
                     .canceling => .canceled,
                     else => unreachable,
-                }, .{ .group_id = range.group_id, .range_id = if (range.range_id == 0) range.group_id else range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = result.receipt, .population = if (phase == .importing) result.population else null }, context) catch |zig017_err| {
+                }, .{ .group_id = range.group_id, .range_id = if (range.range_id == 0) range.group_id else range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = result.receipt, .required_row_policy = if (phase == .validating) result.required_row_policy else null, .population = if (phase == .importing) result.population else null }, context) catch |zig017_err| {
                     zig017_return_error = zig017_err;
                     return zig017_err;
                 });

@@ -370,10 +370,12 @@ def _install_document_cluster(
     transaction_tables=(),
     transaction_limits=None,
     rows_per_tenant=1,
+    storage_mode="document",
+    shards=1,
 ):
     column = "account" if documents else "tenant_id"
     schema = {
-        "storage_mode": "document",
+        "storage_mode": storage_mode,
         "default_type": "row",
         "document_schemas": {
             "row": {
@@ -386,13 +388,17 @@ def _install_document_cluster(
             }
         },
     }
+    if storage_mode == "relational":
+        schema["document_schemas"]["row"]["schema"].update(
+            required=[column, "label", "embedding"], additionalProperties=False
+        )
     with requests.Session() as admin:
         admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         _create_cluster_table_when_admitted(
             c, admin, "tenant_grants", {"num_shards": 1}
         )
         _create_cluster_table_when_admitted(
-            c, admin, "tenant_docs", {"num_shards": 1, "schema": schema}
+            c, admin, "tenant_docs", {"num_shards": shards, "schema": schema}
         )
         if indexed_writes:
             _create_cluster_table_when_admitted(
@@ -421,6 +427,8 @@ def _install_document_cluster(
             for table, data in (("tenant_docs", docs), ("tenant_grants", grants)):
                 _seed_cluster_docs_when_writable(c, admin, table, data, timeout_s=60)
         pin = _install_tenant_policy(c, admin, c.table_ids["tenant_docs"], column)
+        if storage_mode == "relational":
+            pin["native_sql_writes"] = True
         if documents:
             pin.update(
                 tenant_column=column,
@@ -520,12 +528,23 @@ def _install_document_cluster(
             tables.append({**pin, **target, "replica_source": pin["table_id"]})
             if delegated:
                 tables[-1]["replica_principal"] = "basic:profile-writer"
+    return _activate_tenant_tables(
+        c,
+        tables,
+        transaction_limits,
+        max_concurrent_requests=1 if indexed_writes else 8,
+    )
+
+
+def _activate_tenant_tables(
+    c, tables, transaction_limits=None, *, max_concurrent_requests=8
+):
     config = json.loads(c.config_path.read_text())
     config["enable_auth"] = True
     config["tenant_isolation"] = {
         "tables": tables,
         "grants_table_id": c.table_ids["tenant_grants"],
-        "max_concurrent_requests": 1 if indexed_writes else 8,
+        "max_concurrent_requests": max_concurrent_requests,
         "pgwire_reads": isinstance(c, PgwireBackupCluster),
         "pgwire_sessions": isinstance(c, PgwireBackupCluster),
     }
@@ -1649,7 +1668,200 @@ def test_tenant_online_backup_admission(tenant_cluster, tmp_path):
         assert control.status_code == 200, control.text[:200]
         assert control.json()["status"] == "completed"
         assert [t["name"] for t in control.json()["tables"]] == ["tenant_grants"]
+        single = admin.post(
+            c.backup_url(timeout_s=30) + "/tables/tenant_docs/backup",
+            json={**location, "backup_id": "protected-single", "format": "native"},
+            timeout=60,
+        )
+        assert single.status_code == 201, single.text[:250]
+        manifests = list(repository.rglob("native-generation.json"))
+        assert len(manifests) == 1
+        assert (
+            len(json.loads(manifests[0].read_bytes())["primary"]["row_policy_digest"])
+            == 32
+        )
     c.assert_processes_alive()
+
+
+@pytest.mark.parametrize("storage_mode,shards", [("document", 3), ("relational", 1)])
+def test_tenant_native_policy_transfer(
+    recovery_cluster, tmp_path, storage_mode, shards
+):
+    """Restore all tables privately and reconcile later withdrawals before serving."""
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    location = {
+        "backup_id": "tenant-disaster-recovery",
+        "connection": BACKUP_CONNECTION,
+        "location": _file_location(repository),
+    }
+    revoked = f"v1/{_encode(b't0')}/{_encode(b'trusted:tenant-e2e:reader')}"
+    withdrawals = {revoked: {"enabled": False, "revision": 1}}
+
+    def verify(endpoints, *, withdrawn):
+        def read(base, tenant):
+            response = requests.post(
+                base + "/sql",
+                headers=_headers(tenant, "tenant_docs"),
+                json={"statement": "SELECT tenant_id, label FROM tenant_docs"},
+                timeout=15,
+            )
+            if response.status_code == 503:
+                assert "rows" not in response.json()
+                return False
+            if tenant == "ungranted" or (tenant == "t0" and withdrawn):
+                assert response.status_code == 403 and "rows" not in response.json()
+            else:
+                assert response.status_code == 200, response.text[:200]
+                assert response.json()["rows"] == [[tenant, tenant]]
+            return True
+
+        for base in endpoints:
+            for tenant in ("t0", "t1", "t139", "ungranted"):
+                assert wait_until(lambda b=base, t=tenant: read(b, t), timeout_s=30)
+
+    with recovery_cluster() as source, requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        # Exercise both an empty range and a multi-page import (>128 rows).
+        endpoints = _install_document_cluster(
+            source, 140, storage_mode=storage_mode, shards=shards
+        )
+        verify(endpoints, withdrawn=False)
+        leader = source.metadata_stable_leader_id(timeout_s=30)
+        assert leader
+        for route in ("backup", "restore"):
+            denied = requests.post(
+                endpoints[leader - 1] + "/" + route,
+                headers=_headers("t0", "tenant_docs"),
+                json={**location, "format": "native"},
+                timeout=15,
+            )
+            assert denied.status_code == 403, (
+                route,
+                denied.status_code,
+                denied.text[:200],
+            )
+        backup = admin.post(
+            source.backup_url(timeout_s=30) + "/backup",
+            json={**location, "format": "native"},
+            timeout=60,
+        )
+        assert backup.status_code == 200, (
+            backup.text[:300],
+            [
+                line[:220]
+                for line in source.debug_logs().splitlines()
+                if "err=" in line or "backup failed" in line
+            ][-8:],
+        )
+        assert backup.json()["status"] == "completed"
+        assert {t["name"] for t in backup.json()["tables"]} == {
+            "tenant_docs",
+            "tenant_grants",
+        }
+        manifests = [
+            json.loads(path.read_bytes())
+            for path in repository.rglob("native-generation.json")
+        ]
+        protected = [m for m in manifests if m["format_version"] == 7]
+        assert len(protected) == shards and len(manifests) == shards + 1
+        policies = {bytes(m["primary"]["row_policy_digest"]) for m in protected}
+        assert len(policies) == 1 and len(next(iter(policies))) == 32
+        _seed_cluster_docs_when_writable(source, admin, "tenant_grants", withdrawals)
+        verify(endpoints, withdrawn=True)
+
+    # No source services or gateway credentials are carried into the new cluster.
+    with recovery_cluster() as destination, requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(
+            destination, admin, "existing", {"num_shards": 1}
+        )
+        base = destination.backup_url(timeout_s=30)
+        admitted = admin.post(
+            base + "/restore",
+            json={**location, "restore_mode": "fail_if_exists"},
+            headers={"Idempotency-Key": "tenant-recovery-1"},
+            timeout=30,
+        )
+        assert admitted.status_code == 202, admitted.text[:250]
+        job_id = admitted.json()["job_id"]
+
+        def terminal():
+            response = admin.get(base + "/restore/jobs/" + job_id, timeout=10)
+            if response.status_code == 503:
+                return None
+            assert response.status_code == 200, response.text[:200]
+            job = response.json()
+            if job["phase"] in ("succeeded", "failed", "cancelled"):
+                return job
+
+        job = wait_until(terminal, timeout_s=120)
+        assert job and job["phase"] == "succeeded", (
+            job,
+            [
+                line[:220]
+                for line in destination.debug_logs().splitlines()
+                if "err=" in line or "restore failed" in line
+            ][-8:],
+        )
+        assert job["result"]["committed_table_count"] == 2
+        for name in ("tenant_docs", "tenant_grants"):
+            response = admin.get(
+                destination.data_api_urls[0] + "/tables/" + name, timeout=10
+            )
+            assert response.status_code == 200, response.text[:200]
+            destination.table_ids[name] = int(response.json()["table_id"])
+
+        def assert_quarantined():
+            leader = destination.metadata_stable_leader_id(timeout_s=30)
+            assert leader
+            result = admin.post(
+                destination.metadata_admin_urls[leader - 1]
+                + ANTFLY_PUBLIC_API_ROOT
+                + "/sql",
+                json={"statement": "SELECT tenant_id, label FROM tenant_docs"},
+                timeout=15,
+            )
+            assert result.status_code in (403, 409) and "rows" not in result.json(), (
+                result.status_code,
+                result.text[:200],
+            )
+
+        assert_quarantined()
+        for index in range(3):
+            _stop(destination, False, index)
+            destination.restart_crashed_node(metadata=False, index=index)
+            assert wait_until(destination.all_data_nodes_registered, timeout_s=45)
+        assert_quarantined()
+        # An empty policy set is valid for an ordinary table. This table
+        # requires the actual source program, even after a full owner restart.
+        leader = destination.metadata_stable_leader_id(timeout_s=30)
+        assert leader
+        mismatch = admin.post(
+            destination.metadata_admin_urls[leader - 1]
+            + ANTFLY_PUBLIC_API_ROOT
+            + "/sql",
+            json={"statement": "ALTER TABLE tenant_docs ENABLE ROW LEVEL SECURITY"},
+            timeout=30,
+        )
+        assert mismatch.status_code in (403, 409), (
+            mismatch.status_code,
+            mismatch.text[:250],
+        )
+        assert_quarantined()
+        # The grant in this backup predates the withdrawal. The operator
+        # uses an independent record of changes while ingress stays private.
+        _seed_cluster_docs_when_writable(
+            destination, admin, "tenant_grants", withdrawals
+        )
+        pin = _install_tenant_policy(
+            destination, admin, destination.table_ids["tenant_docs"]
+        )
+        if storage_mode == "relational":
+            pin["native_sql_writes"] = True
+        endpoints = _activate_tenant_tables(destination, [pin])
+        verify(endpoints, withdrawn=True)
+        destination.assert_processes_alive()
 
 
 @pytest.mark.skipif(

@@ -10383,6 +10383,17 @@ pub const DB = struct {
         diagnostic_stage = "descriptor";
         const previous = self.core.table_catalog;
         const publication = installed.parsed.value;
+        if (previous.restore_policy_required) {
+            const staging = @import("restore_staging.zig");
+            const raw = try self.core.store.get(self.alloc, staging.key);
+            defer self.alloc.free(raw);
+            var restored = try staging.Progress.decode(self.alloc, raw);
+            defer restored.deinit();
+            const required = restored.value.required_row_policy orelse return error.RowPolicyCatalogChanged;
+            if (restored.value.phase != .published or (phase != .pending_install and phase != .serving_install) or
+                !std.mem.eql(u8, &required, &try @import("../../system_catalog/policies.zig").restoreDigest(self.alloc, publication)))
+                return error.RowPolicyCatalogChanged;
+        }
         const current_range = self.core.byteRange();
         const actual_descriptor_digest = try (@import("../../system_catalog/policies.zig").OwnerDescriptor{
             .table_id = self.core.identity_namespace.table_id,
@@ -10496,6 +10507,7 @@ pub const DB = struct {
         next.row_policy_generation = publication.policy_generation;
         next.row_policy_catalog_epoch = publication.catalog_epoch;
         next.row_policy_phase = .preparing;
+        if (phase == .serving_install) next.restore_policy_required = false;
         next.generation +|= 1;
         const catalog_bytes = try next.encodeDurable();
         const encoded_pending = expected_receipt.encode();
@@ -13595,6 +13607,11 @@ pub const DB = struct {
         try @import("../range_protection.zig").validateRequest(req);
         const graph_cleanup_maintenance = req.graph_endpoint_cleanup or req.activate_range_tracking;
         const sql_drop_control = if (req.relational_topology) |command| command.sql_drop_control else false;
+        // Only a replicated, effect-free freeze/release may cross the gate.
+        // The immutable image is exported separately under its exact seal.
+        const backup_control = (opts.ordered_apply_receipt != null or opts.replication_applied_lsn_marker != null) and
+            if (req.relational_topology) |command| command.fence.role == .backup_snapshot else false;
+        if (backup_control) try @import("relational/integrity/topology_contract.zig").validateBackupControlBatch(req);
         if (sql_drop_control) {
             try @import("relational/integrity/topology_contract.zig").validateSqlDropBatch(req);
             if (!trusted_replay and opts.native_fk_generation_entry == null and !opts.native_fk_generation_control) return error.InvalidControlReceiptPosition;
@@ -13646,7 +13663,7 @@ pub const DB = struct {
         // which deliberately bypasses ordinary user-row admission.
         if (self.local_execution.row_policy_gate.currentPhase() != .disabled and !graph_cleanup_maintenance and
             (req.online_source != null or req.restore_staging != null or
-                (req.relational_topology != null and !sql_drop_control) or req.split_transition != null or
+                (req.relational_topology != null and !sql_drop_control and !backup_control) or req.split_transition != null or
                 req.split_checkpoint != null or req.split_replication != null or
                 req.merge_source_transition != null or req.merge_checkpoint != null or
                 req.merge_replication != null or req.merge_page != null or
@@ -27457,14 +27474,28 @@ pub const DB = struct {
         return try self.snapshotInternal(id, true, cancellation, null, expected, false, null);
     }
 
+    fn restorePolicyDigest(self: *const DB, alloc: Allocator) !?[32]u8 {
+        switch (self.core.table_catalog.row_policy_phase) {
+            .disabled => return null,
+            .preparing => return error.RowPolicyCatalogChanged,
+            .active => {
+                const bundle = &(self.local_execution.row_policy_bundle orelse return error.RowPolicyCatalogChanged);
+                if (!bundle.matchesCatalog(self.core.table_catalog)) return error.RowPolicyCatalogChanged;
+                return try @import("../../system_catalog/policies.zig").restoreDigest(alloc, bundle.parsed.value);
+            },
+        }
+    }
+
     /// Seal an exact common-cut owner generation durably. No corpus copy or
     /// hashing is performed while the write fence is held.
     pub fn sealBackupCohort(self: *DB, id: []const u8, expected: @import("relational/integrity/topology.zig").Fence, cancellation: types.CancellationToken) !@import("native_backup_seal.zig").Handle {
         if (comptime storage_engine.enabled) return storage_engine.call("sealBackupCohort", .{ self, id, expected, cancellation });
-        var row_policy_lease = try self.local_execution.row_policy_gate.enterRaw();
-        defer row_policy_lease.release();
-        try validateSnapshotId(id);
         if (expected.role != .backup_snapshot or !expected.namespace.eql(self.core.identity_namespace)) return error.InvalidTopologyFence;
+        var row_policy_lease = try self.local_execution.row_policy_gate.enterBackupRead();
+        defer row_policy_lease.release();
+        if (row_policy_lease.read_phase == .active and self.local_execution.row_policy_authority_secret == null)
+            return error.RowPolicyAuthorityUnavailable;
+        try validateSnapshotId(id);
         const seal = @import("native_backup_seal.zig");
         const name = try seal.nameAlloc(self.alloc, expected);
         defer self.alloc.free(name);
@@ -27477,11 +27508,13 @@ pub const DB = struct {
 
     pub fn exportBackupCohort(self: *DB, handle: @import("native_backup_seal.zig").Handle, id: []const u8, cancellation: types.CancellationToken) !u64 {
         if (comptime storage_engine.enabled) return storage_engine.call("exportBackupCohort", .{ self, handle, id, cancellation });
-        var row_policy_lease = try self.local_execution.row_policy_gate.enterRawRead();
+        if (handle.fence.role != .backup_snapshot or !handle.fence.namespace.eql(self.core.identity_namespace)) return error.InvalidTopologyFence;
+        var row_policy_lease = try self.local_execution.row_policy_gate.enterBackupRead();
         defer row_policy_lease.release();
+        if (row_policy_lease.read_phase == .active and self.local_execution.row_policy_authority_secret == null)
+            return error.RowPolicyAuthorityUnavailable;
         const checkpoint: RowPolicyOutputCheckpoint = .{ .upstream = cancellation, .lease = &row_policy_lease };
         const output_cancellation = checkpoint.token();
-        if (!handle.fence.namespace.eql(self.core.identity_namespace)) return error.IdentityNamespaceMismatch;
         try validateSnapshotId(id);
         try lockAtomicWithCancellation(&self.snapshot_publication_mutex, cancellation);
         defer self.snapshot_publication_mutex.unlock();
@@ -27547,6 +27580,8 @@ pub const DB = struct {
         if (try snapshotPathExists(io, tombstone)) return error.BackupSealReleased;
         var opened = try seal.open(self.alloc, io, root, handle);
         defer opened.deinit();
+        // The live policy may have been disabled since the seal was taken.
+        if (opened.parsed.value.primary.row_policy_digest != null) return error.RowPolicyAuthenticationRequired;
         for (opened.parsed.value.files) |file| {
             try cancellation.check();
             const path = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ root, file.path });
@@ -28600,6 +28635,7 @@ pub const DB = struct {
         // fenced. Its corpus-sized serialization happens only after writers
         // resume and therefore does not extend write unavailability.
         const query_reuse_digest = if (query_cut != null and selected_indexes == null) try self.nativeQueryReuseDigestLocked(self.alloc) else null;
+        const backup_policy = if (backup_seal_only) try self.restorePolicyDigest(self.alloc) else null;
         const primary_origin: ?@import("native_backup_origin.zig").Origin = if (self.root_incarnation == 0) null else blk: {
             var origin_read = try self.core.store.beginProbeTxn();
             defer origin_read.abort();
@@ -28772,6 +28808,7 @@ pub const DB = struct {
                 .artifact_version = primary_snapshot.artifactVersion(),
                 .source_backend = @tagName(self.primary_backend),
                 .origin = primary_origin,
+                .row_policy_digest = backup_policy,
             }, projections[0..projection_count], cancellation);
             try publishSnapshotStaging(io, snapshot_parent, staging_root, snapshot_root);
             published = true;
@@ -29518,6 +29555,9 @@ pub const DB = struct {
         purpose: RestorePurpose,
     ) !void {
         try cancellation.check();
+        if (native_manifest) |manifest| {
+            if (manifest.primary.row_policy_digest != null and purpose == .historical_table) return error.RowPolicyAuthenticationRequired;
+        }
         const shared_io = restore_io orelse if (opts.backend_runtime) |runtime| runtime.filesystemIo() else null;
         const identity_io = if (restore_identity != null)
             shared_io orelse return error.BackendRuntimeIoUnavailable
@@ -29906,7 +29946,11 @@ pub const DB = struct {
         try restoreSnapshotStoreTo(alloc, snapshot_root, path, source_opts, null, io, cancellation, if (native_generation) |*manifest| manifest.value() else null, .{ .identity_preserving = expected_namespace });
         source_opts.open_mode = .query_readonly;
         source_opts.primary_only_readonly = true;
-        return try DB.open(alloc, path, source_opts);
+        var decoder = try DB.open(alloc, path, source_opts);
+        errdefer decoder.close();
+        const expected = if (native_generation) |*manifest| manifest.value().primary.row_policy_digest else null;
+        if (!std.meta.eql(expected, try decoder.restorePolicyDigest(alloc))) return error.RowPolicyCatalogChanged;
+        return decoder;
     }
 
     pub fn restoreSnapshotToDeferredRuntimeRepair(
@@ -51676,6 +51720,10 @@ pub const DB = struct {
         if (next.phase == .canceled) return error.RestoreStagingCanceled;
         if (next.phase == .reserved) return error.RestoreStagingInProgress;
         if (next.phase != .importing) return .{ .arena = arena, .phase = next.phase, .batch = null };
+        const required = try source.restorePolicyDigest(owned);
+        if (next.required_row_policy != null and !std.meta.eql(next.required_row_policy, required))
+            return error.RestoreStagingScopeChanged;
+        next.required_row_policy = required;
         if (!next.source_generation_proofs_complete) {
             const portable = @import("../portable_backup.zig");
             var bootstrap = (try self.readRestoreStagingBootstrap(alloc)) orelse return error.RestoreSourceProofMissing;
@@ -52088,6 +52136,18 @@ pub const DB = struct {
         const encoded = try next.encode(alloc);
         defer alloc.free(encoded);
         try txn.put(staging.key, encoded);
+        // Publish the receipt and block raw access in the same durable step.
+        // No source authority or apply counters cross the identity boundary.
+        const quarantine = phase == .published and next.required_row_policy != null;
+        var catalog_after = self.core.table_catalog;
+        if (quarantine) {
+            if (catalog_after.row_policy_phase != .disabled) return error.RowPolicyCatalogChanged;
+            catalog_after.row_policy_phase = .preparing;
+            catalog_after.restore_policy_required = true;
+            catalog_after.generation +|= 1;
+            const bytes = try catalog_after.encodeDurable();
+            try txn.put(table_catalog_mod.key, bytes.slice());
+        }
         try self.stageRestoreStagingReplicationOutbox(&txn, replication_payload);
         if (replication_lsn) |lsn| {
             var buffer: [replication_applied_lsn_value_len]u8 = undefined;
@@ -52101,6 +52161,10 @@ pub const DB = struct {
         }
         try txn.commit();
         txn_open = false;
+        if (quarantine) {
+            try self.local_execution.row_policy_gate.beginPreparing(.disabled);
+            self.core.table_catalog = catalog_after;
+        }
         self.local_execution.restore_staging_required.store(next.phase != .published, .release);
         self.local_execution.materialized_view_read_only.store(next.phase == .published and if (next.scope.population) |capture| capture.materialized_view_id != null else false, .release);
         try self.core.store.sync(true);

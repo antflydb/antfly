@@ -309,6 +309,23 @@ This machinery is shared by document and typed-row tables. Codec selection and
 integrity validation are plug-ins; admission, common-cut proof, artifact upload,
 progress, cancellation, and publication are one backup/restore lifecycle.
 
+### Restoring a protected table
+
+For [protected native images](native-backup-seals.md#protected-native-images),
+replicated import progress binds the required program digest to the staged
+generation. Metadata counts validated ranges once per owner receipt and
+requires a common digest across the whole table. Cancellation discards the
+temporary requirement. Publication transfers it to the destination table ID.
+
+Catalog visibility and row access have separate conditions. Each owner
+atomically publishes its completion receipt and a non-serving catalog
+marker. The published receipt pins the required program through restart.
+The first policy installation must match that program at metadata and
+at every data owner. The destination issues new owner acknowledgements
+using its own descriptors and policy epoch. See the
+[tenant recovery design](tenant-isolation.md#restoring-shared-data-and-control-state)
+for the operator steps and grant requirements.
+
 ## Durable metadata and efficiency
 
 The staging implementation stores its immutable plan once. Per-owner receipts

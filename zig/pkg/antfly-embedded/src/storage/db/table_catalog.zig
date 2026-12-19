@@ -75,6 +75,9 @@ pub const Catalog = struct {
     /// from a replica's local memory envelope. Local pressure only delays apply.
     transaction_admission_bytes: u64 = default_transaction_admission_bytes,
     row_policy_phase: RowPolicyPhase = .disabled,
+    /// The published restore receipt still pins the first policy program.
+    /// Old owners must reject this catalog until a matching install commits.
+    restore_policy_required: bool = false,
     row_policy_generation: u64 = 0,
     row_policy_catalog_epoch: u64 = 0,
 
@@ -106,6 +109,7 @@ pub const Catalog = struct {
         // Older readers reject the marker. A flipped storage-mode byte on
         // a protected relational catalog cannot turn it into a document.
         if (self.row_policy_phase != .disabled and self.storage_mode == .document) out[49] = 1;
+        out[50] = @intFromBool(self.restore_policy_required);
         std.mem.writeInt(u64, out[56..64], self.row_policy_generation, .little);
         std.mem.writeInt(u64, out[64..72], self.row_policy_catalog_epoch, .little);
         return out;
@@ -170,6 +174,7 @@ pub const Catalog = struct {
             .row_count = row_count,
             .generation = std.mem.readInt(u64, data[32..40], .little),
             .transaction_admission_bytes = std.mem.readInt(u64, data[40..48], .little),
+            .restore_policy_required = version != 2 and data[50] == 1,
             .row_policy_phase = if (version == 2) .disabled else std.enums.fromInt(RowPolicyPhase, data[48]) orelse return error.InvalidTableCatalog,
             .row_policy_generation = if (version == 2) 0 else std.mem.readInt(u64, data[56..64], .little),
             .row_policy_catalog_epoch = if (version == 2) 0 else std.mem.readInt(u64, data[64..72], .little),
@@ -203,12 +208,14 @@ pub const Catalog = struct {
         // high-water mark. Resetting it would allow an old signed view to be
         // replayed after a later re-enable at the same generation.
         if ((catalog.row_policy_generation == 0) != (catalog.row_policy_catalog_epoch == 0) or
-            (catalog.row_policy_phase != .disabled and catalog.row_policy_generation == 0)) return error.InvalidTableCatalog;
+            (catalog.restore_policy_required and catalog.row_policy_phase != .preparing) or
+            (!catalog.restore_policy_required and catalog.row_policy_phase != .disabled and catalog.row_policy_generation == 0)) return error.InvalidTableCatalog;
         // Zero is the initial, durable relational schema epoch, not absence.
         // Generation/catalog epoch above still fence installed policy state.
         const document_policy = catalog.row_policy_phase != .disabled and catalog.storage_mode == .document;
         if (version >= format_version and data[49] != @intFromBool(document_policy)) return error.InvalidTableCatalog;
-        if (version >= format_version) for (data[50..56]) |reserved| {
+        if (version >= format_version and data[50] > 1) return error.InvalidTableCatalog;
+        if (version >= format_version) for (data[51..56]) |reserved| {
             if (reserved != 0) return error.InvalidTableCatalog;
         };
         if (catalog.transaction_admission_bytes == 0) return error.InvalidTableCatalog;

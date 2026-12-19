@@ -22894,9 +22894,25 @@ pub const RaftApplyStore = struct {
         } else if (!request.enable) return error.RowPolicyCatalogChanged;
         if (request.enable) {
             const records = try system_catalog_storage.loadPolicies(a, &txn, group_id);
+            var selected: std.ArrayList(sql_policies.Record) = .empty;
             for (records) |record| if (record.table_id == request.table_id) {
                 if (record.schema_version != identity.version or !std.mem.eql(u8, &record.schema_digest, &identity.digest)) return error.RowPolicyCatalogChanged;
+                if (prior == null) try selected.append(a, record);
             };
+            if (prior == null) {
+                var buf: [160]u8 = undefined;
+                if (try stagingGet(&txn, try system_catalog_storage.restoredPolicyKey(&buf, group_id, request.table_id)) != null)
+                    _ = try system_catalog_storage.verifyRestoredPolicy(a, &txn, group_id, .{
+                        .table_id = request.table_id,
+                        .schema_version = identity.version,
+                        .schema_digest = identity.digest,
+                        .policy_generation = 1,
+                        .catalog_epoch = try std.math.add(u64, meta.revision, 1),
+                        .phase = .pending_install,
+                        .records = selected.items,
+                        .settings = try system_catalog_storage.loadSettings(a, &txn, group_id),
+                    });
+            }
         }
         const publication: sql_policies.Publication = .{
             .table_id = request.table_id,
@@ -37822,6 +37838,14 @@ pub const RaftApplyStore = struct {
                     else => return err,
                 };
                 const table = try decodeTableRecord(alloc, table_bytes);
+                // The catalog lock and the policy stamp must describe one cut.
+                // After admission the existing cohort lock serializes policy DDL.
+                if (proof.required_policy) |expected| {
+                    if (proof.schema_only or candidate.artifact_format != .native) return;
+                    const stamp = (try system_catalog_storage.loadPolicyPublicationStamp(alloc, txn, group_id, proof.table_id)) orelse return;
+                    if (stamp.phase != .active or stamp.table_id != proof.table_id or stamp.generation != expected.generation or
+                        stamp.catalog_epoch != expected.catalog_epoch) return;
+                }
                 if (proof.schema_only != (candidate.artifact_format == .native and (if (table.sql_persistence) |native| native.kind == .unlogged else false))) return;
                 if (proof.manifest_definition) |expected| if (!std.mem.eql(u8, &expected, &cohort.manifestDefinition(table.name, table.description, table.schema_json, table.read_schema_json, table.indexes_json, table.replication_sources_json))) return;
                 var source_triggers = try trigger_catalog.schemaState(alloc, table);
@@ -43371,6 +43395,29 @@ pub const RaftApplyStore = struct {
         return if (record.identity) |identity| try alloc.dupe(u8, &identity) else null;
     }
 
+    // The owner validation receipt covers this digest. Accumulate agreement
+    // by table while the target remains hidden; cancellation discards it.
+    fn restorePolicyStageKey(buf: []u8, group: u64, id: restore_staging.Id, table: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:restore_staging:{d}:row-policy:{s}:{d}", .{ group, std.fmt.bytesToHex(id, .lower), table });
+    }
+
+    fn stageRestorePolicy(txn: *docstore.DocStore.Txn, group: u64, command: restore_staging.Command, table: u64) !bool {
+        const required = command.receipt.?.required_row_policy orelse return true;
+        if (command.action != .validated) return false;
+        var buf: [192]u8 = undefined;
+        const key = try restorePolicyStageKey(&buf, group, command.id, table);
+        var record: [40]u8 = undefined;
+        @memcpy(record[0..32], &required);
+        var count: u64 = 0;
+        if (try stagingGet(txn, key)) |prior| {
+            if (prior.len != record.len or !std.mem.eql(u8, prior[0..32], &required)) return false;
+            count = std.mem.readInt(u64, prior[32..40], .little);
+        }
+        std.mem.writeInt(u64, record[32..40], try std.math.add(u64, count, 1), .little);
+        try txn.put(key, &record);
+        return true;
+    }
+
     fn writeRestoreReceipt(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, key: []const u8, command: restore_staging.Command) !void {
         const receipt = command.receipt.?;
         const native = if (receipt.native_empty_acceptance != null) try receipt.encodeDurable(self.alloc) else null;
@@ -44230,6 +44277,7 @@ pub const RaftApplyStore = struct {
                 try txn.put(population_key, encoded);
             } else if (receipt.population != null) return true;
         }
+        if (!try stageRestorePolicy(txn, group, command, binding.table_id)) return true;
         try self.writeRestoreReceipt(txn, key, command);
         progress.completed_owners += 1;
         if (phase == .importing and progress.completed_owners == binding.total_owners) {
@@ -45145,6 +45193,12 @@ pub const RaftApplyStore = struct {
                             try txn.put(population_key, encoded);
                         } else if (receipt.population != null) return;
                     }
+                    if (receipt.required_row_policy != null) {
+                        const table_id = outer: for (job.value.plan.targets) |target| {
+                            for (target.ranges) |range| if (range.group_id == receipt.group_id) break :outer target.table.table_id;
+                        } else return;
+                        if (!try stageRestorePolicy(txn, group_id, command, table_id)) return;
+                    }
                     try self.writeRestoreReceipt(txn, receipt_key, command);
                     next.completed_owners += 1;
                     if (command.action == .imported and next.completed_owners == total) {
@@ -45413,6 +45467,16 @@ pub const RaftApplyStore = struct {
                     try @import("../trigger_restore_claims.zig").release(catalog_arena.allocator(), txn, group_id, job.value.plan);
                     for (job.value.plan.targets) |target| {
                         var key_buf: [catalog_name_key_buffer_bytes]u8 = undefined;
+                        const policy_key = try restorePolicyStageKey(&key_buf, group_id, command.id, target.table.table_id);
+                        if (try stagingGet(txn, policy_key)) |record| {
+                            if (command.action == .publish) {
+                                if (record.len != 40 or std.mem.readInt(u64, record[32..40], .little) != target.ranges.len)
+                                    return error.InvalidRestoreStaging;
+                                var buf: [160]u8 = undefined;
+                                try txn.put(try system_catalog_storage.restoredPolicyKey(&buf, group_id, target.table.table_id), record[0..32]);
+                            }
+                            try txn.delete(policy_key);
+                        }
                         for (target.ranges) |range| {
                             if (command.action == .finish_cancel)
                                 try self.removeCanceledRestorePlacementsTxn(catalog_arena.allocator(), txn, group_id, range.group_id, command.id, job.value.plan_digest);
