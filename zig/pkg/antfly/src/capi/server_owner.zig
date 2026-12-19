@@ -959,6 +959,22 @@ pub fn createStorageOwnerContext(services: kernel_runtime_services.Request) !*St
     return context;
 }
 
+pub fn storageOwnerContextCheckpointRelay(context: ?*anyopaque, target: *anyopaque, wake: ?*const fn (*anyopaque) callconv(.c) void) callconv(.c) kernel_owner_abi.Status {
+    const owner = asStorageOwnerContext(context) orelse return .invalid_argument;
+    const signal = &owner.resources.resource_manager.dense_checkpoint_ready;
+    if (wake) |callback| {
+        owner.acquire();
+        signal.attachRelay(owner.alloc, target, callback) catch |err| {
+            owner.release();
+            return if (err == error.OutOfMemory) .out_of_memory else .busy;
+        };
+    } else {
+        if (!signal.detachRelay(owner.alloc, target)) return .invalid_argument;
+        owner.release();
+    }
+    return .ok;
+}
+
 pub fn storageOwnerContextStopPhysicalMaintenance(context: ?*anyopaque) callconv(.c) void {
     const owner_context = asStorageOwnerContext(context) orelse return;
     owner_context.resources.resource_manager.physical_maintenance_stopping.store(true, .release);

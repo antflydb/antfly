@@ -84,6 +84,7 @@ comptime {
     exportInternal(&storage_kernel_exports.storageOwnerContextCreate, "antfly_storage_context_create");
     exportInternal(&storage_kernel_exports.storageOwnerContextCreateWithRuntime, "antfly_storage_context_create_with_runtime");
     exportInternal(&storage_kernel_exports.storageOwnerContextDestroy, "antfly_storage_context_destroy");
+    exportInternal(&storage_kernel_exports.storageOwnerContextCheckpointRelay, "antfly_storage_context_checkpoint_relay");
     exportInternal(&storage_kernel_exports.storageOwnerContextStopPhysicalMaintenance, "antfly_storage_context_stop_physical_maintenance");
     exportInternal(&storage_kernel_exports.storageContextAttachInferenceProvider, "antfly_storage_context_attach_inference_provider");
     exportInternal(&storage_kernel_exports.storageOwnerContextConfigureSecrets, "antfly_storage_context_configure_secrets");

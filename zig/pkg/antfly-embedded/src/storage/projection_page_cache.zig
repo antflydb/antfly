@@ -28,10 +28,12 @@ pub const Cache = struct {
         offset: usize = 0,
         probation_file: u64 = 0,
         probation_offset: usize = 0,
+        exact_history: [4]u64 = @splat(0),
         bytes: ?[]u8 = null,
         valid: usize = 0,
         reservation: ?resources.Reservation = null,
         borrowers: usize = 0,
+        filling: bool = false,
     };
     manager: *resources.ResourceManager,
     metadata: resources.Reservation,
@@ -52,11 +54,15 @@ pub const Cache = struct {
         return self;
     }
 
-    fn entry(self: *Cache, file: u64, offset: usize) *Entry {
+    fn fingerprint(file: u64, offset: usize) u64 {
         var key: [16]u8 = undefined;
         std.mem.writeInt(u64, key[0..8], file, .little);
         std.mem.writeInt(u64, key[8..16], @intCast(offset), .little);
-        return &self.entries[@intCast(std.hash.Wyhash.hash(0, &key) & (slot_count - 1))];
+        return std.hash.Wyhash.hash(0, &key);
+    }
+
+    fn entry(self: *Cache, file: u64, offset: usize) *Entry {
+        return &self.entries[@intCast(fingerprint(file, offset) & (slot_count - 1))];
     }
 
     pub const Lookup = enum { hit, miss, admit };
@@ -86,17 +92,43 @@ pub const Cache = struct {
         return .{ .slot = slot, .bytes = bytes[within..][0..len] };
     }
     pub fn copy(self: *Cache, file: u64, offset: usize, within: usize, out: []u8) Lookup {
-        const slot = self.entry(file, offset);
+        return self.lookup(file, offset, within, out, false);
+    }
+
+    pub fn copyExact(self: *Cache, file: u64, offset: usize, out: []u8) Lookup {
+        return self.lookup(file, offset, 0, out, true);
+    }
+
+    fn lookup(self: *Cache, file: u64, offset: usize, within: usize, out: []u8, comptime exact: bool) Lookup {
+        const hash = fingerprint(file, offset);
+        const slot = &self.entries[@intCast(hash & (slot_count - 1))];
         if (!slot.mutex.tryLock()) return .miss;
         defer slot.mutex.unlock();
         if (slot.bytes) |bytes| {
             if (slot.file == file and slot.offset == offset and within <= slot.valid and out.len <= slot.valid - within) {
                 @memcpy(out, bytes[within..][0..out.len]);
+                if (exact) slot.exact_history = @splat(0);
                 _ = self.hits.fetchAdd(1, .monotonic);
                 return .hit;
             }
         }
         _ = self.misses.fetchAdd(1, .monotonic);
+        if (exact) {
+            // A single probation key never admits alternating offsets. Remember
+            // a short miss history until a hit protects the resident payload.
+            // A hash collision can only invite a fill. A hit still needs the
+            // immutable file identity, offset, length and caller's checksum.
+            const tag = if (hash == 0) 1 else hash;
+            const repeated = std.mem.indexOfScalar(u64, &slot.exact_history, tag) != null;
+            if (repeated) {
+                slot.exact_history = @splat(0);
+                return .admit;
+            }
+            const history = &slot.exact_history;
+            std.mem.copyBackwards(u64, history[1..], history[0 .. history.len - 1]);
+            history[0] = tag;
+            return .miss;
+        }
         const repeated = slot.probation_file == file and slot.probation_offset == offset;
         slot.probation_file = file;
         slot.probation_offset = offset;
@@ -104,26 +136,56 @@ pub const Cache = struct {
     }
 
     pub fn put(self: *Cache, file: u64, offset: usize, bytes: []const u8) void {
-        std.debug.assert(bytes.len <= page_size);
+        self.putSized(file, offset, bytes, page_size);
+    }
+
+    // Exact reranks consume only the located bytes. On 4 KiB hosts a 768-D
+    // float32 payload needs one physical page rather than four. Do not
+    // undercharge hosts whose minimum allocation exceeds the slot budget.
+    pub fn putExact(self: *Cache, file: u64, offset: usize, bytes: []const u8) void {
+        if (bytes.len == 0 or bytes.len > page_size) return;
+        self.putSized(file, offset, bytes, std.mem.alignForward(usize, bytes.len, std.heap.pageSize()));
+    }
+
+    fn putSized(self: *Cache, file: u64, offset: usize, bytes: []const u8, capacity: usize) void {
+        std.debug.assert(bytes.len <= capacity);
+        if (capacity > page_size or std.heap.pageSize() > page_size) return;
         const slot = self.entry(file, offset);
         if (!slot.mutex.tryLock()) return;
-        if (slot.borrowers != 0) {
+        if (slot.borrowers != 0 or slot.filling) {
             slot.mutex.unlock();
             return;
         }
         if (slot.bytes) |destination| {
-            @memcpy(destination[0..bytes.len], bytes);
-            slot.file = file;
-            slot.offset = offset;
-            slot.valid = bytes.len;
-            slot.mutex.unlock();
-            return;
+            if (destination.len >= bytes.len) {
+                @memcpy(destination[0..bytes.len], bytes);
+                slot.file = file;
+                slot.offset = offset;
+                slot.valid = bytes.len;
+                slot.mutex.unlock();
+                return;
+            }
         }
+        // One allocator per slot, even when concurrent queries observe the
+        // same miss. A full projection page can replace a smaller vector.
+        slot.filling = true;
+        const old = slot.bytes;
+        var previous = slot.reservation;
+        slot.bytes = null;
+        slot.reservation = null;
         slot.mutex.unlock();
-        // Best-effort, non-reclaiming admission outside the cache lock. A miss
-        // must always remain serviceable when the host memory budget is full.
-        var reservation = self.manager.reserveImmediate(.hbc_node_metadata_cache, page_size) catch return;
-        const destination = std.heap.page_allocator.alloc(u8, page_size) catch {
+        defer {
+            while (!slot.mutex.tryLock()) std.atomic.spinLoopHint();
+            slot.filling = false;
+            slot.mutex.unlock();
+        }
+        if (old) |owned| {
+            std.heap.page_allocator.free(owned);
+            previous.?.release();
+            _ = self.resident.fetchSub(owned.len, .monotonic);
+        }
+        var reservation = self.manager.reserveImmediate(.hbc_node_metadata_cache, capacity) catch return;
+        const destination = std.heap.page_allocator.alloc(u8, capacity) catch {
             reservation.release();
             return;
         };
@@ -133,18 +195,13 @@ pub const Cache = struct {
             return;
         }
         defer slot.mutex.unlock();
-        if (slot.bytes != null) {
-            std.heap.page_allocator.free(destination);
-            reservation.release();
-            return;
-        }
         @memcpy(destination[0..bytes.len], bytes);
         slot.bytes = destination;
         slot.reservation = reservation;
         slot.file = file;
         slot.offset = offset;
         slot.valid = bytes.len;
-        _ = self.resident.fetchAdd(page_size, .monotonic);
+        _ = self.resident.fetchAdd(capacity, .monotonic);
     }
 
     pub fn reclaim(ptr: *anyopaque, target: u64) u64 {
@@ -162,12 +219,13 @@ pub const Cache = struct {
             slot.bytes = null;
             slot.reservation = null;
             slot.probation_file = 0;
+            slot.exact_history = @splat(0);
             slot.mutex.unlock();
             if (bytes) |owned| {
                 std.heap.page_allocator.free(owned);
                 reservation.?.release();
-                freed += page_size;
-                _ = self.resident.fetchSub(page_size, .monotonic);
+                freed += owned.len;
+                _ = self.resident.fetchSub(owned.len, .monotonic);
             }
         }
         _ = self.reclaimed.fetchAdd(freed, .monotonic);
@@ -220,4 +278,99 @@ test "projection page leases prevent overwrite and reclamation until the last re
     second.deinit();
     try std.testing.expectEqual(@as(u64, page_size), Cache.reclaim(cache, page_size));
     try std.testing.expect(cache.borrow(1, 0, 0, 3) == null);
+}
+
+test "projection page cache grows an exact slot only after readers finish" {
+    if (std.heap.pageSize() > page_size) return error.SkipZigTest;
+    var manager = resources.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    const cache = try Cache.create(&manager);
+    defer cache.deinit();
+    const vector: [3072]u8 = @splat(1);
+    const full: [page_size]u8 = @splat(2);
+    cache.putExact(1, 0, &vector);
+    try std.testing.expectEqual(std.mem.alignForward(usize, vector.len, std.heap.pageSize()), cache.resident.load(.monotonic));
+    var reader = cache.borrow(1, 0, 0, vector.len).?;
+    cache.put(1, 0, &full);
+    try std.testing.expectEqualSlices(u8, &vector, reader.bytes);
+    try std.testing.expectEqual(0, Cache.reclaim(cache, 1));
+    reader.deinit();
+    cache.put(1, 0, &full);
+    try std.testing.expectEqual(page_size, cache.resident.load(.monotonic));
+    var last: [1]u8 = undefined;
+    try std.testing.expectEqual(.hit, cache.copy(1, 0, page_size - 1, &last));
+    try std.testing.expectEqual(2, last[0]);
+    try std.testing.expectEqual(page_size, Cache.reclaim(cache, 1));
+    try std.testing.expectEqual(0, cache.resident.load(.monotonic));
+}
+
+test "projection page cache repeated exact reranks survive probation collisions" {
+    if (std.heap.pageSize() > page_size) return error.SkipZigTest;
+    var manager = resources.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    const cache = try Cache.create(&manager);
+    defer cache.deinit();
+    // 32 fixed queries with 124 distinct 1536-D candidates apiece. Replay
+    // identical addresses with legacy single-key and exact probation.
+    const candidates = 32 * 124;
+    var legacy: usize = 0;
+    var revised: usize = 0;
+    var vector: [1536 * 4]u8 = @splat(0);
+    var out: [vector.len]u8 = undefined;
+    inline for (.{ false, true }) |exact| {
+        for (0..4) |pass| {
+            var hits: usize = 0;
+            for (0..candidates) |id| {
+                const offset = id * vector.len;
+                std.mem.writeInt(u64, vector[0..8], id, .little);
+                switch (if (exact) cache.copyExact(1, offset, &out) else cache.copy(1, offset, 0, &out)) {
+                    .hit => {
+                        try std.testing.expectEqualSlices(u8, &vector, &out);
+                        hits += 1;
+                    },
+                    .miss => {},
+                    .admit => {
+                        try std.testing.expect(pass != 0);
+                        cache.putExact(1, offset, &vector);
+                    },
+                }
+            }
+            if (pass == 3) {
+                if (exact) revised = hits else legacy = hits;
+            }
+        }
+        const used = cache.resident.load(.monotonic);
+        try std.testing.expect(used <= slot_count * page_size);
+        try std.testing.expectEqual(used, Cache.reclaim(cache, std.math.maxInt(u64)));
+        try std.testing.expectEqual(.miss, cache.copyExact(1, 0, &out));
+        _ = Cache.reclaim(cache, std.math.maxInt(u64));
+    }
+    std.debug.print("exact rerank cache candidates={d} legacy_hits={d} revised_hits={d}\n", .{ candidates, legacy, revised });
+    try std.testing.expect(revised > 2 * legacy);
+}
+
+test "projection page cache exact probation protects hot offsets and replaces stale occupants" {
+    if (std.heap.pageSize() > page_size) return error.SkipZigTest;
+    var manager = resources.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    const cache = try Cache.create(&manager);
+    defer cache.deinit();
+    var other: usize = 1;
+    while (cache.entry(1, other) != cache.entry(1, 0)) : (other += 1) {}
+    var out: [1]u8 = undefined;
+    try std.testing.expectEqual(.miss, cache.copyExact(1, 0, &out));
+    try std.testing.expectEqual(.miss, cache.copyExact(1, other, &out));
+    try std.testing.expectEqual(.admit, cache.copyExact(1, 0, &out));
+    cache.putExact(1, 0, "a");
+    for (0..4) |_| {
+        try std.testing.expectEqual(.miss, cache.copyExact(1, other, &out));
+        try std.testing.expectEqual(.hit, cache.copyExact(1, 0, &out));
+        try std.testing.expectEqualStrings("a", &out);
+    }
+    try std.testing.expectEqual(.miss, cache.copyExact(1, other, &out));
+    try std.testing.expectEqual(.admit, cache.copyExact(1, other, &out));
+    cache.putExact(1, other, "b");
+    try std.testing.expectEqual(.miss, cache.copyExact(1, 0, &out));
+    try std.testing.expectEqual(.hit, cache.copyExact(1, other, &out));
+    try std.testing.expectEqualStrings("b", &out);
 }
