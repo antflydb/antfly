@@ -511,22 +511,46 @@ pub const RestoreWorkProfile = struct {
         self.started = now;
     }
 
+    // One manager snapshot per phase. These are shared reservation counters,
+    // not allocations attributable only to the restore or additions to RSS.
+    fn reservations(db: *db_mod.DB, buffer: []u8) []const u8 {
+        const manager = db.core.index_manager.resource_manager orelse return "";
+        const stats = manager.snapshot();
+        var out = std.Io.Writer.fixed(buffer);
+        out.print(" reserved={d} reserved_peak={d}", .{ stats.memory.used_bytes, stats.memory.peak_bytes }) catch unreachable;
+        const Slice = @import("../resource_manager.zig").Slice;
+        inline for ([_]Slice{
+            .lite_native_page_cache,     .lite_native_link_cache,               .lite_docstore_snapshot_cache,
+            .hbc_node_metadata_cache,    .dense_apply_working_set,              .dense_repair_working_set,
+            .dense_source_payload_state, .dense_vector_block_build_working_set, .sparse_apply_working_set,
+            .full_text_pending_segments, .full_text_build_working_set,          .text_merge_buffers,
+        }) |slice| {
+            const slice_stats = stats.slices[@backingInt(slice)];
+            out.print(" {s}={d} {s}_peak={d}", .{ @tagName(slice), slice_stats.used_bytes, @tagName(slice), slice_stats.peak_bytes }) catch unreachable;
+        }
+        return out.buffered();
+    }
+
     pub fn mark(self: *RestoreWorkProfile, db: *db_mod.DB, comptime label: []const u8) void {
         if (self.started == 0) return;
         if (self.phases) {
+            const elapsed = platform_time.monotonicNs() -| self.started;
+            const memory = @import("antfly_platform").process_memory.pressureSnapshot();
+            var buffer: [2048]u8 = undefined;
+            const counters = reservations(db, &buffer);
+            const prefix = "antfly_lite_restore phase={s} ns={d} rss_bytes={d} peak_rss_bytes={d} file_bytes=null{s}";
+            const args = .{ label, elapsed, memory.resident_bytes, memory.peak_resident_bytes, counters };
             if (comptime std.mem.eql(u8, label, "runUntilIdle")) {
-                const elapsed = platform_time.monotonicNs() -| self.started;
-                const memory = @import("antfly_platform").process_memory.pressureSnapshot();
                 const merges = db.snapshotTextMergeStats();
-                std.debug.print("antfly_lite_restore phase={s} ns={d} rss_bytes={d} peak_rss_bytes={d} file_bytes=null completed_merges={d} failed_merges={d} skipped_stale_merges={d} deferred_for_pressure={d} pending_segments={d} merge_input_bytes={d} merge_output_bytes={d} merge_peak_task_alloc_bytes={d}\n", .{
-                    label,                   elapsed,                        memory.resident_bytes,           memory.peak_resident_bytes,
+                std.debug.print(prefix ++ " completed_merges={d} failed_merges={d} skipped_stale_merges={d} deferred_for_pressure={d} pending_segments={d} merge_input_bytes={d} merge_output_bytes={d} merge_peak_task_alloc_bytes={d}\n", args ++ .{
                     merges.completed_merges, merges.failed_merges,           merges.skipped_stale_merges,     merges.deferred_for_pressure,
                     merges.pending_segments, merges.merge_input_bytes_total, merges.merge_output_bytes_total, merges.merge_peak_task_alloc_bytes,
                 });
-                self.started = platform_time.monotonicNs();
-                return;
+            } else {
+                std.debug.print(prefix ++ "\n", args);
             }
-            return self.sample(label, null);
+            self.started = platform_time.monotonicNs();
+            return;
         }
         const now = platform_time.monotonicNs();
         const stats = db.core.index_manager.snapshotLsmWriteStats();

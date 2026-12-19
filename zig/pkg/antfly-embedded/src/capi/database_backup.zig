@@ -599,7 +599,7 @@ fn applyImage(db: *h.db_mod.DB, alloc: std.mem.Allocator, image: Image, comptime
         .activate => try db.activateStagedEmbeddedImage(identity),
         .stage_and_activate => try db.importEmbeddedImageIntoUnpublishedEmpty(alloc, reader, identity),
     }
-    profile.markTime("activate_image");
+    profile.mark(db, "activate_image");
     try lite_restore.finalizeRestoredLiteDb(alloc, db);
     if (require_indexes and db.core.index_manager.hasLoadFailures()) return error.RestoreProjectionCorrupt;
     if (db.core.relational_indexes.acquire()) |snapshot| {

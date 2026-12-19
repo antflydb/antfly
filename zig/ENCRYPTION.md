@@ -1505,6 +1505,45 @@ python3 scripts/bench/embedded_archive_restore.py restore "$FIXTURE" \
   --max-peak-rss-bytes 2147483648 --max-cold-reopen-rss-bytes 1073741824
 ```
 
+Two alternating pairs on a fresh archive (`52fd25d75505`) tested
+metadata-only page caching for the private writer and its snapshot reader.
+The default policy (`8bed4df69d52`) used 875 and 942 MiB through close.
+The experimental build (`eba7c35a2859`) used 1,039 and 899 MiB. Median
+CPU time increased from 14.39 to 15.90 seconds. All four restores passed
+isolated verification. The private generation keeps the default policy
+because the experiment did not establish a memory improvement.
+
+### Comparing restore reservations and process memory
+
+With `ANTFLY_LITE_RESTORE_PROFILE=1`, database phases include a snapshot
+of the shared resource manager when one is available. The benchmark
+places these counters under `restore_phases[].reservations`. The
+`reserved` entry covers total managed memory. The named entries describe
+individual budgets, including Lite page and link caches, dense and sparse
+apply work, and text merge buffers. All values are bytes. Peaks are
+cumulative over the manager lifetime and can include other owners. Do
+not sum independent peaks or subtract reservations from process RSS
+to estimate a leak.
+
+Stripped ReleaseFast SDK `45b2316d4da7` repeated the 32,768-row mixed
+workload on encrypted APFS (archive `f6bdc50cdb6c`). Restore through close
+took 70.52 seconds. The isolated reader peaked at 293 MiB. All searches
+and row checks passed without native errors or worker retries.
+
+| Phase completed | Current RSS (MiB) | Peak RSS (MiB) | Current reservations (MiB) | Peak reservations (MiB) |
+|---|---:|---:|---:|---:|
+| Image activation | 348 | 348 | 62.2 | 69.6 |
+| Dense rebuild | 714 | 717 | 68.0 | 76.4 |
+| Sparse rebuild | 876 | 879 | 71.8 | 76.4 |
+| Index drain | 893 | 1,013 | 67.7 | 296.8 |
+
+The native page cache peaked at 64 MiB before dense rebuild and did
+not exceed that peak. Dense apply reservations peaked at 3.4 MiB.
+The reservation counters therefore explain little of the RSS growth
+during vector rebuild. Further measurements need to distinguish live
+allocations, allocator retention and resident file mappings before
+setting production memory limits.
+
 ### Vector rebuild payload limits
 
 Dense and sparse rebuilds flush pending writes before the next payload

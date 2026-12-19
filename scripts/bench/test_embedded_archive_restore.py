@@ -529,3 +529,26 @@ def test_cold_limit_requires_positive_budget_and_reader(monkeypatch, extra):
     with pytest.raises(SystemExit) as error:
         bench.main()
     assert error.value.code == 2
+
+
+def test_profile_keeps_manager_reservations_separate_from_rss():
+    from embedded_archive_restore import RESERVATIONS
+
+    counters = " ".join(f"{key}=5 {key}_peak=10" for key in RESERVATIONS)
+    sample = profile().replace(
+        "phase=activate_image", f"phase=activate_image {counters}"
+    )
+    phases = parse_profile(sample)
+    assert "reservations" not in phases[1]
+    assert phases[3]["peak_rss_bytes"] == 9
+    assert phases[3]["reservations"]["dense_apply_working_set"] == {
+        "used_bytes": 5,
+        "peak_bytes": 10,
+    }
+    for broken in (
+        "",
+        "dense_apply_working_set_peak=4",
+        "dense_apply_working_set_peak=-1",
+    ):
+        with pytest.raises(ValueError, match="reservation counter"):
+            parse_profile(sample.replace("dense_apply_working_set_peak=10", broken))

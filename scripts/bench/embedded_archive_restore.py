@@ -355,6 +355,23 @@ def restore(root, destination=None, file_keyring=None):
         }
 
 
+RESERVATIONS = (
+    "reserved",
+    "lite_native_page_cache",
+    "lite_native_link_cache",
+    "lite_docstore_snapshot_cache",
+    "hbc_node_metadata_cache",
+    "dense_apply_working_set",
+    "dense_repair_working_set",
+    "dense_source_payload_state",
+    "dense_vector_block_build_working_set",
+    "sparse_apply_working_set",
+    "full_text_pending_segments",
+    "full_text_build_working_set",
+    "text_merge_buffers",
+)
+
+
 def parse_profile(stderr):
     """Keep nested index measurements in execution order, including retries."""
     events = []
@@ -371,6 +388,21 @@ def parse_profile(stderr):
             if not value.isdecimal():
                 raise ValueError(f"invalid restore profile counter {key}")
             event[key] = int(value)
+        # A snapshot belongs to the shared manager. Its high water marks
+        # span phases and are independent of the resident process peak.
+        if any(key in fields or key + "_peak" in fields for key in RESERVATIONS):
+            snapshot = {}
+            for key in RESERVATIONS:
+                used = fields.get(key, "")
+                peak = fields.get(key + "_peak", "")
+                if (
+                    not used.isdecimal()
+                    or not peak.isdecimal()
+                    or int(used) > int(peak)
+                ):
+                    raise ValueError(f"invalid restore reservation counter {key}")
+                snapshot[key] = {"used_bytes": int(used), "peak_bytes": int(peak)}
+            event["reservations"] = snapshot
         # Older libraries omit the entire merge sample. A partial sample
         # cannot establish how much merge work a trial actually performed.
         counters = (

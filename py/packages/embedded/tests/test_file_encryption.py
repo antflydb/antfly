@@ -387,6 +387,34 @@ def test_lite_restore_profile_is_opt_in_and_reports_only_completed_phases(requir
             assert marker not in line and str(tmp_path) not in line
             fields = dict(pair.split("=", 1) for pair in line.split()[1:])
             counters = {"ns", "rss_bytes", "peak_rss_bytes"}
+            if fields["phase"] in {
+                "activate_image",
+                "rebuildDenseIndexesForTargetCoverage",
+                "rebuildSparseIndexesForTargetCoverage",
+                "rebuildGraphIndexesForTargetCoverage",
+                "replayGeneratedEnrichmentsFromStoredDocs",
+                "runUntilIdle",
+                "sync",
+                "syncIndexes",
+            }:
+                reservations = {
+                    "reserved",
+                    "lite_native_page_cache",
+                    "lite_native_link_cache",
+                    "lite_docstore_snapshot_cache",
+                    "hbc_node_metadata_cache",
+                    "dense_apply_working_set",
+                    "dense_repair_working_set",
+                    "dense_source_payload_state",
+                    "dense_vector_block_build_working_set",
+                    "sparse_apply_working_set",
+                    "full_text_pending_segments",
+                    "full_text_build_working_set",
+                    "text_merge_buffers",
+                }
+                for key in reservations:
+                    counters.update((key, key + "_peak"))
+                    assert 0 <= int(fields[key]) <= int(fields[key + "_peak"])
             if fields["phase"] == "runUntilIdle":
                 counters.update(
                     {
