@@ -447,6 +447,13 @@ pub const StatementSplitBase = struct {
     ranges: []const @import("statement_frontier.zig").Base.Range,
 };
 
+pub const SplitBasis = struct {
+    activation: [32]u8,
+    generation: u64,
+    active: bool,
+    ranges: u64,
+};
+
 pub const StatementSplitStepCheck = struct {
     require_unfrozen: bool = false,
     freeze: ?[32]u8 = null,
@@ -652,6 +659,7 @@ pub const CatalogProjectionRequest = union(enum) {
     statement_split_page: u64,
     // Return raw SSD1 bytes, empty if absent. Delivery prefixes the
     // historical 32-byte public key. Partition keys need not be UTF-8.
+    statement_split_basis: u64,
     statement_split_base: struct { table: u64, ids: []const u64 },
     statement_split_freeze: u64,
     statement_split_decision: u64,

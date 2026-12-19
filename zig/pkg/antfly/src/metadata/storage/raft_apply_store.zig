@@ -16299,6 +16299,10 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
             try apply_step(a, &receiver, group, active_digest, initial_fence.generation + 1, null, record, .prepare);
             try std.testing.expectEqualDeep(initial_fence, try receiver.getTableTransitionFence(group, 9));
             try apply_step(a, &receiver, group, active_digest, initial_fence.generation, null, record, .prepare);
+            const basis = (try receiver.statementSplitBasis(group, 9, .{})).?;
+            try std.testing.expect(basis.active);
+            try std.testing.expectEqual(active_digest, basis.activation);
+            try std.testing.expectEqual(split.fence_generation, basis.generation);
             const admitted = try receiver.getTableTransitionFence(group, 9);
             try std.testing.expectEqual(split.fence_generation, admitted.generation);
             try std.testing.expectEqual(1, admitted.active_count);
@@ -35984,6 +35988,23 @@ pub const RaftApplyStore = struct {
 
     // Read the activation, decision, fence and exact transition in one
     // metadata snapshot. A Raft apply index can also name a stale no-op.
+    // Reconciliation only needs the CAS inputs. Never discover owners or
+    // contact a peer while the caller holds the catalog mutation gate.
+    pub fn statementSplitBasis(self: *RaftApplyStore, group: u64, table: u64, budget: StatementBudget) !?apply_contract.SplitBasis {
+        try budget.checkpoint();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var buf: [192]u8 = undefined;
+        const bytes = try stagingGet(&txn, try statementActivationKey(&buf, group, table)) orelse return null;
+        const active = try StatementActivationReceipt.read(bytes) orelse return null;
+        if (active.table != table or !try metadataIncarnationMatchesTxn(&txn, group, active.incarnation)) return error.InvalidTableTransitionFence;
+        if (try stagingGet(&txn, try statementSplitDecisionKey(&buf, group, table)) != null) return null;
+        const fence = try self.loadTableTransitionFenceTxn(&txn, group, table);
+        if (fence.active_count > 1) return null;
+        try budget.checkpoint();
+        return .{ .activation = active.digest, .generation = fence.generation, .active = fence.active_count == 1, .ranges = fence.range_membership.count };
+    }
+
     pub fn statementSplitMatches(self: *RaftApplyStore, group: u64, expected: apply_contract.StatementSplitStepCheck, budget: StatementBudget) !bool {
         try budget.checkpoint();
         var txn = try self.store.beginReadTxn();

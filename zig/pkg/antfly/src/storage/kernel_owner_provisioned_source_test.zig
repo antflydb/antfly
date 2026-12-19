@@ -4415,6 +4415,9 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
                 try std.testing.expectError(error.InvalidTimelineBaseline, fixtureSuccessor(.check, held, install, next, &.{parent}, wrong));
             }
             if (phase == 1) {
+                // Ready replay validates all three commitments, including
+                // on a reopened owner with unchanged progress counters.
+                try std.testing.expectEqualDeep(parent, (try held.replayHead(timeline.lineage, bounds)).?);
                 try std.testing.expectEqualDeep(parent, try readFixtureParent(held, timeline.lineage, bounds));
                 try std.testing.expectError(if (shrink) error.InvalidTimelineOwner else error.InvalidTimelineBaseline, fixtureSuccessor(.verify, held, install, next, &.{parent}, receiver));
             }

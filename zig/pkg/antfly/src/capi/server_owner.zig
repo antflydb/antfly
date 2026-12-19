@@ -2876,7 +2876,7 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.statementBase(group_id, input.incarnation, input.table, input.ids, ranges, budget) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
-                .statement_split_base, .statement_pending_page, .statement_activation_matches, .statement_split_page, .statement_split_freeze, .statement_split_decision, .statement_split_delivery, .statement_split_matches, .statement_split_published => {
+                .statement_split_basis, .statement_split_base, .statement_pending_page, .statement_activation_matches, .statement_split_page, .statement_split_freeze, .statement_split_decision, .statement_split_delivery, .statement_split_matches, .statement_split_published => {
                     if (request.control.version != kernel_owner_abi.query_abi_version) break :blk .invalid_abi;
                     const budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget = .{
                         .deadline_ns = if (request.control.has_execution_deadline != 0) request.control.execution_deadline_ns else null,
@@ -2892,6 +2892,10 @@ pub fn metadataApplyStoreProjection(
                             var after = start;
                             const table = handle.store.nextDecidedStatementSplit(group_id, &after, budget) catch |err| break :blk storageOwnerStatusFromError(err);
                             break :blk metadataProjectionJson(alloc, out_json, contract.PendingStatementPage{ .after = after, .table = table });
+                        },
+                        .statement_split_basis => |table| {
+                            const basis = handle.store.statementSplitBasis(group_id, table, budget) catch |err| break :blk storageOwnerStatusFromError(err);
+                            break :blk metadataProjectionJson(alloc, out_json, basis);
                         },
                         .statement_split_base => |input| {
                             if (input.ids.len == 0 or input.ids.len > 4096) break :blk .invalid_argument;
@@ -6399,7 +6403,7 @@ pub fn storageOwnerStatementSuccessor(owner: ?*anyopaque, input: *const kernel_o
 pub fn storageOwnerStatementParent(owner: ?*anyopaque, request: *const kernel_owner_abi.StatementProgressRequest, out: *kernel_owner_abi.StatementParentResult) callconv(.c) kernel_owner_abi.Status {
     out.* = .{};
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
-    if (request.operation != .probe or std.mem.allEqual(u8, &request.bounds, 0)) return .invalid_argument;
+    if ((request.operation != .probe and request.operation != .replay_probe) or std.mem.allEqual(u8, &request.bounds, 0)) return .invalid_argument;
     return readStatementProgress(owner, request, &out.progress, out);
 }
 
@@ -6442,7 +6446,7 @@ fn readStatementProgress(owner: ?*anyopaque, request: *const kernel_owner_abi.St
     if (!std.meta.eql(domain, request.domain) or std.mem.allEqual(u8, &request.lineage, 0)) return .invalid_argument;
     const progress = switch (request.operation) {
         .probe, .replay_probe => blk: {
-            if (parent) |receipt| {
+            if (parent != null and request.operation == .probe) {
                 const point = handle.db.captureOrderedTimelineParent(.{ .lineage = request.lineage, .incarnation = domain }, request.bounds) catch |err| switch (err) {
                     // Distinguish transient apply admission from a durable
                     // outstanding participant that requires resolution.
@@ -6450,11 +6454,6 @@ fn readStatementProgress(owner: ?*anyopaque, request: *const kernel_owner_abi.St
                     error.TimelineDrainRequired => return storageOwnerStatusFromError(error.StorageBusy),
                     else => return storageOwnerStatusFromError(err),
                 };
-                if (point.seal) |seal| {
-                    receipt.plan = seal.plan;
-                    receipt.bounds = seal.bounds;
-                    receipt.copy = seal.copy;
-                }
                 break :blk point;
             }
             const sample = handle.db.probeMountedTimeline(request.lineage, if (request.operation == .replay_probe) request.bounds else null) catch |err| return storageOwnerStatusFromError(err);
@@ -6487,6 +6486,15 @@ fn readStatementProgress(owner: ?*anyopaque, request: *const kernel_owner_abi.St
         },
         else => return .invalid_argument,
     };
+    // Replay needs the exact frozen predecessor, but must use the
+    // receipt-checked replay read rather than fresh drain admission.
+    if (parent) |receipt| {
+        if (progress.seal) |seal| {
+            receipt.plan = seal.plan;
+            receipt.bounds = seal.bounds;
+            receipt.copy = seal.copy;
+        }
+    }
     result.term = progress.position.term;
     result.index = progress.position.index;
     std.mem.writeInt(u128, &result.last, @backingInt(progress.last), .big);

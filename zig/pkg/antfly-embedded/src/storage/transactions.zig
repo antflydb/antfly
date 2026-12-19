@@ -700,7 +700,7 @@ fn coordinatorTime(alloc: Allocator, id: TxnId, roster: []const []const u8, vote
 // A follower can finish COMPLETE and be collected before the coordinator
 // reads the reply. Keep a compact, transaction-addressed receipt outside
 // the mutable records and ACK indexes. It never authorizes a new decision.
-const retirement_prefix = "\x00\x00__txn_timeline_retired_v1__:";
+pub const retirement_prefix = "\x00\x00__txn_timeline_retired_v1__:";
 
 const Retirement = struct {
     fn digest(id: TxnId, bytes: []const u8) [32]u8 {
@@ -860,6 +860,20 @@ pub const ParticipantState = struct {
         return result;
     }
 };
+
+/// A retained outcome alone is insufficient. Require the matching
+/// participant journal and its complete delivery set in the same view.
+/// ParticipantState also requires coordinator certification at ordinal 0.
+pub fn retiredForHandoff(alloc: Allocator, read: anytype, owner: RecoveryOwner, id: TxnId) !bool {
+    const evidence = try range_visibility.outcome(read, id) orelse return false;
+    const ordinal = evidence.ordinal orelse return false;
+    const members = try decodeParticipantList(alloc, try read.get(&makeSidecarKey(participants_prefix, id)));
+    defer freeParticipantList(alloc, members);
+    if (ordinal >= members.len) return error.InvalidTimelineDecision;
+    const state = try ParticipantState.read(alloc, read, owner, id, members[ordinal]);
+    defer state.deinit(alloc);
+    return state.retired and state.ordinal == ordinal and (ordinal != 0 or state.certified);
+}
 
 pub const CoordinatorDecision = struct {
     certified: bool = false,
@@ -10048,6 +10062,21 @@ test "docstore statement timeline lost follower release survives GC and restart 
         }
     }.at;
     const roster = [_][]const u8{ "A", "B" };
+    const checkOwner = struct {
+        fn check(db: *DocStore, prior: RecoveryOwner, next: range_visibility.Entry) !void {
+            var txn = try db.beginWriteTxn();
+            defer txn.abort();
+            // This transaction is aborted. Only the owner eligibility
+            // check is under test, before the caller's receipt is stored.
+            const receipt: range_visibility.SuccessorRecord = @splat(1);
+            const point = try range_visibility.drainedParent(&txn, prior);
+            try std.testing.expectError(error.TimelineDrainRequired, range_visibility.rebindParent(&txn, next, point, T.tick(10), &receipt));
+            var retained = next;
+            retained.owner = prior;
+            try range_visibility.rebindParent(&txn, retained, point, T.tick(10), &receipt);
+        }
+    }.check;
+    const changed = range_visibility.Entry{ .owner = authority, .term = 7, .index = 4, .predecessor = 3 };
     const id: TxnId = @splat(47);
     const abort = TimelineDecision{
         .entry = entry(2),
@@ -10069,12 +10098,20 @@ test "docstore statement timeline lost follower release survives GC and restart 
         _ = try mgr.resolveIntentsWithExtraBatch(id, .aborted, 200, .{ .timeline_decision = abort });
         try std.testing.expect(!try mgr.cleanupTransactionMetadataIfEligible(id, 500, 500));
         var metadata: range_visibility.MetadataReceipt = .{};
+        {
+            var view = try store.beginReadTxn();
+            defer view.abort();
+            try std.testing.expectError(error.TimelineDrainRequired, range_visibility.drainedParent(&view, follower));
+        }
         var release = abort;
         release.entry = entry(3);
         try mgr.markParticipantsResolvedExtraBatch(id, &roster, .{
             .timeline_completion = .{ .decision = release, .version = 200 },
             .writes = (try metadata.prepare(&store, .{ .term = 7, .index = 3 })).?,
         });
+        // The retained full journal and compact retry receipt represent
+        // the same completed work. A split must not wait for local GC.
+        try checkOwner(&store, follower, changed);
         // Lose the COMPLETE reply before any observer reads the resolved set.
         try std.testing.expect(try mgr.cleanupTransactionMetadataIfEligible(id, 500, 500));
         try std.testing.expect(!try mgr.keyExists(&range_visibility.decisionKey(id)));
@@ -10085,6 +10122,7 @@ test "docstore statement timeline lost follower release survives GC and restart 
     defer mgr.deinit();
     try std.testing.expectError(error.DecisionConflict, mgr.initTransactionWithParticipantsCreatedAtAndRole(id, 100, 100, &roster, false));
     try std.testing.expectError(error.DecisionConflict, mgr.resolveIntentsWithExtraBatch(id, .aborted, 201, .{ .timeline_decision = abort }));
+    try checkOwner(&store, follower, changed);
     try std.testing.expectError(error.MissingTimelineDecision, verifyDecisionReplay(&store, id, 200, abort));
     const state = blk: {
         var read = try store.beginReadTxn();

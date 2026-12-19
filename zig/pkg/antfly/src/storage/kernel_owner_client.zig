@@ -770,13 +770,17 @@ pub const Owner = struct {
 
         pub fn drainedParent(self: Timeline, lineage: [16]u8, bounds: [32]u8) !visibility.Progress {
             const req: abi.StatementProgressRequest = .{ .operation = .probe, .bounds = bounds, .lineage = lineage, .domain = self.binding.domain() orelse return error.InvalidTimelineOwner, .table_name = .fromSlice(self.table), .group_id = self.group };
+            return self.parentProgress(req);
+        }
+
+        fn parentProgress(self: Timeline, req: abi.StatementProgressRequest) !visibility.Progress {
             var result: abi.StatementParentResult = .{};
             try statusToError(abi.antfly_storage_owner_statement_parent(self.owner.handle, &req, &result));
             var point = (try self.decodeProgress(req, result.progress)).progress;
             if (!std.mem.allEqual(u8, &result.plan, 0) or !std.mem.allEqual(u8, &result.bounds, 0) or !std.mem.allEqual(u8, &result.copy, 0)) {
                 const seal = visibility.SourceSeal{ .plan = result.plan, .bounds = result.bounds, .copy = result.copy };
                 try seal.validate();
-                if (!std.meta.eql(seal.bounds, bounds)) return error.InvalidTimelineOwner;
+                if (!std.meta.eql(seal.bounds, req.bounds)) return error.InvalidTimelineOwner;
                 point.seal = seal;
             }
             return point;
@@ -819,11 +823,10 @@ pub const Owner = struct {
         }
 
         pub fn replayHead(self: Timeline, lineage: [16]u8, bounds: [32]u8) !?visibility.Progress {
-            const observed = self.read(.{ .operation = .replay_probe, .bounds = bounds, .table_name = .fromSlice(self.table), .group_id = self.group, .lineage = lineage, .domain = self.binding.domain() orelse return error.InvalidTimelineOwner }) catch |err| switch (err) {
+            return self.parentProgress(.{ .operation = .replay_probe, .bounds = bounds, .table_name = .fromSlice(self.table), .group_id = self.group, .lineage = lineage, .domain = self.binding.domain() orelse return error.InvalidTimelineOwner }) catch |err| switch (err) {
                 error.MissingTimelineBaseline => return null,
                 else => return err,
             };
-            return observed.progress;
         }
 
         pub fn probeTimeline(self: Timeline, lineage: [16]u8) !?visibility.TimelineProbe {

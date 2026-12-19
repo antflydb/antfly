@@ -652,10 +652,21 @@ pub fn drainedParent(txn: anytype, owner: Owner) !Progress {
     {
         var cursor = try txn.openCursor();
         defer cursor.close();
-        inline for (.{ intent_prefix, debt_prefix, decision_prefix }) |key| {
+        inline for (.{ intent_prefix, debt_prefix }) |key| {
             if (try cursor.seekAtOrAfter(&key)) |row| {
                 if (std.mem.startsWith(u8, row.key, &key)) return error.TimelineDrainRequired;
             }
+        }
+        // Full terminal journals and compact retry receipts must have
+        // identical admission semantics. Neither GC timing nor retention
+        // duration is evidence that a transaction has finished.
+        const alloc = if (comptime @hasField(@TypeOf(txn.*), "allocator")) txn.allocator else txn.alloc;
+        var item = try cursor.seekAtOrAfter(&decision_prefix);
+        while (item) |row| : (item = try cursor.next()) {
+            if (!std.mem.startsWith(u8, row.key, &decision_prefix)) break;
+            if (row.key.len != decision_prefix.len + 16) return error.InvalidTimelineRecord;
+            const id = row.key[decision_prefix.len..][0..16].*;
+            if (!try @import("transactions.zig").retiredForHandoff(alloc, txn, owner, id)) return error.TimelineDrainRequired;
         }
     }
     try requireDrained(txn);
@@ -784,6 +795,17 @@ pub fn rebindParent(txn: anytype, entry: Entry, parent: Progress, floor: Time, r
     if (!valid(floor) or @backingInt(floor) < @backingInt(parent.last) or @backingInt(floor) < @backingInt(parent.closed))
         return error.InvalidTimelineBaseline;
     if (!std.meta.eql(parent, try drainedParent(txn, parent.owner))) return error.InvalidTimelinePosition;
+    // Receipts name the old incarnation. A retained split parent keeps
+    // that identity, but changing owners requires ordered purge first.
+    if (!std.meta.eql(parent.owner, entry.owner)) {
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        inline for (.{ @as([]const u8, &decision_prefix), @as([]const u8, @import("transactions.zig").retirement_prefix) }) |key| {
+            if (try cursor.seekAtOrAfter(key)) |row| {
+                if (std.mem.startsWith(u8, row.key, key)) return error.TimelineDrainRequired;
+            }
+        }
+    }
     try installDrained(txn, entry, floor, record);
 }
 
