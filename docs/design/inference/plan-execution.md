@@ -1741,7 +1741,30 @@ them.
   every request. Admitting unmirrored model weights to the provider cache
   broke slot reuse across weight handles in a unit test, and mirroring
   `linearTriple`'s slots would change CLIP, DeBERTa, CLAP and Florence's
-  numerics, so neither is done yet.
+  numerics, so neither is done at the shared `ensureDynamicLinearSlot`
+  default.
+  Mirroring `linearTriple` itself is now a rewrite
+  (`resident-linear-triple`, `rewrites.zig`), reached only through
+  `forConverted`'s rule set (plan-safe architectures; today just BERT), so
+  CLIP/DeBERTa/CLAP/Florence's eager `linearTriple` calls, and every
+  backend without `applyLinearQkv` (native), are untouched. The rewrite
+  engine previously declined any pattern whose output node carries further
+  results (`Node.extra`); it now allows that for the pattern's last node,
+  and a rewrite's `apply` fills the extra results in directly (K and V)
+  alongside the one it returns (Q). On an M4 Max Metal server, the same
+  32-text all-MiniLM-L6-v2 request now takes 10.4–10.6 ms planned against
+  7.6–7.9 ms eager (about 1.35x, down from 19.0–19.4 ms / 2.45x before this
+  rewrite, both measured on the same host). `ANTFLY_METAL_TRACE_SLOT_CACHE=1`
+  confirms all 36 per-layer slot preparations (Q, K, V, attention-output,
+  both FFN linears, across BERT's 6 layers) hit the provider cache from the
+  second request on. The remaining 1.35x is not a caching gap: with every
+  slot mirrored, `ANTFLY_INFERENCE_PLAN_STATS=1` still reports the same 66
+  nodes a forward always had (54 rewritten into slot calls, 12 generic:
+  the embedding lookups/add/layer-norm and one `segmentAttention` a layer),
+  so the rest is the plan interpreter's per-node overhead on those 12 nodes
+  plus the segment/rewrite bookkeeping itself, present whether or not a
+  node's weights are mirrored. Closing it further would mean covering the
+  embedding and attention nodes too, not more slot caching.
 - **Regions.** Entries inside `VTable.regions` are not deferred. A forward
   that calls one under a plan reruns eagerly (`fallback`), or does not see
   it (`hidden`). The entries that only attribute work or pick a reduction
