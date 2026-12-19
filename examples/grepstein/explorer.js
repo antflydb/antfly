@@ -297,8 +297,55 @@ function timeLabel(seconds) {
   const whole = Math.floor(seconds);
   return Math.floor(whole / 60) + ":" + String(whole % 60).padStart(2, "0");
 }
-document.querySelector("#search").onsubmit = async (e) => {
+// Convert only the server's byte boundaries. JS string indexes count UTF-16
+// units, so non-ASCII text before a match must participate in the conversion.
+function passageEvidence(text, match) {
+  const fragment = match._highlights?.text?.[0];
+  if (!Array.isArray(fragment?.spans) || !fragment.spans.length || !Number.isSafeInteger(fragment.offset) || fragment.offset < 0) return null;
+  let bytes = 0, index = 0;
+  function advance(target) {
+    while (bytes < target && index < text.length) {
+      const cp = text.codePointAt(index);
+      bytes += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+      index += cp < 65536 ? 1 : 2;
+    }
+    return target === bytes ? index : -1;
+  }
+  const from = advance(fragment.offset);
+  if (from < 0 || typeof fragment.text !== "string" || !text.startsWith(fragment.text, from)) return null;
+  const to = from + fragment.text.length, spans = [];
+  for (const span of fragment.spans) {
+    const {start, end} = span || {};
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start >= end) return null;
+    const left = advance(fragment.offset + start), right = advance(fragment.offset + end);
+    if (left < 0 || right < 0 || right > to) return null;
+    spans.push([left, right]);
+  }
+  return {from, to, spans};
+}
+
+function mark(el, text, evidence, preview = false) {
+  el.replaceChildren();
+  el.textContent = "";
+  if (!evidence) { el.textContent = text; return; }
+  const from = preview ? evidence.from : 0, to = preview ? evidence.to : text.length;
+  let at = from;
+  if (from) el.append("… ");
+  for (const [left, right] of evidence.spans) {
+    if (left > at) el.append(text.slice(at, left));
+    const node = document.createElement("mark");
+    node.textContent = text.slice(left, right);
+    el.append(node);
+    at = right;
+  }
+  if (at < to) el.append(text.slice(at, to));
+  if (to < text.length) el.append(" …");
+}
+document.querySelector("#search").onsubmit = e => {
   e.preventDefault();
+  return searchPage({q: document.querySelector("#query").value, mode: document.querySelector("#mode").value, collection: collectionPicker.value}, 1);
+};
+async function searchPage(submitted, page) {
   if (request) request.abort();
   const current = new AbortController();
   request = current;
@@ -308,9 +355,7 @@ document.querySelector("#search").onsubmit = async (e) => {
     let response = await fetch(
       "/api/search?" +
         new URLSearchParams({
-          q: document.querySelector("#query").value,
-          mode: document.querySelector("#mode").value,
-          collection: collectionPicker.value,
+          ...submitted, page,
         }),
       { signal: current.signal },
     );
@@ -369,7 +414,8 @@ document.querySelector("#search").onsubmit = async (e) => {
         if (collection.profile === "pdf" && matches.length) pdfRows.push({ card, pages: matches.map(pageEvidence) });
         for (let match of matches) {
           let p = document.createElement("p");
-          p.textContent = (match._source || match.source || {}).text || "";
+          const text = (match._source || match.source || {}).text || "";
+          mark(p, text, passageEvidence(text, match));
           if (audioProfile) {
             const evidence = unitEvidence(match), start = timestamp(evidence, "start_ms"), end = timestamp(evidence, "end_ms");
             if (start !== null) {
@@ -385,7 +431,7 @@ document.querySelector("#search").onsubmit = async (e) => {
             }
           }
           if (collection.profile === "pdf") pageReview(card, {...pageEvidence(match), reviewsEnabled: collection.reviews}, mediaURL,
-            Math.max(1, source.metadata?.page_start || 1) - 1, p.textContent, source.version);
+            Math.max(1, source.metadata?.page_start || 1) - 1, text, source.version);
           card.append(p);
         }
         let evidence = document.createElement("details"),
@@ -411,6 +457,19 @@ document.querySelector("#search").onsubmit = async (e) => {
       }
     }
     resultQualityFilter(pdfRows);
+    for (const [label, target, visible] of [["Previous", page - 1, page > 1], ["Next", page + 1, data.has_more]]) {
+      if (!visible) continue;
+      const button = document.createElement("button");
+      button.textContent = label;
+      button.type = "button";
+      button.onclick = () => {
+        document.querySelector("#query").value = submitted.q;
+        document.querySelector("#mode").value = submitted.mode;
+        collectionPicker.value = submitted.collection;
+        return searchPage(submitted, target);
+      };
+      results.append(button);
+    }
     status.textContent =
       total +
       " results. Semantic and graph modes require their enrichment stages to finish.";

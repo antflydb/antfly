@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sync/errgroup"
@@ -154,6 +155,15 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 				http.Error(w, "Unknown collection", 400)
 				return
 			}
+			page := 0
+			if raw := r.URL.Query().Get("page"); raw != "" {
+				n, e := strconv.Atoi(raw)
+				if e != nil || n < 1 || n > 50 {
+					http.Error(w, "Invalid page", 400)
+					return
+				}
+				page = n - 1
+			}
 			payloads := make([]map[string]any, len(selected))
 			for i, c := range selected {
 				payloads[i], err = c.query(q, mode)
@@ -161,14 +171,34 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 					http.Error(w, err.Error(), 400)
 					return
 				}
-				if payloads[i]["limit"].(int) > 20/len(selected) {
-					payloads[i]["limit"] = 20 / len(selected)
+				if mode != "graph" {
+					payloads[i]["limit"] = 21
+				} else {
+					payloads[i]["limit"] = min(8, 20/len(selected))
+				}
+			}
+			if mode != "graph" {
+				offsets, err := collectionOffsets(r.Context(), client, selected, payloads, page*20)
+				if err != nil {
+					writeExplorerSearchError(w, mode, err)
+					return
+				}
+				for i := range payloads {
+					payloads[i]["offset"] = offsets[i].offset
+					if offsets[i].exhausted {
+						payloads[i] = nil
+					}
 				}
 			}
 			// Rankings remain independent; total source results are bounded to twenty.
-			results := make([][]map[string]json.RawMessage, len(selected))
+			results := make([]map[string]json.RawMessage, len(selected))
 			work, ctx := errgroup.WithContext(r.Context())
 			for i, c := range selected {
+				if payloads[i] == nil {
+					identity, _ := json.Marshal(c.public())
+					results[i] = map[string]json.RawMessage{"collection": identity, "hits": json.RawMessage(`{"hits":[]}`)}
+					continue
+				}
 				work.Go(func() error {
 					if err := requireExplorerGraphIndex(ctx, client, c.tableURL, mode); err != nil {
 						return err
@@ -177,52 +207,29 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 					if err != nil {
 						return err
 					}
-					var response map[string]json.RawMessage
-					if err = json.Unmarshal(raw, &response); err != nil {
+					g, err := collectionResult(raw)
+					if err != nil {
 						return err
 					}
-					if response == nil {
-						return fmt.Errorf("invalid query response")
-					}
-					if failures := bytes.TrimSpace(response["errors"]); len(failures) > 0 && !bytes.Equal(failures, []byte("null")) && !bytes.Equal(failures, []byte("[]")) {
-						return fmt.Errorf("native query failed")
-					}
-					groups := []map[string]json.RawMessage{response}
-					if batch, ok := response["responses"]; ok {
-						if err = json.Unmarshal(batch, &groups); err != nil {
-							return err
-						}
-					}
-					if len(groups) == 0 {
-						return fmt.Errorf("missing query response")
-					}
-					for _, g := range groups {
-						if g == nil {
-							return fmt.Errorf("invalid query response")
-						}
-						if failure := bytes.TrimSpace(g["error"]); len(failure) > 0 && !bytes.Equal(failure, []byte("null")) && !bytes.Equal(failure, []byte(`""`)) {
-							return fmt.Errorf("native query failed")
-						}
-						if _, ok := g["hits"]; !ok {
-							return fmt.Errorf("missing query hits")
-						}
-						delete(g, "responses") // Native responses repeat the same hits per shard.
-						g["collection"], _ = json.Marshal(c.public())
-					}
-					results[i] = groups
+					g["collection"], _ = json.Marshal(c.public())
+					results[i] = g
 					return nil
 				})
 			}
 			if err := work.Wait(); err != nil {
-				writeExplorerSearchError(w, err)
+				writeExplorerSearchError(w, mode, err)
 				return
 			}
-			groups := []map[string]json.RawMessage{}
-			for _, result := range results {
-				groups = append(groups, result...)
-			}
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{"responses": groups})
+			more := false
+			if mode != "graph" {
+				more, err = trimCollectionPage(results)
+				if err != nil {
+					http.Error(w, "Invalid query response", 502)
+					return
+				}
+			}
+			json.NewEncoder(w).Encode(map[string]any{"responses": results, "has_more": more && page < 49})
 			return
 		}
 		if r.URL.Path == "/api/page-regions" || r.URL.Path == "/pdf" || r.URL.Path == "/original" || r.URL.Path == "/api/status" || r.URL.Path == "/api/reviews" {
@@ -246,4 +253,134 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 		handlers[cs[0].ID].ServeHTTP(w, r)
 	})
 	return boundExplorerRequests(router, 4)
+}
+
+// Both rank probes and pages issue one native query. A partial batch or
+// failed group must never count as the end of a collection.
+func collectionResult(raw json.RawMessage) (map[string]json.RawMessage, error) {
+	failed := func(row map[string]json.RawMessage) bool {
+		failure := bytes.TrimSpace(row["error"])
+		return row == nil || row["status"] != nil && string(row["status"]) != "200" ||
+			hasQueryErrors(row["errors"]) || len(failure) > 0 && !bytes.Equal(failure, []byte("null")) && !bytes.Equal(failure, []byte(`""`))
+	}
+	var row map[string]json.RawMessage
+	if json.Unmarshal(raw, &row) != nil || failed(row) {
+		return nil, fmt.Errorf("invalid native response")
+	}
+	if batch, ok := row["responses"]; ok {
+		var responses []map[string]json.RawMessage
+		if json.Unmarshal(batch, &responses) != nil || len(responses) != 1 || failed(responses[0]) {
+			return nil, fmt.Errorf("incomplete native response")
+		}
+		row = responses[0]
+	}
+	if row["hits"] == nil {
+		return nil, fmt.Errorf("missing query hits")
+	}
+	delete(row, "responses")
+	return row, nil
+}
+
+// Allocate one rank at a time, recycling exhausted collections' slots.
+// Repeat the same policy for a linked page's prefix without comparing scores.
+func allocateRanks(counts []int, slots int) []int {
+	used := make([]int, len(counts))
+	for slots > 0 {
+		before := slots
+		for i, n := range counts {
+			if used[i] < n && slots > 0 {
+				used[i]++
+				slots--
+				// The first collection gets the first slot on each new page.
+				if slots%20 == 0 {
+					break
+				}
+			}
+		}
+		if slots == before {
+			break
+		}
+	}
+	return used
+}
+
+type rankOffset struct {
+	offset    int
+	exhausted bool
+}
+
+// Native totals may be lower bounds. For cross-table deep links only, probe
+// at most 980 source IDs per table without expanding or highlighting children.
+func collectionOffsets(ctx context.Context, client *http.Client, cs []explorerCollection, payloads []map[string]any, skip int) ([]rankOffset, error) {
+	offsets := make([]rankOffset, len(cs))
+	if len(cs) == 1 {
+		offsets[0].offset = skip
+		return offsets, nil
+	}
+	counts := make([]int, len(cs))
+	if skip == 0 {
+		return offsets, nil
+	}
+	work, ctx := errgroup.WithContext(ctx)
+	for i, c := range cs {
+		work.Go(func() error {
+			probe := map[string]any{"limit": skip, "fields": []string{}, "hierarchy": map[string]any{"group_by": map[string]string{"level": "source"}}}
+			for _, key := range []string{"full_text_search", "full_text_index", "semantic_search", "indexes", "timeout_ms"} {
+				if v, ok := payloads[i][key]; ok {
+					probe[key] = v
+				}
+			}
+			raw, err := corpusRequestWithContext(ctx, client, http.MethodPost, c.tableURL+"/query", probe)
+			if err != nil {
+				return err
+			}
+			row, err := collectionResult(raw)
+			if err != nil {
+				return err
+			}
+			var hits struct {
+				Hits []struct {
+					ID string `json:"_id"`
+				}
+			}
+			if json.Unmarshal(row["hits"], &hits) != nil || hits.Hits == nil || len(hits.Hits) > skip {
+				return fmt.Errorf("incomplete rank probe")
+			}
+			for _, hit := range hits.Hits {
+				if hit.ID == "" {
+					return fmt.Errorf("invalid rank probe identity")
+				}
+			}
+			counts[i] = len(hits.Hits)
+			return nil
+		})
+	}
+	if err := work.Wait(); err != nil {
+		return nil, err
+	}
+	for i, offset := range allocateRanks(counts, skip) {
+		offsets[i] = rankOffset{offset, counts[i] < skip && counts[i] == offset}
+	}
+	return offsets, nil
+}
+
+func trimCollectionPage(groups []map[string]json.RawMessage) (bool, error) {
+	counts := make([]int, len(groups))
+	rows := make([][]json.RawMessage, len(groups))
+	envelopes := make([]map[string]json.RawMessage, len(groups))
+	for i, g := range groups {
+		if json.Unmarshal(g["hits"], &envelopes[i]) != nil || json.Unmarshal(envelopes[i]["hits"], &rows[i]) != nil || rows[i] == nil || len(rows[i]) > 21 {
+			return false, fmt.Errorf("invalid hits")
+		}
+		counts[i] = len(rows[i])
+	}
+	more := false
+	for i, n := range allocateRanks(counts, 20) {
+		if n < counts[i] {
+			more = true
+			envelopes[i]["hits"], _ = json.Marshal(rows[i][:n])
+			groups[i]["hits"], _ = json.Marshal(envelopes[i])
+		}
+	}
+	return more, nil
 }

@@ -1438,6 +1438,15 @@ fn graphHitRetainedBytes(hit: db_mod.types.SearchHit) usize {
     retainedAdd(&total, retainedBytesForSlice(db_mod.types.ChunkHit, hit.chunk_hits.len));
     for (hit.chunk_hits) |chunk| {
         retainedAdd(&total, chunk.id.len);
+        retainedAdd(&total, retainedBytesForSlice(db_mod.types.HighlightedField, chunk.highlights.len));
+        for (chunk.highlights) |field| {
+            retainedAdd(&total, field.field.len);
+            retainedAdd(&total, retainedBytesForSlice(db_mod.types.HighlightFragment, field.fragments.len));
+            for (field.fragments) |fragment| {
+                retainedAdd(&total, fragment.text.len);
+                retainedAdd(&total, retainedBytesForSlice(db_mod.types.HighlightSpan, fragment.spans.len));
+            }
+        }
         if (chunk.stored_data) |data| retainedAdd(&total, data.len);
         if (chunk.ancestor_source_data) |data| retainedAdd(&total, data.len);
         if (chunk.ancestor_unit_data) |data| retainedAdd(&total, data.len);
