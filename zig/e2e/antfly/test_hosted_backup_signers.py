@@ -850,10 +850,16 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             if cutover_started is not None:
                 aes_key = secrets.token_hex(16)
                 _write_keyring(cluster.primary_keyrings / f"{aes_key}.json")
+                restore_started = time.monotonic()
                 recover("signed-aes", destination_name + "-aes", aes_key, expected=8)
+                verified = time.monotonic()
                 record_property(
                     "cipher_cutover_to_verified_restore_seconds",
-                    round(time.monotonic() - cutover_started, 3),
+                    round(verified - cutover_started, 3),
+                )
+                record_property(
+                    "aes_restore_to_verified_read_seconds",
+                    round(verified - restore_started, 3),
                 )
 
             signature_set = (
@@ -1020,6 +1026,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 detached = repository.with_name("detached-backups")
                 repository.rename(detached)
                 try:
+                    restart_started = time.monotonic()
                     cluster.cold_restart_metadata_voters()
                     cluster.cold_restart_data_voters()
                     assert wait_until(lambda: read() == {"value": 10}, timeout_s=45)
@@ -1032,6 +1039,10 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                             assert wait_until(
                                 lambda url=api + name: read(url), timeout_s=45
                             ) == {"value": expected}, cluster.debug_logs()
+                    record_property(
+                        "detached_restart_to_verified_reads_seconds",
+                        round(time.monotonic() - restart_started, 3),
+                    )
                     # The restored primary must be independently writable.
                     recovered = cluster.data_api_urls[0] + historical
                     write_and_confirm(recovered, 9)

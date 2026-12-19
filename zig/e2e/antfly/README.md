@@ -326,6 +326,21 @@ unexpected cases. Accept the report only when the command exits successfully.
 The JSON lists 32 passed cases, UTC timestamps and the executable and
 libcrypto digests. Omitting `--openssl-library` selects the original 30
 cases and omits signed native recovery from the reported coverage.
+With `--openssl-library`, the JSON includes `signed_recovery`. The
+metadata coordinator reports four elapsed times from a monotonic clock.
+The runner rejects missing, repeated, nonpositive or inconsistent timings.
+
+| Field | Interval |
+|---|---|
+| `cipher_cutover_to_publication_seconds` | Writing the new cipher policy through publishing the signed AES backup |
+| `cipher_cutover_to_verified_restore_seconds` | Same start through a durable restore and verified read, including the intervening policy and signer checks |
+| `aes_restore_to_verified_read_seconds` | Starting the AES restore request through that verified read, including retries |
+| `detached_restart_to_verified_reads_seconds` | Restarting metadata and data voters with the repository detached through verifying both backup generations and the historical restore on every data endpoint |
+
+The last interval is a separate drill. The first and third intervals are
+part of the second. Use the third to compare restore times across runs.
+The full cutover includes intentional failure and recovery exercises.
+
 Add `--embedded-library "$ANTFLY_LIBRARY"` with the path to the stripped
 native library to require eight more SDK cases and record its digest.
 Expect 40 passes with signed recovery or 38 without. The nine embedded

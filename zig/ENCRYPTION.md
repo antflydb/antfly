@@ -2927,6 +2927,16 @@ made zero field KMS requests after cold reopen. The successor-only file
 keyring opened the live generation and could neither verify nor reclaim
 the retained predecessor. The original key remains necessary for that copy.
 
+A repeat of all 40 cases on the same binaries retained the metadata
+coordinator's `signed_recovery` measurements. Publication took 17.513 s
+from the AES cipher policy change. The first verified read took 25.945 s
+from that change, including 6.717 s from the restore request. A separate
+cold restart with the backup repository detached took 12.927 s through
+verification of the historical and current restores on all data endpoints.
+The trial ran on a shared machine and includes injected signer failures.
+These times describe the small recovery fixture and do not predict a
+production recovery time.
+
 These are loopback results with a synthetic KMS. A hosted deployment needs
 separate evidence for its service identities, intermediaries and retained
 copies. The pinned released writer covers plaintext lake upgrades. It does

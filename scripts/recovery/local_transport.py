@@ -18,6 +18,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -114,19 +115,59 @@ def expected_cases(matrix):
     }
 
 
+CUTOVER_CASE = (
+    "test_hosted_backup_signers.py::"
+    "test_hosted_native_backup_round_trips_with_two_signatures[metadata]"
+)
+CUTOVER_METRICS = (
+    "cipher_cutover_to_publication_seconds",
+    "cipher_cutover_to_verified_restore_seconds",
+    "aes_restore_to_verified_read_seconds",
+    "detached_restart_to_verified_reads_seconds",
+)
+
+
+def recovery_timings(case, name):
+    timings = {}
+    for prop in case.findall("./properties/property"):
+        key = prop.get("name")
+        if key not in CUTOVER_METRICS:
+            continue
+        if name != CUTOVER_CASE or key in timings:
+            raise ValueError(f"misplaced or repeated recovery measurement: {key}")
+        seconds = float(prop.get("value", "nan"))
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError(f"invalid recovery measurement: {key}")
+        timings[key] = seconds
+    if name == CUTOVER_CASE:
+        if missing := set(CUTOVER_METRICS) - timings.keys():
+            raise ValueError(f"missing recovery measurements: {sorted(missing)}")
+        # Independently rounded millisecond intervals can overlap by 1 ms.
+        elapsed = timings["cipher_cutover_to_verified_restore_seconds"]
+        measured = (
+            timings["cipher_cutover_to_publication_seconds"]
+            + timings["aes_restore_to_verified_read_seconds"]
+        )
+        if measured > math.nextafter(elapsed + 0.001, math.inf):
+            raise ValueError("inconsistent recovery measurement intervals")
+    return timings
+
+
 def verify_results(path, matrix):
     expected = expected_cases(matrix)
     seen = set()
+    timings = {}
     for case in ET.parse(path).iter("testcase"):
         name = f"{case.get('classname')}.py::{case.get('name')}"
         if name not in expected or name in seen:
             raise ValueError(f"unexpected or repeated test: {name}")
         if any(case.find(tag) is not None for tag in ("failure", "error", "skipped")):
             raise ValueError(f"required test did not pass: {name}")
+        timings.update(recovery_timings(case, name))
         seen.add(name)
     if missing := expected - seen:
         raise ValueError(f"missing required tests: {sorted(missing)}")
-    return sorted(seen)
+    return sorted(seen), timings
 
 
 def fingerprint(path):
@@ -238,7 +279,7 @@ def qualify(
         raise ValueError("released writer does not match the pinned SHA-256")
     started = datetime.now(UTC)
     # These projects have different conftest modules and must run separately.
-    cases = run_suite(E2E, server_matrix, env)
+    cases, timings = run_suite(E2E, server_matrix, env)
     embedded_env = env.copy()
     if embedded_library is not None:
         embedded_env.update(
@@ -246,7 +287,7 @@ def qualify(
             ANTFLY_LITE_REQUIRE_LIBRARY="1",
             PYTHONPATH=str(EMBEDDED.parent / "src"),
         )
-    cases += run_suite(EMBEDDED, embedded_matrix, embedded_env)
+    embedded_cases, _ = run_suite(EMBEDDED, embedded_matrix, embedded_env)
     for name, path in tools.items():
         if file_generation(path.stat()) != builds[name][0]:
             raise ValueError(f"executable changed during qualification: {name}")
@@ -256,7 +297,8 @@ def qualify(
         "started_at": started.isoformat(),
         "finished_at": datetime.now(UTC).isoformat(),
         "sha256": {name: digest for name, (_, digest) in builds.items()},
-        "passed": cases,
+        "passed": cases + embedded_cases,
+        **({"signed_recovery": timings} if timings else {}),
     }
 
 

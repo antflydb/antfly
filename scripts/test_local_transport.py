@@ -23,11 +23,23 @@ import pytest
 from recovery import local_transport as local
 
 
+TIMINGS = {
+    "cipher_cutover_to_publication_seconds": 13.125,
+    "cipher_cutover_to_verified_restore_seconds": 24.0,
+    "aes_restore_to_verified_read_seconds": 6.25,
+    "detached_restart_to_verified_reads_seconds": 10.4,
+}
+
+
 def results(path, names):
     suite = ET.Element("testsuite")
     for name in names:
         module, test = name.split(".py::")
-        ET.SubElement(suite, "testcase", classname=module, name=test)
+        case = ET.SubElement(suite, "testcase", classname=module, name=test)
+        if name == local.CUTOVER_CASE:
+            properties = ET.SubElement(case, "properties")
+            for key, value in TIMINGS.items():
+                ET.SubElement(properties, "property", name=key, value=str(value))
     ET.ElementTree(suite).write(path)
     return suite
 
@@ -43,10 +55,58 @@ def test_exact_inventory(tmp_path):
         names = sorted(local.expected_cases(matrix))
         assert len(names) == size
         results(path, reversed(names))
-        assert local.verify_results(path, matrix) == names
+        expected = TIMINGS if matrix is local.SIGNED_SERVER else {}
+        assert local.verify_results(path, matrix) == (names, expected)
     assert local.expected_cases(local.ARCHIVE) < local.expected_cases(
         local.SDK_RECOVERY
     )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "missing",
+        "duplicate",
+        "misplaced",
+        "nan",
+        "inf",
+        "-1",
+        "0",
+        "invalid",
+        "inconsistent",
+    ],
+)
+def test_reject_invalid_cutover_evidence(tmp_path, change):
+    path = tmp_path / "report.xml"
+    suite = results(path, sorted(local.expected_cases(local.SIGNED_SERVER)))
+    case = next(item for item in suite if item.find("properties") is not None)
+    properties = case.find("properties")
+    if change == "missing":
+        properties.remove(properties[0])
+    elif change == "duplicate":
+        properties.append(properties[0])
+    elif change == "misplaced":
+        other = next(item for item in suite if item is not case)
+        other.append(properties)
+    elif change == "inconsistent":
+        properties[2].set("value", "11")
+    else:
+        properties[0].set("value", change)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError):
+        local.verify_results(path, local.SIGNED_SERVER)
+
+
+def test_cutover_measurements_ignore_unrelated_properties(tmp_path):
+    path = tmp_path / "report.xml"
+    suite = results(path, local.expected_cases(local.SIGNED_SERVER))
+    properties = suite.find("testcase/properties")
+    # Exercise the 1 ms rounding allowance on a complete inventory.
+    properties[2].set("value", "10.876")
+    ET.SubElement(properties, "property", name="debug", value="omit this")
+    ET.ElementTree(suite).write(path)
+    _, measurements = local.verify_results(path, local.SIGNED_SERVER)
+    assert measurements == {**TIMINGS, "aes_restore_to_verified_read_seconds": 10.876}
 
 
 @pytest.mark.parametrize("outcome", ["failure", "error", "skipped"])
@@ -117,13 +177,16 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch):
         )
         assert env["ANTFLY_E2E_QUEPAXA"] == "1"
         calls.append(directory)
-        return sorted(local.expected_cases(matrix))
+        return sorted(
+            local.expected_cases(matrix)
+        ), TIMINGS if matrix is local.SIGNED_SERVER else {}
 
     monkeypatch.setattr(local, "run_suite", run)
     report = local.qualify(*tools)
     assert calls == [local.E2E, local.EMBEDDED]
     assert report["scope"] == "local-loopback"
     assert len(report["passed"]) == 30
+    assert "signed_recovery" not in report
     assert report["sha256"]["released"] == tools[3]
 
 
@@ -144,7 +207,9 @@ def test_reject_unqualified_writer_before_start(tools, monkeypatch, change):
 def test_build_replaced_during_run(tools, monkeypatch):
     def run(directory, matrix, env):
         tools[0].write_bytes(b"another build")
-        return sorted(local.expected_cases(matrix))
+        return sorted(
+            local.expected_cases(matrix)
+        ), TIMINGS if matrix is local.SIGNED_SERVER else {}
 
     monkeypatch.setattr(local, "run_suite", run)
     with pytest.raises(ValueError, match="changed during"):
@@ -164,7 +229,9 @@ def test_signed_matrix_requires_both_coordinators_and_stable_libcrypto(
             assert matrix is local.SIGNED_SERVER
             if replace:
                 library.write_bytes(b"other")
-        return sorted(local.expected_cases(matrix))
+        return sorted(
+            local.expected_cases(matrix)
+        ), TIMINGS if matrix is local.SIGNED_SERVER else {}
 
     monkeypatch.setattr(local, "run_suite", run)
     if replace:
@@ -174,6 +241,7 @@ def test_signed_matrix_requires_both_coordinators_and_stable_libcrypto(
     report = local.qualify(*tools, openssl_library=library)
     assert report["sha256"]["libcrypto"] == hashlib.sha256(b"local library").hexdigest()
     assert len(report["passed"]) == 32
+    assert report["signed_recovery"] == TIMINGS
     for coordinator in ("data", "metadata"):
         assert (
             f"test_hosted_backup_signers.py::test_hosted_native_backup_round_trips_with_two_signatures[{coordinator}]"
@@ -197,7 +265,9 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
                 library.write_bytes(b"changed")
         else:
             assert "ANTFLY_LIBRARY" not in env
-        return sorted(local.expected_cases(matrix))
+        return sorted(
+            local.expected_cases(matrix)
+        ), TIMINGS if matrix is local.SIGNED_SERVER else {}
 
     monkeypatch.setattr(local, "run_suite", run)
     if replace:
