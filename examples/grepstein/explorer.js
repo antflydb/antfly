@@ -34,6 +34,12 @@ fetch(api("collections")).then(async response => {
     option.value = collection.id;
     option.textContent = collection.label;
     collectionPicker.append(option);
+    if (collection.profile === "captions") {
+      const both = document.createElement("option");
+      both.value = "combined:" + collection.id;
+      both.textContent = "PDF text + " + collection.label + " (generated)";
+      collectionPicker.append(both);
+    }
     if (!platform && collection.reviews === "enabled") reviewQueue(collection);
   }
 }).then(() => {
@@ -580,13 +586,29 @@ async function search(submitted, push) {
     if (request !== current) return;
     const pdfRows = [], nodes = [];
     let total = 0;
-    const groups = data.responses || [data];
+    const groups = evidenceGroups(data);
+    const sections = new Map();
     for (const group of groups) {
       if (group.error) throw Error(group.error);
+      let section;
+      if (group.pageIndex !== undefined) {
+        section = sections.get(group.pageIndex);
+        if (!section) {
+          section = document.createElement("section");
+          const label = document.createElement("h2");
+          label.textContent = "Page " + group.page;
+          section.append(label);
+          sections.set(group.pageIndex, section);
+          nodes.push(section);
+          total++;
+        }
+      }
       const collection = group.collection || { id: "pdf", profile: "pdf", label: "PDF records" };
       for (const hit of group.hits?.hits || group.hits || []) {
-        total++;
-        nodes.push(record(hit, collection, pdfRows, groups.length > 1));
+        if (!section) total++;
+        const card = record(hit, collection, pdfRows, groups.length > 1);
+        if (section) section.append(card);
+        else nodes.push(card);
       }
       if (group.graph_results) {
         const graph = document.createElement("details");
@@ -711,4 +733,17 @@ function drawGraph(container, graph) {
     svg.append(group);
   }
   container.append(svg, evidence);
+}
+
+// Keep each stream's original collection for links, provenance and review.
+function evidenceGroups(data) {
+  if (!Array.isArray(data.pages)) return data.responses || [data];
+  const groups = new Map(data.responses.map(g => [g.collection.id, g]));
+  return data.pages.flatMap((page, index) => page.evidence.map(ref => {
+    const group = groups.get(ref.collection);
+    const hit = group.hits.hits[ref.hit];
+    return {pageIndex:index, page:page.page, collection: group.collection, hits: [{...hit, hierarchy: {
+      ...hit.hierarchy, matches: [hit.hierarchy.matches[ref.match]]
+    }}]};
+  }));
 }

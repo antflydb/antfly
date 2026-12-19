@@ -29599,7 +29599,7 @@ fn applyParsedRuntimeGeneratedUnitText(
 ) !void {
     const visual = kind == .ocr and std.mem.eql(u8, unit.method, "visual_pending");
     const page_caption = visual and std.mem.eql(u8, ocr_prompt, @import("visual_descriptions.zig").page_prompt);
-    if (visual) try @import("visual_descriptions.zig").filter(alloc, parsed, unit.*, page_caption);
+    if (visual) try @import("visual_descriptions.zig").filter(alloc, parsed, unit.*, page_caption, quality_config.caption_regions);
     const projection = if (!visual and kind == .ocr and output_mode == .structured_reader and selection == .compare_quality and unit.page_number != null and std.mem.eql(u8, unit.unit_type, "page"))
         try pdf_evidence.project(alloc, unit.text, parsed.text)
     else
@@ -31241,7 +31241,9 @@ const RuntimeDocumentExtractionCollectContext = struct {
             }
         }
         if (self.fresh_pdf_sha256) |*digest| {
-            if (std.mem.eql(u8, resolved.extraction_status orelse "", "failed_ocr")) resolved.source_sha256 = digest;
+            // Companion publication is independent. Bind successful pages
+            // and abstentions to the same source proof as failures.
+            resolved.source_sha256 = digest;
         }
         self.quality_counts.record(unit.*);
         try self.recordOcrSummary(resolved);
@@ -61686,4 +61688,16 @@ test "visual descriptions require image and prompt support for the selected task
     try std.testing.expectError(error.UnsupportedInferenceModality, checkVisualCapabilities(config, caps));
     try checkVisualCapabilities(.{ .ocr_mode = .visual_descriptions, .ocr_executor = .generator }, caps);
     try checkVisualCapabilities(.{}, caps);
+}
+
+test "visual description region selection rebuilds UTF-8 offsets after excluding a picture" {
+    const a = std.testing.allocator;
+    var unit = try cloneDocumentExtractionUnit(a, .{ .unit_id = @constCast("page:000001"), .unit_type = @constCast("page"), .text = @constCast(""), .method = @constCast("visual_pending"), .page_number = 1, .page_bbox = .{ 0, 0, 100, 100 }, .ocr_effective_render_dpi = 72, .ocr_rendered_width = 100, .ocr_rendered_height = 100 });
+    defer unit.deinit(a);
+    const raw = "![image](0,0,500,500) Hard drive\n![chart](500,0,1000,500) Café graph";
+    try applyRuntimeGeneratedUnitText(a, a, &unit, try a.dupe(u8, raw), "ocr_text", "completed", .ocr, .plain_or_generator_object, .{ .caption_regions = &.{.{ .page = 1, .bbox = .{ 500, 0, 1000, 500 } }} }, @import("visual_descriptions.zig").prompt);
+    try std.testing.expectEqualStrings("Café graph", unit.text);
+    try std.testing.expectEqual(@as(usize, 1), unit.text_regions.len);
+    try std.testing.expectEqual(@as(u32, 0), unit.text_regions[0].span[0]);
+    try std.testing.expectEqual(unit.text.len, unit.text_regions[0].span[1]);
 }

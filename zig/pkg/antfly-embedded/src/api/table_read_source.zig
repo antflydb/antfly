@@ -1043,6 +1043,74 @@ pub const TableReadSource = struct {
         return try BoundaryAbi.call("document_artifact_manifests_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, doc_key, consistency });
     }
 
+    const visuals = @import("page_visuals.zig");
+
+    // The same routed query path enforces parent authorization, privacy,
+    // publication fences and deadlines for both reads. Never use a raw key
+    // lookup for the companion. Skip earlier units with identity fields only.
+    fn queryVisuals(self: TableReadSource, alloc: std.mem.Allocator, table_name: []const u8, req: db_types.SearchRequest, consistency: read_gate.ReadConsistency, name: []const u8) !?query_api.QueryResponse {
+        const invalid = error.InvalidQueryRequest;
+        if (!db_types.canonicalHierarchyChildrenRequestIsValid(req) or req.fields.len > 32 or req.field_projection_json.len != 0) return invalid;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var base = req;
+        var fields: std.ArrayList([]const u8) = .empty;
+        for (req.fields) |f| {
+            if (std.mem.startsWith(u8, f, "visuals:")) continue;
+            if (f.len == 0 or f[0] == '-' or std.mem.eql(u8, f, "*")) return invalid;
+            try fields.append(a, f);
+        }
+        for ([_][]const u8{ "unit_id", "provenance.source_sha256", "provenance.page_number", "provenance.page_bbox", "provenance.page_rotation" }) |f| {
+            for (fields.items) |existing| {
+                if (std.mem.eql(u8, f, existing) or (std.mem.eql(u8, existing, "provenance") and std.mem.startsWith(u8, f, "provenance."))) break;
+            } else try fields.append(a, f);
+        }
+        base.fields = fields.items;
+        base.include_stored = true;
+        var response = (try BoundaryAbi.call("query", self.boundary_dispatch, self.vtable.query, .{ self.ptr, alloc, table_name, base, consistency })) orelse return null;
+        errdefer response.deinit(alloc);
+        if (response.json.len > 16 * 1024 * 1024) return error.QueryCandidateBudgetExceeded;
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, a, response.json, .{ .parse_numbers = false });
+        const rows = try visuals.hits(root);
+        if (rows.len == 0) return response;
+        const literal = req.hierarchy_children.?.unit_artifact_name.?;
+        const first = try visuals.position(rows[0], literal);
+        if (first.ordinal > 10000) return error.QueryCandidateBudgetExceeded;
+        var other = base;
+        other.hierarchy_children.?.unit_artifact_name = name;
+        other.search_after = &.{};
+        var skip = first.ordinal;
+        var cursor: [2]std.json.Value = undefined;
+        while (skip > 0) {
+            other.limit = @intCast(@min(skip, 100));
+            other.fields = &.{"unit_id"};
+            var prefix = (try BoundaryAbi.call("query", self.boundary_dispatch, self.vtable.query, .{ self.ptr, alloc, table_name, other, consistency })) orelse return error.HierarchyCursorStale;
+            defer prefix.deinit(alloc);
+            var temp = std.heap.ArenaAllocator.init(alloc);
+            defer temp.deinit();
+            const part = try visuals.hits(try std.json.parseFromSliceLeaky(std.json.Value, temp.allocator(), prefix.json, .{}));
+            if (part.len != other.limit) return error.HierarchyCursorStale;
+            const last = part[part.len - 1];
+            _ = try visuals.position(last, name);
+            for (&cursor, last.object.get("_sort").?.array.items) |*dst, src| dst.* = .{ .string = try a.dupe(u8, src.string) };
+            other.search_after = &cursor;
+            skip -= part.len;
+        }
+        other.limit = @intCast(rows.len);
+        other.fields = &.{ "unit_id", "text", "provenance.method", "provenance.extraction_status", "provenance.page_number", "provenance.page_bbox", "provenance.page_rotation", "provenance.text_regions", "provenance.source_sha256", "provenance.reader_model", "provenance.reader_revision" };
+        var companion = (try BoundaryAbi.call("query", self.boundary_dispatch, self.vtable.query, .{ self.ptr, alloc, table_name, other, consistency })) orelse return error.HierarchyCursorStale;
+        defer companion.deinit(alloc);
+        if (companion.json.len > 8 * 1024 * 1024) return error.QueryCandidateBudgetExceeded;
+        const images = try visuals.hits(try std.json.parseFromSliceLeaky(std.json.Value, a, companion.json, .{}));
+        if (images.len != rows.len) return error.HierarchyCursorStale;
+        for (rows, images) |*row, image| try visuals.attach(a, row, image, name);
+        const encoded = try std.json.Stringify.valueAlloc(alloc, root, .{});
+        alloc.free(response.json);
+        response.json = encoded;
+        return response;
+    }
+
     pub fn query(
         self: TableReadSource,
         alloc: std.mem.Allocator,
@@ -1054,6 +1122,7 @@ pub const TableReadSource = struct {
         fenced.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, req, req.privacy_policy_version);
         if (req.remote_snapshot != null) if (fenced.privacy_policy_version) |version| if (!std.mem.allEqual(u8, &version, 0)) return error.UnsupportedQueryRequest;
 
+        if (try visuals.companion(fenced)) |name| return self.queryVisuals(alloc, table_name, fenced, consistency, name);
         return try BoundaryAbi.call("query", self.boundary_dispatch, self.vtable.query, .{ self.ptr, alloc, table_name, fenced, consistency });
     }
 
@@ -1071,6 +1140,7 @@ pub const TableReadSource = struct {
         fenced.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, req, req.privacy_policy_version);
         if (req.remote_snapshot != null) if (fenced.privacy_policy_version) |version| if (!std.mem.allEqual(u8, &version, 0)) return error.UnsupportedQueryRequest;
 
+        if (try visuals.companion(fenced)) |name| return self.queryVisuals(alloc, table_name, fenced, consistency, name);
         if (delivery != null) if (self.vtable.query_with_delivery) |callback|
             return try BoundaryAbi.call("query_with_delivery", self.boundary_dispatch, callback, .{ self.ptr, alloc, table_name, fenced, consistency, delivery });
         return self.query(alloc, table_name, fenced, consistency);
@@ -1928,4 +1998,38 @@ test "graph statements bind privacy versions before capturing owners" {
     tables[0].privacy_policy_version = @as([64]u8, @splat('b'));
     try std.testing.expectError(error.IndexRebuilding, source.openCypherStatement(std.testing.allocator, input));
     try std.testing.expectEqual(@as(usize, 1), fixture.opens);
+}
+pub fn testVisualHierarchy() !void {
+    const Fixture = struct {
+        stale: bool = false,
+        fn lookup(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: db_types.LookupOptions, _: read_gate.ReadConsistency) anyerror!?LookupResponse {
+            return null;
+        }
+        fn scan(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: []const u8, _: db_types.ScanOptions, _: read_gate.ReadConsistency) anyerror!?ScanResponse {
+            return null;
+        }
+        fn query(ptr: *anyopaque, a: std.mem.Allocator, _: []const u8, req: db_types.SearchRequest, _: read_gate.ReadConsistency) anyerror!?query_api.QueryResponse {
+            const fixture: *@This() = @ptrCast(@alignCast(ptr));
+            const name = req.hierarchy_children.?.unit_artifact_name.?;
+            const image = std.mem.eql(u8, name, "pictures");
+            const token = try @import("../storage/hierarchy_navigation.zig").positionAlloc(a, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", name, 7, 0, "fingerprint");
+            defer a.free(token);
+            const digest: []const u8 = if (fixture.stale and image) "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" else "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            const method: []const u8 = if (image) "visual_description" else "native";
+            const payload: []const u8 = if (image) "disk" else "ABC";
+            const unit = .{ .unit_id = "page:000001", .text = payload, .provenance = .{ .method = method, .page_number = 1, .page_rotation = 0, .page_bbox = .{ 0, 0, 100, 100 }, .source_sha256 = digest, .reader_model = "acme/reader", .reader_revision = "ffffffffffffffffffffffffffffffffffffffff", .extraction_status = "completed", .text_regions = .{.{ .bbox = .{ 1, 1, 10, 10 }, .span = .{ 0, 4 } }} } };
+            const hit = .{ ._source = unit, ._sort = .{ token, "id" } };
+            return .{ .json = try std.json.Stringify.valueAlloc(a, .{ .responses = .{.{ .hits = .{ .hits = .{hit} } }} }, .{}) };
+        }
+    };
+    var fixture = Fixture{};
+    const source = TableReadSource{ .ptr = &fixture, .vtable = &.{ .lookup = Fixture.lookup, .scan = Fixture.scan, .query = Fixture.query } };
+    const req = db_types.SearchRequest{ .hierarchy_children = .{ .parent_id = "doc", .unit_artifact_name = "pages" }, .return_mode = .unit, .order_by = &.{ .{ .field = "_hierarchy.position" }, .{ .field = "_id" } }, .include_stored = true, .include_all_fields = false, .fields = &.{ "text", "visuals:pictures" }, .limit = 1 };
+    const a = std.testing.allocator;
+    var result = (try source.queryWithDelivery(a, "docs", req, .read_index, null)).?;
+    defer result.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, result.json, "\"caption\":\"disk\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.json, "\"text\":\"ABC\"") != null);
+    fixture.stale = true;
+    try std.testing.expectError(error.HierarchyCursorStale, source.query(a, "docs", req, .read_index));
 }

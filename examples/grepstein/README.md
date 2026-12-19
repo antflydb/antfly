@@ -1601,6 +1601,44 @@ request. No migration action deletes artifacts or indexes.
 
 ### Search generated PDF descriptions
 
+Use `captioning` alongside `ocr` on an inline PDF asset enrichment to produce
+independently versioned literal and visual artifacts. The companion name is
+`<name>_visuals`. For a standalone caption pipeline use the declared name.
+Update each artifact separately. The legacy visual configuration still works.
+
+Choose one pinned reader or vision generator. With `granularity: auto`, a reader
+uses grounded regions and a generator gives a page description. Use `region`
+for grounded output or `page` for a single description. Selection defaults to
+`auto`. Use `all` for every eligible page or `explicit` with up to 4,096 sorted,
+unique one-based `pages` or up to 256 `regions`. Upgrade all replicas before
+using explicit selection. For example, add the following to a grounded recipe.
+
+```json
+{"granularity":"region","selection":"explicit","regions":[{"page":12,"bbox":[100,200,900,800]}]}
+```
+
+Boxes use displayed-page coordinates from 0 to 1000 with a top-left origin.
+Each selected page is read once for captioning. Only fully contained regions
+survive filtering. Text in an image can still participate in literal OCR.
+
+For a source's unit children, select the literal artifact, sort by
+`_hierarchy.position` and `_id`, and request
+`fields: ["text", "visuals:document_units_captions_v1"]`. The server checks both
+artifacts under the same read scope. It returns page identity, provenance,
+`visual_status` and generated `visuals` separately from literal text. Returned
+region boxes are in PDF page points. Missing digests, mismatched geometry or
+stale pages prevent attachment. Ordinary literal reads remain available.
+The companion lookup walks batches of up to 100 units and rejects starting
+ordinals beyond 10,000. Prefer smaller source records for deep navigation.
+
+With a caption collection named `visual`, try
+`/api/search?collection=combined:visual&q=drive` in Explorer or add
+`--with-captions captions_v1` to the literal PDF `grep` command.
+Only hits on the same result page with matching source, version, PDF digest
+and original page are grouped. Legacy hits without digests stay separate.
+The public API accepts the same collection selector on `/v1/search` and
+`/v1/grep.json`.
+
 Keep literal search on its existing index. Use the `migrate_pdf` helper above
 to create a second, independently versioned pipeline. Choose one of these
 staging commands per version. The first two resolve the supplied reader pins

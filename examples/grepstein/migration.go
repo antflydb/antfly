@@ -138,15 +138,32 @@ func configureCaptions(units map[string]any, model, recovery, inference, secret,
 			provider["api_key"] = "${secret:" + secret + "}"
 		}
 	}
-	config["route_preset"] = "explicit_only"
-	config["routes"] = []any{map[string]any{"extractor": map[string]any{"type": "pdf", "unit": "page"}}}
-	config["ocr"] = map[string]any{"mode": "visual_descriptions", executor: provider, "render": map[string]any{"dpi": 150, "resolution": "model_input", "max_dimension": 1600, "max_pixels": 2000000}}
-	ocr := config["ocr"].(map[string]any)
-	if format != "" {
-		ocr["caption_format"] = format
-	}
-	if revision != "" {
-		ocr["caption_revision"] = revision
+	// Older explicit prompt formats still round-trip through the original
+	// producer contract. New deployments use the sibling recipe.
+	render := map[string]any{"dpi": 150, "resolution": "model_input", "max_dimension": 1600, "max_pixels": 2000000}
+	if executor == "reader" && format == "regions" {
+		config["route_preset"] = "explicit_only"
+		config["routes"] = []any{map[string]any{"extractor": map[string]any{"type": "pdf", "unit": "page"}}}
+		config["ocr"] = map[string]any{"mode": "visual_descriptions", executor: provider, "render": render, "caption_format": format}
+		if revision != "" {
+			config["ocr"].(map[string]any)["caption_revision"] = revision
+		}
+		delete(config, "captioning")
+	} else {
+		delete(config, "ocr")
+		delete(config, "routes")
+		delete(config, "route_preset")
+		granularity := "auto"
+		if format == "page" {
+			granularity = "page"
+		} else if format != "" {
+			granularity = "region"
+		}
+		cap := map[string]any{executor: provider, "render": render, "granularity": granularity}
+		if revision != "" {
+			cap["revision"] = revision
+		}
+		config["captioning"] = cap
 	}
 	units["execution"] = map[string]any{"batch_items": 1, "max_output_tokens_per_item": tokens}
 	return nil

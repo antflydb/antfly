@@ -808,14 +808,14 @@ func TestGeneratedCaptionIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"/v1/grep.json", "/v1/grep.json?collection=all", "/v1/grep.json?collection=visual", "/v1/search?collection=all&q=test"} {
+	for _, path := range []string{"/v1/grep.json", "/v1/grep.json?collection=all", "/v1/grep.json?collection=visual", "/v1/grep.json?collection=combined:visual", "/v1/search?collection=all&q=test"} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
 		if w.Code != 200 {
 			t.Fatalf("%s %d %s", path, w.Code, w.Body)
 		}
 		for _, want := range []string{`"generated":true`, `document_units_captions_v1`, `"purpose":"caption"`} {
-			if strings.Contains(w.Body.String(), want) != strings.HasSuffix(path, "=visual") {
+			if strings.Contains(w.Body.String(), want) != strings.HasSuffix(path, "visual") {
 				t.Fatalf("%s: %s", path, w.Body)
 			}
 		}

@@ -344,7 +344,7 @@ func TestCaptionStage(t *testing.T) {
 			if strings.HasSuffix(r.URL.Path, "/document_units_captions_v1/enrichment") {
 				seen.Store(true)
 				raw, _ := io.ReadAll(r.Body)
-				for _, field := range []string{"visual_descriptions", "explicit_only", "model_input", pin, "1024", map[string]string{"primary": "0.8B", "recovery": "4B"}[choice]} {
+				for _, field := range []string{"captioning", "model_input", pin, "1024", map[string]string{"primary": "0.8B", "recovery": "4B"}[choice]} {
 					if !strings.Contains(string(raw), field) {
 						t.Error(string(raw))
 					}
@@ -389,6 +389,75 @@ func TestExternalCaptionDeployment(t *testing.T) {
 			if configureCaptions(units, "vision-model", "", "", "private", executor, "page", "openai", revision, 512) == nil {
 				t.Fatal("accepted Antfly credentials on external route")
 			}
+		}
+	}
+}
+
+func TestCombinedPDFPageProof(t *testing.T) {
+	cs := []explorerCollection{{ID: "audio", Profile: "transcription", Table: "other"}, {ID: "pdf", Profile: "pdf", Table: "docs"}, {ID: "images", Profile: "captions", Table: "docs"}}
+	selected, err := combinedCollections(cs, "combined:images")
+	if err != nil || len(selected) != 2 || selected[0].ID != "pdf" {
+		t.Fatal(selected, err)
+	}
+	if _, err := combinedCollections(cs, "combined:audio"); err == nil {
+		t.Fatal("combined audio")
+	}
+	hit := func(method, digest, version string) map[string]json.RawMessage {
+		p := map[string]any{"page_number": 2, "method": method, "source_sha256": digest}
+		match := map[string]any{"hierarchy": map[string]any{"ancestors": map[string]any{"unit": map[string]any{"provenance": p}}}}
+		doc := map[string]any{"_id": "doc", "_source": map[string]any{"version": version, "metadata": map[string]int{"page_start": 11}}, "hierarchy": map[string]any{"matches": []any{match}}}
+		raw, _ := json.Marshal(map[string]any{"hits": []any{doc}})
+		return map[string]json.RawMessage{"hits": raw}
+	}
+	digest := strings.Repeat("a", 64)
+	version := digest + ":1"
+	literal := hit("ocr", digest, version)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		var body struct {
+			Index string `json:"full_text_index"`
+		}
+		if err != nil || json.Unmarshal(raw, &body) != nil || !strings.Contains(string(raw), "provenance.source_sha256") {
+			http.Error(w, "missing proof", 400)
+			return
+		}
+		switch body.Index {
+		case "document_text_captions_v1":
+			json.NewEncoder(w).Encode(hit("visual_description", digest, version))
+		case corpusTextIndex:
+			json.NewEncoder(w).Encode(literal)
+		default:
+			http.Error(w, "wrong index", 400)
+		}
+	}))
+	defer server.Close()
+	for i := range selected {
+		selected[i].tableURL = server.URL
+	}
+	selected[1].TextIndex = "document_text_captions_v1"
+	handler := explorerCollectionsHandler(selected, server.Client(), "", nil)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest("GET", "/api/search?collection=combined:images&q=drive", nil))
+	var result struct{ Pages []combinedPage }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || len(result.Pages) != 1 || len(result.Pages[0].Evidence) != 2 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest("GET", "/api/search?collection=combined:images&q=drive&mode=graph", nil))
+	if w.Code != 400 {
+		t.Fatal(w.Code)
+	}
+
+	for _, tc := range []struct {
+		hash, rev string
+		want      int
+	}{{digest, version, 1}, {"", version, 2}, {strings.Repeat("b", 64), version, 2}, {digest, digest + ":2", 2}} {
+		pages, err := combinePages(selected, []map[string]json.RawMessage{literal, hit("visual_description", tc.hash, tc.rev)})
+		if err != nil || len(pages) != tc.want || pages[0].Page != 12 || pages[0].Evidence[0].Generated {
+			t.Fatal(pages, err)
+		}
+		if tc.want == 1 && (len(pages[0].Evidence) != 2 || !pages[0].Evidence[1].Generated) {
+			t.Fatal(pages)
 		}
 	}
 }

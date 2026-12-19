@@ -200,7 +200,7 @@ func collectionHits(raw json.RawMessage, limit int, c explorerCollection) (json.
 			for k, v := range u.Provenance {
 				p[k] = v
 			}
-			evidence := publicFields(p, "page_number", "page_bbox", "reader_model", "reader_revision", "method", "start_time_ms", "end_time_ms", "speaker")
+			evidence := publicFields(p, "source_sha256", "page_number", "page_bbox", "reader_model", "reader_revision", "method", "start_time_ms", "end_time_ms", "speaker")
 			evidence["quality"] = publicFields(object(p["quality"]), "version", "status", "human_verified", "reasons")
 			if spans, ok := p["transcript_spans"].([]any); ok && len(spans) > 0 {
 				addPublicTiming(evidence, p)
