@@ -522,10 +522,35 @@ scope, including exact KMS ARNs and historical Antfly key IDs as applicable.
 
 Set the top-level `fleet_retiring_keys` array to the exact union of all
 scopes’ `retiring_keys` and any GCS `retiring_archive_keys`. Include at
-least one key. Use stable, unique IDs across the fleet and the same ID wherever a key is reused. The verifier
+least one key unless you select a fleet cipher policy and every scope
+checks only ciphers. In that case use `"fleet_retiring_keys": []`.
+Use stable, unique IDs across the fleet and the same ID wherever a key is reused. The verifier
 checks every listed key against every verified inventory. For example,
 a local replica that still references a key selected only in an S3 scope
 blocks retirement even if both individual audits were clear.
+
+For fleet-wide cipher retirement, add a top-level array such as
+`"fleet_retiring_archive_ciphers": ["xchacha20-poly1305"]` to a version
+3 through 8 plan. List each target once. Include every suite selected
+by any scope. Supported targets are `aes256-gcm`, `xchacha20-poly1305`
+and `chacha20-poly1305`. Without this array each scope keeps its own
+cipher targets. Leave each scope's selection consistent with its audit.
+
+Inspect `fleet.archive_ciphers` for the status of each suite. The verifier
+recomputes coverage from local artifacts, S3 versions and recovered GCS
+generations, including scopes that originally checked only keys. Each
+matching resource appears once per suite in `dependencies`. Multiple
+copies of the same archive each require a disposition. `unresolved`
+lists resources with insufficient evidence to exclude a target. A
+directory envelope alone can establish a match but cannot clear any
+other suite used by runs, WAL segments or indexes. A missing GCS restore
+or a soft-deleted generation also prevents clearance. Incomplete evidence
+blocks manifest publication and the next rolling restart decision.
+
+A fleet cipher check covers the application resources listed in the
+plan. Disk, EBS and AWS Backup key metadata alone cannot establish
+application cipher usage. Include the recovered directory inventories
+and independent snapshot recovery evidence for those copies.
 
 Version 3 recomputes each inventory digest and checks the report against
 the original list of retained resources. A report that omits a copy while
@@ -820,7 +845,8 @@ receipt history.
 
 Use `retirement_blockers.keys` to locate copies that still depend on
 each retiring key across scopes and `retirement_blockers.archive_ciphers`
-to locate uses of the ciphers selected in each scope. Each list names
+to locate uses of the fleet cipher targets, or each scope’s selection
+when the plan omits fleet cipher targets. Each list names
 the audit scope and retained resource, including the version or generation
 for a cloud object. The verifier rechecks these lists on resume and at
 final verification. Even empty lists give no retirement approval during
@@ -1306,7 +1332,12 @@ blocks retirement even when its inventory is complete.
   pinned report. The `restored_at` and `recovered_at` times bracket
   the local inventory audit. The local components identify database keys
   inside that snapshot.
-- A null `cipher_scope_complete` means the audit selected keys only.
+- With `fleet_retiring_archive_ciphers`, `archive_cipher_index` maps each
+  observed suite to the same resource and component positions as the key
+  index. The `directory` flag records a match in aggregate directory
+  counts. A directory-only match has an empty `component_indices` list.
+  Use `fleet.archive_ciphers` for the verdict on each requested target.
+- A null `cipher_scope_complete` means complete cipher coverage was not established.
   `directory_ciphers` lists aggregate suites without assigning them to
   individual keys. Component `recovery_checks` describe required backup
   checks. Consult the fleet recovery results for evidence they passed.

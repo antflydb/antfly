@@ -118,6 +118,31 @@ def key_reference_index(scopes):
     ]
 
 
+def archive_cipher_index(scopes):
+    """Locate observed suites without assigning directory totals to a key."""
+    uses = {}
+    for scope in scopes:
+        for position, resource in enumerate(scope["resources"]):
+            directory = resource.get("directory_ciphers", ())
+            members = {cipher: [] for cipher in directory}
+            for index, component in enumerate(resource["components"]):
+                for cipher in component["ciphers"]:
+                    members.setdefault(cipher, []).append(index)
+            for cipher, indices in members.items():
+                uses.setdefault(cipher, []).append(
+                    {
+                        "scope_id": scope["id"],
+                        "resource_index": position,
+                        "component_indices": indices,
+                        "directory": cipher in directory,
+                    }
+                )
+    return [
+        {"cipher": cipher, "resources": resources}
+        for cipher, resources in sorted(uses.items())
+    ]
+
+
 def voter_key_index(pins, planned, audited):
     """Link live wrapping keys to every verified or pending restart.
 

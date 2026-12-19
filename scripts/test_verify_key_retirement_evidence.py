@@ -7402,10 +7402,57 @@ def test_packaged_local_receipts_reconcile_with_fleet(voter_plan, tmp_path, caps
             resource["backup_recovery"]["report_sha256"]
             == approved["backup_recovery"]["sha256"]
         )
+    # Replay just the real archive inventory with a fleet cipher policy,
+    # independently of the synthetic voter directory envelopes.
+    archive_scope = dict(
+        approved["scopes"][1],
+        report_sha256=hashlib.sha256(
+            (tmp_path.parent / "archives.json").read_bytes()
+        ).hexdigest(),
+    )
+    archive_plan = tmp_path.parent / "archive-plan.json"
+    write(
+        archive_plan,
+        {
+            "version": 3,
+            "not_before": approved["not_before"],
+            "valid_until": approved["valid_until"],
+            "scopes": [archive_scope],
+            "fleet_retiring_keys": ["archive"],
+            "fleet_retiring_archive_ciphers": ["aes256-gcm", "xchacha20-poly1305"],
+            "backup_recovery": approved["backup_recovery"],
+        },
+    )
+    fleet = evidence.reconcile(
+        archive_plan, lambda: datetime.now(UTC), dependency_manifest=True
+    )
+    assert fleet["status"] == evidence.DEPENDENCY, fleet
+    assert fleet["fleet"]["backup_recovery"]["copy_count"] == 3
+    for verdict in fleet["fleet"]["archive_ciphers"]:
+        expected = {
+            row["ref"]
+            for row in audit["copies"]
+            if verdict["cipher"] in (row["archive_cipher"], row["envelope_cipher"])
+        }
+        assert {dep["ref"] for dep in verdict["dependencies"]} == expected
+        assert verdict["status"] == (
+            evidence.DEPENDENCY if expected else evidence.CLEAR
+        )
+    for resource in manifest_scopes(fleet)["archives"]["resources"]:
+        assert resource["cipher_scope_complete"] is True
     # Re-pinning a partial report cannot authorize retirement.
     partial = json.loads(raw)
     partial["copies"].pop()
     approved["backup_recovery"]["sha256"] = write(recovery, partial)
+    broken = evidence.reconcile(
+        archive_plan, lambda: datetime.now(UTC), dependency_manifest=True
+    )
+    assert broken["status"] == evidence.UNVERIFIED
+    assert all(
+        row["status"] == evidence.UNVERIFIED
+        for row in broken["fleet"]["archive_ciphers"]
+    )
+    assert "dependency_manifest" not in broken
     incomplete = evidence.reconcile(
         publish(), lambda: datetime.now(UTC), dependency_manifest=True
     )
@@ -8693,3 +8740,287 @@ def test_standby_archive_is_required_through_rotation_resume(
     plan["standby_recovery"] = pin(binary)
     with pytest.raises(ValueError):
         reconcile(**options)
+
+
+def test_fleet_cipher_reconciles_local_s3_and_gcs_copies(pinned_s3_versions, tmp_path):
+    plan, reports, receipts, verify = pinned_s3_versions
+    archive = receipts[0]["archive"]
+    entry, audit, source = live_gcs_generation(
+        plan, reports, tmp_path, size=archive["size_bytes"]
+    )
+    pin_gcs_recovery(
+        tmp_path, entry, audit, source, archive, receipts[0]["lite_restore"]
+    )
+    local = next(s for s in plan["scopes"] if s["audit"] == evidence.LOCAL)
+    local["scope"]["directory_envelope_roots"] = []
+    report = reports["local"]
+    report["directory_envelope_coverage"] = []
+    item = dict(
+        ref="offline", format="afe", path="offline.afe", sha256=archive["sha256"]
+    )
+    inventory = tmp_path / local["inventory"]
+    inventory.write_text(json.dumps(dict(version=1, copies=[item])))
+    local["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+        inventory.read_bytes()
+    ).hexdigest()
+    copy = dict(
+        ref="offline",
+        format="afe",
+        expected_sha256=item["sha256"],
+        archive_cipher=archive["cipher"],
+        envelope_cipher=archive["envelope_cipher"],
+        wrapping_key_id=archive["wrapping_key_id"],
+        object_id=archive["stream_id"],
+        status="verified_other_key",
+    )
+    report["copies"] = [copy]
+    original = verify()
+    assert original["status"] == evidence.CLEAR
+    assert "archive_ciphers" not in original["fleet"]
+    plan["fleet_retiring_archive_ciphers"] = ["aes256-gcm"]
+    # The temporary Lite destination uses AES but is not a retained dependency.
+    clear = verify()
+    assert clear["status"] == evidence.CLEAR
+    assert clear["fleet"]["archive_ciphers"] == [
+        dict(cipher="aes256-gcm", status=evidence.CLEAR, dependencies=[], unresolved=[])
+    ]
+    plan["fleet_retiring_archive_ciphers"].append("xchacha20-poly1305")
+    result = verify()
+    assert result["status"] == evidence.DEPENDENCY
+    aes, xchacha = result["fleet"]["archive_ciphers"]
+    assert aes["status"] == evidence.CLEAR
+    assert xchacha["status"] == evidence.DEPENDENCY
+    assert xchacha["dependencies"] == [
+        dict(scope_id="local", ref="offline", format="afe"),
+        *[
+            dict(scope_id="s3", object_key="vault/backup", version_id=v)
+            for v in ("pinned", "second")
+        ],
+        dict(
+            scope_id="gcs",
+            name=source["name"],
+            generation=source["generation"],
+            state="live",
+            format="afe",
+        ),
+    ]
+    scopes = manifest_scopes(result)
+    index = result["dependency_manifest"]["archive_cipher_index"]
+    assert len(index) == 1
+    assert index[0]["cipher"] == "xchacha20-poly1305"
+    assert len(index[0]["resources"]) == 4
+    for use, expected in zip(
+        index[0]["resources"], xchacha["dependencies"], strict=True
+    ):
+        assert not use["directory"]
+        scope_id = use["scope_id"]
+        assert scope_id == expected["scope_id"]
+        resource = scopes[scope_id]["resources"][use["resource_index"]]
+        assert resource["resource"] == {
+            k: v for k, v in expected.items() if k != "scope_id"
+        }
+        assert [
+            resource["components"][i]["role"] for i in use["component_indices"]
+        ] == ["archive"]
+    assert all(row["status"] == evidence.CLEAR for row in result["fleet"]["keys"])
+    assert (
+        manifest_scopes(result)["local"]["resources"][0]["cipher_scope_complete"]
+        is True
+    )
+    del copy["envelope_cipher"]
+    partial = verify()
+    assert partial["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in partial
+    aes, known = partial["fleet"]["archive_ciphers"]
+    assert aes["unresolved"] == [dict(scope_id="local", ref="offline", format="afe")]
+    assert known["dependencies"] == xchacha["dependencies"]
+    assert all(row["status"] == evidence.UNVERIFIED for row in partial["fleet"]["keys"])
+
+
+def test_fleet_cipher_preserves_positive_matches_when_coverage_is_partial(inventories):
+    plan, reports, write, now = inventories
+    plan["fleet_retiring_archive_ciphers"] = ["aes256-gcm", "xchacha20-poly1305"]
+    reports["local"]["copies"][0]["envelope_cipher"] = "aes256-gcm"
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert set(result["fleet"]["unverified_scopes"]) == {"local", "gcs"}
+    aes, xchacha = result["fleet"]["archive_ciphers"]
+    local = dict(scope_id="local", ref="generation", format="directory_key")
+    deleted = dict(
+        scope_id="gcs",
+        name="cold/one",
+        generation="12",
+        state="soft_deleted",
+        restore_token="token",
+    )
+    assert aes["dependencies"] == [local]
+    assert aes["unresolved"] == [deleted]
+    assert xchacha["unresolved"] == [local, deleted]
+    assert xchacha["dependencies"] == [
+        dict(scope_id="s3", object_key="vault/backup", version_id="pinned")
+    ]
+    assert "dependency_manifest" not in result
+
+
+@pytest.mark.parametrize(
+    "targets", [[], None, ["unknown"], ["aes256-gcm"] * 2, ["xchacha20-poly1305"]]
+)
+def test_fleet_cipher_targets_must_cover_selected_suites(inventories, targets):
+    plan, _, write, now = inventories
+    plan["fleet_retiring_archive_ciphers"] = targets
+    with pytest.raises(ValueError):
+        evidence.reconcile(write(), lambda: now)
+
+
+def test_fleet_cipher_requires_inventory(retirement):
+    plan, _, write, now = fleet_plan(retirement)
+    plan["fleet_retiring_archive_ciphers"] = ["aes256-gcm"]
+    with pytest.raises(ValueError):
+        evidence.reconcile(write(), lambda: now)
+
+
+def test_fleet_cipher_blocks_progress_on_unobserved_store_layers(rolling_plan):
+    plan, _, _, reconcile = rolling_plan
+    plan["fleet_retiring_archive_ciphers"] = ["aes256-gcm"]
+    progress = reconcile(rotation_progress=True)
+    assert progress["status"] == evidence.UNVERIFIED
+    assert "clusters" not in progress
+    assert any(row["check"] == "local" for row in progress["failures"])
+
+
+def test_fleet_cipher_failed_generation_keeps_other_version_dependencies(
+    pinned_s3_versions, tmp_path
+):
+    plan, reports, receipts, verify = pinned_s3_versions
+    archive = receipts[0]["archive"]
+    entry, audit, source = live_gcs_generation(
+        plan, reports, tmp_path, size=archive["size_bytes"]
+    )
+    pin_gcs_recovery(
+        tmp_path, entry, audit, source, archive, receipts[0]["lite_restore"]
+    )
+    entry["archive_recoveries"][0]["report_sha256"] = "ff" * 32
+    plan["fleet_retiring_archive_ciphers"] = ["aes256-gcm", "xchacha20-poly1305"]
+    result = verify()
+    assert result["status"] == evidence.UNVERIFIED
+    aes, xchacha = result["fleet"]["archive_ciphers"]
+    for verdict in (aes, xchacha):
+        assert verdict["status"] == evidence.UNVERIFIED
+        assert (
+            dict(
+                scope_id="gcs",
+                name=source["name"],
+                generation=source["generation"],
+                state="live",
+            )
+            in verdict["unresolved"]
+        )
+    assert {row["version_id"] for row in xchacha["dependencies"]} == {
+        "second",
+        "pinned",
+    }
+
+
+def test_fleet_cipher_partial_positive_is_a_rotation_blocker(rolling_plan, tmp_path):
+    plan, reports, _, reconcile = rolling_plan
+    plan["scopes"] = [s for s in plan["scopes"] if s["id"] == "local"]
+    plan["fleet_retiring_keys"] = plan["scopes"][0]["retiring_keys"]
+    plan["fleet_retiring_archive_ciphers"] = ["aes256-gcm"]
+    for copy in reports["local"]["copies"]:
+        copy["envelope_cipher"] = "aes256-gcm"
+    progress = reconcile(rotation_progress=True)
+    assert progress["status"] == evidence.PROGRESS, progress
+    assert progress["retained_dependency"] is True
+    blockers = progress["retirement_blockers"]["archive_ciphers"]["aes256-gcm"]
+    assert {b["ref"] for b in blockers} == {"generation", "live-1", "live-2", "live-3"}
+    checkpoint = tmp_path / "progress.json"
+    checkpoint.write_text(json.dumps(progress))
+    assert reconcile(resume_from=checkpoint)["status"] == evidence.DEPENDENCY
+    blockers.pop()
+    checkpoint.write_text(json.dumps(progress))
+    with pytest.raises(ValueError, match="checkpoint"):
+        reconcile(resume_from=checkpoint)
+
+
+def test_cipher_only_fleet_reconciles_managed_table_layers(inventories):
+    plan, reports, write, now = inventories
+    entry = next(e for e in plan["scopes"] if e["id"] == "s3")
+    plan.update(
+        scopes=[entry],
+        fleet_retiring_keys=[],
+        fleet_retiring_archive_ciphers=["aes256-gcm", "xchacha20-poly1305"],
+    )
+    entry["retiring_keys"] = reports["s3"]["retiring_keys"] = []
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.DEPENDENCY
+    assert result["fleet"]["keys"] == []
+    aes, xchacha = result["fleet"]["archive_ciphers"]
+    assert aes["status"] == evidence.CLEAR
+    assert xchacha["dependencies"] == [
+        dict(scope_id="s3", object_key="vault/backup", version_id="pinned")
+    ]
+    assert manifest_scopes(result)["s3"]["resources"]
+    # Removing the fleet gate cannot turn an empty key selection into clearance.
+    del plan["fleet_retiring_archive_ciphers"]
+    with pytest.raises(ValueError, match="fleet keys"):
+        evidence.reconcile(write(), lambda: now)
+
+
+def test_fleet_cipher_finds_nested_managed_layer_on_a_key_only_scope(inventories):
+    plan, reports, write, now = inventories
+    entry = next(e for e in plan["scopes"] if e["id"] == "s3")
+    report = reports["s3"]
+    plan.update(
+        scopes=[entry],
+        fleet_retiring_keys=entry["retiring_keys"],
+        fleet_retiring_archive_ciphers=["aes256-gcm"],
+    )
+    entry["retiring_archive_ciphers"] = report["retiring_archive_ciphers"] = []
+    table = report["copies"][0]["managed_tables"][1]
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    del table["field_value_cipher"]
+    partial = evidence.reconcile(write(), lambda: now)
+    assert partial["status"] == evidence.UNVERIFIED
+    assert partial["fleet"]["archive_ciphers"][0]["unresolved"] == [
+        dict(scope_id="s3", object_key="vault/backup", version_id="pinned")
+    ]
+    table.update(
+        field_value_cipher="xchacha20-poly1305", file_scope_cipher="aes256-gcm"
+    )
+    found = evidence.reconcile(write(), lambda: now)
+    assert found["status"] == evidence.DEPENDENCY
+    assert found["scopes"][0]["audit_status"] == evidence.CLEAR
+    assert found["fleet"]["archive_ciphers"][0]["dependencies"] == [
+        dict(scope_id="s3", object_key="vault/backup", version_id="pinned")
+    ]
+
+
+def test_fleet_cipher_index_keeps_directory_aggregates_separate():
+    directory = dict(
+        directory_ciphers=["aes256-gcm", "chacha20-poly1305"],
+        components=[
+            dict(ciphers=["aes256-gcm", "xchacha20-poly1305"]),
+            dict(ciphers=["xchacha20-poly1305"]),
+        ],
+    )
+    result = evidence.archive_cipher_index(
+        [dict(id="raft", resources=[dict(components=[]), directory])]
+    )
+    assert result == [
+        dict(
+            cipher=suite,
+            resources=[
+                dict(
+                    scope_id="raft",
+                    resource_index=1,
+                    component_indices=indices,
+                    directory=aggregate,
+                )
+            ],
+        )
+        for suite, indices, aggregate in [
+            ("aes256-gcm", [0], True),
+            ("chacha20-poly1305", [], True),
+            ("xchacha20-poly1305", [0, 1], False),
+        ]
+    ]

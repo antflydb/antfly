@@ -20,6 +20,8 @@ Version 1 checks each scope's selected keys. Version 2 adds fleet_retiring_keys,
 the exact union of those selections, and checks every listed key against every
 scope. Version 3 additionally requires an inventory path on each scope and
 replays coverage from those independent files before accepting a report.
+Optionally set fleet_retiring_archive_ciphers on versions 3 through 8 to
+check all application inventories against the same cipher targets.
 For archive-only recovery, add backup_recovery and pin report_sha256 on
 each version 3 archive scope. Live voters require a version 5 or later
 plan to combine their recovery with backup drills.
@@ -64,6 +66,7 @@ from recovery.archives import (
 )
 from recovery.evidence import (
     RecoveryReceiptIndex,
+    archive_cipher_index,
     key_reference_index,
     string_set,
     timestamp,
@@ -106,6 +109,7 @@ from recovery.retirement_targets import (
     KMS_KEY_ARN,
     NUMBER as GCS_NUMBER,
     provider_dependencies,
+    application_dependencies,
     S3,
 )
 from verify_aws_storage_encryption import (
@@ -247,6 +251,8 @@ def read_plan(raw, base):
     fields = {"version", "not_before", "valid_until", "scopes"}
     if isinstance(plan, dict) and plan.get("version") in range(2, 9):
         fields.add("fleet_retiring_keys")
+        if plan["version"] >= 3 and "fleet_retiring_archive_ciphers" in plan:
+            fields.add("fleet_retiring_archive_ciphers")
         if plan["version"] == 8 or (
             plan["version"] >= 3 and "standby_recovery" in plan
         ):
@@ -458,8 +464,23 @@ def read_plan(raw, base):
                 *entry.get("retiring_archive_keys", ()),
             )
         }
-        if not fleet or fleet != selected:
+        if fleet != selected or (
+            not fleet and "fleet_retiring_archive_ciphers" not in plan
+        ):
             raise ValueError("fleet keys must exactly cover selected retirement keys")
+    fleet_ciphers = set()
+    if "fleet_retiring_archive_ciphers" in plan:
+        fleet_ciphers = string_set(plan["fleet_retiring_archive_ciphers"])
+        if (
+            not fleet_ciphers
+            or fleet_ciphers.difference(RETIREMENT_CIPHERS)
+            or not any(entry["audit"] in (LOCAL, S3, GCS) for entry in plan["scopes"])
+            or any(
+                not fleet_ciphers.issuperset(entry["retiring_archive_ciphers"])
+                for entry in plan["scopes"]
+            )
+        ):
+            raise ValueError("invalid fleet archive cipher targets")
     recoveries = {}
     for name, extra in (
         ("voter_recovery", "roster"),
@@ -509,13 +530,15 @@ def read_plan(raw, base):
             string_set([recovery[extra]])
         recovery["path"] = (base / recovery["path"]).absolute()
         recoveries[name] = recovery
-    return plan["scopes"], start, end, fleet, recoveries
+    return plan["scopes"], start, end, fleet, fleet_ciphers, recoveries
 
 
 class FleetEvidence:
     """Collect matches while independently validating one report's components."""
 
-    def __init__(self, targets, *, manifest=False, retiring_ciphers=()):
+    def __init__(
+        self, targets, *, manifest=False, retiring_ciphers=(), fleet_ciphers=()
+    ):
         self.resources = [] if manifest else None
         self.receipts = RecoveryReceiptIndex() if manifest else None
         self.targets = (
@@ -523,7 +546,10 @@ class FleetEvidence:
             if isinstance(targets, RetirementTargets)
             else RetirementTargets(targets)
         )
-        self.retiring_ciphers = set(retiring_ciphers)
+        self.fleet_ciphers = set(fleet_ciphers)
+        self.retiring_ciphers = self.fleet_ciphers or set(retiring_ciphers)
+        self.cipher_unknown = []
+        self.pending_generations = {}
         self.cipher_matches = []
         self.matches = []
         self.unresolved = []
@@ -533,6 +559,11 @@ class FleetEvidence:
         self.snapshot_paths = SnapshotPaths()
 
     def components(self, dependencies, *, digest, **resource):
+        if self.fleet_ciphers and dependencies.cipher_scope_complete is not True:
+            self.cipher_unknown.extend(
+                (cipher, resource)
+                for cipher in sorted(self.fleet_ciphers - dependencies.ciphers)
+            )
         for cipher in sorted(self.retiring_ciphers.intersection(dependencies.ciphers)):
             self.cipher_matches.append((cipher, resource))
         row = self._observe(
@@ -914,7 +945,38 @@ def conflicting_object_heads(reports):
                 yield scope_id
 
 
-def fleet_status(targets, reports, results):
+def fleet_cipher_status(targets, reports, results):
+    """Collect application uses before deriving the combined retirement gate."""
+    rows = {
+        cipher: {"cipher": cipher, "dependencies": [], "unresolved": []}
+        for cipher in sorted(targets)
+    }
+    for identity, (_, report, scan) in reports.items():
+        result = results[identity]
+        for resource in scan.pending_generations.values():
+            for row in rows.values():
+                row["unresolved"].append({"scope_id": identity, **resource})
+        incomplete = bool(scan.cipher_unknown or scan.pending_generations)
+        for kind, findings in (
+            ("dependencies", scan.cipher_matches),
+            ("unresolved", scan.cipher_unknown),
+        ):
+            for cipher, resource in findings:
+                rows[cipher][kind].append({"scope_id": identity, **resource})
+        if result["status"] == UNVERIFIED:
+            continue
+        if incomplete or (scan.cipher_matches and result["status"] == CLEAR):
+            result["audit_status"] = report["status"]
+            if incomplete:
+                result.update(
+                    status=UNVERIFIED, reason="incomplete fleet cipher coverage"
+                )
+            else:
+                result["status"] = DEPENDENCY
+    return list(rows.values())
+
+
+def fleet_status(targets, reports, results, fleet_ciphers=()):
     by_key = {
         key: {"key": key, "dependencies": [], "unresolved": []}
         for key in sorted(targets)
@@ -936,6 +998,9 @@ def fleet_status(targets, reports, results):
         results[scope_id].update(
             status=UNVERIFIED, reason="conflicting current object versions"
         )
+    cipher_rows = (
+        fleet_cipher_status(fleet_ciphers, reports, results) if fleet_ciphers else []
+    )
     missing = []
     for identity, result in results.items():
         if result["status"] == UNVERIFIED:
@@ -957,7 +1022,7 @@ def fleet_status(targets, reports, results):
         if scan.unresolved or (scan.matches and result["status"] == CLEAR):
             result["audit_status"] = reports[identity][1]["status"]
             result["status"] = UNVERIFIED if scan.unresolved else DEPENDENCY
-    for row in by_key.values():
+    for row in (*by_key.values(), *cipher_rows):
         row["status"] = (
             UNVERIFIED
             if missing or row["unresolved"]
@@ -972,6 +1037,7 @@ def fleet_status(targets, reports, results):
             if result["status"] == UNVERIFIED
         ],
         "keys": list(by_key.values()),
+        **({"archive_ciphers": cipher_rows} if cipher_rows else {}),
     }
 
 
@@ -1012,7 +1078,9 @@ def local_status(report, scope, keys, ciphers, fleet):
             ):
                 raise ValueError("invalid destruction evidence")
             continue
-        dependencies = local_components(copy, bool(ciphers))
+        dependencies = application_dependencies(
+            local_components, copy, ciphers, fleet and fleet.fleet_ciphers
+        )
         references, suites = dependencies.keys, dependencies.ciphers
         complete = dependencies.cipher_scope_complete is not False
         if fleet:
@@ -1033,7 +1101,7 @@ def local_status(report, scope, keys, ciphers, fleet):
         elif matched:
             expected = "uses_retiring_archive_cipher"
             dependency = True
-        elif not complete:
+        elif ciphers and not complete:
             raise ValueError("incomplete local cipher coverage")
         else:
             expected = "verified_other_key" if keys else "verified"
@@ -1185,6 +1253,10 @@ def cloud_status(mode, report, keys, ciphers, fleet):
             resource = {k: copy[k] for k in ("name", "generation", "state")}
             if copy.get("restore_token") is not None:
                 resource["restore_token"] = copy["restore_token"]
+            # Only a verified archive recovery can discharge this generation.
+            # Keep soft-deleted identities and failed restores in the verdict.
+            if fleet and fleet.fleet_ciphers:
+                fleet.pending_generations[gcs_identity(copy)] = resource
             matched, unresolved = provider([copy["kms_key_name"]], **resource)
             if (
                 unresolved
@@ -1208,7 +1280,9 @@ def cloud_status(mode, report, keys, ciphers, fleet):
                 and copy["object_encryption"] not in S3_KMS_ALGORITHMS
             ):
                 raise ValueError("invalid S3 object encryption evidence")
-            dependencies = s3_dependencies(copy, bool(ciphers))
+            dependencies = application_dependencies(
+                s3_dependencies, copy, ciphers, fleet and fleet.fleet_ciphers
+            )
             if fleet and (
                 not isinstance(copy["object_key"], str)
                 or not copy["object_key"].startswith(report["prefix"])
@@ -2050,6 +2124,8 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
             )
         )
         scan.envelope_bindings.extend(recovery_bindings(receipt))
+        if scan.fleet_ciphers:
+            del scan.pending_generations[gcs_identity(copy)]
 
     count, errors = reconcile_archive_restores(
         required,
@@ -2374,7 +2450,9 @@ def reconcile(
 ):
     plan_source = recovery_generation(plan_path.absolute())
     raw = plan_source[0].read_bytes()
-    entries, start, end, targets, recoveries = read_plan(raw, plan_path.parent)
+    entries, start, end, targets, fleet_ciphers, recoveries = read_plan(
+        raw, plan_path.parent
+    )
     if antfly is not None and "standby_recovery" not in recoveries:
         raise ValueError("--antfly requires a standby recovery inventory")
     if resume_from is not None and "rolling" not in recoveries.get(
@@ -2387,8 +2465,9 @@ def reconcile(
         raise ValueError(
             "rotation progress requires a rolling plan without manifest export"
         )
+    has_fleet = bool(targets or fleet_ciphers)
     if dependency_manifest and (
-        not targets or any("inventory" not in entry for entry in entries)
+        not has_fleet or any("inventory" not in entry for entry in entries)
     ):
         raise ValueError(
             "dependency manifest requires a version 3 or newer fleet inventory"
@@ -2408,7 +2487,7 @@ def reconcile(
         return current
 
     results, reports, observed = {}, {}, {}
-    retiring = RetirementTargets(targets) if targets else None
+    retiring = RetirementTargets(targets) if has_fleet else None
     for entry in entries:
         identity = entry["id"]
         result = {"id": identity, "audit": entry["audit"], "status": UNVERIFIED}
@@ -2428,8 +2507,9 @@ def reconcile(
                     retiring,
                     manifest=dependency_manifest,
                     retiring_ciphers=entry["retiring_archive_ciphers"],
+                    fleet_ciphers=fleet_ciphers,
                 )
-                if targets
+                if has_fleet
                 else None
             )
             status = match_report(entry, report, start, end, verification_time(), fleet)
@@ -2529,7 +2609,9 @@ def reconcile(
                 reason="missing source vault evidence",
                 source_vaults=sorted(missing),
             )
-    fleet_result = fleet_status(targets, reports, results) if targets else None
+    fleet_result = (
+        fleet_status(targets, reports, results, fleet_ciphers) if has_fleet else None
+    )
     recovery_sources = []
     mounts = MountedGenerations()
     if resume_from is not None:
@@ -2622,7 +2704,10 @@ def reconcile(
         except (OSError, ValueError, TypeError, KeyError) as error:
             outcome = {"status": UNVERIFIED, "reason": str(error)}
             # Preserve known dependencies even when a recovery check fails.
-            for row in fleet_result["keys"]:
+            for row in (
+                *fleet_result["keys"],
+                *fleet_result.get("archive_ciphers", ()),
+            ):
                 row["status"] = UNVERIFIED
         fleet_result[name] = {**outcome, "sha256": recovery["sha256"]}
     statuses = {result["status"] for result in results.values()}
@@ -2660,6 +2745,8 @@ def reconcile(
             ],
         }
         manifest["key_index"] = key_reference_index(manifest["scopes"])
+        if fleet_ciphers:
+            manifest["archive_cipher_index"] = archive_cipher_index(manifest["scopes"])
 
     def check_current():
         if (

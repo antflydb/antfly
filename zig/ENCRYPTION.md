@@ -12949,6 +12949,17 @@ documents and temporary destination keys differ. S3 storage encryption is
 compared per bucket, object key and version, so separate copies can use
 different KMS settings.
 
+Set `fleet_retiring_archive_ciphers` on a version 3 through 8 plan to
+reconcile cipher dependencies across local artifacts, S3 versions and
+GCS archive recoveries. The [retirement verifier](../scripts/verify_key_retirement_evidence.py)
+rechecks the original scope verdict and independently evaluates each
+fleet target. A positive match blocks retirement. Missing evidence for
+any other target keeps the plan unverified and preserves known matches.
+The packaged local drill checks distinct references for the original
+Lite file and two byte-identical portable archives. Cloud cases use
+fixtures. See the [fleet plan instructions](../docs/reference/s3-storage.md)
+for coverage requirements and rolling checkpoint behavior.
+
 The [retirement target index](../scripts/recovery/retirement_targets.py)
 matches provider dependencies for individual audits and fleet reports.
 Compute Engine disk and snapshot details can supply a missing version for

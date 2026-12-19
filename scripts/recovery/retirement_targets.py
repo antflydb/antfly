@@ -59,6 +59,24 @@ def provider_dependencies(mode, references, *, default=False):
     return tuple(components)
 
 
+def application_dependencies(decode, copy, scope_ciphers, fleet_ciphers):
+    """Prefer complete evidence while preserving key-only observations.
+
+    Only relax a fleet-requested upgrade to a key-only audit. A failed
+    scope-required cipher check always invalidates the original audit.
+    """
+    if scope_ciphers:
+        return decode(copy, True)
+    if fleet_ciphers:
+        try:
+            return decode(copy, True)
+        except (KeyError, ValueError, TypeError):
+            # Missing or malformed coverage can never establish absence.
+            # The caller records unresolved suites for this resource.
+            return decode(copy, False)
+    return decode(copy, False)
+
+
 class RetirementTargets:
     """Keep opaque IDs exact. Never infer a KMS project alias or key version."""
 
