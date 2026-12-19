@@ -1746,6 +1746,44 @@ For example, the 32-row candidate ranged from 4.97 to 14.11 seconds
 on this shared machine. These fixtures do not establish a memory ceiling
 for large indexes or concurrent restores.
 
+To measure variation, pass the same library path as both arguments to
+`compare` with `--same-build-control --trials 4 --cold-reopen`. The control
+rejects differing paths and allocator comparisons. Library `8381fd5f9241`
+on the 32-row fixture (archive `4f4ad49be556`) took 4.72–21.05 seconds,
+with medians of 6.11 and 13.29 seconds for the two labels. All eight
+cold checks passed. The two medians differed substantially even without
+a code change. In a separate 21.74-second restore, primary staging took
+21.30 seconds. Sampling the first eight seconds after startup found
+648 of 678 main-thread samples in `fsync`.
+
+An experimental stripped build `521f3fea6b0b` grouped private primary
+flushes before activation. Native tests confirmed that the experiment
+eliminated intermediate barriers in four staged writes. Four alternating
+pairs per encrypted APFS fixture produced the following medians. The
+indexed case used `--encrypted-source --rows 8192 --value-bytes 2048
+--index-searches 64 --vector-dimensions 128` with text indexing enabled.
+
+| Rows | Archive prefix | Previous elapsed | Experimental elapsed | Previous / experimental peak RSS |
+|---:|---|---:|---:|---:|
+| 8 | `79a839f29eda` | 15.39 s | 10.87 s | 268 / 267 MiB |
+| 32 | `43c16ab039a8` | 8.08 s | 8.48 s | 186 / 185 MiB |
+| 8192 | `0e72b324465f` | 17.90 s | 35.92 s | 465 / 468 MiB |
+
+All 24 restores passed cold verification without native errors or retries.
+The experimental build showed no consistent improvement, so staging keeps
+the destination's durability policy. The benchmark reports separate
+medians for image activation, dense and sparse rebuilds, draining and
+generation population. Each trial sums repeated invocations of the same
+phase. Nested phases overlap and their times cannot be added together.
+Zero indicates no measured time for that phase. Inspect individual events
+to distinguish absent phases from completed calls.
+
+The [SDK interruption test](../py/packages/embedded/tests/test_file_encryption.py)
+kills the writer after the private generation grows, checks that the live
+destination remains empty, retries and verifies all 24 large documents
+with only the destination key. This covers process loss during local
+restore. Power loss and hosted filesystem behavior need separate evidence.
+
 The following small-row measurements predate both changes.
 
 Two local comparisons used stripped macOS arm64 ReleaseFast libraries

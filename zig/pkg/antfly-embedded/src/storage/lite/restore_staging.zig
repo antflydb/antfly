@@ -2019,13 +2019,36 @@ test "lite portable restore shares destination budgets across rejection and retr
     const n = try tmp.dir.realPath(std.testing.io, &buf);
     const destination = try std.fs.path.join(a, &.{ buf[0..n], "budget.aflite" });
     defer a.free(destination);
-    var target = try LiteDb.create(a, destination, true);
+    const io = std.testing.io;
+    const keys = try std.fs.path.join(a, &.{ buf[0..n], "keyring" });
+    defer a.free(keys);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring", .data =
+        \\{"active":"source","keys":[{"id":"source","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = keys };
+    var target = try LiteDb.createWithOptions(a, destination, true, .{ .file_key_provider = ring.provider() });
     defer target.close();
 
     const Probe = struct {
         manager: *@import("../resource_manager.zig").ResourceManager,
+        fail_stage: bool = false,
 
         fn stage(self: @This(), _: Allocator, backend: *@import("backend.zig").Handle, _: []const u8, opts: db_mod.OpenOptions) !void {
+            try std.testing.expect(!backend.native_docstore.?.file.syncsSkipped());
+            const store = backend.native_docstore.?;
+            try std.testing.expect(store.file.page_cipher != null);
+            try std.testing.expect(store.file.header.protected_redo);
+            if (self.fail_stage) {
+                const before = store.file.test_sync_calls.load(.monotonic);
+                for (0..4) |_| {
+                    var txn = try store.beginWrite();
+                    errdefer txn.abort();
+                    try txn.put("private", "unpublished");
+                    try txn.commit();
+                }
+                try std.testing.expect(store.file.test_sync_calls.load(.monotonic) > before);
+                return error.InvalidBackupRequest;
+            }
             try std.testing.expect(backend.owned_resource_manager == null);
             try std.testing.expect(backend.native_docstore.?.resource_manager == self.manager);
             try std.testing.expect(opts.resource_manager == self.manager);
@@ -2035,6 +2058,8 @@ test "lite portable restore shares destination budgets across rejection and retr
         }
 
         fn populate(self: @This(), _: Allocator, prepared: *LiteDb) !void {
+            try std.testing.expect(!self.fail_stage);
+            try std.testing.expect(!prepared.backend.native_docstore.?.file.skip_barriers);
             const manager = prepared.db.core.index_manager.resource_manager.?;
             try std.testing.expect(self.manager == manager);
             const limit = manager.sliceStats(.text_merge_buffers).hard_limit_bytes;
@@ -2048,6 +2073,10 @@ test "lite portable restore shares destination budgets across rejection and retr
         }
     };
     const probe = Probe{ .manager = target.backend.native_docstore.?.resource_manager.? };
+    const failing = Probe{ .manager = probe.manager, .fail_stage = true };
+    try std.testing.expectError(error.InvalidBackupRequest, failing.restore(&target));
+    try std.testing.expect(try target.db.isPortableImportTargetEmpty(a));
+    try std.testing.expect(!target.backend.native_docstore.?.file.skip_barriers);
     {
         var live = try probe.manager.reserveImmediate(.text_merge_buffers, 1);
         defer live.release();

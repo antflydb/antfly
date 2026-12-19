@@ -483,6 +483,17 @@ def native_errors(stderr):
     return failures
 
 
+# Nested timings overlap. Aggregate repeated invocations of the same
+# operation within one trial before computing medians across processes.
+RESTORE_TIMINGS = {
+    "populate_generation_ns": "populate_generation",
+    "activate_image_ns": "activate_image",
+    "dense_rebuild_ns": "rebuildDenseIndexesForTargetCoverage",
+    "sparse_rebuild_ns": "rebuildSparseIndexesForTargetCoverage",
+    "drain_ns": "runUntilIdle",
+}
+
+
 def profiled_restore(
     root,
     destination=None,
@@ -560,6 +571,8 @@ def profiled_restore(
     report["restore_phases"] = phases
     primary = phases[1]  # parse_profile requires stage_primary here.
     report["stage_primary_ns"] = primary["ns"]
+    for key, label in RESTORE_TIMINGS.items():
+        report[key] = sum(event["ns"] for event in phases if event["phase"] == label)
     report["peak_through_primary_bytes"] = primary["peak_rss_bytes"]
     report["staged_primary_file_bytes"] = primary["file_bytes"]
     publication = phases[-2:] if phases[-2]["phase"] == "adopt_file" else phases[-1:]
@@ -599,6 +612,7 @@ def compare(
     cold_reopen=False,
     candidate_first=False,
     low_memory_candidate=False,
+    same_build_control=False,
 ):
     """Alternate fresh processes over the same immutable archive and keyrings."""
     if trials < 1:
@@ -618,7 +632,12 @@ def compare(
         "candidate": candidate.resolve(strict=True),
     }
     digests = {name: _digest(path) for name, path in libraries.items()}
-    if low_memory_candidate:
+    if same_build_control:
+        if low_memory_candidate:
+            raise ValueError("control requires identical allocator modes")
+        if libraries["baseline"] != libraries["candidate"]:
+            raise ValueError("control requires the same library path")
+    elif low_memory_candidate:
         if digests["baseline"] != digests["candidate"]:
             raise ValueError("allocator comparison requires the same library build")
     elif digests["baseline"] == digests["candidate"]:
@@ -646,6 +665,13 @@ def compare(
             runs[name].append(report)
     return {
         "archive_sha256": original[0],
+        "comparison": (
+            "control"
+            if same_build_control
+            else "allocator"
+            if low_memory_candidate
+            else "build"
+        ),
         "library_sha256": digests,
         "run_order": order,
         "median": {
@@ -660,6 +686,7 @@ def compare(
                     "restore_major_faults",
                     "peak_through_import_bytes",
                     "stage_primary_ns",
+                    *RESTORE_TIMINGS,
                     "peak_through_primary_bytes",
                     "staged_primary_file_bytes",
                     "publication_ns",
@@ -756,7 +783,13 @@ def main():
     paired.add_argument("directory", type=Path)
     paired.add_argument("--baseline", type=Path, required=True)
     paired.add_argument("--candidate", type=Path, required=True)
-    paired.add_argument(
+    modes = paired.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--same-build-control",
+        action="store_true",
+        help="estimate run-to-run variation using identical library paths and settings",
+    )
+    modes.add_argument(
         "--low-memory-candidate",
         action="store_true",
         help="use the same library for both modes and require observed allocator selection",
@@ -872,6 +905,8 @@ def main():
                 )
             worker_options["timeout"] = args.timeout_seconds
         if paired:
+            if args.same_build_control:
+                worker_options["same_build_control"] = True
             if args.low_memory_candidate:
                 worker_options["low_memory_candidate"] = True
             if args.candidate_first:

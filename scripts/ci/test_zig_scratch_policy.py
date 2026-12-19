@@ -1578,6 +1578,28 @@ class StorageKeyPolicy(unittest.TestCase):
             },
         )
 
+    def test_private_restore_inherits_destination_durability(self):
+        lite = ROOT / "antfly-embedded/src/storage/lite"
+        flow = function_flow(
+            (lite / "portable_restore.zig").read_text(), "importStagedIntoLiteDb"
+        )
+        self.assertIn(".no_sync=lite_backend.native_docstore.?.file.no_sync,", flow)
+        self.assertNotIn("skip_barriers=", flow)
+        # Require review before another owner can opt out of barriers.
+        assignments = {}
+        for path in lite.rglob("*.zig"):
+            source = path.read_text()
+            if "skip_barriers" in source:
+                words = [t.value for t in tokens(source)]
+                count = sum(
+                    words[i : i + 3] == ["skip_barriers", "=", "true"]
+                    for i, word in enumerate(words)
+                    if word == "skip_barriers"
+                )
+                if count:
+                    assignments[path.relative_to(lite).as_posix()] = count
+        self.assertEqual(assignments, {})
+
     def test_complete_image_admission_cannot_use_metadata_only_scans(self):
         storage = ROOT / "antfly-embedded/src/storage"
         coverage = function_flow(

@@ -325,6 +325,67 @@ def test_encrypted_multitable_archive_recovers_under_independent_keys(
         assert marker[:64].encode() not in dest.read_bytes()
 
 
+def test_encrypted_restore_discards_interrupted_primary_generation(require_native, tmp_path):
+    source, archive, target = (tmp_path / name for name in ("source.aflite", "backup.afe", "target.aflite"))
+    writer, transfer, reader = (write_ring(tmp_path / name) for name in ("writer", "transfer", "reader"))
+    marker = "private-staging-document-"
+    payload = marker + "A" * (2 * 1024 * 1024)
+    with af.create(source, file_keyring=writer) as db:
+        assert db.delete_index("full_text_index_v0")
+        for i in range(24):
+            db.batch_json({"inserts": {f"row-{i}": {"payload": payload, "i": i}}})
+        db.backup_to_file(archive, keyring=transfer)
+    with af.create(target, file_keyring=reader):
+        pass
+    # Wait for actual primary writes beyond the initial file reservation.
+    # Only the child owns this destination until it has stopped.
+    threshold = target.stat().st_size + 4 * 1024 * 1024
+    with subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+import antfly_embedded as af
+with af.open(sys.argv[1], file_keyring=sys.argv[2]) as db:
+    db.import_encrypted_file(sys.argv[3], keyring=sys.argv[4])
+""",
+            str(target),
+            str(reader),
+            str(archive),
+            str(transfer),
+        ],
+        env={**os.environ, "PYTHONPATH": str(Path(af.__file__).resolve().parents[1])},
+    ) as worker:
+        deadline = time.monotonic() + 90
+        try:
+            while True:
+                assert worker.poll() is None, "restore exited before interruption"
+                assert time.monotonic() < deadline, "private image did not grow"
+                staged = next(tmp_path.glob(".lite-*.portable-restore-*.aflite"), None)
+                if staged is not None and staged.stat().st_size >= threshold:
+                    break
+                time.sleep(0.001)
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+            worker.wait(timeout=30)
+    assert worker.returncode != 0
+    assert marker.encode() not in staged.read_bytes()
+    with af.open(target, file_keyring=reader) as db:
+        with pytest.raises(af.errors.NotFoundError):
+            db.lookup("row-0")
+        assert db.check()["valid"]
+        db.import_encrypted_file(archive, keyring=transfer)
+    assert not list(tmp_path.glob(".lite-*.portable-restore-*"))
+    archive.unlink()
+    transfer.unlink()
+    with af.open_readonly(target, file_keyring=reader) as db:
+        for i in range(24):
+            assert db.lookup(f"row-{i}") == {"payload": payload, "i": i}
+        assert db.check()["valid"]
+
+
 @pytest.mark.parametrize("low_memory", [False, True], ids=["default", "low-memory"])
 def test_encrypted_restore_reopens_mixed_size_rows_without_archive(require_native, tmp_path, monkeypatch, low_memory):
     if low_memory:

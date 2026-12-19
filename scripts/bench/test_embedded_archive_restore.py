@@ -194,7 +194,23 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
     order.clear()
     with pytest.raises(ValueError, match="distinct"):
         compare(tmp_path, baseline, baseline, 1)
+    with pytest.raises(ValueError, match="same library path"):
+        compare(tmp_path, baseline, candidate, 1, same_build_control=True)
+    with pytest.raises(ValueError, match="identical allocator"):
+        compare(
+            tmp_path,
+            baseline,
+            baseline,
+            1,
+            same_build_control=True,
+            low_memory_candidate=True,
+        )
+    control = compare(tmp_path, baseline, baseline, 2, same_build_control=True)
+    assert control["comparison"] == "control"
+    assert order == [str(baseline.resolve())] * 4
+    order.clear()
     result = compare(tmp_path, baseline, candidate, 2)
+    assert result["comparison"] == "build"
     assert order == [
         str(p.resolve()) for p in (baseline, candidate, candidate, baseline)
     ]
@@ -203,6 +219,10 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
         assert metrics["restore_minor_faults"] == 2.5
         assert metrics["restore_major_faults"] == 2.5
         assert metrics["stage_primary_ns"] == 1
+        assert metrics["populate_generation_ns"] == 8
+        assert metrics["activate_image_ns"] == 3 + 6
+        assert metrics["drain_ns"] == 4 + 7
+        assert metrics["dense_rebuild_ns"] == metrics["sparse_rebuild_ns"] == 0
         assert metrics["peak_through_primary_bytes"] == 9
         assert metrics["staged_primary_file_bytes"] == 4096
     assert result["run_order"] == ["baseline", "candidate", "candidate", "baseline"]
