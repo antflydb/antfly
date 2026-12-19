@@ -571,6 +571,53 @@ The live case searched 10,000 contributions from 100 primary records in
 authority case exercised two batches, concurrent withdrawal, inconsistent
 upstream revisions and service outage.
 
+### Snapshot recovery and 25,000-tenant sweep
+
+The [tenant delivery change](https://github.com/antflydb/antfly/commit/f12f570bb6d60af65621c546ff73a0cea11f6477)
+uses separate authority for snapshot pages, historical log entries and
+WebAssembly jobs. The local cluster tests exercised these boundaries.
+
+- A gateway reader resumed on another API server while the original
+  process was offline. A local user's cursor failed under that gateway
+  identity. After the original API restarted, the local reader resumed
+  its snapshot and the Go client recovered two commits from the Python
+  client's checkpoint. Each commit used two fragments for 129 rows.
+  Ordinary subscribers saw invalidations without deleted keys.
+- The native SQL case used existing document and relational keys. It
+  updated both visible rows, denied ownership changes and returned zero
+  affected rows for another tenant's key.
+- A Wasmtime transform updated an authorized document. A key from
+  another tenant, an owner change, a host import, fuel exhaustion and an
+  invalid guest result all left the row unchanged.
+- The grant withdrawal case stopped both the elected metadata leader and
+  the data leader serving the private grants shard. The surviving quorum
+  served reads and committed the withdrawal. The revoked reader stayed
+  denied after both processes rejoined.
+
+All 11 local cases passed with Wasmtime, pgwire, the Go probe and the
+capacity fixture set to 100 tenants. All five mounted SQL cases passed
+with the loopback permission service. The SDK withdrew 257 of 10,000
+contributions in 3.14 seconds. The live source test searched 10,000
+contributions from 100 primary records in 4.27 seconds before a change
+to ACLs and record revisions and 4.04 seconds afterward.
+
+During development the same one-host configuration ran six clients across
+three metadata and three data processes on an Apple M4 Max with 36 GiB.
+The sweep used `ANTFLY_TENANT_CLUSTER_SCALE=25000`. Concurrent builds and
+other tests shared the host. All 75,000 SQL responses matched the requested
+tenant. The two measured passes took 674.6 seconds in total.
+
+| Workload | Reads | Retries | Reads/s | p99 | p99 excluding `t0` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Uniform | 25,000 | 0 | 111.2 | 108.7 ms | 108.7 ms |
+| Skewed | 50,000 | 0 | 111.2 | 116.2 ms | 116.6 ms |
+
+The skewed pass added one request for `t0` per ordinary request. The p99
+for the other 24,999 tenants increased by 7.3% in this pair of passes.
+The driver accepts up to 100,000 tenants. This run measured 25,000 with
+one row per tenant. Physical host loss, network partitions and sustained
+production capacity still require separate tests.
+
 ## Design references
 
 - [PostgreSQL row security](https://www.postgresql.org/docs/current/ddl-rowsecurity.html)
