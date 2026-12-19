@@ -116,6 +116,7 @@ from verify_gcp_disk_retirement import (
 from verify_gcs_retirement import (
     AUDIT as GCS,
     SCOPE as GCS_SCOPE,
+    generation_identities as gcs_generation_identities,
     identity as gcs_identity,
     inventory_copies as gcs_inventory,
 )
@@ -625,6 +626,10 @@ def retained_bindings(entry, report, scan):
     # distinct versions. GCS restore tokens distinguish soft-deleted copies.
     if "inventory" in entry and entry["audit"] == GCS:
         for copy in report["copies"]:
+            if copy["state"] == "live":
+                # Overlapping scans must agree on the current generation,
+                # even when they share no retained generation IDs.
+                yield ("gcs_live", report["bucket"], copy["name"]), copy["generation"]
             generation = (GCS, report["bucket"], *gcs_identity(copy)[:3])
             yield (
                 generation,
@@ -1064,11 +1069,7 @@ def cloud_status(mode, report, keys, ciphers, fleet):
             ):
                 raise ValueError("invalid GCS bucket revision")
         copies = evidence_rows(report["copies"])
-        identities = [gcs_identity(copy) for copy in copies]
-        if len({identity[:3] for identity in identities}) != len(copies) or any(
-            not identity[0].startswith(report["prefix"]) for identity in identities
-        ):
-            raise ValueError("duplicate or out-of-scope GCS generation evidence")
+        gcs_generation_identities(copies, report["prefix"])
         matched, unresolved = provider(
             [report["bucket_default_kms_key_name"]], default="bucket"
         )

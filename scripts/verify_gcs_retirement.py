@@ -67,6 +67,24 @@ def identity(row):
     return name, generation, token or "", state
 
 
+def generation_identities(rows, prefix):
+    identities = set()
+    live = set()
+    for row in rows:
+        copy = identity(row)
+        name, _, _, state = copy
+        if copy in identities or not name.startswith(prefix):
+            raise ValueError("duplicate or out-of-scope retained GCS generation")
+        if state == "live":
+            if name in live:
+                raise ValueError("multiple live GCS generations for one object")
+            live.add(name)
+        identities.add(copy)
+    if len({copy[:3] for copy in identities}) != len(identities):
+        raise ValueError("conflicting retained GCS generation states")
+    return identities
+
+
 def inventory_copies(inventory):
     if (
         not isinstance(inventory, dict)
@@ -81,7 +99,6 @@ def inventory_copies(inventory):
         or not isinstance(inventory["copies"], list)
     ):
         raise ValueError("invalid GCS retirement inventory")
-    identities = set()
     for row in inventory["copies"]:
         if not isinstance(row, dict) or set(row) - {
             "state",
@@ -90,13 +107,7 @@ def inventory_copies(inventory):
             "restore_token",
         }:
             raise ValueError("invalid retained GCS generation")
-        copy = identity(row)
-        if copy in identities or not copy[0].startswith(inventory["prefix"]):
-            raise ValueError("duplicate or out-of-scope retained GCS generation")
-        identities.add(copy)
-    if len({copy[:3] for copy in identities}) != len(identities):
-        raise ValueError("conflicting retained GCS generation states")
-    return identities
+    return generation_identities(inventory["copies"], inventory["prefix"])
 
 
 def pages(get, path, **params):

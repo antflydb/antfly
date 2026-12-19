@@ -1198,19 +1198,23 @@ def test_overlapping_prefixes_bind_provider_versions(
 
 
 @pytest.mark.parametrize(
-    "bucket_change,object_change,conflict",
+    "state,bucket_change,object_change,conflict",
     [
-        ({}, {}, False),
-        ({"bucket_created_at": "2026-03-02T00:00:00Z"}, {}, True),
-        ({"bucket_metageneration": "4"}, {}, True),
-        ({}, {"state": "noncurrent"}, True),
-        ({}, {"metageneration": "6"}, True),
-        ({}, {"size_bytes": 1025}, True),
-        ({}, {"generation": "13", "size_bytes": 1025}, False),
+        ("soft_deleted", {}, {}, False),
+        ("soft_deleted", {"bucket_created_at": "2026-03-02T00:00:00Z"}, {}, True),
+        ("soft_deleted", {"bucket_metageneration": "4"}, {}, True),
+        ("soft_deleted", {}, {"state": "noncurrent"}, True),
+        ("soft_deleted", {}, {"metageneration": "6"}, True),
+        ("soft_deleted", {}, {"size_bytes": 1025}, True),
+        ("soft_deleted", {}, {"generation": "13", "size_bytes": 1025}, False),
+        ("noncurrent", {}, {"generation": "13"}, False),
+        ("live", {}, {}, False),
+        ("live", {}, {"generation": "13"}, True),
+        ("live", {}, {"generation": "13", "state": "noncurrent"}, False),
     ],
 )
 def test_gcs_fleet_reconciles_bucket_and_object_revisions(
-    inventories, tmp_path, bucket_change, object_change, conflict
+    inventories, tmp_path, state, bucket_change, object_change, conflict
 ):
     plan, reports, write, now = inventories
     primary = next(s for s in plan["scopes"] if s["id"] == "gcs")
@@ -1220,6 +1224,7 @@ def test_gcs_fleet_reconciles_bucket_and_object_revisions(
     original["copies"][0].update(metageneration="5", size_bytes=1024)
     # Retain the same provider identity across the state transition. A
     # separate soft-delete token identifies an independent recoverable copy.
+    original["copies"][0]["state"] = inventory["copies"][0]["state"] = state
     original["copies"][0].pop("restore_token")
     inventory["copies"][0].pop("restore_token")
     raw = json.dumps(inventory).encode()

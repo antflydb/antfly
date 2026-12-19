@@ -99,6 +99,15 @@ def provider(monkeypatch):
     return inventory, versions, soft, recovery_buckets, failed_modes
 
 
+def test_gcs_rejects_two_live_generations_for_one_name(provider):
+    inventory = provider[0]
+    inventory["copies"][0]["state"] = "live"
+    with pytest.raises(ValueError, match="multiple live"):
+        gcs.inventory_copies(inventory)
+    inventory["copies"][0]["name"] = "tenant/other.afe"
+    assert len(gcs.inventory_copies(inventory)) == 3
+
+
 def run_audit(tmp_path, capsys, inventory, target):
     inventory_file = tmp_path / "inventory.json"
     inventory_file.write_text(json.dumps(inventory))
