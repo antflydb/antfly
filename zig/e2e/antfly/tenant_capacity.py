@@ -258,10 +258,14 @@ def qualify(
         raise RuntimeError("\n".join(failures))
 
 
-def validate_root(endpoint):
+def validate_root(endpoint, *, local_processes=False):
     if not isinstance(endpoint, str):
         raise TypeError("expected an HTTPS API root")
     uri = urlsplit(endpoint)
+    if local_processes:
+        if not uri.port or endpoint != f"http://127.0.0.1:{uri.port}/db/v1":
+            raise ValueError("expected an exact loopback fixture endpoint")
+        return uri.port
     if (
         uri.scheme != "https"
         or not uri.hostname
@@ -690,6 +694,11 @@ def main():
         type=Path,
         help="independent operator host events to correlate after the load run",
     )
+    parser.add_argument(
+        "--challenge-output",
+        type=Path,
+        help="write a new run challenge for transfer to the controller",
+    )
     parser.add_argument("--min-outage-pairs-per-second", type=float)
     parser.add_argument(
         "--min-outage-tenants-per-ingress",
@@ -748,6 +757,8 @@ def main():
         parser.error("report destination already exists")
     controller = None
     signer = None
+    if args.challenge_output and not args.qualify_deployment:
+        parser.error("challenge output requires deployment qualification")
     if args.report_signing_key and not args.qualify_deployment:
         parser.error("report signing requires deployment qualification")
     targets = []
@@ -828,6 +839,9 @@ def main():
     started_unix = time.time()
     print("tenant_placement", json.dumps(placement), flush=True)
     if controller:
+        if args.challenge_output:
+            with args.challenge_output.open("x") as output:
+                json.dump(controller.challenge, output)
         print(
             "tenant_controller_challenge", json.dumps(controller.challenge), flush=True
         )
@@ -896,7 +910,10 @@ def main():
             flush=True,
         )
     if args.report:
-        payload = json.dumps(
+        from tenant_evidence import write_record
+
+        write_record(
+            args.report,
             {
                 "kind": "antfly-tenant-qualification-v1",
                 "started_unix": started_unix,
@@ -912,15 +929,8 @@ def main():
                     or name in ("duration_seconds", "rounds", "outage_timeout_seconds")
                 },
             },
-            indent=2,
-            allow_nan=False,
+            signer,
         )
-        raw = (payload + "\n").encode()
-        with args.report.open("xb") as output:
-            output.write(raw)
-        if signer:
-            with Path(str(args.report) + ".sig").open("xb") as signature:
-                signature.write(signer.sign(raw))
 
 
 if __name__ == "__main__":

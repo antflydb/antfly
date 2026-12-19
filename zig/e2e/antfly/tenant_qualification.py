@@ -22,7 +22,13 @@ import time
 from pathlib import Path
 
 from tenant_capacity import outage_plan, qualify, validate_root
-from tenant_evidence import ControllerRecords, _unique_object, read_key, signed_record
+from tenant_evidence import (
+    ControllerRecords,
+    _unique_object,
+    kind,
+    read_key,
+    signed_record,
+)
 
 
 def require(valid, reason):
@@ -159,7 +165,16 @@ def verify_outage(row, target, count, policy):
     )
 
 
-def verify(report_path, measurement_key, controller_key, inventory, events, policy):
+def verify(
+    report_path,
+    measurement_key,
+    controller_key,
+    inventory,
+    events,
+    policy,
+    *,
+    local_processes=False,
+):
     required = {
         "deployment",
         "revision",
@@ -194,7 +209,9 @@ def verify(report_path, measurement_key, controller_key, inventory, events, poli
             zero=key == "max_retries",
         )
     key = read_key(measurement_key)
-    report, digest = signed_record(key, report_path, "antfly-tenant-qualification-v1")
+    report, digest = signed_record(
+        key, report_path, kind("qualification", local_processes)
+    )
     placement = report["placement"]
     records = placement["records"]
     require(
@@ -219,12 +236,19 @@ def verify(report_path, measurement_key, controller_key, inventory, events, poli
         controller_key,
         inventory,
         recorded={"run_id": run, "started_unix": start, "finished_unix": finish},
+        local_processes=local_processes,
     )
     require(key != controller.key, "controller and measurement keys must be distinct")
     endpoints = report["endpoints"]
     count = len(endpoints)
     require(
-        len({validate_root(endpoint) for endpoint in endpoints}) == count
+        len(
+            {
+                validate_root(endpoint, local_processes=local_processes)
+                for endpoint in endpoints
+            }
+        )
+        == count
         and 3 <= count <= policy["clients"] <= min(128, policy["tenants"])
         and policy["rows_per_tenant"] <= 128
         and policy["min_outage_tenants_per_ingress"] >= 2,
@@ -256,7 +280,7 @@ def verify(report_path, measurement_key, controller_key, inventory, events, poli
         "revision": records["revision"],
         "deployment": records["deployment"],
         "report_sha256": digest,
-        "hosts": len(targets),
+        ("process_pairs" if local_processes else "hosts"): len(targets),
         "passes": len(report["passes"]),
     }
 
@@ -272,6 +296,11 @@ def main():
         "policy",
     ):
         parser.add_argument("--" + arg, type=Path, required=True)
+    parser.add_argument(
+        "--local-processes",
+        action="store_true",
+        help="only accept loopback process evidence, ineligible for deployment qualification",
+    )
     args = parser.parse_args()
     try:
         policy = json.loads(args.policy.read_bytes(), object_pairs_hook=_unique_object)
@@ -284,6 +313,7 @@ def main():
                     args.placement,
                     args.host_events,
                     policy,
+                    local_processes=args.local_processes,
                 )
             )
         )

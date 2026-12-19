@@ -71,17 +71,35 @@ def load_signer(path):
 
     key = load_pem_private_key(path.read_bytes(), password=None)
     if not isinstance(key, Ed25519PrivateKey):
-        raise TypeError("expected an Ed25519 measurement key")
+        raise TypeError("expected an Ed25519 signing key")
     return key
+
+
+def kind(name, local_processes=False):
+    prefix = "antfly-tenant-local-process" if local_processes else "antfly-tenant"
+    return f"{prefix}-{name}-v1"
+
+
+def write_record(path, record, signer):
+    raw = (json.dumps(record, indent=2, allow_nan=False) + "\n").encode()
+    signature = signer.sign(raw) if signer else None
+    with path.open("xb") as output:
+        output.write(raw)
+    if signature:
+        with Path(str(path) + ".sig").open("xb") as output:
+            output.write(signature)
 
 
 class ControllerRecords:
     """Use a pinned verification key. The controller keeps its own signing key."""
 
-    def __init__(self, key_path, placement_path, *, recorded=None):
+    def __init__(
+        self, key_path, placement_path, *, recorded=None, local_processes=False
+    ):
+        self.local_processes = local_processes
         self.key = read_key(key_path)
         placement, digest = signed_record(
-            self.key, placement_path, "antfly-tenant-placement-v1"
+            self.key, placement_path, kind("placement", local_processes)
         )
         deployment = placement.get("deployment")
         if not isinstance(deployment, str) or not deployment.strip():
@@ -118,7 +136,9 @@ class ControllerRecords:
     def verify_outages(self, path, observations):
         from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-        record, digest = signed_record(self.key, path, "antfly-tenant-outages-v1")
+        record, digest = signed_record(
+            self.key, path, kind("outages", self.local_processes)
+        )
         self.check_validity()
         if any(record.get(k) != v for k, v in self.challenge.items()):
             raise ValueError(
@@ -131,22 +151,7 @@ class ControllerRecords:
             or len(events) != len(observations)
         ):
             raise ValueError("expected one signed event per observed host")
-        by_host = {}
-        event_ids = set()
-        for event in events:
-            if not isinstance(event, dict):
-                raise TypeError("invalid controller event")
-            host, event_id = event.get("host"), event.get("event_id")
-            if (
-                not isinstance(host, str)
-                or host in by_host
-                or not isinstance(event_id, str)
-                or not event_id.strip()
-                or event_id in event_ids
-            ):
-                raise ValueError("expected distinct hosts and independent event IDs")
-            event_ids.add(event_id)
-            by_host[host] = event
+        by_host = self.index_events(events)
         previous = self.start
         for result in observations:
             event = by_host.pop(result["host"], None)
@@ -155,10 +160,10 @@ class ControllerRecords:
             if not (
                 previous
                 <= result["ready_unix"]
-                <= _timestamp(event.get("down_unix"))
+                <= event["down_unix"]
                 <= result["offline_unix"]
                 < result["confirmed_unix"]
-                <= _timestamp(event.get("up_unix"))
+                <= event["up_unix"]
                 <= result["recovered_unix"]
                 < self.end
             ):
@@ -178,3 +183,29 @@ class ControllerRecords:
                 self.key.public_bytes(Encoding.Raw, PublicFormat.Raw)
             ).hexdigest(),
         }
+
+    def index_events(self, events):
+        by_host = {}
+        event_ids = set()
+        for event in events:
+            if not isinstance(event, dict):
+                raise TypeError("invalid controller event")
+            host, event_id = event.get("host"), event.get("event_id")
+            if (
+                not isinstance(host, str)
+                or host in by_host
+                or not isinstance(event_id, str)
+                or not event_id.strip()
+                or event_id in event_ids
+            ):
+                raise ValueError("expected distinct hosts and independent event IDs")
+            event_ids.add(event_id)
+            by_host[host] = event
+            if (
+                not self.start
+                <= _timestamp(event.get("down_unix"))
+                < _timestamp(event.get("up_unix"))
+                < self.end
+            ):
+                raise ValueError("invalid host event window")
+        return by_host

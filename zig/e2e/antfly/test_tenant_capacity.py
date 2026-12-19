@@ -211,7 +211,6 @@ def test_outage_covers_non_coprime_populations(monkeypatch):
 
 @pytest.fixture
 def controller(tmp_path):
-    pytest.importorskip("cryptography")
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -333,6 +332,8 @@ def test_deployment_gate(controller, tmp_path, monkeypatch, capsys):
         "tenant_capacity",
         "--qualify-deployment",
         str(public),
+        "--challenge-output",
+        str(tmp_path / "challenge.json"),
         "--placement",
         str(placement),
         "--host-events",
@@ -390,6 +391,7 @@ def test_deployment_gate(controller, tmp_path, monkeypatch, capsys):
             for line in capsys.readouterr().out.splitlines()
             if line.startswith("tenant_controller_challenge ")
         )
+        assert json.loads((tmp_path / "challenge.json").read_bytes()) == challenge
         assert (
             challenge["placement_sha256"]
             == hashlib.sha256(placement.read_bytes()).hexdigest()
@@ -585,3 +587,94 @@ def test_deployment_gate(controller, tmp_path, monkeypatch, capsys):
     sign(events, {**json.loads(events.read_bytes()), "run_id": "0" * 32})
     with pytest.raises(ValueError, match="run"):
         check()
+
+
+def test_controller_cli_requires_complete_challenge_bound_log(tmp_path, monkeypatch):
+    import tenant_controller
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    monkeypatch.chdir(tmp_path)
+    key = Ed25519PrivateKey.generate()
+    Path("signer.pem").write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    public = Path("public.pem")
+    public.write_bytes(
+        key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    )
+    placement = Path("inventory.json")
+    events = Path("events.json")
+
+    def run(*argv):
+        monkeypatch.setattr(
+            sys, "argv", ["tenant_controller", "--signing-key", "signer.pem", *argv]
+        )
+        tenant_controller.main()
+
+    Path("hosts.json").write_text(json.dumps(INVENTORY))
+    run(
+        "placement",
+        "hosts.json",
+        str(placement),
+        "--deployment",
+        "staging",
+        "--revision",
+        "rev1",
+        "--valid-until-unix",
+        str(int(time.time()) + 600),
+    )
+    controller = ControllerRecords(public, placement)
+    Path("challenge.json").write_text(json.dumps(controller.challenge))
+    args = [
+        "events",
+        "export.json",
+        str(events),
+        "--placement",
+        str(placement),
+        "--controller-key",
+        str(public),
+        "--challenge",
+        "challenge.json",
+    ]
+    base = controller.start
+    monkeypatch.setattr(time, "time", lambda: base + 120)
+    entries = [
+        {
+            "host": host,
+            "event_id": str(i),
+            "down_unix": base + 10 * i + 1,
+            "up_unix": base + 10 * i + 9,
+        }
+        for i, host in enumerate("abcde")
+    ]
+    export = {**controller.challenge, "events": entries}
+    for change in (
+        {"run_id": "1" * 32},
+        {"events": entries[:-1]},
+        {"events": [{**entries[0], "up_unix": base + 12}, *entries[1:]]},
+        {"events": [*entries[:-1], {**entries[-1], "up_unix": base + 121}]},
+    ):
+        Path("export.json").write_text(json.dumps({**export, **change}))
+        with pytest.raises(SystemExit):
+            run(*args)
+        assert not events.exists()
+    Path("export.json").write_text(json.dumps(export))
+    run(*args)
+    observations = [
+        {
+            "host": host,
+            "ready_unix": base + 10 * i,
+            "offline_unix": base + 10 * i + 2,
+            "confirmed_unix": base + 10 * i + 7,
+            "recovered_unix": base + 10 * i + 10,
+        }
+        for i, host in enumerate("abcde")
+    ]
+    assert controller.verify_outages(events, observations)["revision"] == "rev1"

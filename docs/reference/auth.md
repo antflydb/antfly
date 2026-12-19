@@ -969,6 +969,107 @@ earlier batch in the same epoch could otherwise keep that grant active.
 After reopening, revoke later withdrawals explicitly. Provision new
 identities through the normal issuer path.
 
+#### Keeping recovery permissions current
+
+For recoveries that must observe changes during reissue, run
+`zig/scripts/tenant_grant_authority.py` on a separate issuer. Keep its
+SQLite database, its directory and its Ed25519 private key private to
+the permission administrator. Use one database and key per grant domain.
+Maintain this database independently of cluster backups. Rolling it
+back could revive old decisions and permit reuse of an epoch.
+
+Initialize once with the highest epoch ever assigned in this domain.
+Supply a complete `approved.json` from your permission system. It has
+exactly `expires` and `grants` from the decision envelope above. Include
+only current enabled grants, without destination versions or grant
+epochs. For example, the following input grants access to one reader
+and keeps one evidence ID withdrawn. Replace the example expiry with
+a short future deadline in Unix seconds.
+
+```json
+{
+  "expires": 1800000000,
+  "grants": [{
+    "tenant": "t1", "principal": "basic:reader",
+    "grant": {"enabled": true, "revision": 3, "audience_id": "red", "withdrawn": ["a"]}
+  }]
+}
+```
+
+Run these commands on the issuer from the repository root. The
+`replace` command atomically replaces the entire set. It returns the
+new decision revision. Use `status` to inspect that revision and the
+last issued epoch. The decision revision applies to this database.
+Each individual grant keeps its own credential revision.
+
+```sh
+tenant_recovery_authority() {
+  uv run zig/scripts/tenant_grant_authority.py --database grants.sqlite "$@"
+}
+tenant_recovery_authority init --last-epoch 90
+tenant_recovery_authority replace --expected-revision 0 approved.json
+tenant_recovery_authority status
+tenant_recovery_authority candidates --expected-revision 1 candidates.json \
+  --api-root https://recovery.example.com/db/v1 --table-id 37 --grant-epoch 91
+```
+
+The export contains the target, expiry and only the tenant and
+principal of each approved identity. Transfer it privately to the
+destination and run `--collect-versions` as shown above. Transfer
+`proposal.json` back to the issuer. Check the target and decision
+revision again before signing.
+
+```sh
+tenant_recovery_authority issue --expected-revision 1 proposal.json current.json \
+  --api-root https://recovery.example.com/db/v1 --table-id 37 --grant-epoch 91 \
+  --signing-key issuer-private.pem
+tenant_recovery_authority serve --signing-key issuer-private.pem --port 8108
+```
+
+The issuer persists the new epoch and manifest digest before publishing
+the files. An identical retry can use new output paths. Any changed
+list requires a higher epoch. The earlier expiry of the proposal and approvals wins.
+
+The confirmation service listens on `127.0.0.1`. Use a private HTTPS
+reverse proxy on the issuer to forward `POST /current` to it. Preserve
+the 64-byte request and response bodies and their content lengths.
+Transfer the signed list and detached signature to the recovery
+host. There, set `ANTFLY_RECOVERY_PASSWORD` and use the pinned public key.
+
+```sh
+uv run zig/scripts/tenant_grant_recovery.py current.json \
+  --api-root https://recovery.example.com/db/v1 --user admin \
+  --table-id 37 --grant-epoch 91 \
+  --issuer-key issuer.pem --signature current.json.sig \
+  --authority-url https://issuer.example.com/current
+```
+
+Live manifests require the confirmation URL. The client sends a digest
+and fresh random challenge over a separate connection without database
+credentials. It verifies the signed answer at startup, immediately
+before each commit and after the last readback. An unreachable issuer,
+a changed decision, a stale answer or an expired list stops recovery.
+Keep the target private if any check fails.
+
+On the issuer, use `revoke` to remove one principal or supply
+`--evidence` to append one ID to that grant's `withdrawn` list.
+For example, after the preceding issuance, these two changes revoke
+one evidence ID and then remove the whole grant.
+
+```sh
+tenant_recovery_authority revoke --expected-revision 1 --tenant t1 --principal basic:reader --evidence b
+tenant_recovery_authority revoke --expected-revision 2 --tenant t1 --principal basic:reader
+```
+
+Every change invalidates the last live list, even if a later change
+restores the same permissions. If any batch could have committed,
+start again with a higher epoch on every node. Coordinate the final
+check and reopening with the issuer. Changes after the last check can
+race reopening. The issuer stores recovery decisions only. Apply
+withdrawals to the serving cluster through normal grant management as
+well. Maintain the current publication receipts, access objects and
+ACLs separately when using bitmap grants.
+
 ### Running a native transform in a worker
 
 Set `native_jobs` on both a managed document table with `document_writes`
@@ -2077,7 +2178,7 @@ the report. For an independently verifiable report, also include
 immutable build digest. Supply `--report-signing-key` as shown below with
 a separate Ed25519 private key on the measurement host. Omit this option
 for unsigned local output. From `zig/`, run
-`uv run --project e2e/antfly --with cryptography pytest -q e2e/antfly/test_tenant_capacity.py`
+`uv run --project e2e/antfly pytest -q e2e/antfly/test_tenant_capacity.py`
 to exercise the verifier with synthetic records without contacting a cluster.
 
 Wrap the inventory shown above in a JSON object. Use
@@ -2088,15 +2189,29 @@ Include every voting group and direct listener for each data-only host.
 With this option the driver selects every ingress host followed by every
 remaining replica host once. Omit the individual outage selectors.
 
+From `zig/` on the controller, save the verified inventory under
+`hosts.json`. Use the following command to validate the endpoint
+mapping, check the surviving quorum for each host and sign the
+placement. Set `REVISION` to the measured build and `VALID_UNTIL` to
+a future Unix timestamp covering the run. Transfer `inventory.json`
+and `inventory.json.sig` to the measurement host.
+
+```sh
+uv run --project e2e/antfly python e2e/antfly/tenant_controller.py \
+  --signing-key controller-private.pem placement hosts.json inventory.json \
+  --deployment staging --revision "$REVISION" --valid-until-unix "$VALID_UNTIL"
+```
+
 Supply at least one tenant per client. Choose objectives for the
 intended deployment. The values below illustrate the syntax.
 
 ```sh
-uv run --project e2e/antfly --with cryptography python e2e/antfly/tenant_capacity.py \
+uv run --project e2e/antfly python e2e/antfly/tenant_capacity.py \
   --endpoint https://node1.example.com/db/v1 \
   --endpoint https://node2.example.com/db/v1 \
   --endpoint https://node3.example.com/db/v1 \
   --qualify-deployment controller.pem --placement inventory.json \
+  --challenge-output challenge.json \
   --host-events events.json --report result.json \
   --report-signing-key measurement-private.pem \
   --tenants 10000 --rows-per-tenant 8 --clients 6 --duration-seconds 600 \
@@ -2119,6 +2234,27 @@ the ready and recovered samples. Synchronize clocks before testing.
 The driver records SHA-256 digests of both signed files and of the
 raw public key. Signatures identify the controller's assertions. They
 cannot establish that its inventory or host telemetry is accurate.
+
+With `--challenge-output` the driver also writes the exact challenge
+to a new file. Deliver it to the controller before inducing any outage.
+Record the challenge fields alongside the event array in the
+controller's own `export.json`. Use the signed object shape above
+without `kind`. The controller checks those fields against the
+original challenge and its pinned inventory, rejects duplicate,
+missing, overlapping or future events, and signs the complete log.
+Use only the controller's verified lifecycle records for the export.
+
+```sh
+uv run --project e2e/antfly python e2e/antfly/tenant_controller.py \
+  --signing-key controller-private.pem events export.json events.json \
+  --controller-key controller.pem --placement inventory.json \
+  --challenge challenge.json
+```
+
+Send `events.json` and `events.json.sig` to the measurement host
+before the load phase ends. The controller helper has no host lifecycle
+privileges. A deployment operator schedules and observes the actual
+outages.
 
 ##### Verifying a completed deployment run
 
@@ -2152,7 +2288,7 @@ as `release.json` after replacing the deployment, revision and objectives.
 From `zig/`, verify the run offline.
 
 ```sh
-uv run --project e2e/antfly --with cryptography python e2e/antfly/tenant_qualification.py \
+uv run --project e2e/antfly python e2e/antfly/tenant_qualification.py \
   --report result.json --measurement-key measurement.pem \
   --controller-key controller.pem --placement inventory.json \
   --host-events events.json --policy release.json
@@ -2167,6 +2303,35 @@ latency and retry limits using the trusted policy. Success prints the
 run ID and report digest for the release record. A failed check exits
 with a nonzero status. Keep the policy and pinned keys separate from
 the evidence submitted for review.
+
+##### Reproducing signed process failures locally
+
+From `zig/` with a built binary, choose a new output directory. The
+test runs three metadata and three data processes on loopback, stops
+each pair in turn and checks every tenant at both surviving ingresses.
+It then runs paired uniform and skewed reads. The default is 24 tenants.
+Use 6 to 10,000 with the environment variable below.
+
+```sh
+out="$PWD/.zig-cache/tenant-process-run"
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" \
+ANTFLY_TENANT_QUALIFICATION_TENANTS=1000 \
+ANTFLY_TENANT_QUALIFICATION_OUTPUT="$out" \
+  uv run --project e2e/antfly pytest -s \
+  e2e/antfly/test_tenant_failover.py::test_tenant_rotating_outages_under_load
+
+uv run --project e2e/antfly python e2e/antfly/tenant_qualification.py \
+  --local-processes --report "$out/result.json" --policy "$out/policy.json" \
+  --measurement-key "$out/measurement.pem" --controller-key "$out/controller.pem" \
+  --placement "$out/inventory.json" --host-events "$out/events.json"
+```
+
+The fixture hashes the binary, generates two ephemeral signing keys
+and saves the public keys and evidence. This exercises the verification
+path on one machine. Local records carry distinct signed types and
+require `--local-processes`. They cannot satisfy deployment qualification.
+The local thresholds check completion and coverage. Measure your
+deployment separately to establish capacity and host fault tolerance.
 
 #### Checking deployed search endpoints
 

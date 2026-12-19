@@ -473,6 +473,41 @@ deliver withdrawals and confirm currency before reopening. A CLI test
 supplied 202 candidates, authorized 201, stopped the second transaction
 and resumed without rewriting the first 100 grants.
 
+The [live recovery issuer](../reference/auth.md#keeping-recovery-permissions-current)
+stores one entry per encoded tenant and principal in a separate SQLite
+database. The operator can replace all decisions, remove a principal or
+withdraw an individual evidence ID. A read-only export supplies the
+current identities for version collection without exporting grant
+contents. Export and issuance check the operator's expected revision.
+An indexed update and invalidation of the outstanding manifest commit
+together under a revision check.
+Issuance takes a consistent snapshot, requires versions for every
+approved identity and persists the highest issued epoch with the
+manifest digest. Retrying an identical list is safe. Editing the
+decisions clears the digest while preserving that epoch.
+
+The signed `antfly-grant-recovery-live-v1` envelope requires an online
+check. For each check the destination generates 32 random bytes and
+sends the 32-byte SHA-256 digest of the exact signed manifest followed
+by that nonce. The issuer signs the domain `antfly-grant-current-v1`,
+a NUL byte and the request only while the digest is current and
+unexpired. The destination checks the pinned key and a five-second
+deadline. It checks at startup, before each transaction and after final
+readback, including a retry with no writes. The recovery host never
+sends administrator credentials to the issuer.
+
+A withdrawal can race a transaction. The next check stops recovery
+and a fresh epoch fences partial results. Operators serialize opening
+the target with permission changes and keep the independent issuer
+current after reopening. This is a recovery protocol. Request admission
+continues to use the replicated grant and its normal release checks.
+
+The issuer CLI test populated 10,000 grants, withdrew one evidence
+ID and removed another principal. It verified the signed list of
+9,999 current grants. Separate tests withdrew a principal after the
+first 100 writes in lists of 100 and 201 grants. Both stopped despite
+unchanged files on the destination.
+
 The local test matrix covers the portable and native formats with a
 three-shard document table and a single-shard relational table in
 separate runs. Each case used 140 tenants and a private grants table.
@@ -492,9 +527,13 @@ The old assertion and fresh assertions with archived grants failed on
 every ingress. The version proposal included the withdrawn identity.
 The independent decision list excluded it. Only the approved grant
 reissued in the new epoch permitted a read.
-Replaying the reissue after a later withdrawal failed. This exercises the
-original Raft identities and paths. Coordinated recovery in either format
-and logical tenant snapshots support a fresh cluster.
+The live variant removed the revoked identity from the independent
+issuer after the backup. After restore it withdrew the remaining
+permission on the issuer and verified that an unchanged signed file
+could no longer be applied. The offline variant rejected replay after
+the destination grant changed. Both use the original Raft identities
+and paths. Coordinated recovery in either format and logical tenant
+snapshots support a fresh cluster.
 
 ### Server-managed SQL, index and replica jobs
 
@@ -1077,6 +1116,35 @@ deployment, revision, workload, maximum age and service objectives.
 Local tests use synthetic signed records for five hosts. The controller
 remains responsible for actual placement and fault telemetry, and the
 measurement host for the accuracy of its samples.
+
+The controller helper signs a validated inventory, then checks a
+trusted lifecycle export against the challenge captured before the
+faults. It requires exactly one nonoverlapping event per declared
+host. It rejects future events. The driver independently matches
+the signed times to the loss and recovery it observed.
+
+The [local qualification test](../reference/auth.md#reproducing-signed-process-failures-locally)
+uses separate signed record types for inventory, events and report.
+The verifier requires an explicit local mode and exact loopback
+endpoints. The controller records process exit and restart from the
+fixture. The test checks that the deployment verifier rejects the run.
+
+With 1,000 tenants, four documents per tenant and six clients, both
+surviving ingresses served every tenant during each of the three
+interruptions. The run checked 7,992 allowed reads, 31,968 rows and
+7,992 ungranted denials inside the observed windows.
+
+| Stopped process pair | Observed loss (s) | Verified pairs/s | Longest survivor gap (s) |
+| --- | ---: | ---: | ---: |
+| 0 | 57.79 | 46.10 | 4.84 |
+| 1 | 74.69 | 35.67 | 19.81 |
+| 2 | 55.14 | 48.31 | 1.16 |
+
+After recovery the uniform and skewed passes checked another 12,000
+rows at 117.50 and 117.82 reads/s respectively, with zero retries.
+The slowest endpoint p99 was 87.18 ms under uniform load and 112.40 ms
+under skew. The offline verifier accepted the saved records in local
+mode. These are single-machine observations.
 
 With a minimum of 60 measured seconds, six local clients completed
 three uniform and skewed rounds across 1,000 tenants with eight documents

@@ -21,8 +21,10 @@
 
 import argparse
 import base64
+import hashlib
 import json
 import os
+import secrets
 import time
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -31,6 +33,8 @@ import requests
 
 TABLE = "tenant_grants"
 FORMAT = "antfly-grant-recovery-v1"
+LIVE_FORMAT = "antfly-grant-recovery-live-v1"
+PROOF_DOMAIN = b"antfly-grant-current-v1\x00"
 
 
 def unique_object(pairs):
@@ -61,14 +65,18 @@ def check_expiry(expiry):
         raise ValueError("expired recovery manifest")
 
 
-def verify_manifest(raw, signature, public_key):
+def issuer_key(public_key):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     from cryptography.hazmat.primitives.serialization import load_pem_public_key
 
     key = load_pem_public_key(public_key)
     if not isinstance(key, Ed25519PublicKey):
         raise TypeError("expected an Ed25519 issuer key")
-    key.verify(signature, raw)
+    return key
+
+
+def verify_manifest(raw, signature, public_key):
+    issuer_key(public_key).verify(signature, raw)
     return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
 
 
@@ -109,11 +117,17 @@ def prepare(
     ):
         raise ValueError("unexpected recovery target or format")
     check_expiry(manifest["expires"])
+    return prepare_grants(manifest["grants"], epoch, collect_versions, allow_identities)
+
+
+def prepare_grants(grants, epoch, collect_versions=True, allow_identities=False):
+    if not isinstance(grants, list):
+        raise TypeError("expected a list of grants")
     records = {}
     fields = {"tenant", "principal", "grant"}
     if not collect_versions:
         fields.add("version")
-    for item in manifest["grants"]:
+    for item in grants:
         identity_only = allow_identities and set(item) == fields - {"grant"}
         if not identity_only and set(item) != fields:
             raise ValueError("unexpected grant record")
@@ -136,6 +150,18 @@ def prepare(
             or not grant["audience_id"]
         ):
             raise ValueError("expected a current enabled grant")
+        withdrawn = grant.get("withdrawn", [])
+        if (
+            not isinstance(withdrawn, list)
+            or len(withdrawn) > 128
+            or any(
+                not isinstance(value, str)
+                or not 1 <= len(value.encode()) <= 256
+                or "\x00" in value
+                for value in (grant["audience_id"], *withdrawn)
+            )
+        ):
+            raise ValueError("invalid grant audience or withdrawn evidence IDs")
         doc = {**grant, "grant_epoch": epoch}
         if len(json.dumps(doc, allow_nan=False, separators=(",", ":")).encode()) > 2048:
             raise ValueError("grant exceeds server limit")
@@ -204,19 +230,23 @@ def write_private(path, data):
         output.write(data)
 
 
-def sign_decisions(proposal, decisions, key_path, output, target):
+def signing_key(key_path):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
+    key = load_pem_private_key(key_path.read_bytes(), password=None)
+    if not isinstance(key, Ed25519PrivateKey):
+        raise TypeError("expected an Ed25519 signing key")
+    return key
+
+
+def sign_decisions(proposal, decisions, key_path, output, target):
     def read(path):
         return json.loads(path.read_bytes(), object_pairs_hook=unique_object)
 
     manifest = issue(read(proposal), read(decisions), *target)
-    key = load_pem_private_key(key_path.read_bytes(), password=None)
-    if not isinstance(key, Ed25519PrivateKey):
-        raise TypeError("expected an Ed25519 signing key")
     raw = json.dumps(manifest, allow_nan=False, indent=2).encode()
-    signature = key.sign(raw)
+    signature = signing_key(key_path).sign(raw)
     write_private(output, raw)
     write_private(Path(str(output) + ".sig"), signature)
 
@@ -277,6 +307,68 @@ def reissue(session, manifest, base, table_id, epoch, *, check_current=None):
     return len(keys)
 
 
+def check_authority(url, key, digest):
+    # Never forward operator credentials or environment authentication.
+    root = urlsplit(url)
+    if (
+        not root.hostname
+        or root.username is not None
+        or root.query
+        or root.fragment
+        or not (
+            root.scheme == "https"
+            or (root.scheme == "http" and root.hostname == "127.0.0.1")
+        )
+    ):
+        raise ValueError("expected an HTTPS issuer URL or loopback")
+    challenge = digest + secrets.token_bytes(32)
+    started = time.monotonic()
+    with requests.Session() as session:
+        session.trust_env = False
+        with session.post(
+            url, data=challenge, timeout=5, allow_redirects=False, stream=True
+        ) as reply:
+            if reply.status_code != 200 or reply.headers.get("Content-Length") != "64":
+                raise RuntimeError("issuer has not confirmed the current authorization")
+            key.verify(reply.raw.read(64), PROOF_DOMAIN + challenge)
+    if time.monotonic() - started > 5:
+        raise RuntimeError("issuer response took too long")
+
+
+def apply_signed(
+    session, manifest_path, signature_path, key_path, target, authority_url=None
+):
+    raw = manifest_path.read_bytes()
+    signature = signature_path.read_bytes()
+    public = key_path.read_bytes()
+    manifest = verify_manifest(raw, signature, public)
+    live = manifest["format"] == LIVE_FORMAT
+    if live != bool(authority_url):
+        raise ValueError(
+            "a live manifest and --authority-url must be supplied together"
+        )
+    digest = hashlib.sha256(raw).digest()
+    key = issuer_key(public)
+
+    def current():
+        if (
+            signature_path.read_bytes() != signature
+            or manifest_path.read_bytes() != raw
+            or key_path.read_bytes() != public
+        ):
+            raise RuntimeError("issuer records changed, keep the destination closed")
+        if live:
+            check_authority(authority_url, key, digest)
+
+    if live:
+        # Only this path may consume the live envelope. The offline path
+        # and the normal reissue helper reject its format.
+        manifest = {**manifest, "format": FORMAT}
+        prepare(manifest, *target)
+        current()
+    return reissue(session, manifest, *target, check_current=current)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--api-root", required=True)
@@ -289,6 +381,7 @@ def main():
         help="read versions for an unsigned list and write a new file for issuer review",
     )
     parser.add_argument("--issuer-key", type=Path)
+    parser.add_argument("--authority-url", help="live issuer confirmation endpoint")
     parser.add_argument("--signature", type=Path)
     parser.add_argument(
         "--issue",
@@ -311,6 +404,7 @@ def main():
             or args.collect_versions
             or args.user
             or args.issuer_key
+            or args.authority_url
             or args.signature
         ):
             parser.error(
@@ -327,7 +421,7 @@ def main():
     with requests.Session() as session:
         session.auth = (args.user, os.environ["ANTFLY_RECOVERY_PASSWORD"])
         if args.collect_versions:
-            if args.signature or args.issuer_key:
+            if args.signature or args.issuer_key or args.authority_url:
                 parser.error("version collection only accepts an unsigned list")
             source = json.loads(
                 args.manifest.read_bytes(), object_pairs_hook=unique_object
@@ -338,24 +432,14 @@ def main():
             return
         if not args.signature or not args.issuer_key:
             parser.error("reissue requires the issuer key and signature")
-        raw = args.manifest.read_bytes()
-        signature = args.signature.read_bytes()
-        public = args.issuer_key.read_bytes()
-        manifest = verify_manifest(raw, signature, public)
-
-        def current():
-            # A replacement or withdrawal in the live issuer feed must stop
-            # this run, including a change during the final readback.
-            if (
-                args.signature.read_bytes() != signature
-                or args.manifest.read_bytes() != raw
-                or args.issuer_key.read_bytes() != public
-            ):
-                raise RuntimeError(
-                    "issuer records changed, keep the destination closed"
-                )
-
-        count = reissue(session, manifest, *target, check_current=current)
+        count = apply_signed(
+            session,
+            args.manifest,
+            args.signature,
+            args.issuer_key,
+            target,
+            args.authority_url,
+        )
     print(f"Confirmed {count} grants")
 
 

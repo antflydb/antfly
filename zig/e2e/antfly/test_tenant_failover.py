@@ -1548,7 +1548,7 @@ def _assert_archived_grants_denied(endpoints, tenants):
             assert wait_until(lambda b=base, t=tenant: denied(b, t), timeout_s=30)
 
 
-def _reissue_current_grants(c, admin, tenants, epoch):
+def _reissue_current_grants(c, admin, tenants, epoch, issuer=None):
     import tenant_grant_recovery as recovery
 
     base = c.data_api_urls[0]
@@ -1582,12 +1582,26 @@ def _reissue_current_grants(c, admin, tenants, epoch):
             ],
         }
         proposal = recovery.collect(admin, request, base, table_id, epoch)
-        manifest = recovery.issue(proposal, manifest, base, table_id, epoch)
+        if issuer:
+            import tenant_grant_authority as authority
+
+            db, key, public, url = issuer
+            target = base, table_id, epoch
+            raw = authority.authorize(db, 2, proposal, target)
+            signed = db.with_name("list.json")
+            signature = db.with_name("list.json.sig")
+            signed.write_bytes(raw)
+            signature.write_bytes(key.sign(raw))
+            manifest = json.loads(raw)
+        else:
+            manifest = recovery.issue(proposal, manifest, base, table_id, epoch)
         assert [item["tenant"] for item in manifest["grants"]] == list(tenants)
     else:
         manifest = recovery.collect(admin, manifest, base, table_id, epoch)
 
     def reconcile():
+        if issuer:
+            return recovery.apply_signed(admin, signed, signature, public, target, url)
         return recovery.reissue(admin, manifest, base, table_id, epoch)
 
     assert reconcile() == len(tenants)
@@ -1595,11 +1609,34 @@ def _reissue_current_grants(c, admin, tenants, epoch):
     return reconcile
 
 
-def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch):
+@pytest.mark.parametrize("live", [False, True], ids=["offline", "live"])
+def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch, live):
     """Restore the entire stopped deployment to the same node and path identities."""
     c = tenant_cluster
     endpoints = _install_document_cluster(c, 2)
     image = tmp_path / "image"
+    if live:
+        import tenant_grant_authority as authority
+        from test_tenant_grant_recovery import live_issuer
+
+        db = tmp_path / "issuer.sqlite"
+        principal = "trusted:tenant-e2e:reader"
+        authority.initialize(db, 0)
+        authority.update(
+            db,
+            0,
+            decisions={
+                "expires": int(time.time()) + 600,
+                "grants": [
+                    {
+                        "tenant": t,
+                        "principal": principal,
+                        "grant": {"enabled": True, "revision": 1, "audience_id": "red"},
+                    }
+                    for t in ("t0", "t1")
+                ],
+            },
+        )
     revoked = f"v1/{_encode(b't0')}/{_encode(b'trusted:tenant-e2e:reader')}"
     withdrawals = {revoked: {"enabled": False, "revision": 1}}
 
@@ -1654,8 +1691,10 @@ def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch):
         ],
     )
     boot()
-    with requests.Session() as admin:
+    with requests.Session() as admin, ExitStack() as stack:
         admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        if live:
+            authority.update(db, 1, revoke=("t0", principal))
         _seed_cluster_docs_when_writable(c, admin, "tenant_grants", withdrawals)
         verify(endpoints, withdrawn=True)
         previous = _headers("t0", "tenant_docs")
@@ -1695,13 +1734,18 @@ def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch):
             )
             assert denied.status_code in (401, 403) and "rows" not in denied.json()
         _assert_archived_grants_denied(endpoints, ("t0", "t1"))
-        reconcile = _reissue_current_grants(c, admin, ("t1",), epoch)
+        issuer = (db, *stack.enter_context(live_issuer(tmp_path, db))) if live else None
+        reconcile = _reissue_current_grants(c, admin, ("t1",), epoch, issuer)
         verify(endpoints, withdrawn=True)
+        if live:
+            authority.update(db, 2, revoke=("t1", principal))
+            with pytest.raises(RuntimeError, match="issuer"):
+                reconcile()
         t1 = f"v1/{_encode(b't1')}/{_encode(b'trusted:tenant-e2e:reader')}"
         _seed_cluster_docs_when_writable(
             c, admin, "tenant_grants", {t1: {"enabled": False, "revision": 1}}
         )
-        with pytest.raises(RuntimeError, match="grant changed"):
+        with pytest.raises(RuntimeError, match="issuer" if live else "grant changed"):
             reconcile()
         _assert_archived_grants_denied(endpoints, ("t0", "t1"))
         c.assert_processes_alive()
@@ -2446,16 +2490,24 @@ def test_tenant_data_only_outage(tenant_cluster):
     c.assert_processes_alive()
 
 
-def test_tenant_rotating_outages_under_load(tenant_cluster):
-    c = tenant_cluster
-    endpoints = _install_document_cluster(c, 24, rows_per_tenant=4)
+def _rotating_outages(c, endpoints, tenants, events):
+    results = []
     for index in range(3):
+        host = f"pair-{index}"
 
-        def lose(slot=index):
+        def lose(slot=index, target=host):
             _stop(c, True, slot)
             _stop(c, False, slot)
+            events.append(
+                {
+                    "host": target,
+                    "event_id": secrets.token_hex(16),
+                    "down_unix": time.time(),
+                }
+            )
 
         def rejoin(slot=index):
+            events[-1]["up_unix"] = time.time()
             c.restart_crashed_node(metadata=False, index=slot)
             c.restart_crashed_node(metadata=True, index=slot)
 
@@ -2464,25 +2516,141 @@ def test_tenant_rotating_outages_under_load(tenant_cluster):
             index,
             lambda tenant: _headers(tenant, "tenant_docs"),
             minimum=5,
-            timeout=110,
+            timeout=110 + tenants,
             max_interruption=45,
             clients=6,
-            tenants=24,
+            tenants=tenants,
             rows_per_tenant=4,
             min_pairs_per_second=0.05,
-            min_tenants_per_ingress=24,
+            min_tenants_per_ingress=tenants,
             on_ready=lose,
             on_confirmed=rejoin,
         )
         assert report["verified_rows"] == sum(report["verified_pairs"]) * 4
-        assert report["verified_tenants"] == [0 if i == index else 24 for i in range(3)]
+        assert report["verified_tenants"] == [
+            0 if i == index else tenants for i in range(3)
+        ]
         assert all(
-            v >= 24 if i != index else v == 0
+            v >= tenants if i != index else v == 0
             for i, v in enumerate(report["verified_pairs"])
         )
         assert c.metadata_stable_leader_id(timeout_s=30)
         assert wait_until(c.all_data_nodes_registered, timeout_s=45)
         c.assert_processes_alive()
+        results.append({**report, "host": host})
+    return results
+
+
+def test_tenant_rotating_outages_under_load(tenant_cluster, tmp_path):
+    """Exercise the evidence chain with local outages, in a separate signature domain."""
+    import hashlib
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from tenant_capacity import outage_plan
+    from tenant_controller import publish_events, publish_placement
+    from tenant_evidence import ControllerRecords, kind, write_record
+    from tenant_qualification import verify
+
+    c = tenant_cluster
+    tenants = int(os.getenv("ANTFLY_TENANT_QUALIFICATION_TENANTS", "24"))
+    assert 6 <= tenants <= 10000
+    directory = tmp_path
+    if location := os.getenv("ANTFLY_TENANT_QUALIFICATION_OUTPUT"):
+        directory = Path(location)
+        directory.mkdir()
+    placement = directory / "inventory.json"
+    events = directory / "events.json"
+    report = directory / "result.json"
+
+    def signing_key(name):
+        key = Ed25519PrivateKey.generate()
+        public = directory / (name + ".pem")
+        public.write_bytes(
+            key.public_key().public_bytes(
+                serialization.Encoding.PEM,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+        )
+        return key, public
+
+    signer, public = signing_key("controller")
+    measurement, pinned = signing_key("measurement")
+    with open(c.cli_binary, "rb") as binary:
+        revision = hashlib.file_digest(binary, "sha256").hexdigest()
+    policy = {
+        "revision": revision,
+        "deployment": "loopback",
+        "tenants": tenants,
+        "rows_per_tenant": 4,
+        "clients": 6,
+        "max_age_seconds": 86400,
+        "rounds": 1,
+        "duration_seconds": 1,
+        "min_qps": 1,
+        "max_p99_ms": 15000,
+        "max_retries": 100,
+        "max_other_p99_ratio": 50,
+        "min_offline_seconds": 5,
+        "max_peer_gap_seconds": 45,
+        "min_outage_pairs_per_second": 0.05,
+        "min_outage_tenants_per_ingress": tenants,
+    }
+    (directory / "policy.json").write_text(json.dumps(policy, indent=2))
+    endpoints = _install_document_cluster(c, tenants, rows_per_tenant=4)
+    hosts = [f"pair-{i}" for i in range(3)]
+    inventory = {
+        "ingress": dict(zip(endpoints, hosts, strict=True)),
+        "replicas": {table: hosts for table in c.table_ids},
+    }
+    publish_placement(
+        placement,
+        signer,
+        inventory,
+        "loopback",
+        revision,
+        time.time() + 4 * (tenants + 300),
+        local_processes=True,
+    )
+    controller = ControllerRecords(public, placement, local_processes=True)
+    summary, _ = outage_plan(endpoints, controller.inventory, [], [], complete=True)
+    start = time.time()
+    log = []
+    observations = _rotating_outages(c, endpoints, tenants, log)
+    publish_events(events, signer, controller, {**controller.challenge, "events": log})
+    records = controller.verify_outages(events, observations)
+    passes = measure(
+        endpoints,
+        tenants,
+        6,
+        lambda tenant: _headers(tenant, "tenant_docs"),
+        duration_seconds=policy["duration_seconds"],
+        rows_per_tenant=4,
+    )
+    write_record(
+        report,
+        {
+            "kind": kind("qualification", True),
+            "started_unix": start,
+            "finished_unix": time.time(),
+            "endpoints": endpoints,
+            "placement": {
+                **summary,
+                "source": "signed_controller_records",
+                "records": records,
+            },
+            "outages": observations,
+            "passes": passes,
+            "objectives": policy,
+        },
+        measurement,
+    )
+    args = report, pinned, public, placement, events, policy
+    with pytest.raises(ValueError, match="expected antfly-tenant-qualification-v1"):
+        verify(*args)
+    result = verify(*args, local_processes=True)
+    assert result["process_pairs"] == 3
+    print("tenant_local_qualification", json.dumps(result), flush=True)
 
 
 def test_outage_requires_transport_loss_and_exact_authorization(monkeypatch):
