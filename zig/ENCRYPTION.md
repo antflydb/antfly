@@ -8258,6 +8258,14 @@ unverified. A pgwire write used the same managed write ticket throughout
 the final failover and returned the committed result.
 [Retirement runbook](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 
+If a tracked SQL point write loses its reply, the coordinator can read
+the original ticket once under current permissions and return a confirmed
+decision. It never resends the mutation during recovery. If the grant has
+been revoked, the deadline has expired or the outcome cannot be confirmed,
+the write remains ambiguous. On SQLSTATE `40003`, observe the original
+ticket before taking further action. Never replay an untracked mutation
+on the assumption that it failed.
+
 The stripped macOS arm64 CLI `68e01c452b85` passed the six-process
 wrapping-key rotation drill with the optional WAL cipher audit on the
 stopped ordinary replica and the installed generation. Both scans

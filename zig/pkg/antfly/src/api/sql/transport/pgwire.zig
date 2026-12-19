@@ -4243,7 +4243,14 @@ const Job = struct {
         execution_backend.setting_capture = setting_capture;
         if (managed_write) |request| {
             if (try self.admitManagedWrite(&native_adapter, compiled, request)) |managed_result| {
-                try command_scope.finish();
+                command_scope.finish() catch |err| {
+                    if (request.action != .execute) return err;
+                    // Admission recovered an existing commit. A failed session
+                    // finish cannot turn it into a retryable pre-write error.
+                    if (self.request.diagnostics) |diagnostic|
+                        diagnostic.set("40003", "observe the original managed write ticket before retrying", native_adapter.outcome_transaction_id, false);
+                    return error.SqlMutationOutcomeUnknown;
+                };
                 command_finished = true;
                 self.result = managed_result;
                 return;
@@ -4318,7 +4325,7 @@ const Job = struct {
             .sql_nulls = result.output.sql_nulls,
             .rows_affected = result.output.rows_affected,
             .notices = if (native_adapter.result_ddl_notices.len != 0) native_adapter.result_ddl_notices else if (self.request.diagnostics) |diagnostic| if (diagnostic.notice_allocator != null) &.{} else result.output.notices else result.output.notices,
-            .command_tag = try commandTag(self.alloc, result.output.command_tag, result.output.completion_rows orelse result.output.rowCount(), result.output.rows_affected),
+            .command_tag = try completionTag(self.alloc, result.output.command_tag, result.output.completion_rows orelse result.output.rowCount(), result.output.rows_affected),
             .mutation_outcome = if (result.output.mutation_outcome) |outcome| switch (outcome) {
                 inline else => |kind| @field(wire.MutationOutcome, @tagName(kind)),
             } else null,
@@ -4377,7 +4384,7 @@ const Job = struct {
                     .delete => "DELETE",
                 };
                 return .{
-                    .command_tag = try commandTag(self.alloc, tag, count, count),
+                    .command_tag = try completionTag(self.alloc, tag, count, count),
                     .rows_affected = count,
                     .mutation_outcome = .committed,
                 };
@@ -4560,6 +4567,30 @@ fn wireType(kind: ast.ColumnType) !wire.Type {
     return switch (kind) {
         inline else => |tag| @field(wire.Type, @tagName(tag)),
     };
+}
+
+// The wire result borrows its tag. Point writes should need no allocation
+// to report a durable outcome, including when recovering a prior commit.
+fn completionTag(alloc: std.mem.Allocator, command: []const u8, rows: u64, affected: u64) ![]const u8 {
+    if (affected <= 1) {
+        if (std.mem.eql(u8, command, "INSERT")) return if (affected == 1) "INSERT 0 1" else "INSERT 0 0";
+        if (std.mem.eql(u8, command, "UPDATE")) return if (affected == 1) "UPDATE 1" else "UPDATE 0";
+        if (std.mem.eql(u8, command, "DELETE")) return if (affected == 1) "DELETE 1" else "DELETE 0";
+    }
+    return commandTag(alloc, command, rows, affected);
+}
+
+test "SQL pgwire point write completion needs no allocation" {
+    var empty: [0]u8 = .{};
+    var fixed = std.heap.FixedBufferAllocator.init(&empty);
+    for ([_][]const u8{ "INSERT", "UPDATE", "DELETE" }) |command| {
+        for (0..2) |count| {
+            const expected = try commandTag(std.testing.allocator, command, 99, count);
+            defer std.testing.allocator.free(expected);
+            try std.testing.expectEqualStrings(expected, try completionTag(fixed.allocator(), command, 99, count));
+        }
+    }
+    try std.testing.expectError(error.OutOfMemory, completionTag(fixed.allocator(), "INSERT", 0, 2));
 }
 
 fn commandTag(alloc: std.mem.Allocator, command: []const u8, rows: u64, affected: u64) ![]const u8 {

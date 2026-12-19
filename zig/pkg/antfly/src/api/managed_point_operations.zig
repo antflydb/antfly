@@ -181,6 +181,29 @@ pub const WriteReceipt = struct {
     index: u64,
     rows_affected: ?u8 = null,
 
+    /// An observation can replace a lost reply only for a durable decision.
+    /// Expiry, conflicting intent and absence cannot tell us what happened
+    /// to the submitted command.
+    pub fn fromObservation(observation: local.storage_managed_operation.Observation) !WriteReceipt {
+        const committed = switch (observation) {
+            .committed => |value| value,
+            else => return error.ManagedWriteOutcomeUnknown,
+        };
+        if (committed.term == 0 or committed.index == 0) return error.ManagedWriteOutcomeUnknown;
+        return .{
+            .term = committed.term,
+            .index = committed.index,
+            .rows_affected = switch (committed.outcome) {
+                .applied => 1,
+                .no_match => 0,
+                .duplicate_key => return error.UniqueConstraintViolation,
+                .version_conflict => return error.VersionConflict,
+                .value_too_large => return error.ManagedPrivateValueTooLarge,
+                .operation_id_conflict, .operation_id_expired => return error.ManagedWriteOutcomeUnknown,
+            },
+        };
+    }
+
     pub fn jsonStringify(self: WriteReceipt, writer: anytype) !void {
         if (self.rows_affected) |count| return writer.write(.{ .term = self.term, .index = self.index, .rows_affected = count });
         try writer.write(.{ .term = self.term, .index = self.index });
@@ -335,3 +358,21 @@ pub const Row = struct {
         };
     }
 };
+
+test "managed write recovery requires the original committed decision" {
+    const Observation = local.storage_managed_operation.Observation;
+    for ([_]Observation{ .unknown, .expired, .intent_conflict }) |unresolved|
+        try std.testing.expectError(error.ManagedWriteOutcomeUnknown, WriteReceipt.fromObservation(unresolved));
+    var observed: Observation = .{ .committed = .{ .term = 3, .index = 15, .outcome = .applied } };
+    try std.testing.expectEqualDeep(WriteReceipt{ .term = 3, .index = 15, .rows_affected = 1 }, try WriteReceipt.fromObservation(observed));
+    observed.committed.outcome = .no_match;
+    try std.testing.expectEqual(@as(?u8, 0), (try WriteReceipt.fromObservation(observed)).rows_affected);
+    observed.committed.outcome = .duplicate_key;
+    try std.testing.expectError(error.UniqueConstraintViolation, WriteReceipt.fromObservation(observed));
+    observed.committed.outcome = .version_conflict;
+    try std.testing.expectError(error.VersionConflict, WriteReceipt.fromObservation(observed));
+    observed.committed.outcome = .value_too_large;
+    try std.testing.expectError(error.ManagedPrivateValueTooLarge, WriteReceipt.fromObservation(observed));
+    observed.committed.index = 0;
+    try std.testing.expectError(error.ManagedWriteOutcomeUnknown, WriteReceipt.fromObservation(observed));
+}

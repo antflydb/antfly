@@ -10978,7 +10978,16 @@ pub const ApiHttpServer = struct {
             .row = row,
             .condition = condition,
             .operation = operation,
-        }, context);
+        }, context) catch |err| {
+            if (err != error.ManagedWriteOutcomeUnknown) return err;
+            const ticket = tracked orelse return err;
+            // The request may already be committed. Reauthorize against the
+            // current catalog and read a quorum receipt once. Never resubmit
+            // the mutation or turn a failed observation into a safe retry.
+            context.ensureActive() catch return err;
+            const observed = self.readManagedRelationalOperation(alloc, identity, lookup, table_id, physical_table, expected_policy, action, ticket, context) catch return err;
+            return managed_points.WriteReceipt.fromObservation(observed.observation);
+        };
     }
 
     const ManagedOperation = @import("antfly_local_sources").storage_managed_operation;
@@ -46042,7 +46051,8 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         managed_row_exists: bool = true,
         committed_operation: ?tracked_storage.Operation = null,
         tracked_outcome: tracked_storage.Outcome = .applied,
-        write_result: enum { applied, version_conflict, lost_reply } = .applied,
+        tracked_writes: usize = 0,
+        write_result: enum { applied, version_conflict, lost_reply, lost_commit, revoked_commit } = .applied,
 
         const RangeStatement = enum { public, protected, joined, protected_join };
 
@@ -46547,6 +46557,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                     .no_match_update, .no_match_delete => try std.testing.expect(parsed.value.row == null),
                 }
             } else try std.testing.expect(parsed.value.row == null);
+            if (parsed.value.operation != null) self.tracked_writes += 1;
             if (self.write_result == .lost_reply) {
                 (request.delivery_tracker orelse return error.TestUnexpectedResult).markMayHaveBeenSent();
                 return error.ConnectionResetByPeer;
@@ -46559,6 +46570,13 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                     .no_match_update, .no_match_delete => .no_match,
                     else => .applied,
                 };
+            }
+            if (self.write_result == .lost_commit or self.write_result == .revoked_commit) {
+                // The receipt exists, but its read must use the new grant cut.
+                self.route.publication.grant_revision += 1;
+                if (self.write_result == .revoked_commit) self.route.sql_authority.?.roles = &.{};
+                (request.delivery_tracker orelse return error.TestUnexpectedResult).markMayHaveBeenSent();
+                return error.ConnectionResetByPeer;
             }
             const body = if (conflict) try alloc.dupe(u8, @errorName(error.VersionConflict)) else try std.json.Stringify.valueAlloc(alloc, points.WriteReceipt{
                 .term = 3,
@@ -47006,6 +47024,33 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         .descriptors = changed_descriptors,
     } });
     try std.testing.expectError(error.Forbidden, rebound.observe(&adapter, ra, &prepared_ticket));
+
+    // Lose a tracked INSERT reply. Recover only a confirmed commit under
+    // a fresh grant, and never send the mutation a second time.
+    for ([_]@FieldType(Fixture, "write_result"){ .lost_reply, .lost_commit, .revoked_commit }) |scenario| {
+        fixture.committed_operation = null;
+        const ticket = try bound.prepare(&adapter, ra);
+        try std.testing.expect((try bound.admit(&adapter, ra, &ticket)) == null);
+        const requests_before = fixture.delivered;
+        const writes_before = fixture.tracked_writes;
+        fixture.write_result = scenario;
+        adapter.managed_operation_affected = null;
+        const mutation = managed_relation.mutatePoint(&adapter, ra, bound.binding, &.{.{ .key = "row", .expected_version = 0, .unique_absence = true, .row = row }});
+        if (scenario != .lost_commit) {
+            try std.testing.expectError(error.SqlMutationOutcomeUnknown, mutation);
+            const expected_requests: usize = if (scenario == .revoked_commit) 1 else 2;
+            try std.testing.expectEqual(requests_before + expected_requests, fixture.delivered);
+            try std.testing.expect(adapter.managed_operation_affected == null);
+        } else {
+            try std.testing.expect((try mutation) == .committed);
+            try std.testing.expectEqual(requests_before + 2, fixture.delivered);
+            try std.testing.expectEqual(@as(?u8, 1), adapter.managed_operation_affected);
+        }
+        try std.testing.expectEqual(writes_before + 1, fixture.tracked_writes);
+        try std.testing.expect(fixture.transport_error == @as(?anyerror, error.ConnectionResetByPeer));
+        fixture.transport_error = null;
+        fixture.write_result = .applied;
+    }
     fixture.route.sql_authority.?.roles = &.{reader};
     try std.testing.expectError(error.Forbidden, bound.observe(&adapter, ra, &encoded));
 

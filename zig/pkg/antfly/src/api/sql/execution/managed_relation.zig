@@ -544,15 +544,12 @@ pub const TrackedWrite = struct {
     }
 
     pub fn resultCount(receipt: ManagedOperation.Observation) !u64 {
-        if (receipt != .committed) return error.InvalidManagedReadResult;
-        return switch (receipt.committed.outcome) {
-            .applied => 1,
-            .no_match => 0,
-            .duplicate_key => error.UniqueConstraintViolation,
-            .version_conflict => error.VersionConflict,
-            .value_too_large => error.SqlProgramLimitExceeded,
-            .operation_id_conflict, .operation_id_expired => error.InvalidManagedReadResult,
+        const written = @import("../../managed_point_operations.zig").WriteReceipt.fromObservation(receipt) catch |err| switch (err) {
+            error.ManagedWriteOutcomeUnknown => return error.InvalidManagedReadResult,
+            error.ManagedPrivateValueTooLarge => return error.SqlProgramLimitExceeded,
+            else => return err,
         };
+        return written.rows_affected.?;
     }
 };
 

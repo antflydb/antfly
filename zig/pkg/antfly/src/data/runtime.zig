@@ -6404,6 +6404,27 @@ test "managed range operator keys load exact bytes and reject missing files" {
     try std.testing.expectEqualStrings(grant, isolated.grant_secret.?);
 }
 
+test "managed point write rechecks the admission cut after waiting for the range lock" {
+    var ranges = try ManagedRaftRanges.init(std.testing.allocator, std.testing.io, 1);
+    defer ranges.deinit();
+    // An unmounted range distinguishes expiry before proposal from a
+    // live admission reaching the normal owner lookup.
+    var route: ManagedRaftRanges.PointRoute = undefined;
+    route.range.group_id = 1;
+    const future = std.math.maxInt(i96);
+    const deadline = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+    try std.testing.expectError(error.DeadlineExceeded, ranges.beginPointWrite(route, "", &.{}, false, null, .{ .context = .{}, .deadline = deadline }));
+    try std.testing.expectError(error.DeadlineExceeded, ranges.beginPointWrite(route, "", &.{}, false, null, .{ .context = .{ .deadline_ns = 0 }, .deadline = future }));
+    var stopped = std.atomic.Value(bool).init(true);
+    const admission = ManagedRaftRanges.WriteAdmission{
+        .context = .{ .cancellation = .fromAtomic(&stopped) },
+        .deadline = future,
+    };
+    try std.testing.expectError(error.Canceled, ranges.beginPointWrite(route, "", &.{}, false, null, admission));
+    stopped.store(false, .release);
+    try std.testing.expectError(error.UnknownGroup, ranges.beginPointWrite(route, "", &.{}, false, null, admission));
+}
+
 /// Owns the routes for one data server. Mounting uses the serialized control
 /// lane. Only the final insertion and Raft progress take the range lock, so
 /// metadata reads and key or storage I/O cannot hold up other ranges.
@@ -6786,9 +6807,24 @@ pub const ManagedRaftRanges = struct {
         conditional: bool,
     };
 
-    fn beginPointWrite(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, document_batch: bool, operation: ?@import("managed_row_log.zig").Operation) !PendingWrite {
+    const WriteAdmission = struct {
+        context: antfly.public_api.operation.RequestContext,
+        deadline: i96,
+
+        fn checkLocked(self: WriteAdmission, io: std.Io) !void {
+            // Fallible lease checkpoints can perform I/O. The caller runs
+            // those before locking. Only inspect clocks and cancellation
+            // signals here, while the range mutex excludes Raft progress.
+            if (std.Io.Clock.awake.now(io).nanoseconds >= self.deadline) return error.DeadlineExceeded;
+            try self.context.ensureDeadlineActive();
+            if (self.context.cancellation.isCancelled()) return error.Canceled;
+        }
+    };
+
+    fn beginPointWrite(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, document_batch: bool, operation: ?@import("managed_row_log.zig").Operation, admission: WriteAdmission) !PendingWrite {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
+        try admission.checkLocked(self.io);
         const group = route.range.group_id;
         const mount = self.mounts.get(group) orelse return error.UnknownGroup;
         try requirePointMount(mount, route);
@@ -6797,7 +6833,7 @@ pub const ManagedRaftRanges = struct {
         var digest: [32]u8 = undefined;
         const scope = mount.host.replica.row_scope orelse return error.InvalidManagedApplyIdentity;
         if (document_batch and scope.kind != .document) return error.InvalidManagedApplyIdentity;
-        self.proposeMountedRows(mount, token, rows, &index, &digest, operation) catch |err| {
+        self.proposeMountedRows(mount, token, rows, &index, &digest, operation, admission) catch |err| {
             if (index == null) return err;
             // Local append already assigned a position. Replication can
             // still succeed even if the proposing call returned an error.
@@ -6935,7 +6971,7 @@ pub const ManagedRaftRanges = struct {
                 try self.activateConditionalRows(route, token, rows, deadline, context, operation, .no_match_receipts);
         }
         try context.ensureActive();
-        const pending = try self.beginPointWrite(route, token, rows, document_batch, operation);
+        const pending = try self.beginPointWrite(route, token, rows, document_batch, operation, .{ .context = context, .deadline = deadline });
         while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
             context.ensureActive() catch return error.ManagedWriteOutcomeUnknown;
             if (self.pollPointWrite(pending) catch return error.ManagedWriteOutcomeUnknown) |outcome| return switch (outcome) {
@@ -6958,7 +6994,7 @@ pub const ManagedRaftRanges = struct {
         defer self.mutex.unlock(self.io);
         const mount = self.mounts.get(route.range.group_id) orelse return error.UnknownGroup;
         try requirePointMount(mount, route);
-        try self.proposeMountedRows(mount, token, rows, accepted_index, null, null);
+        try self.proposeMountedRows(mount, token, rows, accepted_index, null, null, null);
     }
 
     /// Local Raft ingress for an already resolved managed range. The grant
@@ -6969,10 +7005,10 @@ pub const ManagedRaftRanges = struct {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const mount = self.mounts.get(group) orelse return error.UnknownGroup;
-        try self.proposeMountedRows(mount, token, rows, accepted_index, null, null);
+        try self.proposeMountedRows(mount, token, rows, accepted_index, null, null, null);
     }
 
-    fn proposeMountedRows(self: *ManagedRaftRanges, mount: *ManagedCohortMount, token: []const u8, rows: []const @import("managed_row_log.zig").Row, accepted_index: *?u64, command_digest: ?*[32]u8, operation: ?@import("managed_row_log.zig").Operation) !void {
+    fn proposeMountedRows(self: *ManagedRaftRanges, mount: *ManagedCohortMount, token: []const u8, rows: []const @import("managed_row_log.zig").Row, accepted_index: *?u64, command_digest: ?*[32]u8, operation: ?@import("managed_row_log.zig").Operation, admission: ?WriteAdmission) !void {
         if (mount.selection_uncertain.load(.acquire) or mount.pending_compaction != null or mount.compaction_failed) return error.ReadUnavailable;
         const group = mount.plan.group.group_id;
         if (!mount.host.raft.host.isLocalLeader(group)) return error.NotLeader;
@@ -6990,6 +7026,9 @@ pub const ManagedRaftRanges = struct {
         try owner.authorizeRows(token, bytes);
         var digest: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+        // Authorization and encoding can consume the remaining budget.
+        // Never classify a timeout as unsubmitted after entering Raft.
+        if (admission) |guard| try guard.checkLocked(self.io);
         if (command_digest) |out| out.* = digest;
         std.debug.assert(replica.admitted_row_digest == null);
         replica.admitted_row_digest = digest;
