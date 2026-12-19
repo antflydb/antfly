@@ -3027,10 +3027,14 @@ Use lowercase SHA-256 hex of the executable in the approved release.
 The collector must independently identify the running build for that
 connection. For a TLS proxy, pin the proxy as the server on its ingress
 and the client on its upstream connection. Give concurrent versions
-separate hop IDs. A missing, different or unplanned digest fails the
-check. A side omitted from both inputs has no build attestation in the
-receipt. The offline verifier compares observations and cannot identify
-a running executable by itself.
+separate hop IDs. Each proxy build must have a complete path on the
+same channel. The previous build’s upstream connection cannot qualify a
+replacement’s ingress, even when both use the same endpoint. A proxy
+with unpinned builds on both legs can qualify only the unpinned path.
+A missing, different or unplanned digest fails the check. A side omitted
+from both inputs has no build attestation in the receipt. The offline
+verifier compares observations and cannot identify a running executable
+by itself.
 
 For the strict relay, set `cipher_suite` to `TLS_AES_256_GCM_SHA384`
 on each plan hop and supply the corresponding observation on that hop.

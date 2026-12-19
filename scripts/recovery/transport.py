@@ -174,21 +174,26 @@ def _issuer_rotation(hop, row, observed):
 
 
 def _check_paths(hops, proxies):
-    """Each proxy needs an origin and destination on the same channel."""
+    """Each proxy build needs an origin and destination on the same channel."""
     if not proxies:
         return
     incoming, outgoing = defaultdict(list), defaultdict(list)
     for hop in hops:
-        client = hop["channel"], hop["client"]
-        server = hop["channel"], hop["server"]
+        # During rollout the same endpoint can serve several builds. A
+        # successful upstream connection from the predecessor says nothing
+        # about whether the replacement negotiates the required policy.
+        client = hop["channel"], hop["client"], hop.get("client_build_sha256")
+        server = hop["channel"], hop["server"], hop.get("server_build_sha256")
         incoming[server].append(client)
         outgoing[client].append(server)
     nodes = incoming.keys() | outgoing.keys()
-    if proxies - {name for _, name in nodes} or any(
+    if proxies - {node[1] for node in nodes} or any(
         node[1] in proxies and (node not in incoming or node not in outgoing)
         for node in nodes
     ):
-        raise ValueError("proxy needs ingress and upstream evidence for every channel")
+        raise ValueError(
+            "proxy needs ingress and upstream evidence for every channel and build"
+        )
 
     # Walk both directions from non-proxy endpoints. A cycle with no
     # origin or no terminal can have perfectly balanced ingress and egress.
@@ -223,7 +228,6 @@ def verify(plan, evidence, now=None):
     age = plan["max_age_seconds"]
     if type(age) is not int or age <= 0:
         raise ValueError("expected a positive maximum evidence age")
-    _check_paths(pinned.values(), string_set(plan.get("proxies", [])))
     now = datetime.now(UTC) if now is None else now
     connections = set()
     verified = []
@@ -290,6 +294,8 @@ def verify(plan, evidence, now=None):
                 **_issuer_rotation(hop, row, observed),
             }
         )
+    # Build pins have now been validated on both plan and observation.
+    _check_paths(pinned.values(), string_set(plan.get("proxies", [])))
     return {
         "version": 1,
         "deployment": plan["deployment"],

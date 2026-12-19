@@ -190,6 +190,7 @@ def test_cli_fingerprints_and_duplicate_fields(inputs, tmp_path, monkeypatch, ca
         hop["observed_at"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     for doc in inputs:
         doc["hops"][0]["server_build_sha256"] = "e" * 64
+        doc["hops"][1]["client_build_sha256"] = "e" * 64
     pins = tmp_path / "plan.json"
     observed = tmp_path / "observation.json"
     pins.write_text(json.dumps(plan))
@@ -437,3 +438,30 @@ def test_transport_rejects_even_matching_invalid_build_pins(inputs, bad):
         doc["hops"][1]["server_build_sha256"] = bad
     with pytest.raises(ValueError, match="server_build_sha256"):
         verify(*inputs, NOW)
+
+
+@pytest.mark.parametrize("missing", ["ingress", "upstream", "mismatch"])
+def test_rolling_proxy_needs_both_legs_for_each_build(inputs, missing):
+    plan, data = inputs
+    for doc in inputs:
+        incoming, upstream = doc["hops"]
+        incoming["server_build_sha256"] = upstream["client_build_sha256"] = "a" * 64
+        for hop, side in ((incoming, "server"), (upstream, "client")):
+            replacement = dict(hop, id=hop["id"] + "-next")
+            replacement[side + "_build_sha256"] = "b" * 64
+            if doc is data:
+                replacement["connection_id"] = hop["connection_id"] + "-next"
+            doc["hops"].append(replacement)
+    data["hops"].reverse()
+    assert len(verify(plan, data, NOW)["verified_hops"]) == 4
+    for doc in inputs:
+        for hop in doc["hops"]:
+            if hop["id"] == "ingress-next" and missing == "ingress":
+                del hop["server_build_sha256"]
+            if hop["id"] == "backend-next":
+                if missing == "upstream":
+                    del hop["client_build_sha256"]
+                if missing == "mismatch":
+                    hop["client_build_sha256"] = "c" * 64
+    with pytest.raises(ValueError, match="channel and build"):
+        verify(plan, data, NOW)
