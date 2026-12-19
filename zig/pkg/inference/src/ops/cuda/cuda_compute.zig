@@ -28192,6 +28192,13 @@ fn linearNoBiasPair(ctx: *anyopaque, input: CT, weight_a: CT, weight_b: CT, rows
         } else {
             self.stats.linear_pair_fused_q4_0_tile4 += 1;
         }
+    } else if (rows == 1 and kQuantPairQ8_1Enabled() and borrowRmsQ8Mirror(self, input_tensor, 1, in_dim) != null and
+        try launchKQuantQ8_1Row(self, false, device_a, input_tensor, weight_a_tensor.buffer, in_dim, out_dim) and
+        try launchKQuantQ8_1Row(self, false, device_b, input_tensor, weight_b_tensor.buffer, in_dim, out_dim))
+    {
+        // Two row GEMVs over the norm's q8_1 copy; each counted itself.
+        self.stats.launch_linear -= 1;
+        self.stats.linear_pair_fused_q4 += 1;
     } else {
         self.kernels.launchLinearQ4KPairNoBiasTile4F32(
             &self.ctx,
@@ -29726,6 +29733,13 @@ fn cudaKQuantQ8_1Enabled() bool {
 /// reproduces. ANTFLY_INFERENCE_CUDA_ROUTED_KQUANT_Q8_1=1 opts in.
 fn cudaRoutedKQuantQ8_1Enabled() bool {
     return cudaKQuantQ8_1Enabled() and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_ROUTED_KQUANT_Q8_1");
+}
+
+/// A one-row Q4_K gate/up pair whose input carries the norm's q8_1 copy
+/// runs as two q8_1 row GEMVs in place of the F32 pair tile kernel
+/// (ANTFLY_INFERENCE_CUDA_KQUANT_PAIR_Q8_1=0 keeps the pair kernel).
+fn kQuantPairQ8_1Enabled() bool {
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_KQUANT_PAIR_Q8_1", true);
 }
 
 fn kQuantQ8_1RowForced() bool {
