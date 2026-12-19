@@ -620,11 +620,19 @@ recording differs from the last step's in every call that uses them. A
 decode step's forward begins with `beginStep(key, position, length)`.
 Three plan-side mechanisms make its frame relaunchable:
 
-- **Guided slots.** The recorded guide notes, for each call, which plain
-  scalars held which dynamic input (`CallRecord.slots`, plan format 2).
-  A later forward takes the slots from the guide rather than from any
-  equal value, so a constant that happens to equal the position is not
-  mistaken for it.
+- **Declared operands.** An entry names the integer operands that take a
+  step's values (`traits.stepOperands`): a request field by name, a vtable
+  parameter by index (`#7` is `rope`'s position offset). Only a declared
+  operand can bind to a dynamic input; every other scalar is hashed by
+  value, so a layer index or a head count that equals the position stays a
+  constant. An entry whose per-step operand is not declared records again
+  at every step. `ANTFLY_INFERENCE_PLAN_STEP_MATCH=any` binds any equal
+  scalar and logs each undeclared pair once (`plan: undeclared step
+  operand: op=... operand=...`), which is how a new entry's operands are
+  found.
+- **Guided slots.** The recorded guide notes, for each call, which
+  operands held which dynamic input (`CallRecord.slots`, plan format 2).
+  A later forward takes the slots from the guide.
 - **Step entries.** A backend lists the entries it runs from device-held
   step values (`PlanSegmentRegion.step_ops`). A segment whose only calls
   that take the step's values are such entries stays relaunchable; its
@@ -866,10 +874,10 @@ Metal, and Whisper tiny transcribes identically.
 
 A decode step is one keyed forward per step width, with the KV length as an
 input (`PlanCompute.beginDynamic`). The cache position and live length are
-dynamic scalars: an operand equal to one enters call signatures as its
-slot, and host slices (token and position ids) by length. So a step
-follows the plan an earlier step recorded, and a step where an unrelated
-operand equals a dynamic value only runs unguided.
+dynamic scalars: a declared step operand equal to one enters call
+signatures as its slot (see "Relaunching a decode step"), and host slices
+(token and position ids) by length. So a step follows the plan an earlier
+step recorded.
 
 Token and position ids are uploaded as an i32 tensor and gathered with
 `embeddingLookupTensor` where the backend has it. The upload runs ahead of
@@ -1528,10 +1536,13 @@ for 18 GB, and it now takes 109 s.
 `--plan` runs the same step through a plan (`stepPlanned`), with the
 same ids as the eager step on both backends. The rolling conv history and
 the KV page-id tensor are new tensors each step, so the step adopts them by
-role (`plan.adoptAs`). Replay is still partial: on short prompts 3 of 52
-forwards are guided on CUDA and 29 of 58 on Metal, the first divergence
-moving a layer deeper each step, and CUDA graph capture declines until a
-forward replays (its temporaries come from the plan arena only then).
+role (`plan.adoptAs`). The step declares its window start as a third
+step value (`beginStepWithExtra`), and paged relative attention and the
+log-scaled head norm declare the operands that take the step's values.
+On Metal 24 of 29 forwards of a short prompt are guided (3 before
+operands were declared, when a layer index equal to the position took
+its slot). CUDA graph capture still declines: Inkling's entries are not
+among the backend's step entries.
 `ANTFLY_INFERENCE_PLAN_STATS=1` logs the op and arguments at each
 forward's first divergence.
 
