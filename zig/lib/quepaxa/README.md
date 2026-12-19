@@ -106,6 +106,17 @@ requests and replies. The proposer that decides at step fourteen must return
 the original winner. Run `make tla-check-quepaxa-retry-draw-concurrent`
 from `zig/`.
 
+The [later concurrent retry check](../../specs/tla/QuePaxaRetryDrawLater.cfg)
+extends this bound through step eighteen. TLC visited 6,118,380 distinct
+states to depth 46 without an agreement violation. With phase-three carry
+disabled the same check found conflicting decisions. The WAL regression
+holds one lost reply per backup at step twelve, reopens each recorder,
+checks the retried requests and replies, and delivers both late duplicates.
+The first backup decides the original winner at step eighteen. This check
+covers three voters, two backup proposers and two draw ranks. It leaves
+unbounded agreement and liveness open.
+Run `make tla-check-quepaxa-retry-draw-later` from `zig/`.
+
 ## Ordered log
 
 The log supports windowed command IDs composed of an issuing prefix index and
