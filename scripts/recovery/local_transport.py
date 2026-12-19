@@ -88,6 +88,13 @@ ARCHIVE = {
     }
 }
 
+SDK_ARCHIVE = {
+    "test_kms_encryption": {
+        **ARCHIVE["test_kms_encryption"],
+        "test_sdk_strict_pq_archive_cold_recovery": ("strict_pq",),
+    },
+}
+
 
 def expected_cases(matrix):
     return {
@@ -148,7 +155,15 @@ def run_suite(directory, matrix, env):
         return verify_results(report, matrix)
 
 
-def qualify(binary, released, proxy, released_sha256, *, openssl_library=None):
+def qualify(
+    binary,
+    released,
+    proxy,
+    released_sha256,
+    *,
+    openssl_library=None,
+    embedded_library=None,
+):
     tools = {
         "antfly": binary.resolve(),
         "released": released.resolve(),
@@ -200,6 +215,10 @@ def qualify(binary, released, proxy, released_sha256, *, openssl_library=None):
         tools["libcrypto"] = openssl_library.resolve(strict=True)
         env["ANTFLY_PQ_OPENSSL_LIBRARY"] = str(tools["libcrypto"])
         server_matrix = SIGNED_SERVER
+    archive_matrix = ARCHIVE
+    if embedded_library is not None:
+        tools["embedded"] = embedded_library.resolve(strict=True)
+        archive_matrix = SDK_ARCHIVE
     builds = {name: fingerprint(path) for name, path in tools.items()}
     if builds["antfly"][1] == builds["released"][1]:
         raise ValueError("released writer is a copy of the candidate")
@@ -207,7 +226,15 @@ def qualify(binary, released, proxy, released_sha256, *, openssl_library=None):
         raise ValueError("released writer does not match the pinned SHA-256")
     started = datetime.now(UTC)
     # These projects have different conftest modules and must run separately.
-    cases = run_suite(E2E, server_matrix, env) + run_suite(EMBEDDED, ARCHIVE, env)
+    cases = run_suite(E2E, server_matrix, env)
+    archive_env = env.copy()
+    if embedded_library is not None:
+        archive_env.update(
+            ANTFLY_LIBRARY=str(tools["embedded"]),
+            ANTFLY_LITE_REQUIRE_LIBRARY="1",
+            PYTHONPATH=str(EMBEDDED.parent / "src"),
+        )
+    cases += run_suite(EMBEDDED, archive_matrix, archive_env)
     for name, path in tools.items():
         if file_generation(path.stat()) != builds[name][0]:
             raise ValueError(f"executable changed during qualification: {name}")
@@ -236,6 +263,11 @@ def main():
         type=Path,
         help="Require both signed native recovery cases using this OpenSSL 3.5+ libcrypto",
     )
+    parser.add_argument(
+        "--embedded-library",
+        type=Path,
+        help="Also require strict KMS recovery through this native Python SDK library",
+    )
     args = parser.parse_args()
     try:
         report = qualify(
@@ -244,6 +276,7 @@ def main():
             args.proxy,
             args.released_sha256,
             openssl_library=args.openssl_library,
+            embedded_library=args.embedded_library,
         )
     except (OSError, ValueError, ET.ParseError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Local qualification failed: {exc}\n")

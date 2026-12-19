@@ -38,6 +38,7 @@ def test_exact_inventory(tmp_path):
         (local.SERVER, 29),
         (local.SIGNED_SERVER, 31),
         (local.ARCHIVE, 1),
+        (local.SDK_ARCHIVE, 2),
     ):
         names = sorted(local.expected_cases(matrix))
         assert len(names) == size
@@ -176,3 +177,31 @@ def test_signed_matrix_requires_both_coordinators_and_stable_libcrypto(
             f"test_hosted_backup_signers.py::test_hosted_native_backup_round_trips_with_two_signatures[{coordinator}]"
             in report["passed"]
         )
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, replace):
+    library = tmp_path / "libantfly"
+    library.write_bytes(b"embedded")
+    monkeypatch.setenv("ANTFLY_LIBRARY", "ambient")
+
+    def run(directory, matrix, env):
+        if directory == local.EMBEDDED:
+            assert matrix is local.SDK_ARCHIVE
+            assert env["ANTFLY_LIBRARY"] == str(library.resolve())
+            assert env["ANTFLY_LITE_REQUIRE_LIBRARY"] == "1"
+            assert env["PYTHONPATH"] == str(local.EMBEDDED.parent / "src")
+            if replace:
+                library.write_bytes(b"changed")
+        else:
+            assert "ANTFLY_LIBRARY" not in env
+        return sorted(local.expected_cases(matrix))
+
+    monkeypatch.setattr(local, "run_suite", run)
+    if replace:
+        with pytest.raises(ValueError, match="changed during qualification"):
+            local.qualify(*tools, embedded_library=library)
+        return
+    report = local.qualify(*tools, embedded_library=library)
+    assert report["sha256"]["embedded"] == hashlib.sha256(b"embedded").hexdigest()
+    assert set(local.expected_cases(local.SDK_ARCHIVE)) <= set(report["passed"])

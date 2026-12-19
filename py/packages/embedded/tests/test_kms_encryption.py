@@ -164,6 +164,50 @@ def test_packaged_kms_strict_pq_archive_cold_recovery(tmp_path, kms):
     assert hybrid_log.count("POST SecP384r1MLKEM1024") == len(calls)
 
 
+@pytest.mark.parametrize("kms", ["strict_pq"], indirect=True)
+def test_sdk_strict_pq_archive_cold_recovery(require_native, tmp_path, kms, monkeypatch):
+    ring, calls, _, _, _, recovery_env = kms
+    writer = ring("writer", WRITER)
+    archive_key = ring("archive", BACKUP, cipher="aes256-gcm")
+    recovery = ring("destination", RECOVERY)
+    source, archive, target = (tmp_path / name for name in ("source.aflite", "backup.afe", "target.aflite"))
+    document = {"payload": secrets.token_hex(600 * 1024)}
+    with af.create(source, file_keyring=writer) as db:
+        assert db.delete_index("full_text_index_v0")
+        db.batch_json({"inserts": {"row": document}})
+        db.backup_to_file(archive, keyring=archive_key)
+    assert calls.count(("TrentService.Encrypt", BACKUP)) == 1
+    source.unlink()
+    writer.unlink()
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.setenv(name, recovery_env[name])
+    controls = ["classical", "mlkem768"]
+    if not os.environ.get("ANTFLY_KMS_TEST_TLS_CERT"):
+        controls.append("classical-auth")
+    with af.create(target, file_keyring=recovery) as db:
+        before = len(calls)
+        original = target.read_bytes()
+        for control in controls:
+            rejected = ring(control, BACKUP, tls_control=control)
+            with pytest.raises(af.errors.AntflyError):
+                db.import_encrypted_file(archive, keyring=rejected)
+            assert len(calls) == before
+            assert target.read_bytes() == original
+            log = (tmp_path / f"{control}-tls.log").read_text()
+            assert "ClientHello for " in log
+            assert "POST " not in log
+        db.import_encrypted_file(archive, keyring=archive_key)
+        assert calls[before:].count(("TrentService.Decrypt", BACKUP)) == 1
+    archive.unlink()
+    archive_key.unlink()
+    before = len(calls)
+    with af.open_readonly(target, file_keyring=recovery) as db:
+        assert db.lookup("row") == document
+        assert db.check()["valid"]
+    assert calls[before:] == [("TrentService.Decrypt", RECOVERY)]
+    assert (tmp_path / "hybrid-tls.log").read_text().count("POST SecP384r1MLKEM1024") == len(calls)
+
+
 def test_kms_file_and_archive_recovery(require_native, tmp_path, kms, monkeypatch):
     ring, calls, denied, reply_key, bindings, recovery_env = kms
     writer = ring("writer", WRITER)

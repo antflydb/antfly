@@ -326,6 +326,15 @@ unexpected cases. Accept the report only when the command exits successfully.
 The JSON lists 32 passed cases, UTC timestamps and the executable and
 libcrypto digests. Omitting `--openssl-library` selects the original 30
 cases and omits signed native recovery from the reported coverage.
+Add `--embedded-library "$ANTFLY_LIBRARY"` with the path to the stripped
+native library to include the Python SDK archive restore and its library
+digest (33 cases with signed recovery, 31 without). The SDK test retries
+the same destination after rejecting classical key exchange, ML-KEM-768
+and a classical leaf. Each rejected connection must reach ClientHello
+without sending a KMS request or changing the destination. After a successful
+restore, the test deletes the archive and checks the large document on a
+cold reopen with the recovery key.
+
 This is unsigned local test evidence. It cannot satisfy a deployment inventory
 or authenticate the release digest supplied by the caller.
 
