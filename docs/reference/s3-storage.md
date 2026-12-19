@@ -1055,6 +1055,21 @@ identical destination bytes across scopes and provider receipts. A conflict
 blocks retirement and suppresses the dependency manifest. The disposable
 destination does not add a retained key dependency.
 
+For each local `managed_afe` row, retain the version 2 report's
+`managed_restore` object. It records the checks file digest, verified
+probe count, ordinary table names and each managed table's file and
+policy identities, cipher suites and key descriptors. The verifier
+reconciles these with the independent retention audit and with mirrors.
+The same checks file must describe the same tables and number of probes
+across local, S3 and GCS receipts. Regenerate older version 2 managed
+receipts that lack this evidence. Pin `backup_recovery.report_version`
+to 2 to exclude legacy version 1 reports.
+
+The dependency manifest includes the number of documents scanned for
+Lite and the checks digest, probe count and table counts for managed
+restores. Probe values and temporary destination keys stay out of the
+manifest.
+
 Only exit 0 produces a complete local report. Exit 2 withholds all
 receipts, including earlier successes. The timeout applies per copy.
 For a signed `native_repository`, provide the [cold restore observations](backup-preflight.md#record-native-recovery-evidence)

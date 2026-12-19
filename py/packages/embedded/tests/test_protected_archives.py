@@ -671,6 +671,7 @@ def _drill_pinned_managed_rows(
     receipt = json.loads(output.getvalue())
     assert receipt["version"] == version
     assert receipt["recovery_role_id"] == role
+    assert receipt["managed_restore"] == observation["managed_restore"]
     assert receipt["managed_restore"]["verified_probe_count"] == 2
     assert receipt["managed_restore"]["checks_sha256"] == hashlib.sha256(checks_path.read_bytes()).hexdigest()
     assert {table["table"] for table in receipt["managed_restore"]["tables"]} == set(probes)

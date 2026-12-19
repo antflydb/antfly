@@ -257,28 +257,15 @@ class RecoveryReceiptIndex:
         }
 
     def verified_archive(self, pin, receipt):
-        proof = self.backup(
+        self.backup(
             pin,
             receipt["archive"]["sha256"],
             receipt["audit"],
             pin["report_sha256"],
             receipt["completed_at"],
+            managed_restore=receipt.get("managed_restore"),
+            lite_scan=receipt.get("lite_restore", {}).get("file_protection"),
         )
-        # Only report the work authenticated for this exact archive. The
-        # destination's temporary key and the probe contents stay out of
-        # the retained inventory.
-        if "managed_restore" in receipt:
-            managed = receipt["managed_restore"]
-            proof["managed_restore"] = {
-                "checks_sha256": managed["checks_sha256"],
-                "verified_probe_count": managed["verified_probe_count"],
-                "managed_table_count": len(managed["tables"]),
-                "ordinary_table_count": len(managed["ordinary_tables"]),
-            }
-        else:
-            proof["lite_restore"] = {
-                "documents": receipt["lite_restore"]["file_protection"]["documents"],
-            }
 
     def backup(
         self,
@@ -289,6 +276,8 @@ class RecoveryReceiptIndex:
         recovered_at,
         *,
         native_restore=None,
+        managed_restore=None,
+        lite_scan=None,
     ):
         row = self._take("backup_recovery", source, digest)
         row["backup_recovery"] = {
@@ -298,4 +287,16 @@ class RecoveryReceiptIndex:
         }
         if native_restore is not None:
             row["backup_recovery"]["native_restore"] = native_restore
+        # Keep temporary wrapping keys and probe contents out of the manifest.
+        if managed_restore is not None:
+            row["backup_recovery"]["managed_restore"] = {
+                "checks_sha256": managed_restore["checks_sha256"],
+                "verified_probe_count": managed_restore["verified_probe_count"],
+                "managed_table_count": len(managed_restore["tables"]),
+                "ordinary_table_count": len(managed_restore["ordinary_tables"]),
+            }
+        if lite_scan is not None:
+            row["backup_recovery"]["lite_restore"] = {
+                "documents": lite_scan["documents"]
+            }
         return row["backup_recovery"]

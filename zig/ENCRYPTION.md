@@ -42,7 +42,10 @@ For local Lite snapshots and portable archives, the
 generates version 2 per-copy fleet receipts after a cold read. Set
 `backup_recovery.report_version` to 2 to require this format in the
 fleet plan. It preserves the full Lite scan for physical snapshots
-and restored portable archives. Local, S3 and GCS
+and restored portable archives. Managed receipts preserve the checks
+digest, probe count, table inventory and authenticated file and field
+key descriptors. The fleet verifier compares them with independently
+audited copies before publishing the dependency manifest. Local, S3 and GCS
 archives use the same [recovery checks](../scripts/recovery/drills.py).
 The verifier still requires a separate restore for each retained native
 repository or native primary archive.
@@ -13216,7 +13219,10 @@ rechecks the original scope verdict and independently evaluates each
 fleet target. A positive match blocks retirement. Missing evidence for
 any other target keeps the plan unverified and preserves known matches.
 The packaged local drill checks distinct references for the original
-Lite file and two byte-identical portable archives. Cloud cases use
+Lite file and two byte-identical portable archives. A packaged mixed
+archive drill also compares protected document and relational reads,
+their key descriptors and the ordinary table inventory across the local
+drill and both provider adapters. Cloud cases use
 fixtures. See the [fleet plan instructions](../docs/reference/s3-storage.md)
 for coverage requirements and rolling checkpoint behavior.
 

@@ -3628,6 +3628,139 @@ def test_local_lite_scan_matches_mirrors_before_manifest(backup_plan, fault):
     else:
         assert result["status"] == evidence.CLEAR, result
         assert "disposable-" not in json.dumps(result["dependency_manifest"])
+        resources = manifest_scopes(result)["local"]["resources"]
+        assert [
+            row["backup_recovery"]["lite_restore"]
+            for row in resources
+            if row["resource"]["format"] == "afe"
+        ] == [{"documents": 1}] * 2
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing",
+        "checks",
+        "probes",
+        "bool",
+        "few",
+        "ordinary",
+        "table",
+        "generation",
+        "both_generations",
+        "policy",
+        "wrapper",
+        "cipher",
+        "descriptor",
+        "extra",
+    ],
+)
+def test_local_managed_recovery_binds_each_cold_read(backup_plan, tmp_path, fault):
+    plan, reports, voters, report, _, publish, now = backup_plan
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = tmp_path / scope["inventory"]
+    document = json.loads(inventory.read_bytes())
+    plan["backup_recovery"]["report_version"] = report["version"] = 2
+    remote = reports["s3"]["copies"][0]
+    tables = deepcopy(remote["managed_tables"])
+    for index, table in enumerate(tables, 1):
+        describe_managed_table(table, index)
+        table["policy_id"] = f"{index:032x}"
+    for row in document["copies"] + reports["local"]["copies"]:
+        if row["ref"] in ("daily", "offline"):
+            row.update(
+                format="managed_afe",
+                tables=remote["tables"] if "path" in row else tables,
+                ordinary_tables=["ordinary"],
+            )
+            if "path" not in row:
+                row.update(
+                    archive_cipher="aes256-gcm",
+                    envelope_cipher="aes256-gcm",
+                    key_dependency=dict(
+                        version=1,
+                        revision=1,
+                        role="backup_stream",
+                        scope="antfly/backup-stream-key/v1",
+                        member=row["object_id"],
+                        key_reference=row["wrapping_key_id"],
+                        key_version=None,
+                        cipher="aes256-gcm",
+                        recovery="restore_and_read",
+                    ),
+                )
+    inventory.write_text(json.dumps(document))
+    digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    scope["inventory_sha256"] = reports["local"]["inventory_sha256"] = digest
+    for voter in voters:
+        voter["inventory_sha256"] = digest
+    first, second, _ = report["copies"]
+    for row in (first, second):
+        row.update(
+            inventory_sha256=digest,
+            managed_restore=dict(
+                checks_sha256="db" * 32,
+                verified_probe_count=2,
+                tables=deepcopy(tables),
+                ordinary_tables=["ordinary"],
+            ),
+        )
+    proof = second["managed_restore"]
+    proof["tables"].reverse()
+    table = proof["tables"][0]
+    if fault == "missing":
+        del second["managed_restore"]
+    elif fault == "checks":
+        proof["checks_sha256"] = "0" * 64
+    elif fault == "probes":
+        proof["verified_probe_count"] = 3
+    elif fault == "bool":
+        proof["verified_probe_count"] = True
+    elif fault == "few":
+        proof["verified_probe_count"] = 1
+    elif fault == "ordinary":
+        proof["ordinary_tables"] = []
+    elif fault == "table":
+        proof["tables"].pop()
+    elif fault in ("generation", "both_generations"):
+        describe_managed_table(table, 3)
+        if fault == "both_generations":
+            # Matching receipts for both locations still need to match the
+            # independent retained-key audit.
+            first["managed_restore"] = deepcopy(proof)
+    elif fault == "policy":
+        table["policy_id"] = "ef" * 16
+    elif fault == "wrapper":
+        table["field_wrapping_key_id"] = table["key_dependencies"]["field"][
+            "key_reference"
+        ] = "other"
+    elif fault == "cipher":
+        table["file_cipher"] = "aes256-gcm"
+    elif fault == "descriptor":
+        del table["key_dependencies"]
+    elif fault == "extra":
+        proof["probes"] = []
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    if fault:
+        assert result["status"] == evidence.UNVERIFIED, result
+        assert result["fleet"]["backup_recovery"]["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in result
+    else:
+        assert result["status"] == evidence.CLEAR, result
+        resources = manifest_scopes(result)["local"]["resources"]
+        assert [
+            row["backup_recovery"]["managed_restore"]
+            for row in resources
+            if row["resource"]["format"] == "managed_afe"
+        ] == [
+            dict(
+                checks_sha256="db" * 32,
+                verified_probe_count=2,
+                managed_table_count=2,
+                ordinary_table_count=1,
+            )
+        ] * 2
 
 
 def test_complete_backup_receipts_cannot_cover_missing_voter_store(backup_plan):

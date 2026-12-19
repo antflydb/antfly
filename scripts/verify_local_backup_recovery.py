@@ -27,7 +27,11 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from recovery.archives import managed_table_inventory, valid_lite_recovery
+from recovery.archives import (
+    managed_table_inventory,
+    valid_lite_recovery,
+    validate_local_managed_restore,
+)
 from recovery.drills import (
     ArchiveRecovery,
     VerificationError,
@@ -138,7 +142,11 @@ def recover_copy(options, copy, source, probe, observed):
                     raise VerificationError("local archive changed during recovery")
 
             evidence = recovery.restore(source, confirm_source, work=work)
-            scan = evidence["lite_restore"]["file_protection"] if fmt == "afe" else None
+            scan = (
+                evidence["lite_restore"]["file_protection"]
+                if fmt == "afe"
+                else evidence["managed_restore"]
+            )
             # The disposable destination was checked before cleanup. Preserve
             # the external input generations until the last copy completes.
             observed.extend(
@@ -181,7 +189,7 @@ def verify(options):
         require_fields(scope["probes"], copies)
         for ref, copy in copies.items():
             probe = scope["probes"][ref]
-            scan = None
+            proof = {}
             if copy["format"] == "native_repository":
                 recovered_at = verify_native(
                     read_observations(options.plan.absolute().parent, probe, observed),
@@ -195,10 +203,13 @@ def verify(options):
                 scan = recover_copy(
                     options, copy, path.parent / copy["path"], probe, observed
                 )
-                if copy["format"] in ("afe", "aflite") and not valid_lite_recovery(
-                    scan
-                ):
-                    raise VerificationError("missing or invalid Lite recovery scan")
+                if copy["format"] == "managed_afe":
+                    validate_local_managed_restore(scan, copy)
+                    proof = {"managed_restore": scan}
+                else:
+                    if not valid_lite_recovery(scan):
+                        raise VerificationError("missing or invalid Lite recovery scan")
+                    proof = {"lite_scan": scan}
                 recovered_at = audit_timestamp()
             rows.append(
                 {
@@ -212,7 +223,7 @@ def verify(options):
                         if copy["format"] == "native_repository"
                         else {}
                     ),
-                    **({"lite_scan": scan} if scan is not None else {}),
+                    **proof,
                     "restored": True,
                     "cold_reopen": True,
                     "data_verified": True,

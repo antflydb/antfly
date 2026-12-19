@@ -60,6 +60,7 @@ from recovery.standby import validate_pin as validate_standby_pin, verify_standb
 from recovery.archives import (
     archive_bindings,
     lite_scan_bindings,
+    local_managed_bindings,
     managed_table_inventory,
     match_archive_payload,
     reconcile_archive_restores,
@@ -2474,8 +2475,12 @@ def match_backup_recovery(
         fmt = local["format"] if local else None
         manifest = local if fmt == "native_repository" else None
         expected_fields = fields
+        bindings = ()
         if manifest:
             expected_fields = fields | {"native_report_sha256"}
+        elif version == 2 and fmt == "managed_afe":
+            expected_fields = fields | {"managed_restore"}
+            bindings = local_managed_bindings(row.get("managed_restore"), local)
         elif version == 2 and fmt in ("afe", "aflite"):
             expected_fields = fields | {"lite_scan"}
             proof = row.get("lite_scan")
@@ -2496,11 +2501,10 @@ def match_backup_recovery(
                 raise ValueError("snapshot recovery changed the retained file")
             if reports[row["scope_id"]][0].get("key_dependency_version"):
                 EnvelopeDependency.read(proof, "aflite", required=True)
-            for key, value in lite_scan_bindings(
-                proof, digest if fmt == "afe" else None
-            ):
-                if scans.setdefault(key, value) != value:
-                    raise ValueError("conflicting local Lite recovery observations")
+            bindings = lite_scan_bindings(proof, digest if fmt == "afe" else None)
+        for key, value in bindings:
+            if scans.setdefault(key, value) != value:
+                raise ValueError("conflicting local recovery observations")
         if row.keys() != expected_fields:
             raise ValueError("invalid backup recovery observation")
         native_restore = None
@@ -2529,6 +2533,8 @@ def match_backup_recovery(
                 recovery["sha256"],
                 row["recovered_at"],
                 native_restore=native_restore,
+                managed_restore=row.get("managed_restore"),
+                lite_scan=row.get("lite_scan"),
             )
     if scans:
         # Recovery runs after fleet_status. Reconcile restored identities and
@@ -2537,7 +2543,7 @@ def match_backup_recovery(
         for scope in reports.values():
             for key, value in retained_bindings(*scope):
                 if key in scans and scans[key] != value:
-                    raise ValueError("Lite recovery differs from retained evidence")
+                    raise ValueError("local recovery differs from retained evidence")
     if native:
         raise ValueError("unexpected native recovery pins")
     if sources is None and not current_generations(observed):

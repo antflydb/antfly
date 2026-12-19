@@ -21,10 +21,13 @@ import stat
 from .key_dependency import (
     ARCHIVE_CIPHERS,
     MANAGED_CIPHERS,
+    PRIMARY_CIPHERS,
     NATIVE_PRIMARY_AFE_FORMAT,
     EnvelopeDependency,
     descriptor_fields,
     evidence_rows,
+    managed_descriptors,
+    managed_suites,
     require_descriptors,
     valid_source_pin,
 )
@@ -255,23 +258,86 @@ def match_archive_payload(pin, report, copy):
     return archive, retained, lite["file_protection"]
 
 
+def validate_local_managed_restore(managed, inventory):
+    """Check the cold-read proof before publication and again on fleet replay."""
+    if not isinstance(managed, dict) or managed.keys() != {
+        "checks_sha256",
+        "verified_probe_count",
+        "tables",
+        "ordinary_tables",
+    }:
+        raise ValueError("invalid local managed restore")
+    rows = evidence_rows(managed["tables"])
+    observed = managed_table_inventory(
+        {
+            "tables": [row["table"] for row in rows],
+            "ordinary_tables": managed["ordinary_tables"],
+        }
+    )
+    if (
+        observed != managed_table_inventory(inventory)
+        or not valid_source_pin(managed["checks_sha256"])
+        or type(managed["verified_probe_count"]) is not int
+        or managed["verified_probe_count"] < len(rows)
+    ):
+        raise ValueError("managed checks differ from retained inventory")
+    for row in rows:
+        if row.keys() != {
+            "table",
+            "file_id",
+            "policy_id",
+            "file_wrapping_key_id",
+            "field_wrapping_key_id",
+            "key_dependencies",
+            *MANAGED_CIPHERS,
+        }:
+            raise ValueError("incomplete local managed table scan")
+        for role in PRIMARY_CIPHERS:
+            managed_suites(row, role, True, flat=True)
+    managed_descriptors(rows, required=True)
+
+
+def managed_checks_binding(managed):
+    # One checks file fixes the probe list even across distinct archives.
+    return (
+        ("managed_checks", managed["checks_sha256"]),
+        (
+            managed["verified_probe_count"],
+            sorted(table["table"] for table in managed["tables"]),
+            sorted(managed["ordinary_tables"]),
+        ),
+    )
+
+
+def local_managed_bindings(managed, retained):
+    validate_local_managed_restore(
+        managed,
+        {
+            "tables": [row["table"] for row in retained["tables"]],
+            "ordinary_tables": retained.get("ordinary_tables", []),
+        },
+    )
+    yield managed_checks_binding(managed)
+    # Compare the restored child identities against the audited archive
+    # and every mirror. The outer envelope comes from the retained audit.
+    yield from archive_bindings(
+        dict(
+            retained,
+            tables=managed["tables"],
+            ordinary_tables=managed["ordinary_tables"],
+        ),
+        "managed_afe",
+        local=True,
+    )
+
+
 def recovery_bindings(receipt):
     """Bind receipt observations to authenticated bytes across providers."""
     archive = receipt["archive"]
     digest = archive["sha256"]
     yield from content_bindings(digest, archive)
     if "managed_restore" in receipt:
-        # The checks file fixes the complete table inventory and probe list,
-        # even when operators reuse it across different archives and providers.
-        managed = receipt["managed_restore"]
-        yield (
-            ("managed_checks", managed["checks_sha256"]),
-            (
-                managed["verified_probe_count"],
-                sorted(table["table"] for table in managed["tables"]),
-                sorted(managed["ordinary_tables"]),
-            ),
-        )
+        yield managed_checks_binding(receipt["managed_restore"])
         return
     yield from lite_scan_bindings(receipt["lite_restore"]["file_protection"], digest)
 
