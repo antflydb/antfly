@@ -429,6 +429,31 @@ def test_encrypted_restore_reopens_mixed_size_rows_without_archive(require_nativ
         assert db.check()["valid"]
 
 
+def test_encrypted_restore_large_relational_value_survives_index_update(require_native, tmp_path):
+    source, archive, target = (tmp_path / name for name in ("source.aflite", "backup.afe", "target.aflite"))
+    writer, transfer, reader = (write_ring(tmp_path / name) for name in ("writer", "transfer", "reader"))
+    marker = secrets.token_hex(32)
+    summary = marker + "v" * (1024 * 1024) + marker
+    with af.create(source, file_keyring=writer) as db:
+        db.sql("CREATE TABLE entries (id BIGINT PRIMARY KEY, code TEXT, summary TEXT)")
+        db.sql(f"INSERT INTO entries (_id,id,code,summary) VALUES ('first',1,'old','{summary}')")
+        db.sql("CREATE UNIQUE INDEX unique_code ON entries(code)")
+        db.backup_to_file(archive, keyring=transfer)
+    with af.create(target, file_keyring=reader) as db:
+        db.import_encrypted_file(archive, keyring=transfer)
+    archive.unlink()
+    transfer.unlink()
+    writer.unlink()
+    assert marker.encode() not in target.read_bytes()
+    with af.open(target, file_keyring=reader) as db:
+        assert db.sql("SELECT summary FROM entries WHERE code='old'")["rows"] == [[summary]]
+        db.sql("UPDATE entries SET code='new' WHERE id=1")
+    with af.open_readonly(target, file_keyring=reader) as db:
+        assert db.sql("SELECT id FROM entries WHERE code='old'")["rows"] == []
+        assert db.sql("SELECT summary FROM entries WHERE code='new'")["rows"] == [[summary]]
+        assert db.check()["valid"]
+
+
 @pytest.mark.parametrize("low_memory", [False, True], ids=["default", "low-memory"])
 def test_lite_restore_profile_is_opt_in_and_reports_only_completed_phases(
     require_native, tmp_path, monkeypatch, capfd, low_memory

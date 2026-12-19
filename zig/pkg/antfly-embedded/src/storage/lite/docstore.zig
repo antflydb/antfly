@@ -8182,12 +8182,14 @@ pub const Store = struct {
     pub fn beginBatchWithOptions(self: *Store, options: backend_types.BatchOptions) !Txn {
         var txn = try self.beginBatch();
         txn.ride_along = options.durability == .ride_along;
+        txn.borrowed_input = options.borrowed_input;
         return txn;
     }
 
     pub fn beginBatchWithOptionsYielding(self: *Store, options: backend_types.BatchOptions) !Txn {
         var txn = try self.beginBatchYielding();
         txn.ride_along = options.durability == .ride_along;
+        txn.borrowed_input = options.borrowed_input;
         return txn;
     }
 
@@ -8388,6 +8390,7 @@ const RuntimeStore = struct {
     pub fn beginBatchWithOptions(self: *RuntimeStore, options: backend_types.BatchOptions) !Txn {
         var txn = try Txn.openWriteYieldingWithPrefix(self.store, self.prefix);
         txn.ride_along = options.durability == .ride_along;
+        txn.borrowed_input = options.borrowed_input;
         return txn;
     }
 
@@ -8485,7 +8488,7 @@ const PendingNode = struct {
 
 const PendingMutation = struct {
     key: []u8,
-    value: ?[]u8 = null,
+    value: ?[]const u8 = null,
     borrowed: bool = false,
 };
 
@@ -8496,7 +8499,8 @@ pub const Txn = struct {
     pending: std.ArrayListUnmanaged(PendingMutation) = .empty,
     pending_tree: PendingTree = .{},
     pending_count: usize = 0,
-    borrowed_versions: std.ArrayListUnmanaged([]u8) = .empty,
+    borrowed_versions: std.ArrayListUnmanaged([]const u8) = .empty,
+    borrowed_input: ?[]const u8 = null,
     // WS4 phase 2: index-catalog-root mutations staged by
     // `putIndexCatalogBatch`, applied in the SAME native transaction as
     // this `Txn`'s own primary-keyspace `pending` writes (see
@@ -9708,9 +9712,17 @@ pub const Txn = struct {
         try consumers.synchronize(a, self, source_prefix, before, after);
     }
 
+    fn isBorrowedInput(self: *const Txn, value: []const u8) bool {
+        const input = self.borrowed_input orelse return false;
+        return input.ptr == value.ptr and input.len == value.len;
+    }
+
     pub fn put(self: *Txn, key: []const u8, value: []const u8) !void {
         if (self.read_only) return error.ReadOnly;
         try self.synchronizeResolverConsumers(key, value);
+        const borrow = self.isBorrowedInput(value);
+        const pending_value = if (borrow) value else try self.allocator.dupe(u8, value);
+        errdefer if (!borrow) self.allocator.free(pending_value);
         // An overwrite of an already-pending key (common in a loop or batch
         // that touches the same key more than once in one transaction) needs
         // no new key allocation at all: look up with the caller's borrowed
@@ -9719,9 +9731,7 @@ pub const Txn = struct {
         // Only safe when there is no prefix to fold in first.
         if (self.prefix.len == 0) {
             if (self.pending_tree.getEntryFor(key).node) |existing| {
-                const owned_value = try self.allocator.dupe(u8, value);
-                errdefer self.allocator.free(owned_value);
-                try self.updatePendingValue(existing, owned_value);
+                try self.updatePendingValue(existing, pending_value);
                 return;
             }
         }
@@ -9730,9 +9740,7 @@ pub const Txn = struct {
         else
             try std.mem.concat(self.allocator, u8, &.{ self.prefix, key });
         errdefer self.allocator.free(owned_key);
-        const owned_value = try self.allocator.dupe(u8, value);
-        errdefer self.allocator.free(owned_value);
-        try self.appendPending(.{ .key = owned_key, .value = owned_value });
+        try self.appendPending(.{ .key = owned_key, .value = pending_value });
     }
 
     pub fn delete(self: *Txn, key: []const u8) !void {
@@ -9756,14 +9764,16 @@ pub const Txn = struct {
     /// borrowed/free rule `appendPending` uses for the value it discards:
     /// a value some borrowed-read API already handed out survives until
     /// `freePending` instead of being freed out from under that borrow.
-    fn updatePendingValue(self: *Txn, node: *PendingTree.Node, owned_value: ?[]u8) !void {
+    fn updatePendingValue(self: *Txn, node: *PendingTree.Node, value: ?[]const u8) !void {
         const current = &self.pending.items[pendingNode(node).ordinal];
         if (current.value) |old| {
-            if (current.borrowed) {
-                try self.borrowed_versions.append(self.allocator, old);
-            } else self.allocator.free(old);
+            if (!self.isBorrowedInput(old)) {
+                if (current.borrowed) {
+                    try self.borrowed_versions.append(self.allocator, old);
+                } else self.allocator.free(old);
+            }
         }
-        current.value = owned_value;
+        current.value = value;
         current.borrowed = false;
     }
 
@@ -9856,8 +9866,8 @@ pub const Txn = struct {
             // before allocating a key, so this is only reached through the
             // prefixed-key path (which must build `mutation.key` before it
             // can look anything up).
-            self.allocator.free(mutation.key);
             try self.updatePendingValue(existing, mutation.value);
+            self.allocator.free(mutation.key);
             return;
         }
         const node = try self.allocator.create(PendingNode);
@@ -9894,7 +9904,7 @@ pub const Txn = struct {
         self.pending_count = 0;
         for (self.pending.items) |pending| {
             self.allocator.free(pending.key);
-            if (pending.value) |value| self.allocator.free(value);
+            if (pending.value) |value| if (!self.isBorrowedInput(value)) self.allocator.free(value);
         }
         self.pending.deinit(self.allocator);
         self.pending = .empty;
@@ -16233,6 +16243,58 @@ test "lite transaction snapshot cache allocation failures release ownership and 
     try std.testing.expect(exhausted);
 }
 
+test "lite pending restore borrows only the admitted input through durable completion" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "borrow-restore.aflite");
+    defer a.free(path);
+    var budget = @import("test_allocator.zig").BudgetAllocator{ .backing = a };
+    var store = try Store.createWithOptions(budget.allocator(), path, .{ .io = std.testing.io, .no_sync = true });
+    store.maintenance_start_suppressed = true;
+    defer store.close();
+    const value = try a.alloc(u8, 1024 * 1024);
+    defer a.free(value);
+    for ([_][]const u8{ "", "\x02db/named\x00" }) |prefix| {
+        var runtime = RuntimeStore{ .store = &store, .prefix = prefix };
+        @memset(value, 'v');
+        {
+            var txn = try runtime.beginWrite();
+            defer txn.abort();
+            try txn.put("key", value);
+            try std.testing.expect((try txn.get("key")).ptr != value.ptr);
+        }
+        {
+            var txn = try runtime.beginBatchWithOptions(.{ .borrowed_input = value });
+            defer txn.abort();
+            try txn.put("key", value);
+        }
+        const staged = blk: {
+            var txn = try runtime.beginBatchWithOptions(.{ .borrowed_input = value });
+            errdefer txn.abort();
+            {
+                budget.limit = budget.live + 64 * 1024;
+                defer budget.limit = std.math.maxInt(usize);
+                try txn.put("key", value);
+                const borrowed = try txn.get("key");
+                try std.testing.expect(borrowed.ptr == value.ptr);
+                try std.testing.expectError(error.OutOfMemory, txn.put("other", value[0 .. value.len - 1]));
+                try txn.put("key", "rewrite");
+                try std.testing.expectEqual(@as(u8, 'v'), borrowed[0]);
+                try txn.put("key", value);
+            }
+            break :blk try txn.commitStaged();
+        };
+        try staged.wait();
+        @memset(value, 0);
+        var read = try runtime.beginRead();
+        defer read.abort();
+        const restored = try read.get("key");
+        try std.testing.expectEqual(value.len, restored.len);
+        try std.testing.expect(std.mem.allEqual(u8, restored, 'v'));
+    }
+}
+
 test "lite pending overwrites retain only borrowed versions" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -16283,29 +16345,34 @@ test "lite pending replacement allocation failures preserve borrowed values" {
     defer a.free(path);
     var store = try Store.createWithOptions(a, path, .{ .no_sync = true, .io = std.testing.io });
     defer store.close();
-    var exhausted = false;
-    for (0..32) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(a, .{});
-        var txn = try store.beginWrite();
-        txn.allocator = failing.allocator();
-        defer txn.abort();
-        try txn.put("key", "old");
-        const borrowed = try txn.get("key");
-        failing.fail_index = failing.alloc_index + fail_index;
-        if (txn.put("key", "new")) |_| {
-            exhausted = !failing.has_induced_failure;
-        } else |err| {
-            try std.testing.expectEqual(error.OutOfMemory, err);
-            failing.fail_index = std.math.maxInt(usize);
-            failing.resize_fail_index = std.math.maxInt(usize);
-            try std.testing.expectEqualStrings("old", try txn.get("key"));
-            try txn.put("key", "new");
+    for ([_][]const u8{ "", "\x02db/named\x00" }) |prefix| {
+        var runtime = RuntimeStore{ .store = &store, .prefix = prefix };
+        var exhausted = false;
+        for (0..32) |fail_index| {
+            var failing = std.testing.FailingAllocator.init(a, .{});
+            var txn = try runtime.beginWrite();
+            txn.allocator = failing.allocator();
+            defer txn.abort();
+            try txn.put("key", "old");
+            const borrowed = try txn.get("key");
+            failing.fail_index = failing.alloc_index + fail_index;
+            if (txn.put("key", "new")) |_| {
+                exhausted = !failing.has_induced_failure;
+                // The subsequent prefixed lookup allocates its own key.
+                failing.fail_index = std.math.maxInt(usize);
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                failing.fail_index = std.math.maxInt(usize);
+                failing.resize_fail_index = std.math.maxInt(usize);
+                try std.testing.expectEqualStrings("old", try txn.get("key"));
+                try txn.put("key", "new");
+            }
+            try std.testing.expectEqualStrings("old", borrowed);
+            try std.testing.expectEqualStrings("new", try txn.get("key"));
+            if (exhausted) break;
         }
-        try std.testing.expectEqualStrings("old", borrowed);
-        try std.testing.expectEqualStrings("new", try txn.get("key"));
-        if (exhausted) break;
+        try std.testing.expect(exhausted);
     }
-    try std.testing.expect(exhausted);
 }
 
 test "lite reclamation worker waits while online capture owns publication" {

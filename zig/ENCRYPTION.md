@@ -1724,6 +1724,35 @@ workload are needed before drawing throughput conclusions.
 
 ### Document cursor memory during primary restore
 
+[Embedded restore](pkg/antfly-embedded/src/storage/db/db.zig) stages a
+batch when it reaches 1 MiB or 1,024 records. If the final value is at
+least 1 MiB, Lite can borrow that exact slice until synchronous commit or
+abort. The archive reader releases the batch only after writer retries
+finish. Document revisions, graph updates and relational invalidation
+still run through the ordinary write transaction. Partial slices and
+other derived values retain the usual copy semantics.
+
+The Lite pending-write test stages a 1 MiB value with 64 KiB of extra
+allocator capacity for both root and named tables. This limit covers
+pending writes only. Restore still materializes a contiguous value for
+validation and projection, and commit, cache and index work have
+separate memory costs.
+
+A stripped ReleaseFast macOS arm64 comparison used baseline CPU targeting,
+two encrypted tables without text indexes and four rows per archive. The
+[benchmark](../scripts/bench/embedded_archive_restore.py) used
+`prepare --encrypted-source --without-text --rows 4` with `--value-bytes`
+of 8388608 and 16777216 before hex encoding. All 16 restores in
+`compare --trials 4 --cold-reopen` passed cold verification. Median peak
+RSS fell by about one encoded row. Timing differences were small.
+
+| Encoded row | Archive SHA-256 prefix | Library SHA-256 prefix | Peak RSS | Restore CPU | Restore elapsed |
+|---|---|---|---:|---:|---:|
+| 16 MiB | `ad824007106e` | Previous `8381fd5f9241` | 258.3 MiB | 0.689 s | 0.827 s |
+| 16 MiB | `ad824007106e` | Borrowed input `0998d7700acd` | 242.4 MiB | 0.690 s | 0.820 s |
+| 32 MiB | `db04e8663354` | Previous `8381fd5f9241` | 394.7 MiB | 1.712 s | 1.849 s |
+| 32 MiB | `db04e8663354` | Borrowed input `0998d7700acd` | 362.6 MiB | 1.700 s | 1.835 s |
+
 [Complete image validation](pkg/antfly-embedded/src/storage/db/doc_identity.zig)
 checks primary keys against the live identity map. On a native Lite
 cursor, this scan walks each external value chain or extent tree through

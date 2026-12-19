@@ -52790,7 +52790,13 @@ pub const DB = struct {
 
     fn stageEmbeddedImageBatch(store: *docstore_mod.DocStore, reader: anytype, entries: []const docstore_mod.KVPair) !void {
         if (@hasDecl(@TypeOf(reader.*), "prepareBatch")) try reader.prepareBatch(entries);
-        try store.putBatch(entries, &.{});
+        // A large value ends the staging batch. Its reader keeps it stable
+        // through synchronous commit (including any writer-lock retries).
+        // Keep every derived write on the normal DocStore capture path.
+        const last = entries[entries.len - 1].value;
+        try store.putBatchWithReplayWithOptions(null, entries, &.{}, null, .{
+            .borrowed_input = if (last.len >= 1024 * 1024) last else null,
+        });
     }
 
     /// Only install the restored schema and indexes after the complete archive
