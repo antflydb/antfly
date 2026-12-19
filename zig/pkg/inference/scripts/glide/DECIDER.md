@@ -53,7 +53,9 @@ PyTorch installed in the reference environment. The Antfly path runs without Pyt
 
 ```sh
 export ANTFLY_DECIDER_CHECKPOINT=/absolute/path/to/checkpoint
-export ANTFLY_DECIDER_REFERENCE="$PWD/decider-reference.json"
+R="$(git rev-parse --show-toplevel)/.benchmark-results/decider"
+mkdir -p "$R"
+export ANTFLY_DECIDER_REFERENCE="$R/decider-reference.json"
 python3 scripts/glide/capture_decider.py "$ANTFLY_DECIDER_CHECKPOINT" "$ANTFLY_DECIDER_REFERENCE"
 zig build test-decider-cuda -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast
 zig build test-glide test-glide-cuda check-kernel-ownership -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast
@@ -72,9 +74,8 @@ measure task accuracy or calibration.
 
 A complete bidirectional segment can use the shared cuDNN text graph.
 The tiled path uses a second width of the existing Tile softmax program.
-See [dispatch and workspace limits](CUDA.md#long-inputs-on-gb10) and
-[raw measurements](decider-gb10-8k.json). Both paths keep the original
-visibility ranges. A packed pair contains two independent segments.
+Both paths keep the original visibility ranges. A packed pair contains
+two independent segments. See [dispatch and workspace limits](CUDA.md#long-inputs-on-gb10).
 
 ### Flash at 8,192 tokens
 
@@ -94,7 +95,7 @@ All three winning options agreed with the publisher's eager BF16 oracle.
 The cuDNN path cut latency by 19.8% from the previous Zig build and took
 2.8% longer than PyTorch. Timings exclude model load, graph construction
 and compilation. We excluded runs where the one-second process monitor
-saw another CUDA compute process. The raw data retains those samples.
+saw another CUDA compute process.
 CPU and memory contention from builds on this shared host can still
 affect timings. The shorter Flash medians were 289.14, 603.70 and
 871.66 ms at 2,048, 4,096 and 2,048 + 4,096 tokens respectively. The
@@ -124,9 +125,9 @@ Set `ANTFLY_INFERENCE_CUDA_GROUPED_SDPA=0` to time the tiled fallback.
 ```sh
 export ANTFLY_DECIDER_BENCH_RUNS=5
 python3 scripts/glide/bench_decider.py "$ANTFLY_DECIDER_CHECKPOINT" \
-  "$ANTFLY_DECIDER_REFERENCE" --long "$PWD/decider-8k.json" --lengths 8192 \
+  "$ANTFLY_DECIDER_REFERENCE" --long "$R/decider-8k.json" --lengths 8192 \
   --engine graph --runs "$ANTFLY_DECIDER_BENCH_RUNS"
-ANTFLY_DECIDER_REFERENCE="$PWD/decider-8k.json" \
+ANTFLY_DECIDER_REFERENCE="$R/decider-8k.json" \
   zig build test-decider-cuda -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast
 ```
 
@@ -157,9 +158,9 @@ and environment for both commands.
 ```sh
 export ANTFLY_DECIDER_BENCH_RUNS=9  # 5 for 27B
 python3 scripts/glide/bench_decider.py "$ANTFLY_DECIDER_CHECKPOINT" \
-  "$ANTFLY_DECIDER_REFERENCE" --long "$PWD/decider-long.json" --engine graph \
+  "$ANTFLY_DECIDER_REFERENCE" --long "$R/decider-long.json" --engine graph \
   --runs "$ANTFLY_DECIDER_BENCH_RUNS"
-ANTFLY_DECIDER_REFERENCE="$PWD/decider-long.json" \
+ANTFLY_DECIDER_REFERENCE="$R/decider-long.json" \
   zig build test-decider-cuda -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast
 ```
 
@@ -168,7 +169,7 @@ and omit `--long`. This reuses the captured logits. Each engine warmed
 each shape three times. PyTorch used exact graph buckets and layer
 compilation. Timings exclude weight loading, compilation and graph capture.
 We sampled the GPU process list once per second and excluded runs with
-another compute process from the table. See [raw samples](decider-gb10-long.json) and the
+another compute process from the table. See the
 [environment and timing boundaries](#what-each-timing-includes).
 
 ### Median request latency in milliseconds
@@ -251,8 +252,6 @@ more launches for smaller intermediate buffers. It shares a single cuBLASLt
 plan across matching GEMMs and fuses SiLU, the gate product and strided
 F16 publication in the Tile epilogue. No weights are repacked. At 2,048
 Flash tokens it reduces the FFN scratch allocation from 180 to 54 MiB.
-The [raw data](decider-gb10-panels.json) includes operator and request
-samples, probability differences and the native program comparison.
 
 ### Complete requests
 
@@ -280,7 +279,7 @@ and 24.5% less time than llama.cpp. The external engines were not rerun.
 
 Flash alternated full width and panels twice, pooling 26 samples per
 variant. We excluded one additional run of each variant because GPU jobs
-overlapped, retaining both in the raw data. For 27B we ran one pair of
+overlapped. For 27B we ran one pair of
 seven samples each. Other jobs were present during 27B model loading.
 They disappeared before the parity checks completed. One-second GPU
 process checks saw no other compute processes during any included timing
@@ -364,12 +363,10 @@ below. For Flash we ran previous, fused, fused, previous with 13 samples
 per run, pooling 26 samples per build. For 27B we ran previous then fused
 with seven samples each. Each run excluded three warmups per shape.
 We excluded one entire fused 27B run when one-second process checks
-detected another GPU job. The raw data retains it separately. No other
+detected another GPU job. No other
 compute jobs appeared during the included runs. Clocks were unlocked.
 Treat small differences as inconclusive, especially for the single 27B
-pair. The [raw samples](decider-gb10-fusion.json)
-include individual request times in ns, CUDA event samples in µs and
-the native program comparison.
+pair.
 
 At 2,048 tokens the new Flash median is 16.1% above the earlier PyTorch
 graph result and 17.7% below the earlier llama.cpp result. For 27B it is
@@ -420,8 +417,7 @@ The entries below are wall-clock medians in milliseconds on one shared GB10
 joint decisions. The last row batches all four states for 12 decisions. The
 2,048-token state uses repeated text to exercise the longer path. Each cell
 excludes three warmups, model loading, compilation, JSON parsing and HTTP.
-Flash uses 13 timed runs per cell and 27B uses seven. See the
-[raw samples and fixture hashes](decider-gb10.json) for run-to-run variation.
+Flash uses 13 timed runs per cell and 27B uses seven.
 We ran the engines sequentially without locking the clocks.
 
 | Model | Input tokens | Previous Antfly | Antfly | llama.cpp | PyTorch graph | PyTorch packed | PyTorch reference |
@@ -579,20 +575,18 @@ Use seven runs for 27B and thirteen for Flash.
 export PYTHONPATH="$ANTFLY_DECIDER_CHECKPOINT/source/src:$PYTHONPATH"
 export ANTFLY_DECIDER_BENCH_RUNS=13
 python3 scripts/glide/bench_decider.py "$ANTFLY_DECIDER_CHECKPOINT" \
-    "$ANTFLY_DECIDER_REFERENCE" --extend "$PWD/bench.json" \
+    "$ANTFLY_DECIDER_REFERENCE" --extend "$R/bench.json" \
     --runs "$ANTFLY_DECIDER_BENCH_RUNS" --engine graph packed reference
-export ANTFLY_DECIDER_REFERENCE="$PWD/bench.json"
+export ANTFLY_DECIDER_REFERENCE="$R/bench.json"
 zig build test-decider-cuda -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast
 ```
 
-For the llama.cpp baselines, set `R` to an absolute scratch directory in the
-worktree. Build [this revision](https://github.com/ggml-org/llama.cpp/blob/e922afc6eaafefa3aafe1ef5a806643171b46841/conversion/pplx_decider.py)
+For the llama.cpp baselines, reuse the ignored directory `$R` from the
+[numerical checks](#numerical-checks). Build [this revision](https://github.com/ggml-org/llama.cpp/blob/e922afc6eaafefa3aafe1ef5a806643171b46841/conversion/pplx_decider.py)
 and install its conversion dependencies. The GGUF copy requires about another
 checkpoint's worth of disk space. The C++ programs are offline test tools.
 
 ```sh
-R="$PWD/.benchmark-results"
-mkdir -p "$R"
 git clone https://github.com/ggml-org/llama.cpp "$R/llama.cpp"
 git -C "$R/llama.cpp" checkout e922afc6eaafefa3aafe1ef5a806643171b46841
 cmake -S "$R/llama.cpp" -B "$R/llama-build" -DCMAKE_BUILD_TYPE=Release \
