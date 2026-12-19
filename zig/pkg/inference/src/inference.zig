@@ -377,6 +377,7 @@ test {
     _ = native_transcribe;
     _ = native_qwen4_ops;
     _ = @import("architectures/qwen4_ops.zig");
+    _ = @import("architectures/qwen4_vision.zig");
     _ = native_inkling2_ops;
     _ = @import("architectures/inkling2_ops.zig");
     _ = native_parakeet;

@@ -26,6 +26,7 @@ const native = @import("ops/native_compute.zig");
 const tensor_store_mod = @import("models/tensor_store.zig");
 const qwen4 = @import("architectures/qwen4_ops.zig");
 const qwen4_session = @import("architectures/qwen4_session.zig");
+const qwen4_vision = @import("architectures/qwen4_vision.zig");
 const generation = @import("pipelines/generation.zig");
 const gguf_meta = @import("gguf/root.zig").metadata;
 const CudaCompute = if (build_options.enable_cuda) @import("ops/cuda/cuda_compute.zig").CudaCompute else void;
@@ -172,7 +173,22 @@ fn findGguf(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![]u
     defer dir.close(io);
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".gguf"))
+        if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".gguf") and std.mem.indexOf(u8, entry.name, "mmproj") == null)
+            return std.fs.path.join(allocator, &.{ dir_path, entry.name });
+    }
+    return error.FileNotFound;
+}
+
+/// A dev-tool sibling-file lookup: the production convention (manifest-level
+/// discovery, matched against `mmproj*.gguf`/`*-mmproj.gguf` naming) lives in
+/// `models/manifest.zig`; this CLI takes a bare directory, so it just scans
+/// for any `.gguf` file with "mmproj" in its name.
+fn findProjectorGguf(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![]u8 {
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".gguf") and std.mem.indexOf(u8, entry.name, "mmproj") != null)
             return std.fs.path.join(allocator, &.{ dir_path, entry.name });
     }
     return error.FileNotFound;
@@ -207,6 +223,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     // exercise them too), while prefill is 3.6-4.4x faster; --prefill-chunk
     // 1 restores the old per-token path byte for byte.
     var prefill_chunk: usize = 64;
+    var image_path: ?[]const u8 = null;
     var i: usize = 2;
     while (i + 1 < args.len) : (i += 2) {
         if (std.mem.eql(u8, args[i], "--backend")) {
@@ -219,9 +236,12 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             load_warmup = (try std.fmt.parseInt(u8, args[i + 1], 10)) == 0;
         } else if (std.mem.eql(u8, args[i], "--prefill-chunk")) {
             prefill_chunk = try std.fmt.parseInt(usize, args[i + 1], 10);
+        } else if (std.mem.eql(u8, args[i], "--image")) {
+            image_path = args[i + 1];
         } else return error.InvalidArguments;
     }
     if (prefill_chunk > 1 and one_step != 0) return error.InvalidArguments;
+    if (image_path != null and one_step != 0) return error.InvalidArguments;
     const gguf_path = try findGguf(allocator, io, dir);
     defer allocator.free(gguf_path);
     const tokenizer_path = try std.fs.path.join(allocator, &.{ dir, "tokenizer.json" });
@@ -231,9 +251,22 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     const hf = try @import("inference_hf_tokenizer").HfTokenizer.loadFromBytes(allocator, tokenizer_bytes);
     defer hf.deinitSelf();
     const tokenizer = hf.tokenizer();
-    const messages = [_]generation.Message{.{ .role = "user", .content = prompt_text }};
-    const prompt_ids = try qwen4_session.prompt(allocator, tokenizer, &messages, .off, 2048);
-    defer allocator.free(prompt_ids);
+
+    const image_bytes: ?[]u8 = if (image_path) |p| try std.Io.Dir.cwd().readFileAlloc(io, p, allocator, .unlimited) else null;
+    defer if (image_bytes) |bytes| allocator.free(bytes);
+    const image_parts = [_]generation.Message.ContentPart{ .{ .image = 0 }, .{ .text = prompt_text } };
+    const messages = if (image_bytes) |bytes|
+        [_]generation.Message{.{ .role = "user", .content = prompt_text, .image_bytes = &.{bytes}, .content_parts = &image_parts }}
+    else
+        [_]generation.Message{.{ .role = "user", .content = prompt_text }};
+    var prepared_image: ?qwen4_vision.PromptWithImage = if (image_bytes != null)
+        try qwen4_vision.buildPrompt(allocator, tokenizer, &messages, .off, 2048)
+    else
+        null;
+    defer if (prepared_image) |*prepared| prepared.deinit(allocator);
+    const prompt_ids = if (prepared_image) |prepared| prepared.ids else try qwen4_session.prompt(allocator, tokenizer, &messages, .off, 2048);
+    defer if (prepared_image == null) allocator.free(prompt_ids);
+    if (prepared_image != null) prefill_chunk = prompt_ids.len;
 
     const cfg = try pleConfig(gguf_path, allocator);
     var opened = try open(allocator, io, gguf_path, backend);
@@ -255,6 +288,14 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     seq.frames = !@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_NO_FRAMES");
     seq.device_routes = seq.packed_experts and !@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_HOST_ROUTES");
     defer seq.deinit(cb);
+    if (prepared_image) |prepared| {
+        const projector_path = try findProjectorGguf(allocator, io, dir);
+        defer allocator.free(projector_path);
+        seq.image = qwen4_vision.attachImage(cb, allocator, projector_path, prepared) catch |err| {
+            std.log.err("qwen4 ops: image encode failed: {s}", .{@errorName(err)});
+            return err;
+        };
+    }
 
     const now = @import("antfly_platform").time.monotonicNs;
     const load_started = now();

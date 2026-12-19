@@ -60,6 +60,10 @@ const conv_channels = (2 * key_heads + value_heads) * head_dim;
 const ple_window = 10;
 const eps: f32 = 1e-6;
 const end_of_text: i64 = 248044;
+/// `qwen4exp.rope.dimension_sections = [11, 11, 10, 0]` (the trailing zero
+/// is the format's unused fourth section); see `qwen4_vision.zig`, which
+/// derives the M-RoPE position arrays an `ImageOverlay` carries.
+const mrope_sections: [3]u32 = .{ 11, 11, 10 };
 
 pub fn isAttentionLayer(layer: usize) bool {
     return layer % 4 == 3;
@@ -198,9 +202,31 @@ pub fn loadConstants(cb: *const ComputeBackend, allocator: std.mem.Allocator, pl
 /// by position parity, so a step run again reads the same input.
 const ScaleRow = struct { value: f32, width: usize, tensor: CT };
 
+/// One image's projected embeddings and M-RoPE position plan, attached to a
+/// `Sequence` before its first (and only) prefill call. The row span
+/// `[span_offset, span_offset + span_count)` must fall entirely inside that
+/// single prefill chunk: this does not support splitting an image-bearing
+/// prompt across multiple `prefill` chunks. `mrope_positions` is axis-major
+/// (`[temporal][height][width]`, each `prompt_len` long, see
+/// `qwen3vl_plan.RequestPlan`) and only valid for that one call; every later
+/// step (pure decode, one row at a time) continues with the ordinary scalar
+/// `cb.rope` at `pos + mrope_position_delta`, which is exactly equivalent to
+/// the multi-axis form once t == h == w.
+pub const ImageOverlay = struct {
+    span_offset: usize,
+    span_count: usize,
+    /// `[span_count, hidden]`, owned by the `Sequence` once attached.
+    embeddings: CT,
+    /// Axis-major, `prompt_len * 3` long, owned by the `Sequence`.
+    mrope_positions: []const u32,
+    prompt_len: usize,
+    mrope_position_delta: i64,
+};
+
 pub const Sequence = struct {
     allocator: std.mem.Allocator,
     capacity: usize,
+    image: ?ImageOverlay = null,
     k_cache: [layers / 4]CT,
     v_cache: [layers / 4]CT,
     conv: [layers - layers / 4][2]CT,
@@ -264,6 +290,10 @@ pub const Sequence = struct {
         for (self.conv ++ self.recurrent) |slots| for (slots) |tensor| cb.free(tensor);
         cb.free(self.ple_ring);
         self.tokens.deinit(self.allocator);
+        if (self.image) |img| {
+            cb.free(img.embeddings);
+            self.allocator.free(img.mrope_positions);
+        }
     }
 };
 
@@ -539,6 +569,27 @@ const Step = struct {
         return output;
     }
 
+    /// Partial NeoX RoPE on the first `rope_dim` of each `attention_head_dim`
+    /// (64 of 256), scalar position `self.pos` for an ordinary request. With
+    /// an attached image, the one prefill call spanning the whole prompt
+    /// (`self.pos == 0`, `self.rows == img.prompt_len`) instead rotates with
+    /// the M-RoPE plan's three axis-major position arrays; every later call
+    /// (pure decode) is scalar again, offset by `mrope_position_delta` --
+    /// equivalent to the multi-axis form once t == h == w, which holds for
+    /// every row once the prompt's one image has been consumed.
+    fn ropeOrMrope(self: *Step, flat: CT, heads: usize) !CT {
+        const img = self.seq.image orelse
+            return self.cb.rope(flat, self.rows, attention_head_dim, rope_dim, rope_theta, 1.0, self.pos, false);
+        if (self.pos == 0 and self.rows == img.prompt_len) {
+            return (try self.cb.partialMrope(flat, self.rows, heads, attention_head_dim, rope_theta, 1.0, img.mrope_positions, mrope_sections)) orelse
+                error.UnsupportedQwen4MropeBackend;
+        }
+        if (self.rows != 1) return error.UnsupportedQwen4ImageChunking;
+        const offset = @as(i64, @intCast(self.pos)) + img.mrope_position_delta;
+        if (offset < 0) return error.UnsupportedQwen4ImageChunking;
+        return self.cb.rope(flat, self.rows, attention_head_dim, rope_dim, rope_theta, 1.0, @intCast(offset), false);
+    }
+
     fn attention(self: *Step, layer: usize, mixed: CT) !CT {
         errdefer std.log.err("qwen4 ops: attention failed", .{});
         const q_full = try self.project(mixed, layer, "attn_q.weight", hidden, attention_heads * attention_head_dim * 2);
@@ -566,9 +617,9 @@ const Step = struct {
         defer self.cb.free(q_flat);
         const k_flat = (try self.cb.reshape2d(k_normed, self.rows, kv_heads * attention_head_dim)) orelse return error.UnsupportedOperation;
         defer self.cb.free(k_flat);
-        const q = try self.cb.rope(q_flat, self.rows, attention_head_dim, rope_dim, rope_theta, 1.0, self.pos, false);
+        const q = try self.ropeOrMrope(q_flat, attention_heads);
         defer self.cb.free(q);
-        const k = try self.cb.rope(k_flat, self.rows, attention_head_dim, rope_dim, rope_theta, 1.0, self.pos, false);
+        const k = try self.ropeOrMrope(k_flat, kv_heads);
         defer self.cb.free(k);
         const index = attentionIndex(layer);
         const attended = try self.cb.cacheAppendAttention(self.allocator, q, k, v, self.seq.k_cache[index], self.seq.v_cache[index], self.pos, self.rows, attention_heads, kv_heads, attention_head_dim, 0);
@@ -924,6 +975,12 @@ const Step = struct {
             return err;
         };
         defer self.cb.free(embedded);
+        if (self.seq.image) |img| {
+            if (self.pos == 0 and self.rows == img.prompt_len) {
+                if (!try self.cb.copyRows2D(self.allocator, embedded, img.span_offset, img.embeddings, 0, img.span_count, hidden))
+                    return error.UnsupportedQwen4ImageOverlay;
+            }
+        }
         var res = try self.broadcastStreams(embedded);
         defer self.cb.free(res);
         trace(self.cb, self.allocator, self.pos, "embed", null, embedded);
