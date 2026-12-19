@@ -115,3 +115,49 @@ def test_scoped_table_and_wildcard_permissions():
     cluster.grants[PEERS[-1]].pop()
     assert reconcile(cluster, PEERS, USER, **scope, plan=plan)["verified"]
     assert all(params["namespace"] == "public" for _, params in cluster.edits)
+
+
+@pytest.mark.parametrize("phase", ["plan", "preflight", "verification"])
+@pytest.mark.parametrize("scope", [{"role": "reader"}, {"table": "orders"}])
+def test_slow_peer_does_not_hide_an_earlier_coordinator_change(phase, scope):
+    class InterleavingCluster(Cluster):
+        armed = False
+        changed = False
+
+        def get(self, url, **kwargs):
+            reply = super().get(url, **kwargs)
+            if (
+                self.armed
+                and not self.changed
+                and url.startswith(PEERS[-1] + "/")
+                and url.endswith(("/roles", "/permissions"))
+                and (phase != "verification" or len(self.edits) == len(PEERS))
+            ):
+                # The first peer has already reported its grants. Change its
+                # revision while the final peer is returning its grant list.
+                self.changed = True
+                self.stamps[PEERS[0]] = self.stamps[PEERS[0]][:64] + "a" * 16
+                if phase == "verification":
+                    self.grants[PEERS[0]] = [grant]
+            return reply
+
+    grant = (
+        "reader"
+        if "role" in scope
+        else {"resource_type": "table", "resource": "orders"}
+    )
+    cluster = InterleavingCluster()
+    cluster.grants = {peer: [grant] for peer in PEERS}
+    plan = None if phase == "plan" else reconcile(cluster, PEERS, USER, **scope)
+    cluster.armed = True
+    with pytest.raises(ValueError, match="unstable authorization"):
+        reconcile(cluster, PEERS, USER, **scope, plan=plan)
+    assert cluster.changed
+    if phase == "verification":
+        assert len(cluster.edits) == len(PEERS)
+        assert cluster.grants[PEERS[0]] == [grant]
+        with pytest.raises(ValueError, match="stale"):
+            reconcile(cluster, PEERS, USER, **scope, plan=plan)
+        assert len(cluster.edits) == len(PEERS)
+    else:
+        assert not cluster.edits

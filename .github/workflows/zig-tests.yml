@@ -415,6 +415,8 @@ jobs:
             scripts/test_kind_receipts.py \
             scripts/kind_encrypted_volumes.py \
             scripts/test_kind_volumes.py \
+            scripts/revoke_cluster_access.py \
+            scripts/test_revoke_cluster_access.py \
             scripts/test_rolling_recovery.py \
             scripts/test_local_transport.py \
             scripts/test_transport.py \
@@ -437,6 +439,8 @@ jobs:
             scripts/test_verify_key_retirement_evidence.py \
             scripts/verify_gcs_retirement.py \
             scripts/test_verify_gcs_retirement.py \
+            scripts/verify_gcs_native_copies.py \
+            scripts/test_verify_gcs_native_copies.py \
             scripts/verify_gcs_backup_recovery.py \
             scripts/test_verify_gcs_backup_recovery.py \
             scripts/verify_aws_storage_encryption.py \
@@ -2303,7 +2307,7 @@ jobs:
           ANTFLY_BIN: zig/zig-out/bin/antfly
           ANTFLY_REQUIRE_KEY_DESCRIPTORS: '1'
         run: >-
-          uv run --no-project --with pytest --with cryptography python -m pytest -q
+          uv run --no-project --with pytest --with cryptography --with requests python -m pytest -q
           scripts/test_verify_local_backup_recovery.py
           scripts/test_storage_callback_abi.py
           scripts/bench/test_lite_backup_encryption.py
@@ -2313,6 +2317,7 @@ jobs:
           scripts/test_kind_recovery.py
           scripts/test_kind_receipts.py
           scripts/test_kind_volumes.py
+          scripts/test_revoke_cluster_access.py
           scripts/test_rolling_recovery.py
           scripts/test_local_transport.py
           scripts/test_transport.py
@@ -2320,6 +2325,7 @@ jobs:
           scripts/test_verify_retained_backup_keys.py
           scripts/test_verify_key_retirement_evidence.py
           scripts/test_verify_gcs_retirement.py
+          scripts/test_verify_gcs_native_copies.py
           scripts/test_verify_gcs_backup_recovery.py
           scripts/test_verify_aws_storage_encryption.py
           scripts/test_verify_gcp_disk_retirement.py

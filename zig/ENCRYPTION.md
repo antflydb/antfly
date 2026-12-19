@@ -7414,10 +7414,24 @@ For a scoped table permission replace `--role decrypt` with
 delete checks the user identity, process incarnation and policy revision
 under the local mutation lock. A partial run can be retried with the same
 plan. Review a fresh plan if a pending assignment changed or its process
-restarted. The final read checks removal on each listed coordinator.
-Inventory completeness, concurrent changes after each check and access
-through other grants require separate review. There is no cluster-wide
-atomic commit.
+restarted. Planning, preflight and final verification each read all
+assignments before rechecking any coordinator's stamp. This ordering
+establishes a common point during each pass when all the reported
+assignments held. A change on the first coordinator while the last is
+returning its grants invalidates the pass, even if access was restored.
+A failed verification leaves completed deletions in place.
+
+A verified result covers the named direct assignment on the listed
+coordinators. It does not imply an atomic cluster-wide edit. Check inventory
+completeness and access through other grants separately. Changes after a
+coordinator's final stamp check can require a new plan.
+
+Stripped Debug CLI `24e714692540` passed the local [three-coordinator
+document drill](e2e/antfly/test_managed_enrollment.py). A regrant on the
+last coordinator invalidated the reviewed role plan before the first
+edit. The refreshed plan passed twice, and a partial table permission
+removal resumed without regranting access. The [interleaving tests](../scripts/test_revoke_cluster_access.py)
+cover a change during another coordinator's response in each pass.
 
 The query coordinator also carries its release check through derived
 search requests. Derived operators supply a restricted set of query

@@ -44,29 +44,26 @@ def origin(value):
     return value.rstrip("/")
 
 
-def snapshot(session, base, user, role, table, database, namespace):
-    root = f"{base}/auth/v1/users/{quote(user, safe='')}"
-    path = root + ("/roles" if role else "/permissions")
+def get(session, base, url):
+    reply = session.get(url, timeout=10, allow_redirects=False)
+    if reply.status_code != 200:
+        raise ValueError(f"preflight failed at {base} (HTTP {reply.status_code})")
+    return reply
 
-    def get(url):
-        reply = session.get(url, timeout=10, allow_redirects=False)
-        if reply.status_code != 200:
-            raise ValueError(f"preflight failed at {base} (HTTP {reply.status_code})")
-        return reply
 
-    def stamp():
-        reply = get(root)
-        pin = reply.headers.get("X-Antfly-Policy-Stamp", "")
-        if not re.fullmatch("[a-f0-9]{80}", pin) or reply.json()["username"] != user:
-            raise ValueError(
-                f"missing conditional policy support or wrong principal at {base}"
-            )
-        return pin
+def policy_stamp(session, base, root, user):
+    reply = get(session, base, root)
+    pin = reply.headers.get("X-Antfly-Policy-Stamp", "")
+    if not re.fullmatch("[a-f0-9]{80}", pin) or reply.json()["username"] != user:
+        raise ValueError(
+            f"missing conditional policy support or wrong principal at {base}"
+        )
+    return pin
 
-    pin = stamp()
-    grants = get(path).json()
-    if not isinstance(grants, list) or stamp() != pin:
-        raise ValueError(f"unstable authorization at {base}")
+
+def assignment_present(grants, base, role, table, database, namespace):
+    if not isinstance(grants, list):
+        raise ValueError(f"invalid grant list at {base}")
     if role:
         if not all(isinstance(value, str) for value in grants):
             raise ValueError("invalid role list")
@@ -104,7 +101,35 @@ def snapshot(session, base, user, role, table, database, namespace):
                             f"unqualified grant at {base} needs separate review"
                         )
                     present = True
-    return {"stamp": pin, "present": present}, path
+    return present
+
+
+def inventory_snapshot(session, peers, user, role, table, database, namespace):
+    # Collect every assignment before closing any stamp interval. This gives
+    # the fleet a common observation point even when a later peer is slow.
+    # A delete followed by an identical grant still changes the revision.
+    roots = {peer: f"{peer}/auth/v1/users/{quote(user, safe='')}" for peer in peers}
+    paths = {}
+    states = {}
+    boots = set()
+    for peer, root in roots.items():
+        pin = policy_stamp(session, peer, root, user)
+        boot = pin[32:64]
+        if boot in boots:
+            raise ValueError("coordinator aliases in inventory")
+        boots.add(boot)
+        paths[peer] = root + ("/roles" if role else "/permissions")
+        grants = get(session, peer, paths[peer]).json()
+        states[peer] = {
+            "stamp": pin,
+            "present": assignment_present(
+                grants, peer, role, table, database, namespace
+            ),
+        }
+    for peer, root in roots.items():
+        if policy_stamp(session, peer, root, user) != states[peer]["stamp"]:
+            raise ValueError(f"unstable authorization at {peer}")
+    return states, paths
 
 
 def reconcile(
@@ -139,18 +164,10 @@ def reconcile(
         or set(plan["coordinators"]) != set(peers)
     ):
         raise ValueError("plan does not match the requested operation or inventory")
-    current = {}
-    paths = {}
-    boots = set()
-    for peer in peers:
-        state, paths[peer] = snapshot(
-            session, peer, user, role, table, database, namespace
-        )
-        boot = state["stamp"][32:64]
-        if boot in boots:
-            raise ValueError("coordinator aliases in inventory")
-        boots.add(boot)
-        current[peer] = state
+    current, paths = inventory_snapshot(
+        session, peers, user, role, table, database, namespace
+    )
+    for peer, state in current.items():
         if plan is not None:
             expected = plan["coordinators"][peer]
             if state["stamp"][:32] != expected["stamp"][:32] or (
@@ -176,12 +193,13 @@ def reconcile(
             raise ValueError(
                 f"revocation incomplete at {peer} (HTTP {reply.status_code})"
             )
-    for peer in peers:
-        state, _ = snapshot(session, peer, user, role, table, database, namespace)
+    verified, _ = inventory_snapshot(
+        session, peers, user, role, table, database, namespace
+    )
+    for peer, state in verified.items():
         if state["present"] or state["stamp"][:64] != current[peer]["stamp"][:64]:
             raise ValueError(f"unverified revocation at {peer}")
-        current[peer] = state
-    return {**scope, "verified": True, "coordinators": current}
+    return {**scope, "verified": True, "coordinators": verified}
 
 
 def main():
