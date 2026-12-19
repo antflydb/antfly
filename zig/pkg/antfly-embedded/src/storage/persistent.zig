@@ -1438,6 +1438,17 @@ pub const PersistentIndex = struct {
             return self.pinSegment(&key);
         }
 
+        fn adoptInlineSegment(self: *MainTxn, id: u64, bytes: *[]u8, transfer: *MergeTransfer) !?index_mod.SegmentData {
+            const txn = if (self.write) |*write| write else return error.ReadOnly;
+            const key = std.mem.toBytes(std.mem.nativeToBig(u64, id));
+            const len = bytes.len;
+            defer if (bytes.len == 0) {
+                transfer.consumed += len;
+            };
+            if (!try txn.tryAdopt(runtimeNamespace(.segments), &key, transfer.backing, bytes)) return null;
+            return try self.pinSegment(&key) orelse error.InvalidSegment;
+        }
+
         fn stageInlineSegment(self: *MainTxn, alloc: Allocator, id: u64, data: *index_mod.SegmentData) !void {
             if (try self.putInlineSegment(id, data.bytes())) |pinned| {
                 data.deinit(alloc);
@@ -4382,8 +4393,15 @@ pub const PersistentIndex = struct {
         segment_bytes_list: [][]u8,
         replacement_deleted: ?[]const ?roaring.RoaringBitmap,
     ) !bool {
-        return self.replaceSegmentsIfActiveManyOwnedWithDeletesAndScratchProfiled(scratch_alloc, old_seg_ids, segment_bytes_list, replacement_deleted, null);
+        return self.replaceSegmentsIfActiveManyOwnedWithDeletesAndScratchProfiled(scratch_alloc, old_seg_ids, segment_bytes_list, replacement_deleted, null, null);
     }
+
+    /// The task allocator forwards directly to backing. On return the
+    /// task must discharge every transferred byte, including on rollback.
+    pub const MergeTransfer = struct {
+        backing: Allocator,
+        consumed: usize = 0,
+    };
 
     pub fn replaceSegmentsIfActiveManyOwnedWithDeletesAndScratchProfiled(
         self: *PersistentIndex,
@@ -4391,6 +4409,7 @@ pub const PersistentIndex = struct {
         old_seg_ids: []const u64,
         segment_bytes_list: [][]u8,
         replacement_deleted: ?[]const ?roaring.RoaringBitmap,
+        transfer: ?*MergeTransfer,
         profile: ?*MergePublicationProfile,
     ) !bool {
         if (old_seg_ids.len == 0) {
@@ -4422,6 +4441,7 @@ pub const PersistentIndex = struct {
             new_seg_ids,
             segment_bytes_list,
             replacement_deleted,
+            transfer,
             profile,
             true,
         );
@@ -5000,6 +5020,7 @@ pub const PersistentIndex = struct {
         new_seg_ids: []const u64,
         segment_bytes_list: [][]u8,
         replacement_deleted: ?[]const ?roaring.RoaringBitmap,
+        transfer: ?*MergeTransfer,
         profile: ?*MergePublicationProfile,
         require_active: bool,
     ) !bool {
@@ -5082,6 +5103,13 @@ pub const PersistentIndex = struct {
         // copy before staging the next output or preparing the writer. Empty
         // slots keep cleanup safe on partial staging and commit failures.
         if (self.segment_files == null) for (replacements, segment_bytes_list) |*replacement, *bytes| {
+            if (transfer) |handoff| {
+                if (try txn.adoptInlineSegment(replacement.id, bytes, handoff)) |pinned| {
+                    replacement.data = pinned;
+                    replacements_initialized += 1;
+                    continue;
+                }
+            }
             replacement.data = try txn.putInlineSegment(replacement.id, bytes.*) orelse try self.materializeSegmentData(replacement.id, bytes.*);
             replacements_initialized += 1;
             scratch_alloc.free(bytes.*);

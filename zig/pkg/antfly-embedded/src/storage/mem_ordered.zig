@@ -70,6 +70,8 @@ pub fn compareKeys(a_name: ?[]const u8, a_key: []const u8, b_name: ?[]const u8, 
 const Payload = struct {
     refs: std.atomic.Value(usize) = .init(1),
     allocation_len: usize,
+    // Only adopted records store their immutable value outside this block.
+    adopted: []const u8 = &.{},
 
     fn retainRef(self: *Payload) void {
         _ = self.refs.fetchAdd(1, .monotonic);
@@ -78,6 +80,7 @@ const Payload = struct {
     fn releaseRef(self: *Payload, alloc: Allocator) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         const data: [*]align(@alignOf(Payload)) u8 = @ptrCast(self);
+        alloc.free(self.adopted);
         alloc.free(data[0..self.allocation_len]);
     }
 };
@@ -162,7 +165,8 @@ fn makeNode(
     const node = try alloc.create(Node);
     errdefer alloc.destroy(node);
     const name_len = if (name) |ns| ns.len else 0;
-    const total = @sizeOf(Payload) +| name_len +| key.len +| value.len;
+    const adopt = @TypeOf(value) == *[]u8;
+    const total = @sizeOf(Payload) +| name_len +| key.len +| (if (adopt) 0 else value.len);
     const storage = try alloc.alignedAlloc(u8, .of(Payload), total);
     errdefer alloc.free(storage);
     const payload: *Payload = @ptrCast(storage.ptr);
@@ -171,7 +175,10 @@ fn makeNode(
     if (name) |ns| @memcpy(data[0..name_len], ns);
     @memcpy(data[name_len..][0..key.len], key);
     const dest = data[name_len + key.len ..];
-    if (comptime @TypeOf(value) == []const u8) {
+    if (adopt) {
+        payload.adopted = value.*;
+        value.* = &.{};
+    } else if (comptime @TypeOf(value) == []const u8) {
         @memcpy(dest, value);
     } else {
         try value.readInto(dest);
@@ -181,7 +188,7 @@ fn makeNode(
         .payload = payload,
         .name = if (name != null) data[0..name_len] else null,
         .key = data[name_len..][0..key.len],
-        .value = data[name_len + key.len ..],
+        .value = if (adopt) payload.adopted else dest,
         .priority = priority,
         .left = left,
         .right = right,
@@ -384,6 +391,12 @@ pub const Tree = struct {
     /// Returns a new tree with `key` set to `value`, sharing untouched subtrees
     /// with `self`. `self` remains valid (and must still be released).
     pub fn put(self: Tree, alloc: Allocator, name: ?[]const u8, key: []const u8, value: []const u8) !Tree {
+        return self.putFrom(alloc, name, key, value);
+    }
+
+    /// Transfer a unique allocation from this tree's allocator. An empty slot
+    /// indicates consumption even on error (path copying can fail afterwards).
+    pub fn putOwned(self: Tree, alloc: Allocator, name: ?[]const u8, key: []const u8, value: *[]u8) !Tree {
         return self.putFrom(alloc, name, key, value);
     }
 
@@ -917,4 +930,30 @@ test "native catalog reader fills the pinned payload and rolls back partial read
     original.release(a);
     try std.testing.expectEqual(@as(u8, 'a'), lease.bytes()[0]);
     try std.testing.expectEqual(@as(u8, 'b'), lease.bytes()[reader.len - 1]);
+}
+
+test "catalog adopted payload survives path copies and partial allocation failures" {
+    const Check = struct {
+        fn run(a: Allocator) !void {
+            const empty = Tree{};
+            var base = try empty.put(a, null, "a", "original");
+            defer base.release(a);
+            var bytes = try a.alloc(u8, min_lease_bytes);
+            defer a.free(bytes);
+            @memset(bytes, 42);
+            const ptr = bytes.ptr;
+            var adopted = try base.putOwned(a, null, "b", &bytes);
+            defer adopted.release(a);
+            try std.testing.expectEqual(@as(usize, 0), bytes.len);
+            const pin = adopted.retainValue(null, "b").?;
+            defer pin.release(a);
+            try std.testing.expect(pin.bytes().ptr == ptr);
+            var updated = try adopted.put(a, null, "b", "replacement");
+            defer updated.release(a);
+            try std.testing.expectEqualStrings("replacement", updated.get(null, "b").?);
+            try std.testing.expect(std.mem.allEqual(u8, pin.bytes(), 42));
+            try std.testing.expect(base.get(null, "b") == null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }

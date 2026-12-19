@@ -1617,6 +1617,29 @@ pub const Backend = struct {
         pub fn put(self: *NamespaceTxn, namespace: backend_types.Namespace, key: []const u8, value: []const u8) !void {
             if (self.read_only) return error.ReadOnly;
             if ((self.backend.tipReads() and isTipNamespace(namespace.name)) or isStagedOnly(namespace.name)) return self.stage(namespace, key, value, false);
+            return self.putMirrored(namespace, key, value, null);
+        }
+
+        pub fn tryAdopt(self: *NamespaceTxn, namespace: backend_types.Namespace, key: []const u8, owner: Allocator, bytes: *[]u8) !bool {
+            if (self.read_only) return error.ReadOnly;
+            // Stateless allocators can have undefined context pointers.
+            // Only transfer allocations with a known process-wide owner.
+            if (owner.vtable != self.allocator.vtable) return false;
+            const builtin = @import("builtin");
+            const shared = if (comptime builtin.link_libc and !builtin.single_threaded and builtin.os.tag != .freestanding)
+                owner.vtable == std.heap.smp_allocator.vtable or owner.vtable == @import("lite/restore_allocator.zig").allocator.vtable
+            else
+                false;
+            if (!shared) {
+                if (comptime !builtin.is_test) return false;
+                if (owner.vtable != std.testing.allocator.vtable or owner.ptr != std.testing.allocator.ptr or self.allocator.ptr != owner.ptr) return false;
+            }
+            if (bytes.len < ordered.min_lease_bytes or (self.backend.tipReads() and isTipNamespace(namespace.name)) or isStagedOnly(namespace.name)) return false;
+            try self.putMirrored(namespace, key, bytes.*, bytes);
+            return true;
+        }
+
+        fn putMirrored(self: *NamespaceTxn, namespace: backend_types.Namespace, key: []const u8, value: []const u8, owned: ?*[]u8) !void {
             if (self.read_since_write) try self.borrowed_trees.ensureUnusedCapacity(self.allocator, 1);
             const arena = self.pending_arena.allocator();
             try self.pending.ensureUnusedCapacity(arena, 1);
@@ -1625,7 +1648,10 @@ pub const Backend = struct {
             const large = value.len >= ordered.min_lease_bytes;
             if (large) try self.pending_values.ensureUnusedCapacity(arena, 1);
             const small_copy = if (large) null else try arena.dupe(u8, value);
-            const next = try self.rc.?.state.tree.put(self.allocator, namespace.name, key, value);
+            const next = if (owned) |slot|
+                try self.rc.?.state.tree.putOwned(self.allocator, namespace.name, key, slot)
+            else
+                try self.rc.?.state.tree.put(self.allocator, namespace.name, key, value);
             const pending_value = small_copy orelse blk: {
                 const lease = next.retainValue(namespace.name, key) orelse unreachable;
                 self.pending_values.appendAssumeCapacity(lease);
@@ -2081,9 +2107,16 @@ test "native catalog erased pins outlive rollback and removal without holding a 
     read.abort();
     var txn = try runtime.beginWrite();
     const updated: [value.len]u8 = @splat(99);
-    try txn.put(ns, "k", &updated);
+    var slot = try a.dupe(u8, &updated);
+    defer a.free(slot);
+    const ptr = slot.ptr;
+    try std.testing.expect(!try txn.tryAdopt(ns, "k", std.heap.page_allocator, &slot));
+    try std.testing.expectEqualSlices(u8, &updated, slot);
+    try std.testing.expect(try txn.tryAdopt(ns, "k", a, &slot));
+    try std.testing.expectEqual(@as(usize, 0), slot.len);
     const uncommitted = (try txn.pinValue(ns, "k")).?;
     defer uncommitted.release(uncommitted.owner);
+    try std.testing.expect(ptr == uncommitted.bytes.ptr);
     txn.abort();
     var remove = try runtime.beginWrite();
     try remove.delete(ns, "k");

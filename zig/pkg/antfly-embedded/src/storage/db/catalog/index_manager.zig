@@ -28441,11 +28441,19 @@ pub const IndexManager = struct {
         } else blk: {
             const segments = result.segments;
             result.segments = &.{};
+            var transfer: persistent_mod.PersistentIndex.MergeTransfer = .{ .backing = task.deletion_state.budget.backing };
+            defer {
+                task.deletion_state.budget.releaseTaskBytes(transfer.consumed);
+                if (memoryAttributionEnabled()) {
+                    std.log.info("antfly_bench_text_merge_transfer consumed_bytes={d}", .{transfer.consumed});
+                }
+            }
             break :blk entry.persistent.replaceSegmentsIfActiveManyOwnedWithDeletesAndScratchProfiled(
                 task.mergeAllocator(),
                 old_ids,
                 segments,
                 publication_deletes.bitmaps,
+                &transfer,
                 result.publication_profile,
             ) catch |err| switch (err) {
                 error.EmptySegment => try removeMergeInputs(entry, old_ids, &scope_changed),
@@ -29029,8 +29037,8 @@ pub const IndexManager = struct {
             }
         } else {
             for (result.segments) |segment_bytes| {
-                // Heap-backed publication copies task-owned output into the
-                // persistent allocator before releasing the task buffer.
+                // Reserve for a copy even when a native catalog might adopt
+                // the task buffer. Other backends still need both allocations.
                 bytes = try addTextMergeEstimate(bytes, @intCast(segment_bytes.len));
                 bytes = try addTextMergeReaderPublicationEstimate(
                     task.mergeAllocator(),

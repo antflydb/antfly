@@ -1040,9 +1040,17 @@ pub const NamespaceWriteTxn = struct {
         /// pending-mutation list (today, `.native_catalog`). See
         /// `NamespaceWriteTxn.pendingMutations`.
         pending_mutations: ?*const fn (Allocator, *anyopaque) anyerror![]const PendingMutation = null,
+        try_adopt: ?*const fn (*anyopaque, backend_types.Namespace, []const u8, Allocator, *[]u8) anyerror!bool = null,
         pin_value: ?*const fn (*anyopaque, backend_types.Namespace, []const u8) anyerror!?PinnedValue = null,
     };
     const BoundaryAbi = runtime_callback_abi.Boundary(VTable);
+
+    /// False leaves the allocation untouched. On error the caller still
+    /// owns the slot unless it was cleared by the backend.
+    pub fn tryAdopt(self: *NamespaceWriteTxn, namespace: backend_types.Namespace, key: []const u8, owner: Allocator, bytes: *[]u8) !bool {
+        const adopt = self.vtable.try_adopt orelse return false;
+        return try BoundaryAbi.call("try_adopt", self.boundary_dispatch, adopt, .{ self.ptr, namespace, key, owner, bytes });
+    }
 
     pub fn pinValue(self: *NamespaceWriteTxn, namespace: backend_types.Namespace, key: []const u8) !?PinnedValue {
         const pin = self.vtable.pin_value orelse return null;
@@ -2415,6 +2423,10 @@ pub fn namespaceWriteTxnFrom(
             try unbox(ptr).handle.getManySorted(try mapNamespace(namespace), keys, values);
         }
 
+        fn tryAdopt(ptr: *anyopaque, namespace: backend_types.Namespace, key: []const u8, owner: Allocator, bytes: *[]u8) anyerror!bool {
+            return try unbox(ptr).handle.tryAdopt(try mapNamespace(namespace), key, owner, bytes);
+        }
+
         fn put(ptr: *anyopaque, namespace: backend_types.Namespace, key: []const u8, value: []const u8) anyerror!void {
             try unbox(ptr).handle.put(try mapNamespace(namespace), key, value);
         }
@@ -2458,6 +2470,7 @@ pub fn namespaceWriteTxnFrom(
             .get = vt.get,
             .get_many_sorted = if (@hasDecl(Handle, "getManySorted")) vt.getManySorted else null,
             .put = vt.put,
+            .try_adopt = if (@hasDecl(Handle, "tryAdopt")) vt.tryAdopt else null,
             .append_put = if (@hasDecl(Handle, "appendPut")) vt.appendPut else null,
             .delete = vt.delete,
             .open_cursor = if (@hasDecl(Handle, "openCursor")) vt.openCursor else null,

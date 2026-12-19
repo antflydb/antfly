@@ -1573,6 +1573,42 @@ peak barely changed. The smaller workload took slightly longer in this
 sample. Further process memory work needs separate measurements of
 publication and the lifetime of the input and output generations.
 
+### Publishing the merged segment without a catalog copy
+
+During heap-backed text merge publication, the native catalog can take
+ownership of the output allocation and pin it for the writer snapshot.
+The immutable tree payload, transaction and reader leases share those
+bytes. The last reference releases them, including after rollback.
+The task tracks consumed slots even when later staging fails. Admission
+still budgets for the copy path. Transfer requires the same supported
+process-wide allocator on both sides (SMP or the private restore
+allocator), a mirrored namespace and a value of at least 4 KiB. Other
+backends and allocator wrappers retain their existing copy behavior.
+The tree header now holds an additional slice per immutable record.
+The on-disk format, encryption and commit protocol are unchanged.
+
+The same two encrypted fixtures and alternating order as above produced
+these medians with stripped ReleaseFast builds on macOS arm64. All 14
+restores passed cold reopen, row and search checks without retries. Each
+pair completed identical merge work. A separate run with
+`ANTFLY_BENCH_MEMORY_ATTRIBUTION=1` confirmed transfer of all 82,305,803
+output bytes from eight input segments.
+
+| Rows | Library SHA-256 prefix | Peak through close | CPU | Elapsed |
+|---|---|---:|---:|---:|
+| 16 | `d18af15902d4` | 563.5 MiB | 10.821 s | 10.686 s |
+| 16 | `3ddd6ab1632e` | 522.0 MiB | 10.966 s | 10.869 s |
+| 4,096 | `d18af15902d4` | 292.6 MiB | 1.576 s | 1.637 s |
+| 4,096 | `3ddd6ab1632e` | 290.1 MiB | 1.594 s | 1.657 s |
+
+Large-row candidate peaks varied from 437 to 532 MiB on the shared host.
+Both elapsed medians increased slightly. The large merge task itself
+still peaked at 147,870,031 bytes. The savings occur when publishing
+its output. Two earlier attempts stopped during index activation at
+the disk admission floor. The complete comparison ran after freeing
+space, with the same admission settings. The candidate also passed
+87 SDK and plaintext upgrade cases and the fourteen-case local KMS suite.
+
 ### Mixed text and vector restore on encrypted APFS
 
 A staged restore opens its private generation with background index replay
