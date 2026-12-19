@@ -8656,6 +8656,66 @@ def _assert_released_recovery_refuses_wrong_keys(cluster, *, protect_data):
     return before
 
 
+def _restore_wait_diagnostics(session, target, job_id):
+    """Observe the admitted job without submitting or retrying any work."""
+    fields = (
+        "attempt_id",
+        "phase",
+        "completed_table_count",
+        "published_table_count",
+        "durability_pending_table_count",
+        "total_table_count",
+        "updated_at_ms",
+    )
+    observations = []
+    for base in target.metadata_public_urls:
+        try:
+            response = session.get(f"{base}/restore/jobs/{job_id}", timeout=2)
+            if not response.ok:
+                observations.append({"status": response.status_code})
+                continue
+            job = response.json()
+            if not isinstance(job, dict) or job.get("job_id") != job_id:
+                observations.append({"invalid_job": True})
+                continue
+            observations.append({name: job.get(name) for name in fields})
+        except (requests.RequestException, ValueError) as exc:
+            observations.append({"probe_error": type(exc).__name__})
+    return observations
+
+
+def test_restore_wait_diagnostics_only_observes_the_admitted_job():
+    from types import SimpleNamespace
+
+    urls = ["http://one", "http://two", "http://three"]
+    calls = []
+
+    def get(url, *, timeout):
+        calls.append((url, timeout))
+        if len(calls) == 1:
+            raise requests.Timeout("private transport details")
+        return SimpleNamespace(
+            ok=True,
+            json=lambda: {
+                "job_id": "another" if len(calls) == 2 else "original",
+                "attempt_id": 4,
+                "phase": "running",
+                "error": "private job details",
+                "completed_table_count": 2,
+            },
+        )
+
+    observed = _restore_wait_diagnostics(
+        SimpleNamespace(get=get), SimpleNamespace(metadata_public_urls=urls), "original"
+    )
+    assert calls == [(f"{url}/restore/jobs/original", 2) for url in urls]
+    assert observed[0] == {"probe_error": "Timeout"}
+    assert observed[1] == {"invalid_job": True}
+    assert observed[2]["attempt_id"] == 4
+    assert observed[2]["completed_table_count"] == 2
+    assert "private" not in repr(observed)
+
+
 def _cross_backend_table_recovery(
     work,
     monkeypatch,
@@ -8931,11 +8991,16 @@ def _cross_backend_table_recovery(
                     "180",
                     check=False,
                 )
-                assert restored.returncode == 0, (
-                    restored.stdout.decode(errors="replace"),
-                    restored.stderr.decode(errors="replace"),
-                    target.debug_logs(),
-                )
+                if restored.returncode != 0:
+                    observations = _restore_wait_diagnostics(
+                        session, target, admitted["job_id"]
+                    )
+                    pytest.fail(
+                        f"restore job {admitted['job_id']} wait failed "
+                        f"with exit {restored.returncode}, metadata={observations}\n"
+                        f"{restored.stderr.decode(errors='replace')}\n"
+                        f"{target.debug_logs()}"
+                    )
                 terminal = json.loads(restored.stdout)
                 assert terminal["job_id"] == admitted["job_id"], terminal
                 assert terminal["phase"] == "succeeded", terminal

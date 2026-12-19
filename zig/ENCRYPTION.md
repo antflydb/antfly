@@ -10096,6 +10096,17 @@ now defers that update until the fence is released. The stripped Debug
 restore owner suite passed 48 tests including reopen with a newer
 descriptor, reads through the old schema, sealing and subsequent release.
 
+Stripped Debug CLI `e442ffc4a7cb` also ran all 16 rolling encrypted
+transfer cases from v0.3.10 on encrypted APFS. Each case exported the
+upgraded three-shard roots and restored the archive on a fresh encrypted
+Raft or QuePaxa cluster. Fifteen passed on their first run. The leader-first
+relational transfer into Raft hit the 180-second CLI wait limit after
+job admission. Two independent fresh runs passed in 141 and 136 seconds
+without changing that limit. The original job's terminal state and the
+cause of the timeout are unknown. On future failures the fixture records
+the original job's phase and progress counters from each reachable
+metadata voter without resubmitting the restore.
+
 Stripped Debug CLI `a04e95225264` passed four metadata-first
 [rolling transfers](e2e/antfly/test_backup_restore.py) from v0.3.10
 plaintext Raft on encrypted APFS. Each three-shard document or indexed
