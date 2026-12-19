@@ -30,6 +30,7 @@ from vdb_scale import (
     EXACT_ARMS,
     EXACT_FIELDS,
     MATCHED_LIMITS,
+    valid_read_iops,
     PLANNED_REWRITES,
     POLICY_FLAGS,
     PROTECTED_ARMS,
@@ -3970,7 +3971,7 @@ def verified_cap(receipt, device=None, *, restart=True):
     initial = caps["initial"]
     check(
         isinstance(initial, dict)
-        and initial.get("riops") == 300
+        and valid_read_iops(initial.get("riops"))
         and isinstance(initial.get("device"), str)
         and isinstance(initial.get("path"), str)
         and re.fullmatch(r"[0-9]+:[0-9]+", initial.get("device", ""))

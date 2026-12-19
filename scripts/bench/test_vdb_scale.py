@@ -260,6 +260,40 @@ class NativeTests(unittest.TestCase):
 
 
 class ScaleTests(unittest.TestCase):
+    def test_read_tier_requires_vm_device(self):
+        import contextlib
+        import io
+        from vdb_scale import parse_args
+
+        argv = [
+            "--dataset",
+            "inputs",
+            "--output",
+            "out",
+            "--binary",
+            "antfly",
+            "--arm",
+            "shipping",
+        ]
+        for rate in ("300", "3000", "6000"):
+            options = [*argv, "--read-iops", rate]
+            self.assertEqual(
+                parse_args([*options, "--read-iops-device", "/dev/vdb"]).read_iops,
+                int(rate),
+            )
+            with (
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                parse_args(options)
+            with (
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                parse_args(
+                    [*options, "--read-iops-device", "/dev/vdb", "--native-macos"]
+                )
+
     def test_validation_reports_only_completed_calls(self):
         from vdb_scale import validation_pass
 
@@ -888,6 +922,20 @@ class ScaleTests(unittest.TestCase):
                 prefix + "253:0 riops=max\n253:16 rbps=max riops=300 wiops=max"
             )
             self.assertEqual(read_cap("fixture", "/dev/vdb")["device"], "253:16")
+            for rate in (3000, 6000):
+                self.assertEqual(
+                    read_cap_args("/dev/vdb", rate),
+                    ["--device-read-iops", f"/dev/vdb:{rate}"],
+                )
+                run.return_value = prefix + f"253:16 riops={rate}"
+                self.assertEqual(read_cap("fixture", "/dev/vdb", rate)["riops"], rate)
+                with self.assertRaises(ValueError):
+                    read_cap("fixture", "/dev/vdb", 9000 - rate)
+            for bad in (0, 300.0, 301, 12000):
+                with self.assertRaises(ValueError):
+                    read_cap_args("/dev/vdb", bad)
+            with self.assertRaises(ValueError):
+                read_cap_args(None, 3000)
             for output in (
                 "",
                 "253:17 riops=300",

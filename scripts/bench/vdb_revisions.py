@@ -44,7 +44,7 @@ from vdb_control import (
     prefix_metrics,
     seal,
 )
-from vdb_scale import MATCHED_LIMITS, arm_args
+from vdb_scale import valid_read_iops, MATCHED_LIMITS, arm_args
 from vdb_scale_inputs import digest
 
 
@@ -85,7 +85,7 @@ def capture(
         )
         cap = r.get("read_cap", {}).get("initial", {})
         check(
-            cap.get("riops") == 300
+            valid_read_iops(cap.get("riops"))
             and cap.get("device")
             and cap.get("path")
             and MATCHED_LIMITS.items() <= cap.items(),

@@ -180,6 +180,19 @@ class Revisions(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "different trial settings"):
                 rev.check_pair(base, async_run)
 
+    def test_read_iops_is_part_of_the_baseline(self):
+        def at(r, rate):
+            cap = dict(r["read_cap"]["initial"], riops=rate)
+            return dict(r, read_cap={"initial": cap})
+
+        for rate in (3000, 6000):
+            rev.check_pair(at(self.base, rate), at(self.pr, rate))
+            with self.assertRaisesRegex(ValueError, "different trial settings"):
+                rev.check_pair(at(self.base, rate), at(self.pr, 9000 - rate))
+        for rate in (0, 300.0, 12000):
+            with self.assertRaisesRegex(ValueError, "invalid VM limits"):
+                rev.check_pair(at(self.base, rate), at(self.pr, rate))
+
     def test_shipping_against_shipping(self):
         rev.check_pair(self.base, self.pr)
         for field in (
