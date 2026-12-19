@@ -176,6 +176,40 @@ pub fn entry(comptime op: Op) Entry {
     };
 }
 
+/// The integer operands of an entry that change from one decode step to the
+/// next under one plan key: a cache position, a live length, a window
+/// start. In a forward begun with dynamic scalars (`PlanCompute.beginDynamic`)
+/// only these can stand for one, so a plan recorded at one step guides the
+/// next; every other scalar is part of the call's identity by value. Named
+/// as the request's field (`range.start` inside a nested struct) or `#n` for
+/// the entry's nth parameter after the backend pointer. An entry whose
+/// per-step operand is missing here re-records every step:
+/// `ANTFLY_INFERENCE_PLAN_STEP_MATCH=any` with plan stats on lists them.
+pub fn stepOperands(comptime op: Op) []const []const u8 {
+    return switch (op) {
+        // position_offset
+        .rope => &.{"#7"},
+        .ropeScaled => &.{"#8"},
+        .rmsNormHeadsRope => &.{"#10"},
+        // row
+        .cacheWrite => &.{"#3"},
+        .kvCacheWrite => &.{"#5"},
+        .cacheAppendAttention => &.{"#6"},
+        // length
+        .cacheAttention => &.{"#4"},
+        // The step's cache row and the visible key range; the range's page
+        // fields move once a page, by value.
+        .pagedRelativeAttention => &.{ "attention.start", "range.visible_start", "range.visible_end" },
+        .logScaledHeadNorm => &.{"position"},
+        else => &.{},
+    };
+}
+
+pub fn stepOperand(comptime op: Op, comptime path: []const u8) bool {
+    for (stepOperands(op)) |name| if (std.mem.eql(u8, name, path)) return true;
+    return false;
+}
+
 /// These signatures can keep caller memory after return. Never defer a
 /// borrowed slice by copying it to a segment.
 pub fn borrowsOperands(comptime name: []const u8) bool {

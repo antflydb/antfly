@@ -498,6 +498,12 @@ pub const PlanCompute = struct {
     /// Host slices are the forward's input (`beginDynamic`): they enter
     /// signatures by length.
     host_inputs: bool = false,
+    /// `ANTFLY_INFERENCE_PLAN_STEP_MATCH=any`: any integer operand equal to
+    /// a dynamic scalar takes its slot, declared or not, and each
+    /// undeclared one that did is logged once. A diagnostic for finding the
+    /// operands a new entry must declare; not a supported mode.
+    match_undeclared: bool = false,
+    undeclared_seen: [32]u64 = @splat(0),
     /// Wrapped-backend tensors taken as operands (`adopt_foreign`), by
     /// address; never freed by the plan.
     foreign: std.AutoHashMapUnmanaged(usize, *Handle) = .empty,
@@ -633,6 +639,7 @@ pub const PlanCompute = struct {
     /// happened to equal a dynamic value is recorded again by the next.
     pub fn beginDynamic(self: *PlanCompute, key: u64, dynamic: []const u64) void {
         self.begin(key);
+        self.match_undeclared = stepMatchAny();
         const count = @min(dynamic.len, self.dynamic.len);
         @memcpy(self.dynamic[0..count], dynamic[0..count]);
         self.dynamic_len = @intCast(count);
@@ -685,12 +692,22 @@ pub const PlanCompute = struct {
         self.step = .{ .position = position, .length = length };
     }
 
-    fn hashScalar(self: *PlanCompute, hasher: *std.hash.Wyhash, value: anytype) void {
+    /// One plain scalar of a call's signature. Only an operand its entry
+    /// declares as changing per step (`traits.stepOperand`) can stand for
+    /// one of the forward's dynamic scalars; every other scalar is hashed
+    /// by value, however it compares to a step's position or length.
+    fn hashScalar(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime op: Op, comptime path: []const u8, value: anytype) void {
         const index = self.sig_scalars;
         self.sig_scalars +|= 1;
         if (self.dynamic_len != 0 and comptime @typeInfo(@TypeOf(value)) == .int) {
+            const declared = comptime traits.stepOperand(op, path);
+            if (!declared and !self.match_undeclared) {
+                hashPlain(hasher, value);
+                return;
+            }
             if (std.math.cast(u64, value)) |unsigned| {
                 if (self.dynamicSlot(index, unsigned)) |slot| {
+                    if (!declared) self.noteUndeclared(@tagName(op), path);
                     self.sig_steps = true;
                     if (index < max_slot_scalars) self.sig_slots |= @as(u64, slot + 1) << @intCast(@as(u32, index) * 3);
                     hasher.update(&.{ 0xd7, slot });
@@ -699,6 +716,18 @@ pub const PlanCompute = struct {
             }
         }
         hashPlain(hasher, value);
+    }
+
+    fn noteUndeclared(self: *PlanCompute, comptime op: []const u8, comptime path: []const u8) void {
+        const id = comptime std.hash.Wyhash.hash(0x756e6465636c, op ++ "/" ++ path) | 1;
+        for (&self.undeclared_seen) |*seen| {
+            if (seen.* == id) return;
+            if (seen.* == 0) {
+                seen.* = id;
+                std.log.info("plan: undeclared step operand: op={s} operand={s}", .{ op, path });
+                return;
+            }
+        }
     }
 
     /// The dynamic slot the call's plain scalar `index` stands for. A
@@ -2128,6 +2157,11 @@ pub const PlanCompute = struct {
         return null;
     }
 
+    fn stepMatchAny() bool {
+        const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STEP_MATCH") orelse return false;
+        return std.mem.eql(u8, value, "any");
+    }
+
     /// `ANTFLY_INFERENCE_PLAN_STATS=1` also turns on the divergence dump
     /// below; mirrors `root.zig`'s `stats_requested` without importing it
     /// (`root.zig` wraps this module, not the reverse).
@@ -2368,15 +2402,18 @@ fn hashShapeOperand(hasher: *std.hash.Wyhash, comptime T: type, value: T) void {
     }
 }
 
-fn hashOperand(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime T: type, value: T) Error!void {
+/// `path` names the operand for `traits.stepOperand`: a request's field
+/// (`start`, or `range.start` inside a nested plain struct), or `#n` for
+/// the entry's nth parameter after the backend pointer.
+fn hashOperand(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime op: Op, comptime path: []const u8, comptime T: type, value: T) Error!void {
     switch (comptime paramKind(T)) {
         .tensor => hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(value)))),
         .opt_tensor => if (value) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))) else hasher.update(&.{0}),
         .tensors => for (value) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))),
         .opt_tensors => for (value) |maybe| if (maybe) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))) else hasher.update(&.{0}),
         .plain => if (comptime isPlainStruct(T)) {
-            inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, field_type| try hashOperand(self, hasher, field_type, @field(value, field_name));
-        } else self.hashScalar(hasher, value),
+            inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, field_type| try hashOperand(self, hasher, op, path ++ "." ++ field_name, field_type, @field(value, field_name));
+        } else self.hashScalar(hasher, op, path, value),
         // In a forward with dynamic inputs, host data (a step's token and
         // position ids) is input too: only its length must match.
         .slice => {
@@ -2389,7 +2426,7 @@ fn hashOperand(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime T: type, v
         } else hasher.update(&.{0}),
         .request => {
             const S = @typeInfo(T).pointer.child;
-            inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| try hashOperand(self, hasher, field_type, @field(value.*, field_name));
+            inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| try hashOperand(self, hasher, op, field_name, field_type, @field(value.*, field_name));
         },
         .passthrough, .hidden => {},
     }
@@ -2925,7 +2962,7 @@ fn Wrapper(comptime op: Op) type {
             self.sig_scalars = 0;
             self.sig_slots = @as(u64, self.dynamic_len) << 60;
             var hasher = std.hash.Wyhash.init(@backingInt(op));
-            inline for (1..info.param_types.len) |i| try hashOperand(self, &hasher, P(i), args[i]);
+            inline for (1..info.param_types.len) |i| try hashOperand(self, &hasher, op, std.fmt.comptimePrint("#{d}", .{i}), P(i), args[i]);
             return hasher.final();
         }
 
@@ -3349,88 +3386,77 @@ test "a write op that still answers bool defers like a void write" {
     try std.testing.expectEqual(Class.effect, comptime classify(.copyElements));
 }
 
-test "hashOperand recurses into a nested plain struct so an embedded dynamic scalar still slots" {
-    // Inkling 2's paged-attention request nests a per-token scalar (the
-    // decode step's position) inside a plain struct operand
-    // (PagedRelativeAttentionRequest.attention: PagedRelativeQuery). Before
-    // hashOperand's `.plain` case recursed into struct fields, a nested
-    // struct hashed as one opaque blob (hashPlain) instead of reaching
-    // hashScalar's dynamic-slot substitution, so the embedded position's
-    // concrete value leaked into the signature and changed every step.
-    const Query = struct { start: u32, width: u32 = 7 };
-    const Request = struct { attention: Query };
-
+fn testNativePlan(a: std.mem.Allocator) !struct { plan: *PlanCompute, cb: ComputeBackend, store: *@import("../ops/native_compute.zig").WeightStore } {
     const native = @import("../ops/native_compute.zig");
-    const compute_factory = @import("../backends/compute_factory.zig");
-    const a = std.testing.allocator;
     const store = try a.create(native.WeightStore);
-    defer a.destroy(store);
+    errdefer a.destroy(store);
     store.* = .{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
-    defer store.deinitOwned();
-    const cb = try compute_factory.createNative(a, store, null, null, .{ .prepare_native_weight_matrices = false });
-    defer cb.deinit();
-
-    const plan = try PlanCompute.create(a, cb, .{});
-    defer plan.destroy();
-
-    var hashes: [2]u64 = undefined;
-    for ([_]u32{ 5, 9 }, &hashes) |position, *out| {
-        // Mirrors `signature()`'s per-call reset, then registers `position`
-        // as this call's one dynamic scalar the way `beginStep` does.
-        plan.beginDynamic(0, &.{position});
-        plan.sig_scalars = 0;
-        plan.sig_slots = @as(u64, plan.dynamic_len) << 60;
-        var hasher = std.hash.Wyhash.init(0);
-        try hashOperand(plan, &hasher, Request, .{ .attention = .{ .start = position } });
-        out.* = hasher.final();
-    }
-    try std.testing.expectEqual(hashes[0], hashes[1]);
+    const cb = try @import("../backends/compute_factory.zig").createNative(a, store, null, null, .{ .prepare_native_weight_matrices = false });
+    errdefer cb.deinit();
+    return .{ .plan = try PlanCompute.create(a, cb, .{}), .cb = cb, .store = store };
 }
 
-test "beginStepWithExtra slots a sliding-window start derived from position" {
-    // Inkling 2's local/windowed layers pass
-    // `position -| sliding_window_size` as a paged-attention range's
-    // `visible_start`. That value is a fixed function of `position`, not
-    // `position` or `length` themselves, so without its own slot it
-    // hashes as a plain value that differs every step once the window
-    // takes hold, breaking the guide on every windowed layer's call.
-    // `beginStepWithExtra` registers it as a third dynamic scalar so a
-    // call signature built from `{position, length, visible_start}`
-    // matches across steps the same way `beginStep`'s `{position,
-    // length}` already does.
-    const Range = struct { visible_start: u32, visible_end: u32 };
-    const Request = struct { range: Range };
+/// One operand's signature bytes under the forward `plan` has begun, the
+/// way `signature()` resets and hashes each call.
+fn testOperandHash(plan: *PlanCompute, comptime op: Op, comptime path: []const u8, comptime T: type, value: T) !u64 {
+    plan.sig_scalars = 0;
+    plan.sig_slots = @as(u64, plan.dynamic_len) << 60;
+    var hasher = std.hash.Wyhash.init(0);
+    try hashOperand(plan, &hasher, op, path, T, value);
+    return hasher.final();
+}
 
-    const native = @import("../ops/native_compute.zig");
-    const compute_factory = @import("../backends/compute_factory.zig");
+test "a declared step operand nested in a plain struct takes the step's slot" {
+    // The paged-attention request carries the step's position inside a
+    // nested query struct and its visible range inside another; both are
+    // declared (`traits.stepOperands`), so a plan recorded at one step
+    // guides the next, including a sliding window's start once past it.
     const a = std.testing.allocator;
-    const store = try a.create(native.WeightStore);
-    defer a.destroy(store);
-    store.* = .{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
-    defer store.deinitOwned();
-    const cb = try compute_factory.createNative(a, store, null, null, .{ .prepare_native_weight_matrices = false });
-    defer cb.deinit();
-
-    const plan = try PlanCompute.create(a, cb, .{});
-    defer plan.destroy();
-
-    const window: usize = 1024;
-    var hashes: [2]u64 = undefined;
-    for ([_]usize{ 2000, 2050 }, &hashes) |position, *out| {
-        const length = position + 1;
-        const visible_start = position -| window;
-        plan.beginStepWithExtra(0, position, length, &.{visible_start});
-        // Mirrors `signature()`'s per-call reset.
-        plan.sig_scalars = 0;
-        plan.sig_slots = @as(u64, plan.dynamic_len) << 60;
-        var hasher = std.hash.Wyhash.init(0);
-        try hashOperand(plan, &hasher, Request, .{ .range = .{
-            .visible_start = @intCast(visible_start),
-            .visible_end = @intCast(length),
-        } });
-        out.* = hasher.final();
+    const t = try testNativePlan(a);
+    defer {
+        t.plan.destroy();
+        t.cb.deinit();
+        t.store.deinitOwned();
+        a.destroy(t.store);
     }
-    try std.testing.expectEqual(hashes[0], hashes[1]);
+    const window: usize = 1024;
+    var query: [2]u64 = undefined;
+    var range: [2]u64 = undefined;
+    for ([_]usize{ 2000, 2050 }, &query, &range) |position, *q, *r| {
+        const start = position -| window;
+        t.plan.beginStepWithExtra(0, position, position + 1, &.{start});
+        q.* = try testOperandHash(t.plan, .pagedRelativeAttention, "attention", ops.PagedRelativeQuery, .{ .rows = 1, .start = @intCast(position), .q_heads = 8, .kv_heads = 2, .relative_extent = 64, .score_scale = 1 });
+        r.* = try testOperandHash(t.plan, .pagedRelativeAttention, "range", ops.PagedKvRange, .{ .first_page = 0, .page_count = 9, .physical_pages = 16, .page_tokens = 256, .visible_start = start, .visible_end = position + 1 });
+    }
+    try std.testing.expectEqual(query[0], query[1]);
+    try std.testing.expectEqual(range[0], range[1]);
+}
+
+test "an undeclared scalar that equals the step's position is hashed by value" {
+    // A layer index, a head count or a row count can equal the cache
+    // position at some step. None is a per-step operand, so none may take
+    // the position's slot: the call would match a guide at that step and
+    // diverge at the next.
+    const a = std.testing.allocator;
+    const t = try testNativePlan(a);
+    defer {
+        t.plan.destroy();
+        t.cb.deinit();
+        t.store.deinitOwned();
+        a.destroy(t.store);
+    }
+    // `rope`'s third parameter is its row count, its seventh the position.
+    t.plan.beginStep(0, 7, 8);
+    const rows_at_7 = try testOperandHash(t.plan, .rope, "#2", usize, 7);
+    const position_at_7 = try testOperandHash(t.plan, .rope, "#7", usize, 7);
+    t.plan.beginStep(0, 9, 10);
+    const rows_at_9 = try testOperandHash(t.plan, .rope, "#2", usize, 7);
+    const position_at_9 = try testOperandHash(t.plan, .rope, "#7", usize, 9);
+    try std.testing.expectEqual(rows_at_7, rows_at_9);
+    try std.testing.expectEqual(position_at_7, position_at_9);
+    try std.testing.expect(rows_at_7 != position_at_7);
+    // A declared operand holding some other value keeps that value.
+    try std.testing.expect(position_at_9 != try testOperandHash(t.plan, .rope, "#7", usize, 4));
 }
 
 test "elementView is exempt from the borrowed-operand check and defers like any device op" {
