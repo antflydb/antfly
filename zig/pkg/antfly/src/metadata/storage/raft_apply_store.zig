@@ -16217,6 +16217,15 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
                 defer a.free(decision_copy);
                 try std.testing.expectEqualSlices(u8, bytes_decision, decision_copy);
                 try std.testing.expectError(error.InvalidMetadataSnapshot, fresh.snapshotBuilder().installSnapshot(a, group, 12, pending_snapshot));
+                const chosen_id = migration.Split.Publication.identity(decision_copy);
+                for (plan.next.ranges) |member| {
+                    const delivery = try fresh.statementSplitDelivery(a, group, 9, member.group, chosen_id, .{});
+                    defer a.free(delivery.decision);
+                    try std.testing.expectEqualSlices(u8, bytes_decision, delivery.decision);
+                    try std.testing.expectEqual(signer.public_key, delivery.parent_key);
+                }
+                try std.testing.expectError(error.InvalidTimelineOwner, fresh.statementSplitDelivery(a, group, 9, 999999, chosen_id, .{}));
+                try std.testing.expectError(error.InvalidTableTransitionFence, fresh.statementSplitDelivery(a, group, 9, plan.destination, @splat(0), .{}));
                 // Replicate placement of the new daughter before it can
                 // attest installation. Its data retains the old namespace.
                 {
@@ -16257,6 +16266,7 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
                     } else try fresh.applyStandaloneCommand(group, applied_cmd);
                 }
                 try fresh.requireStatementActivation(group, plan.next, .{});
+                try std.testing.expectError(error.InvalidTableTransitionFence, fresh.statementSplitDelivery(a, group, 9, plan.destination, chosen_id, .{}));
                 try std.testing.expect(try fresh.decidedStatementSplit(a, group, 9, .{}) == null);
                 const published_snapshot = try fresh.snapshotBuilder().buildSnapshot(a, group);
                 defer a.free(published_snapshot);
@@ -35713,6 +35723,31 @@ pub const RaftApplyStore = struct {
         defer alloc.free(checked.next.ranges);
         try budget.checkpoint();
         return try alloc.dupe(u8, bytes);
+    }
+
+    pub fn statementSplitDelivery(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64, receiver: u64, expected: [32]u8, budget: StatementBudget) !statement_activation.Split.Delivery {
+        try budget.checkpoint();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var key: [192]u8 = undefined;
+        const bytes = try stagingGet(&txn, try statementSplitDecisionKey(&key, group, table)) orelse return error.InvalidTableTransitionFence;
+        if (!std.meta.eql(statement_activation.Split.Publication.identity(bytes), expected)) return error.InvalidTableTransitionFence;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const choice = try statement_activation.Split.Decision.read(a, bytes);
+        if (choice.prior.table != table) return error.InvalidTableTransitionFence;
+        const historical = ColdCover{ .alloc = alloc };
+        const checked = try verifyFrozenCover(alloc, historical, &txn, group, choice.prior, choice.split, choice.sequence, choice.proofs, budget);
+        defer alloc.free(checked.next.ranges);
+        const parent = if (receiver == checked.destination) checked.source else receiver;
+        for (choice.prior.ranges) |range| {
+            if (range.group != parent) continue;
+            const enrolled = try historical.enrolled(&txn, group, choice.prior.incarnation, range) orelse return error.InvalidTimelineOwner;
+            try budget.checkpoint();
+            return .{ .decision = try alloc.dupe(u8, bytes), .parent_key = enrolled };
+        }
+        return error.InvalidTimelineOwner;
     }
 
     /// Recover the frozen intent without consulting the former leader.

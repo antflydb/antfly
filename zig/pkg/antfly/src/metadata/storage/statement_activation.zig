@@ -83,7 +83,7 @@ pub const Intent = struct {
         }, Time.tick(self.baseline), expected.bounds);
     }
 
-    fn validateMountedRange(self: Intent, mounted: Range) !Range {
+    pub fn validateMountedRange(self: Intent, mounted: Range) !Range {
         const expected = for (self.ranges) |r| {
             if (r.group == mounted.group) break r;
         } else return error.InvalidTimelineOwner;
@@ -285,6 +285,13 @@ pub const Split = struct {
     start: []const u8,
     boundary: []const u8,
     end: []const u8,
+
+    /// Caller owns the encoded decision. The verification key comes from
+    /// historical enrollment in the same metadata snapshot as the cut.
+    pub const Delivery = struct {
+        decision: []u8,
+        parent_key: [32]u8,
+    };
 
     pub const Prepared = struct {
         plan: [32]u8,

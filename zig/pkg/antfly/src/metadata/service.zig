@@ -11583,6 +11583,20 @@ pub const MetadataHttpService = struct {
         if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
     }
 
+    pub fn loadStatementSplitDelivery(self: *MetadataHttpService, a: std.mem.Allocator, term: u64, table: u64, receiver: u64, expected: [32]u8, context: api_operation.RequestContext) !TimelineActivation.Split.Delivery {
+        const request = try context.platformDeadline();
+        try request.ensureActive();
+        if (!metadata_api.statement_split_decoder_ready) return error.UnsupportedRaftBatchProtocolVersion;
+        if (request.deadline_ns == null or table == 0 or receiver == 0) return error.InvalidTableTransitionFence;
+        if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        try self.ensureLinearizableReadWithContext(request);
+        const delivery = try store.statementSplitDelivery(a, self.metadata_group_id, table, receiver, expected, .{ .deadline_ns = request.deadline_ns, .cancellation = request.cancellation });
+        errdefer a.free(delivery.decision);
+        if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
+        return delivery;
+    }
+
     /// A committed command can lose its compare-and-set. Require the
     /// installed route to identify this exact decision before returning.
     pub fn publishStatementSplit(self: *MetadataHttpService, term: u64, publication: TimelineActivation.Split.Publication, context: api_operation.RequestContext) !void {
@@ -23140,6 +23154,8 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         try std.testing.expectError(error.NotLeader, svc.decideStatementSplit(decision_term + 1, proposed, request));
         try std.testing.expectError(error.InvalidTableTransitionFence, svc.decideStatementSplit(decision_term, proposed, request));
         const invalid_publication = migration.Split.Publication{ .table = 99, .decision = @splat(7), .owners = &.{} };
+        try std.testing.expectError(error.NotLeader, svc.loadStatementSplitDelivery(a, decision_term + 1, 99, 303, @splat(0), request));
+        try std.testing.expectError(error.InvalidTableTransitionFence, svc.loadStatementSplitDelivery(a, decision_term, 99, 303, @splat(0), request));
         try std.testing.expectError(error.NotLeader, svc.publishStatementSplit(decision_term + 1, invalid_publication, request));
         try std.testing.expectError(error.InvalidTableTransitionFence, svc.publishStatementSplit(decision_term, invalid_publication, request));
         try std.testing.expect(try store.decidedStatementSplit(a, group, 99, .{}) == null);
