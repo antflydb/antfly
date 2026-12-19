@@ -29791,8 +29791,20 @@ fn kQuantQ8_1RowForced() bool {
     return std.mem.eql(u8, platform.env.getenv("ANTFLY_INFERENCE_CUDA_KQUANT_Q8_1") orelse "", "1");
 }
 
+/// The no-mirror single-row fallback (quantize then `antfly_q4_k_q8_1_gemv`)
+/// on its own, separate from `ANTFLY_INFERENCE_CUDA_KQUANT_Q8_1`'s broader
+/// effects. Attention output's projection has no producer-written mirror
+/// (unlike the gate/up pair and FFN down, which borrow one): a quantize
+/// launch (~6-10us) plus the q8_1 GEMV (~10us) still beats the 26us F32
+/// tile4 kernel it replaces. Default on;
+/// ANTFLY_INFERENCE_CUDA_KQUANT_Q8_1_ROW_FALLBACK=0 keeps the F32 kernel for
+/// no-mirror inputs unless the broader switch above forces it.
+fn cudaKQuantQ8_1RowFallbackEnabled() bool {
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_KQUANT_Q8_1_ROW_FALLBACK", true);
+}
+
 fn kQuantQ8_1Available(self: *const CudaCompute, rows: usize, in_dim: usize) bool {
-    return rows == 1 and in_dim % 256 == 0 and kQuantQ8_1RowForced() and self.kernels.q4_k_q8_1_gemv != null;
+    return rows == 1 and in_dim % 256 == 0 and (kQuantQ8_1RowForced() or cudaKQuantQ8_1RowFallbackEnabled()) and self.kernels.q4_k_q8_1_gemv != null;
 }
 
 /// One row through a Q4_K or Q6_K matrix via q8_1; false when the image or
