@@ -28,7 +28,7 @@ from urllib.parse import quote
 import pytest
 import requests
 
-from helpers import wait_until
+from helpers import read_committed_document, wait_until
 from test_backup_restore import (
     _create_cluster_table_when_admitted,
     _quepaxa_backend,
@@ -1041,6 +1041,20 @@ def test_replicated_transform_savepoint_survives_cold_majorities(
         details = survivor.get(resource)
         assert details["savepoint_ids"] == [savepoint_id], details
         assert details["owner_node_id"] == status["owner_node_id"]
+        # A session can be read from its owner's disk before the metadata
+        # quorum can admit a decision. Verify the committed row from the
+        # gateway that will execute the commit before touching the savepoint.
+        if cluster.backend == "raft":
+            assert cluster.metadata_stable_leader_id(timeout_s=30) is not None, (
+                cluster.debug_logs()
+            )
+        owner = api if cluster.data_backend == "raft" else survivor
+        assert read_committed_document(
+            owner, f"/tables/{table}/documents/account:alice"
+        ) == {
+            "name": "Alice",
+            "balance": 1000,
+        }
         return survivor
 
     try:
