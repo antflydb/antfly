@@ -10182,25 +10182,25 @@ test "docstore statement timeline successors carry only drained logical time acr
         errdefer txn.abort();
         parents[0] = try range_visibility.drainedParent(&txn, owner);
         parents[1] = parents[0];
-        try std.testing.expectError(error.InvalidTimelineOwner, visibility_receipts.stageSuccessor(&txn, entry, &parents, 0));
+        try std.testing.expectError(error.InvalidTimelineOwner, visibility_receipts.stageSuccessor(&txn, entry, @splat(1), &parents, 0));
         parents[1].owner.incarnation = @splat(24);
         parents[1].position = .{ .term = 99, .index = 8000 };
         parents[1].last = T.tick(11);
         parents[1].closed = T.tick(14);
         try std.testing.expectEqual(T.tick(14), try range_visibility.successorFloor(successor, &parents));
         parents[1].last = T.tick(17);
-        try std.testing.expectError(error.InvalidTimelinePosition, visibility_receipts.stageSuccessor(&txn, entry, &parents, 1));
+        try std.testing.expectError(error.InvalidTimelinePosition, visibility_receipts.stageSuccessor(&txn, entry, @splat(1), &parents, 1));
         parents[0].closed = T.tick(10);
-        try std.testing.expectError(error.InvalidTimelinePosition, visibility_receipts.stageSuccessor(&txn, entry, &parents, 0));
+        try std.testing.expectError(error.InvalidTimelinePosition, visibility_receipts.stageSuccessor(&txn, entry, @splat(1), &parents, 0));
         parents[0].closed = T.tick(9);
-        try std.testing.expectEqual(visibility_receipts.OrderedApplyDisposition.apply, try visibility_receipts.stageSuccessor(&txn, entry, &parents, 0));
+        try std.testing.expectEqual(visibility_receipts.OrderedApplyDisposition.apply, try visibility_receipts.stageSuccessor(&txn, entry, @splat(1), &parents, 0));
         try txn.commit();
     }
     var store = try DocStore.open(a, path, .{});
     defer store.close();
     var txn = try store.beginWriteTxn();
     defer txn.abort();
-    try std.testing.expectEqual(visibility_receipts.OrderedApplyDisposition.already_applied, try visibility_receipts.stageSuccessor(&txn, entry, &parents, 0));
+    try std.testing.expectEqual(visibility_receipts.OrderedApplyDisposition.already_applied, try visibility_receipts.stageSuccessor(&txn, entry, @splat(1), &parents, 0));
     try std.testing.expectError(error.IncompatibleTimeline, range_visibility.Progress.load(&txn, owner));
     const after = try range_visibility.Progress.load(&txn, successor);
     try std.testing.expectEqual(entry.index, after.position.index);
@@ -10209,8 +10209,11 @@ test "docstore statement timeline successors carry only drained logical time acr
     var span: [1]tl.Interval = undefined;
     _ = try range_visibility.primary(&txn, successor, &span);
     try std.testing.expectEqual(after.closed, span[0].since);
+    try std.testing.expectError(error.InvalidTimelineBaseline, visibility_receipts.stageSuccessor(&txn, entry, @splat(2), &parents, 0));
+    parents[1].closed = T.tick(15);
+    try std.testing.expectError(error.InvalidTimelineBaseline, visibility_receipts.stageSuccessor(&txn, entry, @splat(1), &parents, 0));
     parents[1].last = T.tick(18);
-    try std.testing.expectError(error.InvalidTimelineBaseline, visibility_receipts.stageSuccessor(&txn, entry, &parents, 0));
+    try std.testing.expectError(error.InvalidTimelineBaseline, visibility_receipts.stageSuccessor(&txn, entry, @splat(1), &parents, 0));
 }
 
 test "docstore statement timeline reserves and resolves with real transaction intents" {

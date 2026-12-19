@@ -10306,6 +10306,17 @@ pub const DB = struct {
     /// The expected domain is captured before drain. Never substitute the
     /// domain of a newly mounted root during delayed or duplicate apply.
     pub fn verifyOrderedTimelineBaseline(self: *DB, entry: apply_receipts.visibility.Entry, instant: @import("../statement_timeline.zig").Time, bounds: [32]u8) !apply_receipts.visibility.InstalledBaseline {
+        return self.verifyOrderedInstall(entry, instant, bounds, null);
+    }
+
+    /// Recover a lost handoff acknowledgment without performing a write.
+    pub fn verifyOrderedTimelineSuccessor(self: *DB, entry: apply_receipts.visibility.Entry, bounds: [32]u8, parents: []const apply_receipts.visibility.Progress, receiver: ?usize) !apply_receipts.visibility.InstalledBaseline {
+        const floor = try apply_receipts.visibility.successorFloor(entry.owner, parents);
+        const record = try apply_receipts.visibility.successorRecord(entry, bounds, parents, receiver);
+        return self.verifyOrderedInstall(entry, floor, bounds, &record);
+    }
+
+    fn verifyOrderedInstall(self: *DB, entry: apply_receipts.visibility.Entry, instant: @import("../statement_timeline.zig").Time, bounds: [32]u8, successor: ?*const apply_receipts.visibility.SuccessorRecord) !apply_receipts.visibility.InstalledBaseline {
         if (!self.core.tryLockApplyShared()) return error.RaftApplyWriterUnavailable;
         defer self.core.unlockApplyShared();
         const active = self.core.byteRange();
@@ -10316,7 +10327,7 @@ pub const DB = struct {
             return error.InvalidTimelineOwner;
         var txn = try self.core.store.beginProbeTxn();
         defer txn.abort();
-        try apply_receipts.visibility.verifyBaseline(&txn, entry, instant);
+        try apply_receipts.visibility.verifyInstall(&txn, entry, instant, successor);
         const progress = try apply_receipts.visibility.Progress.load(&txn, entry.owner);
         return .{ .binding = binding, .progress = progress };
     }
@@ -10352,7 +10363,7 @@ pub const DB = struct {
         errdefer txn.abort();
         const disposition = switch (install) {
             .initial => |instant| try apply_receipts.stageVisibility(&txn, entry, .{ .baseline = instant }),
-            .successor => |cut| try apply_receipts.stageSuccessor(&txn, entry, cut.parents, cut.receiver),
+            .successor => |cut| try apply_receipts.stageSuccessor(&txn, entry, bounds, cut.parents, cut.receiver),
         };
         const progress = try apply_receipts.visibility.Progress.load(&txn, entry.owner);
         if (disposition == .apply) try txn.commit() else txn.abort();

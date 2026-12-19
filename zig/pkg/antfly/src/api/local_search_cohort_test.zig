@@ -145,7 +145,16 @@ test "retained read client search cohort successor preserves the parent clock on
     const installed = try db.applyOrderedTimelineSuccessor(entry, bounds, &.{parent}, null);
     try std.testing.expectError(error.InvalidTimelineOwner, db.captureOrderedTimelineParent(owner, native.RankedRead.rangeDigest("a", "b")));
     try std.testing.expectEqualDeep(installed.progress, try db.captureOrderedTimelineParent(owner, bounds));
-    try std.testing.expectEqualDeep(installed, try db.verifyOrderedTimelineBaseline(entry, T.tick(14), bounds));
+    try std.testing.expectError(error.InvalidTimelineBaseline, db.verifyOrderedTimelineBaseline(entry, T.tick(14), bounds));
+    try std.testing.expectEqualDeep(installed, try db.verifyOrderedTimelineSuccessor(entry, bounds, &.{parent}, null));
+    try std.testing.expectEqualDeep(installed, try db.applyOrderedTimelineSuccessor(entry, bounds, &.{parent}, null));
+    var other = parent;
+    other.position.index += 1;
+    try std.testing.expectError(error.InvalidTimelineBaseline, db.applyOrderedTimelineSuccessor(entry, bounds, &.{other}, null));
+    try std.testing.expectError(error.InvalidTimelineBaseline, db.verifyOrderedTimelineSuccessor(entry, bounds, &.{other}, null));
+    other.owner.incarnation = @splat(8);
+    try std.testing.expectError(error.InvalidTimelineBaseline, db.applyOrderedTimelineSuccessor(entry, bounds, &.{ parent, other }, null));
+    try std.testing.expectError(error.InvalidTimelineBaseline, db.applyOrderedTimelineBaseline(entry, T.tick(14), bounds));
     try std.testing.expectEqualDeep(installed, try db.applyOrderedTimelineSuccessor(entry, bounds, &.{parent}, null));
     try db.applyOrderedTimelineClose(.{ .term = 2, .index = 9 }, owner, T.tick(18));
     try std.testing.expectError(error.InvalidTimelineBaseline, db.applyOrderedTimelineSuccessor(entry, bounds, &.{parent}, null));

@@ -1075,10 +1075,21 @@ parent. A child receives no history before this instant. A retained parent
 database must match the exact drained receipt and clock again at install.
 New roots install the same floor through ordinary baseline apply. Both
 paths atomically bind the local ordered receipt, row floor and close.
+One fixed-size handoff record per database identifies the destination
+bounds, local predecessor, retained receiver ordinal (if any) and ordered
+parent receipts with their owners and both clocks. Each subsequent
+handoff replaces it. Validate this record together with the live head on
+duplicate apply and read-only acknowledgment recovery. Equal floors alone
+cannot distinguish a different contributing parent or an initial baseline.
 The first new assignment must exceed the inherited floor. Never compare
 Raft indices from different groups to determine this time.
 
 These storage operations alone do not authorize route publication.
+In particular, the split destination can mark a bootstrap complete before
+catch-up has finished. A repeated completion can even be a no-op. Seal
+the drained source at its final delta sequence and require the receiver
+to prove it applied exactly that sequence before installing its own
+ordered receipt. Acknowledging pages cannot substitute for this seal.
 Metadata must bind the transition attempt and prior activation to the
 exact new cover, final copy and destination receipts. Publish the cover,
 activation receipt and new route fences together and invalidate the prior

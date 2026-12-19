@@ -581,6 +581,44 @@ pub fn drainedParent(txn: anytype, owner: Owner) !Progress {
     return progress;
 }
 
+// A floor is not a handoff identity. Keep only the current installation
+// alongside the ordered receipt. All other entry fields are checked by
+// verifyBaseline and State.decode. Encode without native struct padding.
+pub const successor_key = prefix ++ [_]u8{5};
+pub const SuccessorRecord = [43 + 2 * 80]u8;
+
+pub fn successorRecord(entry: Entry, bounds: [32]u8, parents: []const Progress, receiver: ?usize) !SuccessorRecord {
+    if (parents.len == 0 or parents.len > 2) return error.InvalidTimelineOwner;
+    if (receiver) |slot| {
+        if (slot >= parents.len) return error.InvalidTimelineOwner;
+    }
+    var bytes: SuccessorRecord = @splat(0);
+    bytes[0] = 1;
+    bytes[1] = @intCast(parents.len);
+    bytes[2] = if (receiver) |slot| @intCast(slot + 1) else 0;
+    bytes[3..35].* = bounds;
+    std.mem.writeInt(u64, bytes[35..43], entry.predecessor, .big);
+    for (parents, 0..) |parent, i| {
+        const row = bytes[43 + i * 80 ..][0..80];
+        row[0..16].* = parent.owner.lineage;
+        row[16..32].* = parent.owner.incarnation;
+        std.mem.writeInt(u64, row[32..40], parent.position.term, .big);
+        std.mem.writeInt(u64, row[40..48], parent.position.index, .big);
+        std.mem.writeInt(u128, row[48..64], @backingInt(parent.last), .big);
+        std.mem.writeInt(u128, row[64..80], @backingInt(parent.closed), .big);
+    }
+    return bytes;
+}
+
+pub fn verifyInstall(txn: anytype, entry: Entry, instant: Time, expected: ?*const SuccessorRecord) !void {
+    try verifyBaseline(txn, entry, instant);
+    const record = try raw(txn, &successor_key);
+    if (expected) |bytes| {
+        if (!std.mem.eql(u8, record orelse return error.InvalidTimelineBaseline, bytes))
+            return error.InvalidTimelineBaseline;
+    } else if (record != null) return error.InvalidTimelineBaseline;
+}
+
 /// Input is the complete authenticated parent cover from the transition.
 /// A split has one source and a merge has two. Only logical clocks cross
 /// ranges. Raft terms, indices and physical identities remain local.

@@ -73,11 +73,15 @@ pub const visibility = @import("../statement_range.zig");
 /// duplicate has no effects. Once activated, every ordered operation must
 /// participate, so a skipped legacy receipt cannot extend the timeline.
 pub fn stageVisibility(txn: anytype, entry: visibility.Entry, command: visibility.Command) !OrderedApplyDisposition {
+    return stageCommand(txn, entry, command, null);
+}
+
+fn stageCommand(txn: anytype, entry: visibility.Entry, command: visibility.Command, successor: ?*const visibility.SuccessorRecord) !OrderedApplyDisposition {
     const marker = OrderedApplyReceipt{ .term = entry.term, .index = entry.index };
     const prior = try readOrderedApplyReceiptTxn(txn);
     if (try orderedApplyDisposition(prior, marker) == .already_applied) {
         try visibility.verifyHead(txn, entry.owner, prior.?);
-        if (command == .baseline) try visibility.verifyBaseline(txn, entry, command.baseline);
+        if (command == .baseline) try visibility.verifyInstall(txn, entry, command.baseline, successor);
         return .already_applied;
     }
     if (prior) |last| {
@@ -85,26 +89,28 @@ pub fn stageVisibility(txn: anytype, entry: visibility.Entry, command: visibilit
             return error.InvalidTimelinePosition;
     } else if (command != .baseline or entry.predecessor != 0) return error.MissingTimelineBaseline;
     try visibility.stage(txn, entry, command);
+    if (successor) |bytes| try txn.put(&visibility.successor_key, bytes);
     return writeMarker(txn, marker);
 }
 
 /// Only called during a fenced cutover after validating the complete
 /// source cover. A retained receiver must name its own parent explicitly.
 /// Never adopt a remote receipt as the local ordered cursor.
-pub fn stageSuccessor(txn: anytype, entry: visibility.Entry, parents: []const visibility.Progress, receiver: ?usize) !OrderedApplyDisposition {
+pub fn stageSuccessor(txn: anytype, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: ?usize) !OrderedApplyDisposition {
     const floor = try visibility.successorFloor(entry.owner, parents);
-    const slot = receiver orelse return stageVisibility(txn, entry, .{ .baseline = floor });
-    if (slot >= parents.len) return error.InvalidTimelineOwner;
+    const record = try visibility.successorRecord(entry, bounds, parents, receiver);
+    const slot = receiver orelse return stageCommand(txn, entry, .{ .baseline = floor }, &record);
     const parent = parents[slot];
     if (entry.predecessor != parent.position.index) return error.InvalidTimelinePosition;
     const marker = OrderedApplyReceipt{ .term = entry.term, .index = entry.index };
     const prior = (try readOrderedApplyReceiptTxn(txn)) orelse return error.MissingTimelineBaseline;
     if (try orderedApplyDisposition(prior, marker) == .already_applied) {
         try visibility.verifyHead(txn, entry.owner, prior);
-        try visibility.verifyBaseline(txn, entry, floor);
+        try visibility.verifyInstall(txn, entry, floor, &record);
         return .already_applied;
     }
     try visibility.rebindParent(txn, entry, parent, floor);
+    try txn.put(&visibility.successor_key, &record);
     return writeMarker(txn, marker);
 }
 
