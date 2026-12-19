@@ -2840,10 +2840,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         else
                             row_protocol;
                         break :required_version @max(minimum, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req));
-                    } else if (isDagActivationCommand(req) or req.resolver_review != null or req.leann_record != null or req.graph_endpoint_cleanup or req.transaction != null or req.relational_topology != null or req.relational_generation_gc != null or req.relational_index_owner_control != null)
-                        writeProtocol(req, try requiredBatchProtocol(a, req))
-                    else
-                        writeProtocol(req, 0);
+                    } else try queuedWriteProtocol(a, req);
                     // Consult the local projection of the prefix that will
                     // authorize the slot. The receiver may copy into a wider
                     // physical range before metadata publishes it.
@@ -3094,7 +3091,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     try cut.validate(command.admission);
                     if (command.operation != .close) try cut.requireExecuting(command.admission);
                 }
-            } else if (req.split_transition == null and req.row_policy_publication == null and req.relational_index_owner_control == null and req.resolver_review == null and req.leann_record == null and !req.graph_endpoint_cleanup and !isDagActivationCommand(req) and
+            } else if (req.split_transition == null and req.row_policy_publication == null and req.relational_index_owner_control == null and req.resolver_review == null and req.leann_record == null and !req.graph_endpoint_cleanup and ownedControlNamespace(req) == null and
                 (req.replicationSourcePermit() == null or req.externalDecisionControlOwner() == null))
             {
                 proposal.document_version_scheme = req.admittedDocumentVersionScheme(true);
@@ -4183,12 +4180,32 @@ fn requiredBatchProtocol(a: std.mem.Allocator, req: types.BatchRequest) !u16 {
     ).?;
 }
 
+// Catalogs without DAG activation can also introduce new storage formats.
+// Recompute their floor after queueing, just as we do at routed admission.
+fn queuedWriteProtocol(a: std.mem.Allocator, req: types.BatchRequest) !u16 {
+    if (ownedControlNamespace(req) != null or req.resolver_review != null or req.leann_record != null or req.graph_endpoint_cleanup or req.transaction != null or req.relational_topology != null or req.relational_generation_gc != null or req.relational_index_owner_control != null)
+        return writeProtocol(req, try requiredBatchProtocol(a, req));
+    return writeProtocol(req, 0);
+}
+
+test "OCR recovery catalog keeps the same decoder floor in the QuePaxa write queue" {
+    const req: types.BatchRequest = .{ .artifact_catalog = .{
+        .namespace = @splat(1),
+        .catalogs = .{},
+        .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = local.storage_db_artifact_inventory.ocr_recovery_protocol },
+    } };
+    const a = std.testing.allocator;
+    try std.testing.expect(!isDagActivationCommand(req));
+    try std.testing.expectEqual(protocol.batch_ocr_recovery_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
+    try std.testing.expectEqual(protocol.batch_ocr_recovery_protocol_version, try queuedWriteProtocol(a, req));
+}
+
 fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {
     // Qualify cancellation before preparing a split so losing a voter after
     // preparation does not leave the surviving quorum unable to roll it back.
     if (req.split_transition != null or req.split_checkpoint != null) return protocol.batch_split_cancel_protocol_version;
     if (req.row_policy_publication != null) return @max(row_protocol, forwarding.graphTransactionProtocol(req) orelse 0);
-    if (req.resolver_review != null or req.context_dependency != null or req.group_source != null or req.leann_record != null or req.graph_endpoint_cleanup or isDagActivationCommand(req) or req.relational_index_owner_control != null) return @max(row_protocol, minimum);
+    if (req.resolver_review != null or req.context_dependency != null or req.group_source != null or req.leann_record != null or req.graph_endpoint_cleanup or ownedControlNamespace(req) != null or req.relational_index_owner_control != null) return @max(row_protocol, minimum);
     if (forwarding.retirementControlProtocol(req)) |floor| return floor;
     if (req.relational_topology != null or req.relational_generation_gc != null) return @max(retirement_protocol, minimum);
     if (req.logical_publication_control != null or req.logical_publication_gc != null) return @max(row_protocol, minimum);
