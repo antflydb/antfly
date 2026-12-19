@@ -15204,6 +15204,15 @@ pub const DataServer = struct {
         bytes: []const u8,
         previous: ?[32]u8,
         kind: enum { successor, release, close } = .successor,
+
+        fn matchesRetirement(self: @This(), observed: @import("merge_membership_admission.zig").Observation, native: anytype) !bool {
+            const raw = observed.statement_head orelse return error.InvalidTimelineOwner;
+            if (self.kind == .successor or self.previous == null or !std.meta.eql(observed.statement_target, self.previous) or
+                raw.seal != null or native.seal != null) return error.InvalidTimelineOwner;
+            if (raw.position.index < self.index or raw.position.index > observed.applied_index or
+                raw.position.term != self.term or native.position.term != self.term) return error.InvalidTimelinePosition;
+            return raw.position.index == native.position.index;
+        }
     };
 
     /// Caller supplies identifiers only. Reconstruct the entire target
@@ -15368,7 +15377,7 @@ pub const DataServer = struct {
         const binding = try verifier.statementBinding();
         if (binding.root != route.primary_root or !binding.namespace.eql(.{ .table_id = prior.table, .shard_id = route.shard, .range_id = route.range })) return error.InvalidTimelineOwner;
         const lineage = (try prior.timeline()).lineage;
-        const point = try verifier.drainedParent(lineage, route.bounds);
+        const point = try verifier.rollbackHead(lineage, route.bounds, binding);
         const observed = try store.observeMergeMembership(a, group);
         const head = observed.statement_head orelse return error.InvalidTimelineOwner;
         if (observed.applied_index != before.applied_index or !std.meta.eql(head.position, point.position) or
@@ -15402,17 +15411,29 @@ pub const DataServer = struct {
         defer apply.cancelRegisteredApplyOutcome(token);
         try self.waitForLocalRaftBatchApply(token, local_deadline);
         if (try self.readTransactionBarrier(group, deadline) != apply) return error.NotLeader;
-        const after = try store.observeMergeMembership(a, group);
-        const raw = after.statement_head orelse return error.InvalidTimelineOwner;
-        if (after.applied_index < permit.index or raw.position.index != permit.index or raw.position.term != permit.term or
-            !std.meta.eql(after.statement_target, observed.statement_target)) return error.ReadUnavailable;
-        const native = try verifier.drainedParent(lineage, route.bounds);
         const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
         const signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
-        if (!std.meta.eql(placement, try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner)) return error.InvalidTimelineOwner;
-        if (try svc.statementLeaderTerm(request) != term) return error.NotLeader;
-        try request.ensureActive();
-        return ActivationControl.Split.Retirement.sign(challenge, prior, ordinal, placement, before.applied_index, native, raw, signer);
+        // A later close or write can overtake readback. Resample only
+        // the two heads under the original deadline. Never propose twice.
+        while (true) {
+            try request.ensureActive();
+            const after = try store.observeMergeMembership(self.alloc, group);
+            const native = verifier.rollbackHead(lineage, route.bounds, binding) catch |err| switch (err) {
+                error.StorageBusy, error.RaftApplyWriterUnavailable => {
+                    try self.sleepDataRaftRetry(std.time.ns_per_ms);
+                    continue;
+                },
+                else => return err,
+            };
+            if (!try permit.matchesRetirement(after, native)) {
+                try self.sleepDataRaftRetry(std.time.ns_per_ms);
+                continue;
+            }
+            if (!std.meta.eql(placement, try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner)) return error.InvalidTimelineOwner;
+            if (try svc.statementLeaderTerm(request) != term) return error.NotLeader;
+            try request.ensureActive();
+            return ActivationControl.Split.Retirement.sign(challenge, prior, ordinal, placement, before.applied_index, native, after.statement_head.?, signer);
+        }
     }
 
     const PriorTarget = struct { installed: bool = false, target: ?[32]u8 = null };
@@ -60132,6 +60153,25 @@ fn consumerTests() type {
             try std.testing.expectError(missing, tables.validateTransactionTopologyEpoch(a, catalog, "docs", 1));
             try std.testing.expectError(missing, tables.validateTransactionTopologyStable(catalog, "docs"));
             try std.testing.expectEqual(4, calls);
+        }
+
+        test "rollback protocol preflight accepts later unsealed effects but fences owner changes" {
+            const membership = @import("merge_membership_admission.zig");
+            const digest: [32]u8 = @splat(1);
+            const permit = DataServer.SplitPermit{ .term = 2, .index = 10, .previous = digest, .kind = .close, .bytes = "" };
+            var observed = membership.Observation{ .statement_target = digest, .applied_index = 12, .statement_head = .{ .position = .{ .term = 2, .index = 11 }, .seal = null } };
+            var native = observed.statement_head.?;
+            try std.testing.expect(try permit.matchesRetirement(observed, native));
+            native.position.index = 10;
+            try std.testing.expect(!try permit.matchesRetirement(observed, native));
+            native.position.term = 3;
+            try std.testing.expectError(error.InvalidTimelinePosition, permit.matchesRetirement(observed, native));
+            native = observed.statement_head.?;
+            observed.statement_head.?.seal = .{ .plan = @splat(1), .bounds = @splat(2) };
+            try std.testing.expectError(error.InvalidTimelineOwner, permit.matchesRetirement(observed, native));
+            observed.statement_head = native;
+            observed.statement_target = @as([32]u8, @splat(2));
+            try std.testing.expectError(error.InvalidTimelineOwner, permit.matchesRetirement(observed, native));
         }
 
         test "raft cleanup protocol preflight rejects mixed decoders and rechecks upgraded peers" {

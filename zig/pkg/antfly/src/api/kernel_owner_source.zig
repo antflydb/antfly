@@ -10195,6 +10195,18 @@ pub const ProvisionedKernelOwnerSource = struct {
             return timeline.verifyOrderedTimelineSuccessor(entry, bounds, parents, receiver);
         }
 
+        /// A rollback barrier preserves the current rows and clock. Unlike
+        /// a freeze it does not transfer outstanding transaction ownership.
+        pub fn rollbackHead(self: StatementVerifier, lineage: [16]u8, bounds: [32]u8, expected: visibility.Binding) !visibility.Progress {
+            var held = try self.acquireOwner();
+            defer held.deinit();
+            const timeline = try held.owner().timelineOwner(self.table, self.group);
+            if (!std.meta.eql(expected, timeline.binding)) return error.InvalidTimelineOwner;
+            const head = try timeline.replayHead(lineage, bounds) orelse return error.MissingTimelineBaseline;
+            try (ReadControls{ .execution_deadline_ns = self.deadline }).check();
+            return head;
+        }
+
         pub fn drainedParent(self: StatementVerifier, lineage: [16]u8, bounds: [32]u8) !visibility.Progress {
             var held = try self.acquireOwner();
             defer held.deinit();
