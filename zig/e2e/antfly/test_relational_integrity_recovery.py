@@ -2146,7 +2146,11 @@ def test_fk_cascade_recovers_claims_references_and_rows(
 @backups.both_replication_backends
 @pytest.mark.parametrize(
     "owner_link_fault,crash",
-    [("publication", "coordinator"), ("publication", "reply_loss")],
+    [
+        ("publication", "coordinator"),
+        ("publication", "reply_loss"),
+        ("publication", "follower_delivery"),
+    ],
     indirect=["owner_link_fault"],
 )
 def test_schema_rewrite_recovers_dependency_cohort(
@@ -2277,6 +2281,9 @@ def test_schema_rewrite_recovers_dependency_cohort(
             # Keep the proxy armed across coordinator retries. The job's
             # publication deadline also bounds the wait for an accepted reply.
             fault.heal_with_lost_reply()
+        elif crash == "follower_delivery":
+            fault.interrupt_restore_follower = True
+            fault.heal()
         else:
             coordinator = wait_until(
                 coordinator_index,
@@ -2358,6 +2365,11 @@ def test_schema_rewrite_recovers_dependency_cohort(
             assert fault.reply_dropped.is_set(), (
                 f"no accepted publication reply dropped for job={completed}, "
                 f"owner_failures={fault.failed_responses()}\n{cluster.debug_logs()}"
+            )
+        if crash == "follower_delivery":
+            assert fault.redelivered_follower.is_set(), (
+                f"expected exact follower redelivery, interrupted={fault.interrupted_follower}, "
+                f"decisions={fault.restore_decisions}, failures={fault.failed_responses()}"
             )
         assert completed["result"]["committed_table_count"] == 2, completed
         timings.mark("rewrite.wait_cohort_published")

@@ -298,7 +298,11 @@ def test_recovery_matrix_extends_public_routes_without_duplicate_pairs():
     extended = list(matrix.node_ids(matrix.scenarios(include_recovery=True)))
     assert extended[: len(base)] == base
     for engine in ("raft", "quepaxa"):
-        assert any(
-            node.endswith(f"[publication-reply_loss-{engine}]")
-            for node in extended[len(base) :]
-        )
+        for fault in ("reply_loss", "follower_delivery"):
+            assert (
+                sum(
+                    node.endswith(f"[publication-{fault}-{engine}]")
+                    for node in extended[len(base) :]
+                )
+                == 1
+            )

@@ -271,6 +271,10 @@ class OwnerLinkFault:
         self.rejected_completion = None
         self.transaction_coordinators = {}
         self.committed_decisions = set()
+        self.interrupt_restore_follower = False
+        self.restore_decisions = {}
+        self.interrupted_follower = None
+        self.redelivered_follower = threading.Event()
         self.transaction_observations = []
         # Diagnostic only: retain bounded failures after fault healing too.
         # Never change matching, forwarding, or decision tracking below.
@@ -353,8 +357,48 @@ class OwnerLinkFault:
             if identity and body.get("_fault_path", "").endswith("/txn-begin"):
                 self.transaction_coordinators.setdefault(*identity)
 
+    @staticmethod
+    def restore_resolution(body):
+        if (
+            not body.get("_fault_path", "").endswith("/txn-resolve")
+            or body.get("status") != "committed"
+            or not body.get("restore_staging_plan_id")
+            or not body.get("restore_staging_scope")
+        ):
+            return None
+        identity = OwnerLinkFault.transaction_identity(body)
+        if identity is None:
+            return None
+        txn, group = identity
+        return (
+            (body["restore_staging_plan_id"], txn, body.get("commit_version")),
+            group,
+            json.dumps(body["restore_staging_scope"], sort_keys=True),
+        )
+
+    def interrupt_follower(self, body):
+        if not self.interrupt_restore_follower:
+            return False
+        resolution = self.restore_resolution(body)
+        if resolution is None:
+            return False
+        decision, group, _ = resolution
+        with self.lock:
+            coordinator = self.restore_decisions.get(decision)
+            if coordinator is None or coordinator == group or self.interrupted_follower:
+                return False
+            self.interrupted_follower = resolution
+            return True
+
     def observe_response(self, index, body, response):
         with self.lock:
+            if self.interrupt_restore_follower and 200 <= response.status_code < 300:
+                resolution = self.restore_resolution(body)
+                if resolution is not None:
+                    decision, group, _ = resolution
+                    self.restore_decisions.setdefault(decision, group)
+                    if resolution == self.interrupted_follower:
+                        self.redelivered_follower.set()
             if self.matches_dag_evidence_read(body):
                 self.dag_evidence_replies.append((index, response.status_code))
             path = body.get("_fault_path", "")
@@ -736,6 +780,34 @@ def test_owner_link_fault_matches_versioned_control_batches(marker, window, payl
     control = parse_owner_control(body, "/internal/groups/7/batch-routed-v1")
     assert fault.block(0, control)
     assert fault.observed() == {0}
+
+
+def test_owner_link_fault_interrupts_only_a_committed_restore_follower():
+    fault = OwnerLinkFault("publication")
+    fault.interrupt_restore_follower = True
+
+    def resolve(group, version=1):
+        return {
+            "_fault_path": f"/internal/v1/groups/{group}/tables/docs/txn-resolve",
+            "txn_id": "txn",
+            "status": "committed",
+            "commit_version": version,
+            "restore_staging_plan_id": "plan",
+            "restore_staging_scope": [group],
+        }
+
+    accepted = requests.Response()
+    accepted.status_code = 200
+    assert not fault.interrupt_follower(resolve(2))
+    fault.observe_response(0, resolve(1), accepted)
+    assert not fault.interrupt_follower(resolve(1))
+    assert not fault.interrupt_follower(resolve(2, 3))
+    assert fault.interrupt_follower(resolve(2))
+    assert not fault.interrupt_follower(resolve(2))
+    fault.observe_response(0, resolve(2, 3), accepted)
+    assert not fault.redelivered_follower.is_set()
+    fault.observe_response(0, resolve(2), accepted)
+    assert fault.redelivered_follower.is_set()
 
 
 def test_owner_link_fault_targets_committed_dag_source_resolution():
@@ -1598,6 +1670,13 @@ def owner_link_fault(request, monkeypatch):
                 )
                 if is_owner:
                     fault.observe_request(control)
+                    if fault.interrupt_follower(control):
+                        # The coordinator has committed. This participant has
+                        # received no decision and still holds its intent.
+                        self.send_response(500)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
                 if is_owner and fault.drop_dag_evidence_reply(index, control):
                     # Keep the selected endpoint failing while other replicas
                     # can answer the same catalog-fenced evidence lookup.
