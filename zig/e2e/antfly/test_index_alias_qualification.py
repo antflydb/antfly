@@ -119,6 +119,11 @@ def test_index_alias_cutovers_during_ingestion_and_metadata_failover(
         base = cluster.data_api_urls[0]
         for name in INDEXES:
             wait_for_target(session, base, table, name)
+        # Isolate seed visibility from alias resolution. A successful but
+        # incomplete query on any gateway is a failure even before the race.
+        for gateway in cluster.data_api_urls:
+            for name in INDEXES:
+                assert query(session, gateway, table, index=name) == name
         swap(session, base, table, "space_a", "initial")
 
         def failover():

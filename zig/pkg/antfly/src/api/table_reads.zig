@@ -5176,6 +5176,27 @@ pub const ProvisionedTableReadSource = struct {
         );
     }
 
+    // A catalog fence pins routing identity. Both pinned and freshly
+    // resolved searches still need the same quorum and index visibility
+    // proof before acquiring read activity, which can block local apply.
+    fn prepareReplicatedGroupRead(
+        self: *ProvisionedTableReadSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        request: ProvisionedConsistencyRequest,
+        consistency: raft_mod.ReadConsistency,
+        fallback_to_stale_on_not_leader: bool,
+        timeout_ms: ?u32,
+        cancellation: db_mod.types.CancellationToken,
+    ) !void {
+        if (fallback_to_stale_on_not_leader)
+            return self.prepareGroupsForReadAdmission(alloc, &.{group_id}, request, consistency);
+        if (self.graph_read_barrier) |barrier|
+            return barrier.wait(alloc, group_id, table_name, timeout_ms, cancellation);
+        return prepareProvisionedGroupConsistency(self.read_safety_barrier, group_id, request, consistency, false);
+    }
+
     fn prepareKnownGroupReadWithFallback(
         self: *ProvisionedTableReadSource,
         alloc: std.mem.Allocator,
@@ -5206,7 +5227,7 @@ pub const ProvisionedTableReadSource = struct {
                         // Activity, standby and post-admission catalog checks
                         // remain the same as ordinary routed reads below.
                         try admitRoutedStatementGroupWithRequest(alloc, self.expected_route_fence_catalog orelse self.catalog, self.read_safety_barrier, fence, group_id, table_name, gate_request);
-                    } else try self.prepareGroupsForReadAdmission(alloc, &.{group_id}, gate_request, consistency);
+                    } else try self.prepareReplicatedGroupRead(alloc, group_id, table_name, gate_request, consistency, fallback_to_stale_on_not_leader, timeout_ms, cancellation);
                 }
             }
             var activity = self.beginPreparedRead(table_name, kind);
@@ -5238,18 +5259,7 @@ pub const ProvisionedTableReadSource = struct {
             try table_catalog.groupTopologyEpochUntil(alloc, self.catalog, table_name, group_id, deadline_ns);
         if (expected_epoch != 0) try table_catalog.validatePinnedGroupTopologyUntil(alloc, self.catalog, table_name, group_id, epoch, deadline_ns);
         if (request) |gate_request| {
-            if (!fallback_to_stale_on_not_leader and self.graph_read_barrier != null) {
-                try self.graph_read_barrier.?.wait(alloc, group_id, table_name, timeout_ms, cancellation);
-            } else if (fallback_to_stale_on_not_leader)
-                try self.prepareGroupsForReadAdmission(alloc, &.{group_id}, gate_request, consistency)
-            else
-                try prepareProvisionedGroupConsistency(
-                    self.read_safety_barrier,
-                    group_id,
-                    gate_request,
-                    consistency,
-                    false,
-                );
+            try self.prepareReplicatedGroupRead(alloc, group_id, table_name, gate_request, consistency, fallback_to_stale_on_not_leader, timeout_ms, cancellation);
         }
         var activity = self.beginPreparedRead(table_name, kind);
         errdefer if (activity) |*held| held.deinit();
@@ -19953,6 +19963,37 @@ fn consumerTests() type {
                 try std.testing.expectEqual(@as(u64, 7002), point.owner_proofs[0].fence.route.group_id);
             }
             try std.testing.expectEqual(@as(usize, 6), fixture.snapshot_closes);
+        }
+
+        test "provisioned routed searches require derived visibility before admission" {
+            const Barrier = struct {
+                waits: usize = 0,
+
+                fn wait(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, _: ?u32, cancellation: db_mod.types.CancellationToken) !void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try cancellation.check();
+                    try std.testing.expectEqual(@as(u64, 7001), group);
+                    try std.testing.expectEqualStrings("docs", table);
+                    self.waits += 1;
+                    return error.IndexRebuilding;
+                }
+            };
+            var barrier: Barrier = .{};
+            var source = ProvisionedTableReadSource.init("must-not-open", SingleGroupReadTestCatalog.iface(), raft_mod.read_gate.alreadyReadSafeBarrier());
+            _ = source.withGraphReadBarrier(.{ .ptr = &barrier, .wait_fn = Barrier.wait });
+            var reads = source.source();
+            reads.route_fence = .{
+                .metadata_group_id = 1,
+                .catalog_revision = 1,
+                .table_id = 7,
+                .topology_epoch = 1,
+                .route = .{ .group_id = 7001, .range_id = 7001, .identity_namespace = .{ .table_id = 7, .shard_id = 7001, .range_id = 7001 } },
+            };
+            // Neither local fanout nor a complete group response may turn
+            // an unavailable projection into a successful empty result.
+            try std.testing.expectError(error.IndexRebuilding, reads.searchResultGroupLocal(std.testing.allocator, 7001, "docs", .{}, .read_index));
+            try std.testing.expectError(error.IndexRebuilding, reads.queryGroupLocal(std.testing.allocator, 7001, "docs", .{}, .read_index));
+            try std.testing.expectEqual(@as(usize, 2), barrier.waits);
         }
 
         test "provisioned searches and scans never weaken failed read index to stale" {
