@@ -894,6 +894,7 @@ POLICY_FLAGS = {
     "capture": ("CHECKPOINT_DURING_CAPTURE",),
     "replay_handoff": ("CHECKPOINT_DURING_CAPTURE", "DENSE_CHECKPOINT_YIELD"),
     "headroom": ("REPLAY_HEADROOM",),
+    "legacy_checkpoint": (),
     "adaptive_checkpoint": ("ADAPTIVE_CHECKPOINT",),
     "adaptive_isolated": ("ADAPTIVE_CHECKPOINT", "STORAGE_IO", "SCAN_ROTATION"),
     "broad": ("BROAD_POSTING_REWRITE",),
@@ -1058,11 +1059,25 @@ def arm_args(arm):
     if arm == "shipping":
         return []
     if arm in POLICY_FLAGS:
-        return [
-            arg
-            for flag in POLICY_FLAGS[arm]
-            for arg in ("-e", f"ANTFLY_EXPERIMENT_{flag}=1")
-        ]
+        # Keep the factorial controls independent after both switches default on.
+        counterpart = {
+            "BROAD_POSTING_REWRITE": "CHECKPOINT_PAGE_PLAN",
+            "CHECKPOINT_PAGE_PLAN": "BROAD_POSTING_REWRITE",
+        }
+        if arm == "legacy_checkpoint":
+            return [
+                arg
+                for name in counterpart
+                for arg in ("-e", f"ANTFLY_EXPERIMENT_{name}=0")
+            ]
+        flags = POLICY_FLAGS[arm]
+        args = []
+        for flag in flags:
+            args.extend(["-e", f"ANTFLY_EXPERIMENT_{flag}=1"])
+            other = counterpart.get(flag)
+            if other and other not in flags:
+                args.extend(["-e", f"ANTFLY_EXPERIMENT_{other}=0"])
+        return args
     if arm not in ("candidate", "incremental"):
         raise ValueError("unknown benchmark arm")
     flags = FLAGS + (INCREMENTAL if arm == "incremental" else ())
