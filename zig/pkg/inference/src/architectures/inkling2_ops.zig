@@ -521,8 +521,29 @@ const Step = struct {
         return self.need(try self.cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = 1, .in_width = in_width, .out_width = out_width, .f32_output = f32_output }));
     }
 
-    fn history(self: *Step, ordinal: usize, kind: usize) ?CT {
-        return if (self.position == 0) null else self.seq.histories[ordinal][kind];
+    /// `seq.histories[ordinal][kind]`'s plan identity: a fresh tensor every
+    /// step (`tapConv` below replaces it after each `causalTapConv`, the
+    /// way a decode step's previous token would), so it must be adopted by
+    /// `role`, not by its own changing address, or its signature bakes in a
+    /// divergence on every step (`PlanCompute.adoptAs`'s own doc comment:
+    /// "a forward input that is a different tensor every forward"). Passed
+    /// through unchanged when `self.cb` is not a plan's recording wrapper.
+    fn historyRole(ordinal: usize, kind: usize) u64 {
+        return plan_mod.key("inkling2-history", &.{ ordinal, kind });
+    }
+
+    fn adoptedHistory(self: *Step, ordinal: usize, kind: usize, tensor: CT) !CT {
+        // Eager: the raw sequence tensor itself, untracked here (it must
+        // outlive this step). Planned: a fresh per-step wrapper, so it is
+        // kept and freed with this step's other temporaries, never the
+        // sequence tensor it wraps.
+        const plan = plan_mod.PlanCompute.fromBackend(self.cb) orelse return tensor;
+        return try self.keep(try plan.adoptAs(tensor, historyRole(ordinal, kind)));
+    }
+
+    fn history(self: *Step, ordinal: usize, kind: usize) !?CT {
+        if (self.position == 0) return null;
+        return try self.adoptedHistory(ordinal, kind, self.seq.histories[ordinal][kind]);
     }
 
     fn adopt(self: *Step, ordinal: usize, kind: usize, tensor: CT) void {
@@ -534,7 +555,7 @@ const Step = struct {
         const result = (try self.cb.causalTapConv(&.{
             .input = input,
             .weight = weight,
-            .history = self.seq.histories[ordinal][kind],
+            .history = try self.adoptedHistory(ordinal, kind, self.seq.histories[ordinal][kind]),
             .rows = 1,
             .channels = self.hidden(),
             .head_size = self.hidden(),
@@ -643,8 +664,8 @@ const Step = struct {
             .value_taps = layer.v_taps,
             .key_dynamic_taps = k_dynamic,
             .value_dynamic_taps = v_dynamic,
-            .key_history = self.history(ordinal, 0),
-            .value_history = self.history(ordinal, 1),
+            .key_history = try self.history(ordinal, 0),
+            .value_history = try self.history(ordinal, 1),
             .key_pages = pair[0],
             .value_pages = pair[1],
             .page_ids = self.page_ids[group_index].?,
