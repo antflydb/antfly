@@ -8143,6 +8143,35 @@ reads through convergence and validation, checkpoint output, write
 amplification, search performance and ranking against both isolated
 settings and shipping defaults. Keep earlier driver versions separate.
 
+### Checkpoint policy decision for the 1M + 250K trials
+
+Keep both checkpoint page planning and broad rewrites opt-in. The Linux
+trials used the same 1M-vector seed, 250K additional rows, four vCPUs,
+8 GiB RAM and two scheduled searches per second. Times include catch-up.
+Each cell is one run. The repeat reversed the order of the two arms.
+
+| PR binary | Read IOPS | Default seconds | Planned seconds | Default skips | Planned skips | Default / planned replacement warm p95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| cc0e21259e | 3,000 | 483 | 543 | 0 | 0 | 209 / 25 |
+| cc0e21259e repeat | 3,000 | 618 | 502 | 0 | 0 | 195 / 290 |
+| cc0e21259e | 6,000 | 292 | 262 | 0 | 0 | 70 / 21 |
+| 13939c9c45 | 3,000 | 637 | 557 | 4 | 0 | 72 / 22 |
+| 13939c9c45 | 6,000 | 231 | 235 | 0 | 0 | 22 / 266 |
+
+The last row warrants a repeat with checkpoint activity traced during the
+warm sweep. The paired bootstrap in `paired_warm_p95` samples 32 query
+positions with four passes kept together. Its interval exceeds the 5%
+regression threshold for that sweep. It does not capture run-to-run
+variation. After restart the same pair measured 22 / 28 ms and the
+interval spanned the threshold. Compare both phases separately.
+
+The deterministic Zig fixture matched all ordered results over eight
+queries at five checkpoint boundaries in both orders on both branches.
+This checks fixed-boundary storage equivalence. Independently ingested
+indexes still differed in ordered results. Broad rewrites improved time
+to convergence on the main PR but skipped 8 of 991 arrivals on the
+release PR at 3,000 IOPS. Combining both policies skipped 5 of 834 there.
+
 ### Screen isolated checkpoint changes before combining them
 
 Run `--policy checkpoint_plan`, `--policy broad` and `--policy defer_wide`
