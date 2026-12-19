@@ -9525,6 +9525,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db native snapshot exports self-contained generation",
             "db republish managed primary",
             "db restore snapshot recreates logical store for durable lsm primary backend",
+            "db native deferred restore",
             "db restore snapshot replays managed chunked dense embeddings",
             "vector rebuild payload flushes before overflow",
             "db restore staged pages preserve publication audiences",

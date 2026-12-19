@@ -9748,6 +9748,14 @@ contains the store ID and data key. The mounted database holds the derived
 keys for WAL, runs and manifests and can serve ordinary reads and writes
 without contacting the provider. [Embedded open API](CAPI.md#encrypted-directory-primaries)
 
+Directory mounts with derived index protection encrypt both the active
+index root pointer and the ready manifest for a physical generation.
+The pointer key binds the index name. The manifest uses a separate domain
+and survives the rename from staging to publication. Recovery and cleanup
+authenticate the pointer before using it to select or reclaim a generation.
+A plaintext replacement on a protected mount fails validation.
+[Generation storage](pkg/antfly-embedded/src/storage/db/derived/index_generation_manifest.zig)
+
 ```python
 import antfly_embedded as af
 

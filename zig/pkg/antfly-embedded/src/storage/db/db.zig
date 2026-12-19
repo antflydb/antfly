@@ -21534,7 +21534,7 @@ pub const DB = struct {
         const candidate_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ self.core.index_manager.base_path, candidate });
         defer alloc.free(candidate_path);
         const certification = try index_generation_manifest.certifyReadyWithStorage(
-            self.core.index_manager.generation_storage,
+            self.core.index_manager.generationContext(),
             alloc,
             candidate_path,
             repair_id,
@@ -24366,7 +24366,7 @@ pub const DB = struct {
         if (options.capacity_check) |check| try check.bindCandidateRoot(shadow_base);
         if (resume_requires_ready_manifest) {
             _ = index_generation_manifest.validateReadyWithStorage(
-                self.core.index_manager.generation_storage,
+                self.core.index_manager.generationContext(),
                 alloc,
                 shadow_index_path,
                 generation_id,
@@ -24781,7 +24781,7 @@ pub const DB = struct {
             false,
         );
         try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(
-            self.core.index_manager.generation_storage,
+            self.core.index_manager.generationContext(),
             alloc,
             shadow_index_path,
             generation_id,
@@ -24865,7 +24865,7 @@ pub const DB = struct {
                 false,
             );
             try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(
-                self.core.index_manager.generation_storage,
+                self.core.index_manager.generationContext(),
                 alloc,
                 shadow_index_path,
                 generation_id,
@@ -24907,7 +24907,7 @@ pub const DB = struct {
             true,
         );
         try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(
-            self.core.index_manager.generation_storage,
+            self.core.index_manager.generationContext(),
             alloc,
             shadow_index_path,
             generation_id,
@@ -24917,7 +24917,7 @@ pub const DB = struct {
             try shadowIndexPhysicalFormat(&shadow_manager, index_ref),
         );
         const ready_sequence = try index_generation_manifest.validateReadyWithStorage(
-            self.core.index_manager.generation_storage,
+            self.core.index_manager.generationContext(),
             alloc,
             shadow_index_path,
             generation_id,
@@ -25094,7 +25094,7 @@ pub const DB = struct {
             try self.ensureRepairActivationDeadline(activation_deadline_ns);
         };
         try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(
-            self.core.index_manager.generation_storage,
+            self.core.index_manager.generationContext(),
             alloc,
             shadow_index_path,
             generation_id,
@@ -25105,7 +25105,7 @@ pub const DB = struct {
         );
         try self.ensureRepairActivationDeadline(activation_deadline_ns);
         const manifest_sequence = try index_generation_manifest.validateReadyWithStorage(
-            self.core.index_manager.generation_storage,
+            self.core.index_manager.generationContext(),
             alloc,
             shadow_index_path,
             generation_id,
@@ -30825,6 +30825,22 @@ pub const DB = struct {
         return false;
     }
 
+    // Native projections are published before opening the restored DB. Resolve
+    // the installed primary envelope once for all projection receipts.
+    fn restoredGenerationKey(alloc: Allocator, io: Io, path: []const u8, managed: lsm_backend_mod.DirectoryKey) !lsm_backend_mod.WalProtection {
+        const envelope = @import("../../common/directory_key.zig");
+        const key_path = try std.fs.path.join(alloc, &.{ path, envelope.basename });
+        defer alloc.free(key_path);
+        const encoded = try Io.Dir.cwd().readFileAlloc(io, key_path, alloc, .limited(envelope.max_envelope_bytes));
+        defer alloc.free(encoded);
+        var material = try envelope.open(alloc, managed, encoded);
+        defer material.deinit();
+        const suite = try @import("../lsm_backend/managed_directory.zig").writeSuite(managed, material.required_wal_cipher);
+        var key = lsm_backend_mod.WalProtection.initForManaged(managed.io, &material);
+        key.setWriteSuite(suite);
+        return key;
+    }
+
     fn validateInstalledNativeBackupGeneration(
         staged_generation: *const generation_lifecycle.StagedGeneration,
         alloc: Allocator,
@@ -30864,6 +30880,8 @@ pub const DB = struct {
         // generation and publish the same incompatible v2 pointer used by an
         // online migration. This is an O(index-count) rename/publication step;
         // restoring native data must never manufacture a corpus-wide rebuild.
+        var generation_key: ?lsm_backend_mod.WalProtection = null;
+        defer if (generation_key) |*key| key.deinit();
         for (native_generation.value().projections) |projection| {
             if (native_generation.projectionInvalid(projection.name) or
                 !std.mem.eql(u8, projection.kind, @tagName(types.IndexKind.dense_vector)) or
@@ -30872,6 +30890,11 @@ pub const DB = struct {
                     projection.backend_id,
                     index_manager_mod.IndexManager.dense_native_backup_backend_id,
                 )) continue;
+            if (generation_key == null and opts.primary_backend == .lsm) {
+                if (opts.primary_backend.lsm.directory_key) |managed| {
+                    generation_key = try restoredGenerationKey(alloc, io, path, managed);
+                }
+            }
             try index_manager_mod.IndexManager.publishRestoredNativePhysicalGeneration(
                 alloc,
                 path,
@@ -30879,6 +30902,7 @@ pub const DB = struct {
                 projection.config_hash,
                 projection.applied_sequence,
                 native_generation.value().capture_target_sequence,
+                if (generation_key) |*key| .{ .directory = key } else .plaintext,
             );
         }
 
@@ -161625,7 +161649,7 @@ fn testLeannNativeSnapshot(legacy_native: bool, explicit_storage: bool, transien
         db.close();
         db_open = false;
         // The fixture owns no open handles while moving the physical root.
-        try index_manager_mod.IndexManager.publishRestoredNativePhysicalGeneration(alloc, std.mem.span(path), "leann_idx", config_hash, applied, 71);
+        try index_manager_mod.IndexManager.publishRestoredNativePhysicalGeneration(alloc, std.mem.span(path), "leann_idx", config_hash, applied, 71, .plaintext);
         db = try DB.open(alloc, std.mem.span(path), .{ .backend_runtime = runtime.ptr(), .ttl_cleanup = .{ .enabled = false } });
         db_open = true;
         const reopened = db.core.index_manager.denseIndex("leann_idx").?;
@@ -162345,6 +162369,29 @@ test "db snapshot exports logical store only for durable lsm primary backend" {
 }
 
 test "db native deferred restore preserves generated dense generation without embedder" {
+    try testNativeDenseRestore(null);
+}
+
+test "db native deferred restore inherits encrypted generation protection" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(key_path);
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    try testNativeDenseRestore(.{
+        .io = io,
+        .provider = ring.provider(),
+        .owner = "native-dense",
+        .index_format = @import("../../common/directory_key.zig").IndexFormat.current,
+    });
+}
+
+fn testNativeDenseRestore(directory: ?lsm_backend_mod.DirectoryKey) !void {
     const alloc = std.testing.allocator;
     var source_tmp = try TestDirectory.init("db");
     defer source_tmp.cleanup();
@@ -162354,7 +162401,7 @@ test "db native deferred restore preserves generated dense generation without em
     defer restore_tmp.cleanup();
     const restore_path = restore_tmp.path().ptr;
     defer cleanupTempDir(restore_path);
-    const primary_backend: PrimaryBackend = .{ .lsm = .{ .flush_threshold = 1 } };
+    const primary_backend: PrimaryBackend = .{ .lsm = .{ .flush_threshold = 1, .directory_key = directory } };
 
     var source_applied: u64 = 0;
     var source_generation: u64 = 0;

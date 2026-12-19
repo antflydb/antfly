@@ -6176,18 +6176,12 @@ pub const IndexManager = struct {
         if (builtin.os.tag == .freestanding) return false;
         const canonical_path = try self.indexPath(name);
         defer self.alloc.free(canonical_path);
-        const pointer_path = try self.activeIndexRootPointerPath(canonical_path);
-        defer self.alloc.free(pointer_path);
         var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
         defer io_impl.deinit();
-        const raw = self.readGenerationFileAlloc(io_impl.io(), pointer_path, 16 * 1024) catch |err| switch (err) {
-            error.FileNotFound => return false,
-            else => return err,
-        };
-        defer self.alloc.free(raw);
-        if (!std.mem.startsWith(u8, raw, active_index_root_pointer_magic_v2)) return false;
-        const selected = (try self.readActiveIndexRootPointer(canonical_path, name)) orelse return false;
-        self.alloc.free(selected);
+        const pointer = (try self.readIndexRootPointer(io_impl.io(), canonical_path, name)) orelse return false;
+        defer self.alloc.free(pointer.relative);
+        if (!pointer.native_v2) return false;
+        if (!try self.relativeIndexRootHasNativePhysicalAuthority(pointer.relative, name)) return error.InvalidIndexRootPointer;
         return true;
     }
 
@@ -10308,7 +10302,7 @@ pub const IndexManager = struct {
             const relative = try self.retainNativeBackupAllocation(&native_owned, try std.fmt.allocPrint(self.alloc, "indexes/{s}/{s}", .{ name, active_index_root_pointer_file }));
             // The immutable primary checkpoint owns the facts. V1 here is a
             // namespace locator, not a promise of another physical backend.
-            const payload = try self.retainNativeBackupAllocation(&native_owned, try std.fmt.allocPrint(self.alloc, "{s}{s}\n", .{ active_index_root_pointer_magic_v1, active }));
+            const payload = try self.retainNativeBackupAllocation(&native_owned, try self.encodeIndexRootPointer(name, active_index_root_pointer_magic_v1, active));
             try native_specs.append(self.alloc, .{ .relative_path = relative, .source = .{ .bytes = payload } });
         }
         // Retain manifested files independently of the live index owners.
@@ -16225,7 +16219,7 @@ pub const IndexManager = struct {
         const replacement_relative_path = try self.relativeRepairIndexRootForActivePath(cfg.name, replacement_index_path);
         defer self.alloc.free(replacement_relative_path);
         _ = try index_generation_manifest.validateReadyWithStorage(
-            self.generation_storage,
+            self.generationContext(),
             self.alloc,
             replacement_index_path,
             null,
@@ -16234,7 +16228,7 @@ pub const IndexManager = struct {
         );
         switch (replacement.*) {
             .dense_vector => |*dense| {
-                var manifest = try index_generation_manifest.loadWithStorage(self.generation_storage, self.alloc, replacement_index_path);
+                var manifest = try index_generation_manifest.loadWithStorage(self.generationContext(), self.alloc, replacement_index_path);
                 defer manifest.deinit(self.alloc);
                 dense.native_physical_v2 = manifest.physical_format == .dense_native_v2 and
                     dense.index.experimentalPostingWalAuthoritative();
@@ -16310,6 +16304,10 @@ pub const IndexManager = struct {
         return try self.readPublishedIndexRootPointer(target_path, name);
     }
 
+    pub fn generationContext(self: *const IndexManager) index_generation_manifest.Context {
+        return .{ .files = self.generation_storage, .parent = self.protection.owner(.graph) };
+    }
+
     /// Converts an already-authenticated native backup projection into the
     /// same explicit physical generation produced by an online shadow build.
     /// No corpus bytes are copied: the unpublished canonical directory is
@@ -16323,10 +16321,12 @@ pub const IndexManager = struct {
         config_hash: u64,
         covered_source_sequence: u64,
         restore_generation: u64,
+        protection: db_config.IndexProtection,
     ) !void {
         if (builtin.os.tag == .freestanding) return error.Unsupported;
         var manager = try IndexManager.init(alloc, db_root);
         defer manager.deinit();
+        manager.protection = protection;
 
         const canonical_path = try manager.indexPath(index_name);
         defer alloc.free(canonical_path);
@@ -16336,7 +16336,7 @@ pub const IndexManager = struct {
             defer alloc.free(relative);
             const active_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ db_root, relative });
             defer alloc.free(active_path);
-            var manifest = try index_generation_manifest.load(alloc, active_path);
+            var manifest = try index_generation_manifest.loadWithStorage(manager.generationContext(), alloc, active_path);
             defer manifest.deinit(alloc);
             if (!std.mem.eql(u8, manifest.index_name, index_name) or
                 manifest.config_hash != config_hash or
@@ -16380,7 +16380,10 @@ pub const IndexManager = struct {
             );
             defer alloc.free(authority_path);
             try std.Io.Dir.cwd().access(io, authority_path, .{});
-            try index_generation_manifest.writeReadyForPhysicalFormat(
+            var context = manager.generationContext();
+            context.publication_path = shadow_index_path;
+            try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(
+                context,
                 alloc,
                 canonical_path,
                 generation_id,
@@ -16395,7 +16398,8 @@ pub const IndexManager = struct {
             const canonical_parent = std.fs.path.dirname(canonical_path) orelse db_root;
             try fs_paths.syncDirPortable(io, canonical_parent);
         }
-        _ = try index_generation_manifest.validateReady(
+        _ = try index_generation_manifest.validateReadyWithStorage(
+            manager.generationContext(),
             alloc,
             shadow_index_path,
             generation_id,
@@ -24475,7 +24479,7 @@ pub const IndexManager = struct {
             // legacy first; completion atomically replaces this manifest with
             // dense_native_v2 only after native authority is durable.
             try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(
-                self.generation_storage,
+                self.generationContext(),
                 self.alloc,
                 index_path,
                 generation_id,
@@ -24561,7 +24565,7 @@ pub const IndexManager = struct {
         }
         try storage.syncParentAbsolute(target_postings);
         try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(
-            self.generation_storage,
+            self.generationContext(),
             self.alloc,
             target,
             1,
@@ -24667,7 +24671,7 @@ pub const IndexManager = struct {
         });
         try apply_state.saveProjectionCheckpoint(store, cfg.name, projection_checkpoint);
         try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(
-            self.generation_storage,
+            self.generationContext(),
             self.alloc,
             generation.index_path,
             generation.generation_id,
@@ -24677,7 +24681,7 @@ pub const IndexManager = struct {
             .dense_native_v2,
         );
         const certified_sequence = try index_generation_manifest.validateReadyWithStorage(
-            self.generation_storage,
+            self.generationContext(),
             self.alloc,
             generation.index_path,
             generation.generation_id,
@@ -24891,34 +24895,48 @@ pub const IndexManager = struct {
         try fs_paths.syncDirPortable(io, shadow_root_path);
     }
 
-    const ActiveIndexRootPointerValidation = enum {
-        syntax_only,
-        physical_authority,
-    };
+    const pointer_frame = @import("../../lsm_backend/wal_checkpoint.zig");
+    const max_pointer_bytes = 4096;
+    const pointer_domain = "antfly/directory/active-index-root/v1";
+    const IndexRootPointer = struct { relative: []u8, native_v2: bool };
 
-    fn readActiveIndexRootPointerWithValidation(
-        self: *const IndexManager,
-        canonical_path: []const u8,
-        name: []const u8,
-        validation: ActiveIndexRootPointerValidation,
-    ) !?[]u8 {
-        if (builtin.os.tag == .freestanding) return null;
+    fn encodeIndexRootPointer(self: *const IndexManager, name: []const u8, magic: []const u8, relative: []const u8) ![]u8 {
+        if (!validRelativeRepairIndexRoot(name, relative) or relative.len > max_pointer_bytes - magic.len - 1)
+            return error.InvalidIndexRootPointer;
+        const raw = try std.fmt.allocPrint(self.alloc, "{s}{s}\n", .{ magic, relative });
+        const parent = self.generationContext().parent orelse return raw;
+        defer self.alloc.free(raw);
+        defer std.crypto.secureZero(u8, raw);
+        var scope = parent.deriveIndex(name, pointer_domain);
+        defer scope.deinit();
+        return pointer_frame.seal(self.alloc, &scope, raw);
+    }
+
+    /// Read one bounded pointer snapshot. Recovery and reclamation authenticate
+    /// the locator independently of the selected generation's availability.
+    fn readIndexRootPointer(self: *const IndexManager, io: std.Io, canonical_path: []const u8, name: []const u8) !?IndexRootPointer {
         const marker_path = try self.activeIndexRootPointerPath(canonical_path);
         defer self.alloc.free(marker_path);
-
-        var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
-        defer io_impl.deinit();
-        const raw = (if (self.generation_storage) |storage|
-            storage.readFileAlloc(self.alloc, marker_path, 4096)
-        else
-            std.Io.Dir.cwd().readFileAlloc(io_impl.io(), marker_path, self.alloc, .limited(4096))) catch |err| switch (err) {
+        const parent = self.generationContext().parent;
+        const limit: usize = if (parent != null) max_pointer_bytes + pointer_frame.overhead else max_pointer_bytes;
+        const encoded = self.readGenerationFileAlloc(io, marker_path, limit) catch |err| switch (err) {
             error.FileNotFound => return null,
-            // A pointer larger than the complete framed format is corrupt
-            // publication state, not a transient filesystem failure.
-            error.StreamTooLong => return error.InvalidIndexRootPointer,
+            error.StreamTooLong, error.FileTooBig => return error.InvalidIndexRootPointer,
             else => return err,
         };
-        defer self.alloc.free(raw);
+        defer self.alloc.free(encoded);
+        const raw = if (parent) |owner| plain: {
+            var scope = owner.deriveIndex(name, pointer_domain);
+            defer scope.deinit();
+            break :plain pointer_frame.open(self.alloc, &scope, encoded) catch |err| switch (err) {
+                error.InvalidManifest, error.LsmProtectionModeMismatch, error.AuthenticationFailed => return error.InvalidIndexRootPointer,
+                else => return err,
+            };
+        } else encoded;
+        defer if (parent != null) {
+            std.crypto.secureZero(u8, raw);
+            self.alloc.free(raw);
+        };
         const is_v2 = std.mem.startsWith(u8, raw, active_index_root_pointer_magic_v2);
         const magic = if (is_v2)
             active_index_root_pointer_magic_v2
@@ -24927,41 +24945,33 @@ pub const IndexManager = struct {
         else
             return error.InvalidIndexRootPointer;
         const trimmed = std.mem.trim(u8, raw[magic.len..], "\r\n");
-        if (trimmed.len == 0) return error.InvalidIndexRootPointer;
         if (!validRelativeRepairIndexRoot(name, trimmed)) return error.InvalidIndexRootPointer;
-        if (is_v2 and validation == .physical_authority and
-            !try self.relativeIndexRootHasNativePhysicalAuthority(trimmed, name))
-        {
-            return error.InvalidIndexRootPointer;
-        }
-        return try self.alloc.dupe(u8, trimmed);
+        return .{ .relative = try self.alloc.dupe(u8, trimmed), .native_v2 = is_v2 };
     }
 
-    /// Reads a pointer selected for serving and authenticates the physical
-    /// authority promised by its version. Recovery code must use the
-    /// syntax-only variant below so a damaged candidate can still be
-    /// identified and atomically rolled back to its captured predecessor.
     fn readActiveIndexRootPointer(self: *const IndexManager, canonical_path: []const u8, name: []const u8) !?[]u8 {
-        return try self.readActiveIndexRootPointerWithValidation(
-            canonical_path,
-            name,
-            .physical_authority,
-        );
+        if (builtin.os.tag == .freestanding) return null;
+        var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
+        defer io_impl.deinit();
+        const pointer = (try self.readIndexRootPointer(io_impl.io(), canonical_path, name)) orelse return null;
+        errdefer self.alloc.free(pointer.relative);
+        if (pointer.native_v2 and !try self.relativeIndexRootHasNativePhysicalAuthority(pointer.relative, name)) return error.InvalidIndexRootPointer;
+        return pointer.relative;
     }
 
     fn readPublishedIndexRootPointer(self: *const IndexManager, canonical_path: []const u8, name: []const u8) !?[]u8 {
-        return try self.readActiveIndexRootPointerWithValidation(
-            canonical_path,
-            name,
-            .syntax_only,
-        );
+        if (builtin.os.tag == .freestanding) return null;
+        var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
+        defer io_impl.deinit();
+        const pointer = (try self.readIndexRootPointer(io_impl.io(), canonical_path, name)) orelse return null;
+        return pointer.relative;
     }
 
     fn relativeIndexRootHasNativePhysicalAuthority(self: *const IndexManager, relative_path: []const u8, name: []const u8) !bool {
         if (builtin.os.tag == .freestanding) return false;
         const index_path = try std.fs.path.join(self.alloc, &.{ self.base_path, relative_path });
         defer self.alloc.free(index_path);
-        var manifest = index_generation_manifest.loadWithStorage(self.generation_storage, self.alloc, index_path) catch |err| switch (err) {
+        var manifest = index_generation_manifest.loadWithStorage(self.generationContext(), self.alloc, index_path) catch |err| switch (err) {
             error.FileNotFound, error.InvalidIndexGenerationManifest => return false,
             else => return err,
         };
@@ -25035,7 +25045,7 @@ pub const IndexManager = struct {
             active_index_root_pointer_magic_v2
         else
             active_index_root_pointer_magic_v1;
-        const payload = try std.fmt.allocPrint(self.alloc, "{s}{s}\n", .{ magic, relative_active_path });
+        const payload = try self.encodeIndexRootPointer(std.fs.path.basename(canonical_path), magic, relative_active_path);
         defer self.alloc.free(payload);
         if (self.generation_storage) |storage| {
             const staging = try std.fmt.allocPrint(self.alloc, "{s}.tmp", .{marker_path});
@@ -25156,7 +25166,7 @@ pub const IndexManager = struct {
             return error.UnsupportedPlatform;
         } else {
             _ = try index_generation_manifest.validateReadyWithStorage(
-                self.generation_storage,
+                self.generationContext(),
                 self.alloc,
                 active_path,
                 null,
@@ -25206,23 +25216,12 @@ pub const IndexManager = struct {
         for (names) |name| {
             const canonical_path = try std.fs.path.join(self.alloc, &.{ indexes_path, name });
             defer self.alloc.free(canonical_path);
-            const pointer_path = try self.activeIndexRootPointerPath(canonical_path);
-            defer self.alloc.free(pointer_path);
-            const raw = self.readGenerationFileAlloc(io, pointer_path, 4096) catch |err| switch (err) {
-                error.FileNotFound => continue,
-                error.StreamTooLong => continue,
+            const pointer = (self.readIndexRootPointer(io, canonical_path, name) catch |err| switch (err) {
+                error.InvalidIndexRootPointer => continue,
                 else => return err,
-            };
-            defer self.alloc.free(raw);
-
-            const magic = if (std.mem.startsWith(u8, raw, active_index_root_pointer_magic_v2))
-                active_index_root_pointer_magic_v2
-            else if (std.mem.startsWith(u8, raw, active_index_root_pointer_magic_v1))
-                active_index_root_pointer_magic_v1
-            else
-                continue;
-            const relative = std.mem.trim(u8, raw[magic.len..], "\r\n");
-            if (!validRelativeRepairIndexRoot(name, relative)) continue;
+            }) orelse continue;
+            const relative = pointer.relative;
+            defer self.alloc.free(relative);
             const separator = std.mem.indexOfScalar(u8, relative, '/') orelse continue;
             const root = relative[0..separator];
             if (active_roots.contains(root)) continue;
@@ -25274,31 +25273,15 @@ pub const IndexManager = struct {
         for (names) |name| {
             const canonical_path = try std.fs.path.join(self.alloc, &.{ indexes_path, name });
             defer self.alloc.free(canonical_path);
-            const pointer_path = try self.activeIndexRootPointerPath(canonical_path);
-            defer self.alloc.free(pointer_path);
-            const raw = self.readGenerationFileAlloc(io, pointer_path, 4096) catch |err| switch (err) {
-                error.FileNotFound => continue,
-                error.StreamTooLong => {
+            const pointer = (self.readIndexRootPointer(io, canonical_path, name) catch |err| switch (err) {
+                error.InvalidIndexRootPointer => {
                     if (try self.repairShadowRootContainsIndex(io, candidate_root, name)) return true;
                     continue;
                 },
                 else => return err,
-            };
-            defer self.alloc.free(raw);
-
-            const magic = if (std.mem.startsWith(u8, raw, active_index_root_pointer_magic_v2))
-                active_index_root_pointer_magic_v2
-            else if (std.mem.startsWith(u8, raw, active_index_root_pointer_magic_v1))
-                active_index_root_pointer_magic_v1
-            else {
-                if (try self.repairShadowRootContainsIndex(io, candidate_root, name)) return true;
-                continue;
-            };
-            const relative = std.mem.trim(u8, raw[magic.len..], "\r\n");
-            if (!validRelativeRepairIndexRoot(name, relative)) {
-                if (try self.repairShadowRootContainsIndex(io, candidate_root, name)) return true;
-                continue;
-            }
+            }) orelse continue;
+            const relative = pointer.relative;
+            defer self.alloc.free(relative);
             const separator = std.mem.indexOfScalar(u8, relative, '/') orelse {
                 if (try self.repairShadowRootContainsIndex(io, candidate_root, name)) return true;
                 continue;
@@ -42615,6 +42598,17 @@ test "standalone dense native migration still requires an explicit physical gene
 }
 
 test "restored native projection publishes an idempotent v2 physical generation without copying" {
+    try checkRestoredNativeGeneration(.plaintext);
+}
+
+test "index generation manifest protects restored native projection across rename and reopening" {
+    var parent = lsm_backend_mod.WalProtection.initForDirectory(std.testing.io, &@splat(1), @splat(2));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    try checkRestoredNativeGeneration(.{ .directory = &parent });
+}
+
+fn checkRestoredNativeGeneration(protection: db_config.IndexProtection) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -42635,9 +42629,10 @@ test "restored native projection publishes an idempotent v2 physical generation 
         .{ posting_path, posting_segment_store_mod.authority_name },
     );
     defer alloc.free(authority_path);
+    const receipt = posting_segment_store_mod.authorityReceipt(protection.openIndex(.dense_vector, index_name).posting);
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{
         .sub_path = authority_path,
-        .data = posting_segment_store_mod.authority_value,
+        .data = receipt.bytes(),
     });
 
     try IndexManager.publishRestoredNativePhysicalGeneration(
@@ -42647,6 +42642,7 @@ test "restored native projection publishes an idempotent v2 physical generation 
         config_hash,
         source_sequence,
         restore_generation,
+        protection,
     );
     // Publication is restart/retry safe and never copies the corpus back into
     // the canonical compatibility root.
@@ -42657,15 +42653,21 @@ test "restored native projection publishes an idempotent v2 physical generation 
         config_hash,
         source_sequence,
         restore_generation,
+        protection,
     );
 
     var manager = try IndexManager.init(alloc, path);
     defer manager.deinit();
+    manager.protection = protection;
     try std.testing.expect(try manager.activeIndexRootPointerUsesNativeV2(index_name));
     const active_path = try manager.activeIndexPath(index_name);
     defer alloc.free(active_path);
     try std.testing.expect(!std.mem.eql(u8, active_path, canonical_path));
-    _ = try index_generation_manifest.validateReady(
+    if (protection == .directory) {
+        try std.testing.expectError(error.InvalidIndexGenerationManifest, index_generation_manifest.load(alloc, active_path));
+    }
+    _ = try index_generation_manifest.validateReadyWithStorage(
+        manager.generationContext(),
         alloc,
         active_path,
         restoredNativeGenerationId(index_name, config_hash, restore_generation),
@@ -42680,6 +42682,34 @@ test "restored native projection publishes an idempotent v2 physical generation 
     defer alloc.free(restored_authority);
     try std.Io.Dir.cwd().access(std.testing.io, restored_authority, .{});
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, authority_path, .{}));
+
+    if (protection == .directory) {
+        const pointer_path = try manager.activeIndexRootPointerPath(canonical_path);
+        defer alloc.free(pointer_path);
+        const wire = try manager.readGenerationFileAlloc(std.testing.io, pointer_path, 8192);
+        defer alloc.free(wire);
+        const relative = active_path[path.len + 1 ..];
+        const root = relative[0..std.mem.indexOfScalar(u8, relative, '/').?];
+        try std.testing.expect(std.mem.indexOf(u8, wire, relative) == null);
+        try std.testing.expect(!std.mem.startsWith(u8, wire, active_index_root_pointer_magic_v2));
+        try std.Io.Dir.cwd().deleteFile(std.testing.io, restored_authority);
+        try std.testing.expectError(error.InvalidIndexRootPointer, manager.captureActiveIndexRootPointer(index_name));
+        const selected = (try manager.capturePublishedIndexRootPointerForRecovery(index_name)).?;
+        defer alloc.free(selected);
+        try std.testing.expectEqualStrings(relative, selected);
+        try std.testing.expect(try manager.publishedRepairShadowRootSelected(std.testing.io, root));
+
+        wire[wire.len - 1] ^= 1;
+        try writeFileAtomicallyDurable(alloc, std.testing.io, pointer_path, wire);
+        try std.testing.expectError(error.InvalidIndexRootPointer, manager.capturePublishedIndexRootPointerForRecovery(index_name));
+        try std.testing.expect(try manager.publishedRepairShadowRootSelected(std.testing.io, root));
+        const downgrade = try std.fmt.allocPrint(alloc, "{s}{s}\n", .{ active_index_root_pointer_magic_v1, relative });
+        defer alloc.free(downgrade);
+        try writeFileAtomicallyDurable(alloc, std.testing.io, pointer_path, downgrade);
+        try std.testing.expectError(error.InvalidIndexRootPointer, manager.captureActiveIndexRootPointer(index_name));
+        try std.testing.expectError(error.InvalidIndexRootPointer, manager.capturePublishedIndexRootPointerForRecovery(index_name));
+        try std.testing.expect(try manager.publishedRepairShadowRootSelected(std.testing.io, root));
+    }
 }
 
 fn denseDocMappingKey(alloc: Allocator, index_name: []const u8, doc_key: []const u8) ![]u8 {
