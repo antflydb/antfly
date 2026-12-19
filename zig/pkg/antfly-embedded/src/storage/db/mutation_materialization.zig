@@ -8822,6 +8822,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const view: *const DocumentExtractionCatalogView = &seeded_view;
             var config = try document_extraction_mod.parseConfig(alloc, config_json);
             defer config.deinit(alloc);
+            if (config.ocr_mode == .visual_descriptions and extraction_seed != null) return error.ArtifactSeedNotAccepted;
             enrichment_runtime_mod.applyDocumentExtractionRuntimePolicy(&config);
             try document_extraction_mod.applyExecutionPolicy(alloc, &config, request.execution_json);
             try document_extraction_mod.applySourceMetadataFromJson(alloc, &config, doc_value);

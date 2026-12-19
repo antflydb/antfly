@@ -46093,9 +46093,25 @@ components:
           enum:
             - auto
             - always
+            - visual_descriptions
           default: auto
           description: '`auto` reads PDF pages whose native text fails `native_text.quality`, and images.
-            `always` reads every page.'
+            `always` reads every page. `visual_descriptions` produces only generated visual descriptions
+            in a separate PDF-only artifact. Requires explicit_only routing and an image-capable reader
+            or generator. Omit prompt and OCR recovery options.'
+        caption_format:
+          type: string
+          enum:
+            - grounding
+            - regions
+            - page
+          description: Visual descriptions only. Reader-native grounding (reader default), prompted image
+            blocks (generator default), or a prompted whole-page caption without inferred object coordinates.
+        caption_revision:
+          type: string
+          pattern: ^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$
+          description: Operator-declared revision of an external vision deployment. Required for external
+            captions. Antfly models use the immutable model reference instead.
         prompt:
           type: string
           description: Overrides the OCR prompt. Omit it to let the reader run its own OCR task. Apple
