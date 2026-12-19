@@ -2225,6 +2225,9 @@ pub extern fn antfly_storage_context_create(
 /// is idempotent and succeeds.
 pub extern fn antfly_storage_context_destroy(context: ?*anyopaque) callconv(.c) Status;
 /// Interrupt optional physical maintenance before the context owner joins its workers.
+/// Internal linked-kernel edge notification. A null callback detaches
+/// the matching target synchronously before the consumer may be destroyed.
+pub extern fn antfly_storage_context_checkpoint_relay(context: ?*anyopaque, target: *anyopaque, wake: ?*const fn (*anyopaque) callconv(.c) void) callconv(.c) Status;
 pub extern fn antfly_storage_context_stop_physical_maintenance(context: ?*anyopaque) callconv(.c) void;
 
 /// Attaches the process inference runtime borrowed by storage-owned managed
