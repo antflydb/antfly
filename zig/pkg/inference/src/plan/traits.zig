@@ -37,6 +37,12 @@ pub const Entry = struct {
     } = .ordinary,
     trace: ?[]const u8 = null,
     tensor: ?@import("ml").graph.calls.Instruction = null,
+    /// Exempts an entry `borrowsOperands` would otherwise catch by name
+    /// (its signature holds no host memory the segment arena would need to
+    /// copy; it returns a retained device view, refcounted the same as any
+    /// other tensor). Checked once by name instead of loosening the marker
+    /// list itself.
+    device_view: bool = false,
 };
 
 pub fn entry(comptime op: Op) Entry {
@@ -146,6 +152,14 @@ pub fn entry(comptime op: Op) Entry {
         .backendTraits => .{ .behavior = .query },
         .cacheWrite => .{ .behavior = .write },
         .copyElements => .{ .behavior = .write },
+        // `ElementViewRequest` holds a tensor and three scalars, nothing
+        // host-borrowed; Metal and CUDA both answer a device view that
+        // retains its own reference to the parent's backing (metal_tensor's
+        // `ref_count`, cuda_compute's `resident_references`/leases), so a
+        // parent freed later keeps the view's bytes alive and every
+        // existing "is this buffer uniquely owned" check before an in-place
+        // reuse already sees the extra reference and declines to reuse it.
+        .elementView => .{ .device_view = true },
         .gatedDeltaStep => .{ .behavior = .write },
         .kvCacheWrite => .{ .behavior = .write },
         .residentStage => .{ .behavior = .write },

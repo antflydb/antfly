@@ -2448,7 +2448,8 @@ fn classify(comptime op: Op) Class {
     const R = info.return_type.?;
     if (deferrable and (R == anyerror!void or R == anyerror!bool) and behavior == .write) return .effect;
     if (!resultSupported(Payload(R))) return .unsupported;
-    if (deferrable and (R == anyerror!CT or R == anyerror!?CT or isTensorStruct(Results(R))) and !traits.borrowsOperands(name)) return .lazy;
+    const exempt_view = comptime traits.entry(op).device_view;
+    if (deferrable and (R == anyerror!CT or R == anyerror!?CT or isTensorStruct(Results(R))) and (!traits.borrowsOperands(name) or exempt_view)) return .lazy;
     return .eager;
 }
 
@@ -3226,4 +3227,119 @@ test "hashOperand recurses into a nested plain struct so an embedded dynamic sca
         out.* = hasher.final();
     }
     try std.testing.expectEqual(hashes[0], hashes[1]);
+}
+
+test "elementView is exempt from the borrowed-operand check and defers like any device op" {
+    // ElementViewRequest holds a tensor and three scalars, nothing
+    // host-borrowed; its `device_view` trait exempts it from
+    // `borrowsOperands`'s name match on "View" without loosening that
+    // check for anything else.
+    try std.testing.expectEqual(Class.lazy, comptime classify(.elementView));
+}
+
+extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern fn unsetenv(name: [*:0]const u8) c_int;
+
+/// Metal's `fromFloat32Shape` keeps a tiny host array off the device unless
+/// asked, so `cb.elementView` (device-only on Metal and CUDA) has nothing
+/// to view. Force the upload for these synthetic fixtures; CUDA ignores
+/// the variable and always uploads.
+fn forceMetalFloat32Upload() void {
+    _ = setenv("ANTFLY_METAL_UPLOAD_FLOAT32_INPUTS", "1", 1);
+}
+fn restoreMetalFloat32Upload() void {
+    _ = unsetenv("ANTFLY_METAL_UPLOAD_FLOAT32_INPUTS");
+}
+
+fn checkElementViewSurvivesParentFree(cb: ops.ComputeBackend, _: ops.ComputeBackend) !void {
+    forceMetalFloat32Upload();
+    defer restoreMetalFloat32Upload();
+    const a = std.testing.allocator;
+    const plan = try PlanCompute.create(a, cb, .{});
+    defer plan.destroy();
+    const forward = plan.backend();
+    const forward_key: u64 = 0x454c454d454e5456; // "ELEMENTV", an arbitrary fixed key.
+
+    // First forward: make the parent through the plan itself (a Handle the
+    // plan owns, same as Inkling 2's own plan-local temporaries), view row
+    // 1, free the parent while the view is still the plan's only handle on
+    // that row, then read the view back. The view's node runs deferred at
+    // `plan.end()`, after the free above was only recorded (not yet asked
+    // of the backend) - so the parent's real tensor must still be
+    // materialized when the view's node actually runs.
+    plan.begin(forward_key);
+    const tensor = try forward.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &.{ 2, 4 });
+    const view = (try forward.elementView(&.{ .tensor = tensor, .first = 4, .rows = 1, .cols = 4 })) orelse return error.UnsupportedOperation;
+    forward.free(tensor);
+    const first = try forward.toFloat32(view, a);
+    defer a.free(first);
+    forward.free(view);
+    try plan.end();
+    try std.testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8 }, first);
+
+    // Second forward, same key and the same host data: `fromFloat32Shape`
+    // hashes its host bytes into the signature (it is genuinely new data
+    // every call, not a dynamic scalar slot), so only a byte-identical
+    // repeat can match the first recording's guide. A guided replay must
+    // answer the same values as the first, unguided, recording did.
+    plan.begin(forward_key);
+    const second_tensor = try forward.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &.{ 2, 4 });
+    const second_view = (try forward.elementView(&.{ .tensor = second_tensor, .first = 4, .rows = 1, .cols = 4 })) orelse return error.UnsupportedOperation;
+    forward.free(second_tensor);
+    const second = try forward.toFloat32(second_view, a);
+    defer a.free(second);
+    forward.free(second_view);
+    try plan.end();
+    try std.testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8 }, second);
+    try std.testing.expect(plan.stats.guided_forwards >= 1);
+}
+
+// Native has no `elementView` (only Metal and CUDA implement it; see
+// `traits.zig`'s `device_view` comment), so only those two run here.
+
+test "elementView survives its parent being freed within the same plan forward, on Metal" {
+    try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkElementViewSurvivesParentFree);
+}
+
+test "elementView survives its parent being freed within the same plan forward, on CUDA" {
+    try @import("../ops/media_residency_test.zig").onCuda(@import("../ops/media_residency_test.zig").noWeights, checkElementViewSurvivesParentFree);
+}
+
+fn checkElementViewOrdersAroundCopyElements(cb: ops.ComputeBackend, _: ops.ComputeBackend) !void {
+    forceMetalFloat32Upload();
+    defer restoreMetalFloat32Upload();
+    const a = std.testing.allocator;
+    const parent = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &.{ 2, 4 });
+    defer cb.free(parent);
+    const plan = try PlanCompute.create(a, cb, .{ .adopt_foreign = true });
+    defer plan.destroy();
+    const forward = plan.backend();
+
+    // Both elementView and copyElements are deferred (`.lazy`/`.effect`):
+    // neither is a fusion or rewrite candidate (traits.fusion_rules and
+    // rewrites.zig name neither), so they keep the order they were called
+    // in. Read row 1 before the write, write row 0 from row 1's source
+    // data, then read row 0 - the second read must see the write, not
+    // whatever ran first inside the deferred segment.
+    plan.begin(0x454c454d454e5456);
+    const before_write = (try forward.elementView(&.{ .tensor = parent, .first = 4, .rows = 1, .cols = 4 })) orelse return error.UnsupportedOperation;
+    const before = try forward.toFloat32(before_write, a);
+    defer a.free(before);
+    forward.free(before_write);
+    if (!try forward.copyElements(&.{ .dst = parent, .dst_first = 0, .src = parent, .src_first = 4, .count = 4 })) return error.UnsupportedOperation;
+    const after_write = (try forward.elementView(&.{ .tensor = parent, .first = 0, .rows = 1, .cols = 4 })) orelse return error.UnsupportedOperation;
+    const after = try forward.toFloat32(after_write, a);
+    defer a.free(after);
+    forward.free(after_write);
+    try plan.end();
+    try std.testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8 }, before);
+    try std.testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8 }, after);
+}
+
+test "elementView keeps eager order around a copyElements write to the same parent, on Metal" {
+    try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkElementViewOrdersAroundCopyElements);
+}
+
+test "elementView keeps eager order around a copyElements write to the same parent, on CUDA" {
+    try @import("../ops/media_residency_test.zig").onCuda(@import("../ops/media_residency_test.zig").noWeights, checkElementViewOrdersAroundCopyElements);
 }
