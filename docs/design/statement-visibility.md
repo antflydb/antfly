@@ -1002,6 +1002,16 @@ the logical cover and must wait. Keep ordinary topology and definition
 edits fenced. Release the fence and remove the intent in the same write
 that activates the table.
 
+Activation may wait for a busy local Raft round within its existing
+operation deadline when it holds no frozen apply fence. Wait only for
+the mutex. Recheck the original term, placement, configuration and
+ordered receipt under their normal guards. A competing activation that
+already holds the protocol mutex keeps the nonblocking lock order.
+Query capture always tries once, then releases the cohort on contention.
+No mutex wait authorizes a replay of a proposal or a relaxation of proof
+requirements.
+
+
 An activation record cannot certify a query. It establishes the shared
 lineage once. Each subsequent statement selects a time from the owners'
 readable intervals without recording a query or a successful combination.

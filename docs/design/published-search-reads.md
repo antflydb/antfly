@@ -64,6 +64,20 @@ validation as separate gates.
 
 ## Release evidence and remaining cases
 
+- December 18, main after `2405faecf0`. The maintenance path was using
+  query-style try-locks during preflight, owner capture, placement
+  verification and installation. A single busy round could discard a
+  migration attempt or report an absent placement. Maintenance now
+  waits within its existing deadline. Frozen queries still never wait
+  for these locks. Run `zig build antfly-data-runtime-test -Dtest-filter="protocol preflight" -Dtest-filter="data raft apply defers refresh contention" -Dstrip=true -j1`
+  (7 passed). Both rerank tests passed. Five sequential fresh 3+3
+  clusters passed the paired election test on this binary. Seconds
+  from replicated topology to a proved read were 0.618, 0.596, 1.723,
+  1.686 and 1.707. Earlier strict runs took 22.270 and 50.554 s. This
+  establishes an improvement in this sample, without proving a unique
+  cause of the earlier 90 s miss. The separate scan 504 is open.
+
+
 - December 18, main after `b57f293cd8`. A 503 TopologyChanged with a
   catalog acknowledgment during admit now enters the existing bounded
   route refresh path. No owner handle exists at that point. Rejections

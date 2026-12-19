@@ -14711,16 +14711,35 @@ pub const DataServer = struct {
     }
 
     fn retainedStatementPlacement(ptr: *anyopaque, group_id: u64, proof: antfly.raft.ReadSafetyBarrier.FrozenProof) !?antfly.raft.ReadSafetyBarrier.Placement {
-        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        return statementPlacement(@ptrCast(@alignCast(ptr)), group_id, proof, null);
+    }
+
+    // A frozen query may hold an apply fence and must never wait for
+    // Raft. The maintenance driver has no such fence. Give it time to
+    // cross a busy Raft round instead of abandoning every earlier owner
+    // in the migration. No RPC, proof validation or proposal is retried.
+    fn statementLock(mutex: *std.atomic.Mutex, deadline: ?u64) !bool {
+        const until = deadline orelse return mutex.tryLock();
+        var delay: u64 = 50 * std.time.ns_per_us;
+        while (true) {
+            const now = platform_time.monotonicNs();
+            if (now >= until) return error.Timeout;
+            if (mutex.tryLock()) return true;
+            platform_time.sleepNs(@min(until - now, delay));
+            delay = @min(delay * 2, std.time.ns_per_ms);
+        }
+    }
+
+    fn statementPlacement(self: *DataServer, group_id: u64, proof: antfly.raft.ReadSafetyBarrier.FrozenProof, deadline: ?u64) !?antfly.raft.ReadSafetyBarrier.Placement {
         if (proof.local_mount == null or proof.applied_index == 0 or proof.term == 0) return null;
         const captured_catalog = proof.local_catalog orelse return null;
         const registration = self.store_registration orelse return null;
         const root = blk: {
-            if (!self.reporter_incarnation_mutex.tryLock()) return null;
+            if (!try statementLock(&self.reporter_incarnation_mutex, deadline)) return null;
             defer self.reporter_incarnation_mutex.unlock();
             break :blk self.replica_root_incarnation;
         };
-        if (root == 0 or !self.data_raft_mutex.tryLock()) return null;
+        if (root == 0 or !try statementLock(&self.data_raft_mutex, deadline)) return null;
         defer self.data_raft_mutex.unlock();
         const raft = self.data_raft orelse return error.NotLeader;
         const apply = self.data_raft_apply orelse return error.NotLeader;
@@ -14801,7 +14820,7 @@ pub const DataServer = struct {
     // under the actual configuration. Never perform RPCs under the Raft mutex.
     fn preflightStatementInstall(self: *DataServer, alloc: std.mem.Allocator, group: u64, deadline: u64) !DataRaftBatchProtocolPreflight {
         var plan = plan: {
-            if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+            if (!try statementLock(&self.data_raft_mutex, deadline)) return error.ReadUnavailable;
             defer self.data_raft_mutex.unlock();
             const raft = self.data_raft orelse return error.NotLeader;
             const host = raft.host.http_host.host;
@@ -14875,18 +14894,18 @@ pub const DataServer = struct {
         const fence = try self.statementGroupFence(a, table, group, deadline);
         if (fence.table_id != table_id or fence.statement_timeline != null) return error.InvalidTimelineOwner;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-        const before = try captureFrozenReadProof(self, group);
+        const before = try self.captureStatementProof(group, deadline);
         const apply = try self.readTransactionBarrier(group, deadline);
         if (apply.kernel_owner_source != owner) return error.InvalidTimelineOwner;
         const preflight = try self.preflightStatementInstall(a, group, deadline);
         {
-            if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+            if (!try statementLock(&self.data_raft_mutex, deadline)) return error.ReadUnavailable;
             defer self.data_raft_mutex.unlock();
             _ = try self.statementBarrierLocked(group, before);
             const status = self.data_raft.?.host.http_host.host.raftStatus(group) orelse return error.NotLeader;
             if (!preflight.admitsStatementInstall(dataRaftConfStateFingerprint(status.conf_state))) return error.UnsupportedRaftBatchProtocolVersion;
         }
-        const placement = try retainedStatementPlacement(self, group, before) orelse return error.InvalidTimelineOwner;
+        const placement = try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner;
         const until = owner.catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
         var descriptor = try owner.loadDescriptorWithDeadline(a, group, table, until);
         defer descriptor.deinit(a);
@@ -14924,7 +14943,7 @@ pub const DataServer = struct {
                 }, .{});
                 const local_deadline = self.dataRaftMonotonicNs() +| (deadline -| platform_time.monotonicNs());
                 const token = proposed: {
-                    if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+                    if (!try statementLock(&self.data_raft_mutex, deadline)) return error.ReadUnavailable;
                     defer self.data_raft_mutex.unlock();
                     var accepted: ?u64 = null;
                     try self.appendStatementInstallLocked(group, before, preflight, digest, bytes, local_deadline, &accepted);
@@ -14951,7 +14970,7 @@ pub const DataServer = struct {
         }
         const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
         const signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
-        if (!std.meta.eql(placement, try retainedStatementPlacement(self, group, before) orelse return error.InvalidTimelineOwner))
+        if (!std.meta.eql(placement, try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner))
             return error.InvalidTimelineOwner;
         if (platform_time.monotonicNs() >= deadline) return error.Timeout;
         return ActivationControl.OwnerProof.signPhase(digest, table_id, group, placement, binding.root, before.term, signer, drain);
@@ -15067,11 +15086,11 @@ pub const DataServer = struct {
         phase = .route;
         const fence = try self.projectStatementGroupFence(alloc, table, group, deadline, try intent.timeline());
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-        const before = try captureFrozenReadProof(self, group);
+        const before = try self.captureStatementProof(group, deadline);
         const apply = try self.readTransactionBarrier(group, deadline);
         if (apply.kernel_owner_source != owner) return error.InvalidTimelineOwner;
         const store = apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
-        const placement = try retainedStatementPlacement(self, group, before) orelse return error.InvalidTimelineOwner;
+        const placement = try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner;
         if (!std.meta.eql(placement, range.placement)) return error.InvalidTimelineOwner;
         const until = owner.catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
         phase = .descriptor;
@@ -15098,7 +15117,7 @@ pub const DataServer = struct {
             if (!std.meta.eql(try current.digest(alloc), digest)) return error.InvalidTableTransitionFence;
             phase = .propose;
             const token = proposed: {
-                if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+                if (!try statementLock(&self.data_raft_mutex, deadline)) return error.ReadUnavailable;
                 defer self.data_raft_mutex.unlock();
                 var accepted: ?u64 = null;
                 try self.appendStatementInstallLocked(group, before, preflight, digest, bytes, local_deadline, &accepted);
@@ -15116,7 +15135,7 @@ pub const DataServer = struct {
             return error.InvalidTimelineOwner;
         const ack = try ActivationControl.Ack.recover(alloc, intent, digest, &record.value, placement, verifier, signer);
         if (platform_time.monotonicNs() >= deadline) return error.Timeout;
-        if (!std.meta.eql(placement, try retainedStatementPlacement(self, group, before) orelse return error.InvalidTimelineOwner))
+        if (!std.meta.eql(placement, try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner))
             return error.InvalidTimelineOwner;
         return ack;
     }
@@ -15173,7 +15192,10 @@ pub const DataServer = struct {
     }
 
     fn captureFrozenReadProof(ptr: *anyopaque, group_id: u64) !antfly.raft.ReadSafetyBarrier.FrozenProof {
-        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        return captureStatementProof(@ptrCast(@alignCast(ptr)), group_id, null);
+    }
+
+    fn captureStatementProof(self: *DataServer, group_id: u64, deadline: ?u64) !antfly.raft.ReadSafetyBarrier.FrozenProof {
         if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
             .mounted => |mounted| {
                 const barrier = mounted.readSafetyBarrier();
@@ -15184,7 +15206,7 @@ pub const DataServer = struct {
         };
         // Never wait for a Raft owner which may itself be waiting for the
         // caller's frozen apply lock. Failure releases the capture immediately.
-        if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+        if (!try statementLock(&self.data_raft_mutex, deadline)) return error.ReadUnavailable;
         defer self.data_raft_mutex.unlock();
         return self.captureFrozenReadProofLocked(group_id);
     }
@@ -59675,6 +59697,17 @@ fn consumerTests() type {
                 try std.testing.expectEqual(.unavailable, missing.failure);
                 try std.testing.expectEqualSlices(usize, &.{ 3, 3, 2 }, &fake.probes);
             }
+        }
+
+        test "statement protocol preflight distinguishes busy frozen captures from bounded maintenance" {
+            var mutex: std.atomic.Mutex = .unlocked;
+            try std.testing.expectError(error.Timeout, DataServer.statementLock(&mutex, 0));
+            try std.testing.expect(try DataServer.statementLock(&mutex, null));
+            try std.testing.expect(!try DataServer.statementLock(&mutex, null));
+            try std.testing.expectError(error.Timeout, DataServer.statementLock(&mutex, platform_time.monotonicNs() + std.time.ns_per_ms));
+            mutex.unlock();
+            try std.testing.expect(try DataServer.statementLock(&mutex, platform_time.monotonicNs() + std.time.ns_per_s));
+            mutex.unlock();
         }
 
         test "statement decision protocol preflight reuses votes only across same-owner progress" {
