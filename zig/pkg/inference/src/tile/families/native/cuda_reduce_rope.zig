@@ -22,14 +22,7 @@ pub const source_0 =
     \\
 ;
 
-pub const source_1 =
-    \\extern "C" __global__ void antfly_qwen3vl_mrope_f32(ANTFLY_CUDA_QWEN3VL_MROPE_F32_PARAMS) {
-    \\    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    \\    unsigned int total = total_chunks * head_dim;
-    \\    if (idx >= total) return;
-    \\
-    \\    unsigned int chunk = idx / head_dim;
-    \\    unsigned int d = idx - chunk * head_dim;
+pub const mrope_phase =
     \\    unsigned int rotary_pairs = head_dim / 2u;
     \\    unsigned int pair = d < rotary_pairs ? d : d - rotary_pairs;
     \\    unsigned int axis = 0u;
@@ -43,6 +36,17 @@ pub const source_1 =
     \\    float exponent = (2.0f * (float)pair) / (float)head_dim;
     \\    float frequency = 1.0f / powf(theta, exponent);
     \\    float angle = (float)position * freq_scale * frequency;
+;
+
+pub const source_1 =
+    \\extern "C" __global__ void antfly_qwen3vl_mrope_f32(ANTFLY_CUDA_QWEN3VL_MROPE_F32_PARAMS) {
+    \\    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    \\    unsigned int total = total_chunks * head_dim;
+    \\    if (idx >= total) return;
+    \\
+    \\    unsigned int chunk = idx / head_dim;
+    \\    unsigned int d = idx - chunk * head_dim;
+++ "\n" ++ mrope_phase ++ "\n" ++
     \\    dst[idx] = antfly_qwen3vl_rotate(input, chunk * head_dim, pair, rotary_pairs, d, angle);
     \\}
     \\

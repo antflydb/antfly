@@ -307,6 +307,10 @@ fn loadPreferredWithArtifactsImpl(
         }
         // GLiDE decoders require Metal or CUDA. Skip CPU backends before artifact
         // verification and load admission reserve their weights.
+        if (man.decider_joint and backend != .cuda) {
+            rememberPreferredLoadError(&first_err, error.UnsupportedGlideBackend);
+            continue;
+        }
         if (man.glide_midloop and backend != .cuda) {
             rememberPreferredLoadError(&first_err, error.UnsupportedGlideLoopedCheckpoint);
             continue;
@@ -759,7 +763,8 @@ pub const ComponentConstruction = struct {
         if (adapter) |selected| try self.artifacts().verifyPath(selected.weights);
         if (man.glide_declared) if (man.config_path) |config| if (std.fs.path.dirname(config)) |root| {
             const glide_mod = @import("glide.zig");
-            for ([_][]const u8{ glide_mod.readout_file, glide_mod.decision_config_file }) |name| {
+            const files = [_][]const u8{ glide_mod.readout_file, glide_mod.decision_config_file, glide_mod.joint_config_file };
+            for (files[0..if (man.decider_joint) @as(usize, 3) else 2]) |name| {
                 const path = try std.fs.path.join(self.artifacts().allocator, &.{ root, name });
                 defer self.artifacts().allocator.free(path);
                 try self.artifacts().verifyPath(path);

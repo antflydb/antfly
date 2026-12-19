@@ -1155,10 +1155,13 @@ pub const RunGatedFfnResidualRequest = struct {
     planned_layer_contract: PlannedLayerContract = .{},
 };
 
-/// Backend-owned gated FFN without a residual epilogue. This is useful for
-/// parallel/shared-expert branches whose post norm and residual are applied
-/// only after multiple branches have been combined.
+/// Bias-free gated FFN. By default it returns the projection alone, including
+/// for parallel branches whose residual is applied after combining them.
 pub const GatedFfnNoBiasRequest = struct {
+    /// When present, project RMSNorm(input, weight + offset) and add the
+    /// original input after the down projection. Decline the entire request
+    /// if either boundary cannot be honored.
+    pre_norm_residual: ?InputNorm = null,
     input: CT,
     gate_weight: CT,
     up_weight: CT,
@@ -1167,6 +1170,8 @@ pub const GatedFfnNoBiasRequest = struct {
     hidden_size: usize,
     intermediate_size: usize,
     activation: DecoderRuntimeActivationKind,
+
+    pub const InputNorm = struct { weight: CT, eps: f32, offset: f32 = 0 };
 };
 
 pub const RunAttentionRequest = struct {

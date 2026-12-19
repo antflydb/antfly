@@ -50,12 +50,30 @@ def check(code):
         raise RuntimeError(f"NVRTC {code}: {log.value.decode()}")
 
 
+program_source = source.read_bytes()
+if a.kernel == "glide_delta":
+    # Generate both schedules for each grouped value-to-key ratio.
+    for ratio in (3, 2):
+        for phase, body in (
+            ("prepare", "prepare_delta_chunk"),
+            ("scan", "scan_delta_chunks"),
+        ):
+            program_source += (
+                f'extern "C" __global__ void grouped_delta_{phase}_f16_k128_chunk32_g{ratio}(GlideDeltaParams p) {{\n'
+                f"    {body}<{ratio}>(p);\n}}\n"
+            ).encode()
+
+        program_source += (
+            f'extern "C" __global__ void grouped_delta_fused_f16_k128_chunk16_g{ratio}(GlideDeltaParams p) {{\n'
+            f"    grouped_delta::grouped_delta_chunk16<{ratio}>(p);\n}}\n"
+        ).encode()
+
 major, minor = c.c_int(), c.c_int()
 check(lib.nvrtcVersion(c.byref(major), c.byref(minor)))
 assert (major.value, minor.value) == (12, 8), "use NVRTC 12.8"
 check(
     lib.nvrtcCreateProgram(
-        c.byref(program), source.read_bytes(), f"{a.kernel}.cu".encode(), 0, None, None
+        c.byref(program), program_source, f"{a.kernel}.cu".encode(), 0, None, None
     )
 )
 try:
@@ -72,7 +90,7 @@ try:
         root / "families/qwen35/glide" / f"{a.kernel.removeprefix('glide_')}.ptx"
     ).write_bytes(
         b"// source-sha256: "
-        + hashlib.sha256(source.read_bytes()).hexdigest().encode()
+        + hashlib.sha256(program_source).hexdigest().encode()
         + b"\n"
         + out.value.rstrip()
         + b"\n"

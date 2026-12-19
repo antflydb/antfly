@@ -162,7 +162,7 @@ pub fn cudaProfileForArch(
             else
                 null,
             .qwen3_5 => if (model_manifest.glide_declared and !model_manifest.glide_unsupported and
-                model_manifest.glide_backbone == .decoder and glideDecoderGeometrySupported(cfg))
+                model_manifest.glide_backbone == .decoder and glideDecoderGeometrySupported(cfg, model_manifest.decider_joint))
                 .lightonocr3
             else if (task == .generic and model_manifest.isLightOnOcr3() and
                 cfg.hasQwen35VisionArchitectureContract() and
@@ -178,15 +178,19 @@ pub fn cudaProfileForArch(
     };
 }
 
-fn glideDecoderGeometrySupported(cfg: gpt_mod.Config) bool {
+fn glideDecoderGeometrySupported(cfg: gpt_mod.Config, joint: bool) bool {
     if (cfg.headDim() != 256 or cfg.qwen35_linear_num_key_heads != 16 or
         cfg.qwen35_linear_key_head_dim != 128 or cfg.qwen35_linear_value_head_dim != 128 or
         cfg.qwen35_linear_conv_kernel_dim != 4) return false;
     return switch (cfg.num_hidden_layers) {
-        24 => cfg.num_attention_heads == 8 and cfg.effectiveKVHeads() == 2 and
+        24 => !joint and cfg.num_attention_heads == 8 and cfg.effectiveKVHeads() == 2 and
             cfg.qwen35_linear_num_value_heads == 16 and
             ((cfg.hidden_size == 1024 and cfg.intermediate_size == 3584) or
                 (cfg.hidden_size == 2048 and cfg.intermediate_size == 6144)),
+        32 => joint and cfg.num_attention_heads == 16 and cfg.effectiveKVHeads() == 4 and
+            cfg.qwen35_linear_num_value_heads == 32 and cfg.hidden_size == 2560 and
+            cfg.intermediate_size == 9216 and cfg.qwen35_has_linear_attention and
+            cfg.qwen35_full_attention_interval == 4 and !cfg.usesMoe(),
         64 => cfg.num_attention_heads == 24 and cfg.effectiveKVHeads() == 4 and
             cfg.qwen35_linear_num_value_heads == 48 and cfg.hidden_size == 5120 and
             cfg.intermediate_size == 17408 and cfg.qwen35_has_linear_attention and
@@ -901,7 +905,9 @@ pub fn prepareWithOptions(
     if (options.glide_nf4 and !model_manifest.glide_declared) return error.ExpectedGlideModel;
     const glide_fp32 = model_manifest.glide_declared and platform.env.getenvBool("ANTFLY_GLIDE_CUDA_FP32");
     cuda_compute.glide.cuda = model_manifest.glide_declared;
-    cuda_compute.glide.stream_mapped_upload = c_file.supports_posix_file_advice and model_manifest.glide_midloop and !glide_fp32;
+    cuda_compute.glide.grouped_chunk16 = model_manifest.decider_joint and
+        cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
+    cuda_compute.glide.stream_mapped_upload = c_file.supports_posix_file_advice and (model_manifest.glide_midloop or model_manifest.decider_joint) and !glide_fp32;
     // Long 27B prompts alternate 4,096-row FFN tiles with the grouped
     // recurrent and attention activations. Publish the configured maximum
     // to the managed retention quota; shorter requests use its usual limit.
@@ -1108,6 +1114,9 @@ pub fn prepareWithOptions(
     // Artifact preparation has never been tokenizer-sealed. Publication must
     // independently seal the target owner after parsing its tokenizer snapshot.
     var resolved_arch_config = host_weights_owner.architecture;
+    // Qwen3_5Model saves the bare language_model, without the generation wrapper.
+    if (model_manifest.decider_joint and resolved_arch_config == .gpt)
+        resolved_arch_config.gpt.weight_prefix = "language_model";
     const recurrent_execution: ?qwen35_execution.Decision = if (resolved_arch_config == .gpt and
         resolved_arch_config.gpt.isQwen35() and resolved_arch_config.gpt.qwen35_has_linear_attention)
     blk: {
@@ -1125,6 +1134,21 @@ pub fn prepareWithOptions(
         break :blk decision;
     } else null;
     const glide_head = try host_weights.loadGlideHead(allocator, model_manifest, model_path, resolved_arch_config, .cuda);
+    errdefer if (glide_head) |head| host_weights.destroyGlideHead(allocator, head);
+    if (glide_head) |head| if (head.config.joint) {
+        const glide = @import("glide.zig");
+        if (cuda_compute.resident_weights.contains(glide.readout_weight)) return error.InvalidGlideReadout;
+        const tensor = Tensor{
+            .name = glide.readout_weight,
+            .data = std.mem.sliceAsBytes(head.readout),
+            .dtype = .f32,
+            .shape = &.{ glide.max_options, @intCast(head.hidden_size) },
+            .allocator = allocator,
+            .owns_data = false,
+            .owns_shape = false,
+        };
+        try cuda_compute.insertWeightFromTensor(try allocator.dupe(u8, glide.readout_weight), &tensor);
+    };
     return .{
         .allocator = allocator,
         .glide_head = glide_head,

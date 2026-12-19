@@ -868,7 +868,7 @@ const GlideCudaWeightInventory = struct {
 /// The 27B CUDA uploader keeps BF16 matrices at two bytes per element and
 /// widens vectors. The bound covers both packed and per-tensor upload paths.
 fn glideDecoderCudaLoadPlan(man: manifest_mod.ModelManifest) !?ModelLoadAdmissionPlan {
-    if (!man.glide_midloop or man.glide_unsupported or man.nativeCompanion() != .none or
+    if ((!man.glide_midloop and !man.decider_joint) or man.glide_unsupported or man.nativeCompanion() != .none or
         @import("antfly_platform").env.getenvBool("ANTFLY_GLIDE_CUDA_FP32")) return null;
     var inventory: GlideCudaWeightInventory = .{};
     var budget = GlideCudaWeightInventory.metadata_budget;

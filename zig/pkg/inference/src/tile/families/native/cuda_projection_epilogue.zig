@@ -86,3 +86,27 @@ pub const source_0 = program.render(
     .bias = expr(f.acc.plus(.bias), "partial[r][c][0]", "bias[col]", "", ""),
     .gelu = expr(tile.native_math.activation(.gelu, .left_associated).expr, "y", "", "", ""),
 });
+
+// A dense pair publishes one compact or strided operand of the next GEMM.
+// Keep SiLU and the product in F32 until the final storage conversion.
+pub const gated = struct {
+    const product = expr(f.acc.siluOf().times(.gate), "g", "", "up[i]", "");
+    pub const source_0 = program.render(
+        \\extern "C" __global__ void lighton_silu_up_bf16(
+        \\    unsigned short* out,const float* gate,const float* up,unsigned count) {
+        \\    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count)return;
+        \\    const float g=gate[i];
+        \\    const float value={{product}};
+        \\    out[i]=lighton_activation_bf16(value);
+        \\}
+        \\extern "C" __global__ void antfly_silu_product_strided_f16(
+        \\    half* out,const float* gate,const float* up,unsigned cols,unsigned stride) {
+        \\    const unsigned col=blockIdx.x*blockDim.x+threadIdx.x;
+        \\    if(col>=cols)return;
+        \\    const unsigned i=blockIdx.y*cols+col;
+        \\    const float g=gate[i];
+        \\    out[blockIdx.y*stride+col]=__float2half_rn({{product}});
+        \\}
+        \\
+    , .{ .product = product });
+};

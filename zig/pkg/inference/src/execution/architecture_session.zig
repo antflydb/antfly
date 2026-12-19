@@ -8524,7 +8524,8 @@ const destroyGlideHead = host_weights.destroyGlideHead;
 
 /// GLiDE readout run: right-padded `input_ids`/`attention_mask` [B, T] and a
 /// row-local `readout_index` [B] -> `logits` [B, 255]. The backbone returns
-/// only the B readout rows; the 255-way readout runs on the host.
+/// only the B readout rows for GLiDE. Joint Decider consumes [B,Q] marker
+/// positions and returns [B*Q,255] CUDA-projected logits in item-major order.
 fn runGlideReadout(
     self: *ArchSession,
     cb: *ops.ComputeBackend,
@@ -8559,14 +8560,18 @@ fn runGlideReadout(
     const index_tensor = index_input orelse return error.MissingInputs;
     if (ids_tensor.dtype != .i64 or mask_tensor.dtype != .i64 or index_tensor.dtype != .i64 or
         ids_tensor.shape.len != 2 or !std.mem.eql(i64, ids_tensor.shape, mask_tensor.shape) or
-        index_tensor.shape.len != 1 or index_tensor.shape[0] != ids_tensor.shape[0] or
+        index_tensor.shape.len != @as(usize, if (head.config.joint) 2 else 1) or index_tensor.shape[0] != ids_tensor.shape[0] or
         ids_tensor.shape[0] <= 0 or ids_tensor.shape[1] <= 0)
         return error.InvalidInputShape;
     const batch: usize = @intCast(ids_tensor.shape[0]);
     const seq_len: usize = @intCast(ids_tensor.shape[1]);
     const token_count = std.math.mul(usize, batch, seq_len) catch return error.InvalidInputShape;
-    if (ids_tensor.data.len != token_count * @sizeOf(i64) or mask_tensor.data.len != token_count * @sizeOf(i64) or
-        index_tensor.data.len != batch * @sizeOf(i64) or !ids_tensor.isAlignedFor(i64) or
+    if (head.config.joint and (image_count != 0 or index_tensor.shape[1] <= 0 or index_tensor.shape[1] > seq_len))
+        return error.InvalidInputShape;
+    const questions: usize = if (head.config.joint) @intCast(index_tensor.shape[1]) else 1;
+    const rows = batch * questions;
+    if (token_count > std.math.maxInt(usize) / @sizeOf(i64) or ids_tensor.data.len != token_count * @sizeOf(i64) or mask_tensor.data.len != token_count * @sizeOf(i64) or
+        index_tensor.data.len != rows * @sizeOf(i64) or !ids_tensor.isAlignedFor(i64) or
         !mask_tensor.isAlignedFor(i64) or !index_tensor.isAlignedFor(i64))
         return error.InvalidInputShape;
     if (seq_len > head.config.max_len) return error.GlidePromptTooLong;
@@ -8576,19 +8581,27 @@ fn runGlideReadout(
     const real_tokens = try countRightPaddedTokens(attention_mask, batch, seq_len);
     for (readout_index, 0..) |index, row| {
         if (index < 0 or index >= @as(i64, @intCast(seq_len))) return error.InvalidGlideReadoutIndex;
-        if (attention_mask[row * seq_len + @as(usize, @intCast(index))] != 1) return error.InvalidGlideReadoutIndex;
+        const at = (row / questions) * seq_len + @as(usize, @intCast(index));
+        if (attention_mask[at] != 1 or (head.config.joint and input_ids[at] != glide_mod.marker_id)) return error.InvalidGlideReadoutIndex;
     }
 
-    const hidden_rows = try glideReadoutRows(self, cb, allocator, input_ids, attention_mask, .{ batch, seq_len, real_tokens }, readout_index, images[0..image_count], false);
-    defer allocator.free(hidden_rows);
-    glide_mod.trace.mark("backbone forward");
     const result = try allocator.alloc(Tensor, 1);
     errdefer allocator.free(result);
-    const logits = try allocator.alloc(f32, batch * glide_mod.max_options);
+    const logits = if (head.config.joint) blk: {
+        if (self.arch_config != .gpt) return error.UnsupportedGlideBackbone;
+        break :blk try glide_decoder.jointLogits(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, batch, seq_len, readout_index);
+    } else blk: {
+        const hidden_rows = try glideReadoutRows(self, cb, allocator, input_ids, attention_mask, .{ batch, seq_len, real_tokens }, readout_index, images[0..image_count], false);
+        defer allocator.free(hidden_rows);
+        glide_mod.trace.mark("backbone forward");
+        const values = try allocator.alloc(f32, batch * glide_mod.max_options);
+        errdefer allocator.free(values);
+        try head.apply(hidden_rows, batch, values);
+        break :blk values;
+    };
     errdefer allocator.free(logits);
-    try head.apply(hidden_rows, batch, logits);
     glide_mod.trace.mark("readout head");
-    result[0] = try Tensor.initFloat32Owned(allocator, "logits", &.{ @intCast(batch), @intCast(glide_mod.max_options) }, logits);
+    result[0] = try Tensor.initFloat32Owned(allocator, "logits", &.{ @intCast(rows), @intCast(glide_mod.max_options) }, logits);
     return result;
 }
 
@@ -10512,6 +10525,13 @@ fn archRunGeometry(ptr: *anyopaque, inputs: @import("../backends/session.zig").S
     var workspace_bytes: usize = 0;
     if (self.glide_head != null) {
         var geometry = try glideRunGeometry(self, batch, input_seq);
+        if (self.glide_head.?.config.joint) {
+            const indices = inputs.named("readout_index") orelse return error.MissingInputs;
+            if (indices.shape.len != 2 or indices.shape[0] != batch or indices.shape[1] <= 0 or indices.shape[1] > input_seq)
+                return error.InvalidInputShape;
+            const count = try std.math.mul(usize, batch, @intCast(indices.shape[1]));
+            geometry.output_bytes = try std.math.add(usize, try std.math.mul(usize, count, glide_mod.max_options * @sizeOf(f32)), 2 * @sizeOf(i64));
+        }
         for (glide_decoder.image_names) |name| {
             const image = inputs.named(name) orelse break;
             if (self.backend_type != .cuda or self.arch_config != .gpt) return error.UnsupportedGlideImages;
@@ -10900,11 +10920,12 @@ test "native CLIP and CLAP expose separate text invocation and modality discover
 
 fn archInputInfo(ptr: *anyopaque) []const TensorInfo {
     const self: *ArchSession = @ptrCast(@alignCast(ptr));
-    if (self.glide_head != null) return &.{
-        .{ .name = "input_ids", .dtype = .i64, .shape = &.{ -1, -1 } },
-        .{ .name = "attention_mask", .dtype = .i64, .shape = &.{ -1, -1 } },
-        .{ .name = "readout_index", .dtype = .i64, .shape = &.{-1} },
-    };
+    if (self.glide_head) |head| {
+        const ids = TensorInfo{ .name = "input_ids", .dtype = .i64, .shape = &.{ -1, -1 } };
+        const mask = TensorInfo{ .name = "attention_mask", .dtype = .i64, .shape = &.{ -1, -1 } };
+        if (head.config.joint) return &.{ ids, mask, .{ .name = "readout_index", .dtype = .i64, .shape = &.{ -1, -1 } } };
+        return &.{ ids, mask, .{ .name = "readout_index", .dtype = .i64, .shape = &.{-1} } };
+    }
     if (isPackedLaya(self)) return &@import("../architectures/laya_packed.zig").inputs_info;
     if (self.arch_config == .modern_bert and self.arch_config.modern_bert.laya != null) return &.{
         .{ .name = "input_ids", .dtype = .i64, .shape = &.{ -1, -1 } },
