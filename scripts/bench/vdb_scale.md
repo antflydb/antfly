@@ -9070,10 +9070,25 @@ read cap and `--recovery-audit vectors`. Use the shipping arm as control.
 Run this command on the two completed directories.
 
 ```sh
-python3 vdb_lifecycle_report.py shipping broad_plan
+python3 vdb_lifecycle_report.py shipping legacy_checkpoint
 ```
 
-Compare `broad_plan` with `adaptive_checkpoint` in separate matched pairs.
+Shipping now uses the combined checkpoint policy. Eligible sustained
+WAL checkpoints with at least 75% of scan keys changed can rewrite the
+native base sequentially. Other eligible Linux checkpoints can use planned
+reads. The existing WAL thresholds, forced work and row-delta exclusions
+still apply. To restore the prior policy, leave adaptive mode off and set
+both `ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE=0` and
+`ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN=0`. Each switch also works alone.
+
+The shipping arm passes no overrides. On this build, `broad_plan` explicitly
+selects the same two defaults. Use `legacy_checkpoint` for the former
+defaults and `broad` or `checkpoint_plan` to isolate each feature. The
+report measures the second arm relative to shipping, so a positive latency
+change for legacy means shipping was faster. Use the original driver and
+binary to reproduce historical four-arm comparisons.
+
+Compare `adaptive_checkpoint` against shipping in another matched pair.
 The adaptive arm estimates full rewrite time from retained bytes and
 observed full-build throughput. It estimates delta time from WAL bytes
 and observed delta service time. Samples include reader preparation and
@@ -9090,7 +9105,7 @@ active queries or queued reads. The planner reuses the shared try-lock.
 Use `adaptive_isolated` to add storage admission and scan rotation,
 then `adaptive_protected` to additionally test the existing 256 MiB
 hot posting setting. The normal cold sequential output policy stays
-in place. No new policy is enabled by default.
+in place. Adaptive selection, isolation and residency remain opt-in.
 
 The driver samples file allocation by inode at progress observations.
 Peaks are lower bounds. Linked bytes include both tables. Posting bytes

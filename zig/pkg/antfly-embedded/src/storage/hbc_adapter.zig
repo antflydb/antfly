@@ -13679,7 +13679,7 @@ pub const HBCIndex = struct {
             self.resource_manager != null and !self.resource_manager.?.dense_posting_row_deltas;
         const broad_eligible = layout_eligible and broadPostingOverlay(source_generation);
         // A flat base can stream a full rewrite without walking a patch chain.
-        // Keep the experiment independent of idle, repair and row-native work.
+        // The additional flat-base experiment remains opt-in.
         const flat_eligible = layout_eligible and trigger == .wal and RewriteWindow.flatBand(
             source_generation.search_view.node_count,
             source_generation.changed_scan_keys,
@@ -13693,7 +13693,7 @@ pub const HBCIndex = struct {
             std.log.info("dense adaptive checkpoint sequence={} pressure={s} choice={s} retained={} wal={} depth={}", .{ source_sequence, @tagName(pressure), @tagName(choice), posting_store.segment_bytes, source_wal_bytes, checkpoint.delta_segment_count });
             break :choose choice == .bootstrap or choice == .cheaper;
         } else (broad_eligible or (flat_eligible and experiments.enabled("ANTFLY_EXPERIMENT_FLAT_BASE_REWRITE"))) and
-            experiments.enabled("ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE");
+            experiments.enabledDefault("ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE", true);
         const kind = kind_override orelse if (broad)
             ExperimentalPostingCheckpointKind.full
         else if (would_append_delta)
@@ -13993,7 +13993,7 @@ pub const HBCIndex = struct {
         if (adaptive and build.kind != .compact_deltas)
             self.row_checkpoint_schedule.adaptive_cost.published(build.kind == .full, build.flattened_wal_bytes, result.segment_len, build.service_ns);
         self.row_checkpoint_schedule.broad_burst = if (build.kind == .full and
-            (adaptive or (experiments.enabled("ANTFLY_EXPERIMENT_COALESCE_BROAD") and experiments.enabled("ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE"))))
+            (adaptive or (experiments.enabled("ANTFLY_EXPERIMENT_COALESCE_BROAD") and experiments.enabledDefault("ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE", true))))
             RewriteWindow.BroadBurst.afterFull(posting_store.wal_generation, posting_store.wal_committed_bytes)
         else
             .{};
@@ -17051,9 +17051,10 @@ pub const HBCIndex = struct {
         }
         defer if (window) |*w| w.deinit();
         const adaptive_pages = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_ADAPTIVE_CHECKPOINT");
+        // Plan remaining eligible Linux reads independently of the rewrite policy.
         const plan_pages = builtin.os.tag == .linux and !compact_deltas and !resident_only and
             pacing != null and window == null and
-            (adaptive_pages or @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN"));
+            (adaptive_pages or @import("dense_perf_experiments.zig").enabledDefault("ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN", true));
         var pages: CheckpointPagePlan = .{
             .adaptive = adaptive_pages,
             .plan = .{ .worker_alloc = alloc },
