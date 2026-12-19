@@ -3673,6 +3673,14 @@ fn resolveCoordinatorDecisionAfterFailureUntil(
     var attempts: usize = 1;
     var last_resolve_error = initial_resolve_error;
     var last_status_error: ?anyerror = null;
+    // Recovery proves only the durable decision. Re-entering an enrichment
+    // wait here can block on a follower that cannot resolve until we confirm
+    // this commit. Keep all decision fields and fences intact. The caller
+    // reports the original visibility failure even after confirmation.
+    var confirmation = decision;
+    if (isPostCommitVisibilityError(initial_resolve_error) and
+        (decision.sync_level == .enrichments or decision.sync_level == .full_index))
+        confirmation.sync_level = .write;
     while (true) {
         // A stale leader can consume the entire recovery budget waiting for
         // a read index. Leave time for one idempotent resolve and a fresh
@@ -3715,7 +3723,7 @@ fn resolveCoordinatorDecisionAfterFailureUntil(
             @min(deadline_ns, platform_time.monotonicNs() +| coordinator_first_retry_ns)
         else
             deadline_ns;
-        worker.resolveGroupUntil(alloc, participant.group_id, participant.table_name, decision, retry_deadline) catch |retry_err| {
+        worker.resolveGroupUntil(alloc, participant.group_id, participant.table_name, confirmation, retry_deadline) catch |retry_err| {
             last_resolve_error = retry_err;
             const now_ns = platform_time.monotonicNs();
             if (now_ns < deadline_ns) sleepNs(@min(coordinator_resolution_retry_ns, deadline_ns - now_ns));
@@ -7779,8 +7787,9 @@ fn consumerTests() type {
                     try std.testing.expectEqual(db_mod.types.TxnStatus.committed, req.status);
                     try std.testing.expectEqual(@as(u64, 0), req.topology_epoch);
                     try std.testing.expectEqual(@as(u64, 10_001), req.commit_version);
-                    try std.testing.expectEqual(if (self.lose_retry) db_mod.types.SyncLevel.enrichments else db_mod.types.SyncLevel.write, req.sync_level);
-                    if (self.lose_retry) return error.EnrichmentRetryInProgress;
+                    try std.testing.expectEqual(db_mod.types.SyncLevel.write, req.sync_level);
+                    try std.testing.expectEqualDeep(try parseTxnIdHex("00112233445566778899aabbccddeeff"), req.txn_id);
+                    if (self.lose_retry) return error.RaftBatchWriteOutcomeUnknown;
                 }
                 fn status(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId) !db_mod.types.TxnStatus {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -9881,6 +9890,7 @@ fn consumerTests() type {
                 acknowledgement_calls: usize = 0,
                 coordinator_resolve_calls: usize = 0,
                 coordinator_retry_sync_level: ?db_mod.types.SyncLevel = null,
+                follower_sync_level: ?db_mod.types.SyncLevel = null,
 
                 fn worker(self: *@This()) ParticipantWorker {
                     return .{ .ptr = self, .vtable = &.{
@@ -9905,7 +9915,8 @@ fn consumerTests() type {
                     if (group_id == 7001) {
                         self.coordinator_resolve_calls += 1;
                         if (self.retry_ambiguous_coordinator) {
-                            if (self.coordinator_resolve_calls == 1) return error.InjectedPostCommitAckFailure;
+                            if (self.coordinator_resolve_calls == 1)
+                                return self.post_commit_policy_failure orelse error.InjectedPostCommitAckFailure;
                             self.coordinator_retry_sync_level = req.sync_level;
                             self.first_committed = true;
                             return;
@@ -9915,6 +9926,7 @@ fn consumerTests() type {
                         if (self.worker_failure) return error.EnrichmentWorkerFailed;
                         return error.InjectedPostCommitAckFailure;
                     }
+                    self.follower_sync_level = req.sync_level;
                     if (self.second_conflict) return error.DecisionConflict;
                     if (self.follower_retry_pending) return error.EnrichmentRetryInProgress;
                     if (self.follower_transported_visibility_pending) return error.CommitVisibilityNotSatisfied;
@@ -10170,6 +10182,28 @@ fn consumerTests() type {
             try std.testing.expect(ambiguous == .committed);
             try std.testing.expectEqual(@as(?db_mod.types.SyncLevel, .write), recorder.coordinator_retry_sync_level);
             try std.testing.expectEqual(@as(usize, 0), recorder.abort_calls);
+
+            for ([_]db_mod.types.SyncLevel{ .enrichments, .full_index }) |level| {
+                recorder = .{ .retry_ambiguous_coordinator = true, .post_commit_policy_failure = error.EnrichmentRetryInProgress };
+                const deferred = try executeMultiTableCommitWithOptions(
+                    std.testing.allocator,
+                    FakeCatalog.iface(),
+                    recorder.worker(),
+                    ambiguous_txn_id,
+                    40_000,
+                    40_001,
+                    &.{.{ .table_name = "docs", .writes = &.{ .{ .key = "doc:a", .value = "{}" }, .{ .key = "doc:z", .value = "{}" } } }},
+                    level,
+                    null,
+                    .{ .report_post_commit_failure = false },
+                );
+                try std.testing.expect(deferred == .committed);
+                try std.testing.expect(deferred.committed.visibility_retry_pending);
+                try std.testing.expect(deferred.committed.visibility_pending);
+                try std.testing.expectEqual(@as(?db_mod.types.SyncLevel, .write), recorder.coordinator_retry_sync_level);
+                try std.testing.expectEqual(@as(?db_mod.types.SyncLevel, level), recorder.follower_sync_level);
+                try std.testing.expectEqual(@as(usize, 0), recorder.abort_calls);
+            }
         }
 
         test "distributed txn coordinator surfaces resolve decision conflicts deterministically" {
