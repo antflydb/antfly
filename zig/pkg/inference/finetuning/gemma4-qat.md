@@ -129,6 +129,4 @@ values, absolute error at most 1e-6 for the small linear STE test and 1e-5
 in mean held-out NLL for the fixture reload. These numerical checks are
 separate from the 0.01 NLL task-quality tolerance. This Gemma 4 recipe has no qualified
 accelerated path or accelerated tolerance. CUDA and Metal requests fail
-during planning. See [the separate GLiDE CUDA workflow](qat.md) for its
-supported targets and reload checks.
-
+during planning.

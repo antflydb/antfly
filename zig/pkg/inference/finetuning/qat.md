@@ -14,9 +14,6 @@ applied to an incompatible projection.
 | [Gemma 4 recipe](gemma4-qat.md) | Exact dense text projections | Standalone merged GGUF and floating-point checkpoint |
 | [EmbeddingGemma2 CUDA](resident-qat.md) | 168 encoder matrices and embedding projection | Packed replacements and native BF16 export |
 | [Inkling 2 Mini CUDA](resident-qat.md) | 96 attention projections and vocabulary head | Packed replacements and native BF16 merge |
-| `train-glide` decision LoRA | Final MLP, Wi/Wo on encoder or gate/up/down on decoder | `merge-glide` writes a dense checkpoint and packed replacement projections |
-| `train-glide` vision LoRA | Existing vision layer and module selection | Same merge command, BF16 expansion |
-| `train-glide` readout | Readout matrix | Expanded `readout.safetensors` and separate FP32 master |
 | `train-gliner2-autodiff` | Native encoder LoRA targets | FP32 adapters and packed replacement projections |
 | Zig `RealAutodiffTrainer` | All injected, shared-by-weight LoRA matrices | `exportQatProjections` writes packed replacements |
 | `train-gliner25` CUDA | FP32 LoRA targets, zero adapter dropout | PEFT bundle and packed replacements |
@@ -31,60 +28,7 @@ requires all-target fast arithmetic. Metal QAT remains unqualified.
 The projection-only `qat/projections.gguf` stores complete replacement
 matrices in checkpoint orientation, indexed by original parameter names.
 It needs the original unmodified weights for every other tensor. Never apply
-the adapter again to a replacement. GLiDE currently serves the expanded
-safetensors. The packed file alone cannot reduce the serving memory footprint.
-
-## Run GLiDE
-
-Start from an ordinary GLiDE job. For example, from `zig/pkg/inference`
-save this as `job.json` and edit the model path.
-
-```json
-{
-  "model_dir": "/models/GLiDE-2B",
-  "train_file": "testdata/finetune/glide/routing_train.jsonl",
-  "eval_file": "testdata/finetune/glide/routing_eval.jsonl",
-  "output_dir": "glide-qat",
-  "method": "lora",
-  "rank": 4,
-  "alpha": 3,
-  "batch_size": 8,
-  "epochs": 1,
-  "learning_rate": 0.001,
-  "qat": {"format": "q8_0", "start_step": 1}
-}
-```
-
-```sh
-zig build train-glide -Doptimize=ReleaseFast -Dcuda=true -Dmetal=false -- job.json
-zig build merge-glide -Doptimize=ReleaseFast -Dcuda=true -Dmetal=false -- /models/GLiDE-2B glide-qat glide-merged
-```
-
-Use fresh output directories. `start_step` counts completed optimizer updates
-and defaults to zero. Evaluation simulates deployment even before activation.
-Set `"mode": "ptq"` inside `qat` with start step zero for the same deployment
-after ordinary training. Omit `qat` for ordinary floating-point training and
-export. Combining QAT with NF4 QLoRA is rejected. The report's `quantization`
-describes the frozen base. `qat` and `qat_updates` describe the deployment
-simulation. These GLiDE jobs do not implement training-state resume.
-
-For GLiDE-27B vision training use `"target": "vision"` with `"method": "lora"`
-and JSONL records containing `image_paths`. For Q8_0 both QAT and the
-matched PTQ control default to last-block `mlp.linear_fc1` with 1,152 columns.
-For Q4_K the default is `merger.linear_fc2` with 4,608 input columns.
-The ordinary `mlp.linear_fc2` default has 4,304 input columns and cannot
-form whole 32-column blocks. Explicitly selecting it in a Q8_0 job fails
-before GPU loading. Use `vision_modules` and `vision_layers` to select
-other aligned projections. Decision LoRA can also consume image-conditioned
-features while keeping vision frozen.
-For `"method": "readout"`, use the exported `readout.safetensors` directly.
-The optimizer's unrounded matrix stays in `readout_master.safetensors`.
-
-The CUDA graph and optimizer remain on device. The reference implementation
-copies projection values and factors to the host for the exact merge and
-GGUF round trip, then uploads the updated operand. It adds synchronization
-and transfers per use. Vision can recompute a projection on backward.
-This path prioritizes numerical checks. It has no throughput qualification.
+the adapter again to a replacement.
 
 ## MoE training
 
@@ -202,21 +146,10 @@ cannot publish a QAT export.
 
 ```sh
 zig build test-qat -Dcuda=false -Dmetal=false -Doptimize=Debug --summary all
-zig build test-glide -Dcuda=false -Dmetal=false -Doptimize=Debug --summary all
-# Point these at built executables or use zig-out/bin defaults.
-TRAIN_GLIDE=/path/to/train-glide MERGE_GLIDE=/path/to/merge-glide \
-  scripts/qualify_glide_qat.sh /models/GLiDE-2B .zig-cache/verify-2b
 ```
 
-The script needs Bash, jq and sha256sum. It writes two complete merged
-checkpoints. It compares matched PTQ and QAT jobs, requires equal first
-loss and different subsequent trajectories and factors, then uses a fresh
-readout session's **initial** evaluation for each merged model. A preselected
-absolute NLL gap of 0.01 screens for reload errors. The three-update fixture
-does not measure model quality.
-
-Set `QAT_FORMAT=q4_k` when running `scripts/qualify_glide_qat.sh` or
-`scripts/test_gliner2_qat.sh` to exercise the alternate encoder.
+Set `QAT_FORMAT=q4_k` when running `scripts/test_gliner2_qat.sh` to exercise
+the alternate encoder.
 
 ## Single-device checks on GB10
 
@@ -225,10 +158,6 @@ optimizer steps on the checked-in small training records for each format.
 One query projection produced 626,816 bytes of Q8_0 GGUF or 331,904 bytes
 of Q4_K GGUF including the header. Resuming Q4_K after one microbatch
 reproduced the adapter, packed projection and checkpoint byte for byte.
-
-GLiDE-2B readout Q4_K finished three updates at global batch eight on
-the routing fixture. With one warm-up update and two simulated updates,
-held-out NLL moved from 1.13273 to 1.11711.
 
 Qwen4-35B-A3B-NVFP4 reused validated frozen features for eight supervised
 tokens. A three-step run with batch two, rank four and one warm-up update
@@ -260,8 +189,7 @@ reproduced the final state, metadata and 169-matrix GGUF byte for byte.
 
 ## Earlier Q8_0 results
 
-The CPU run passed 58 tests and skipped two CUDA checks. The CUDA run
-passed all 60 tests. The tests cover Gemma 4 checkpoint continuation
+The tests cover Gemma 4 checkpoint continuation
 and ordinary and simulated LoRA training on tiny BERT, DeBERTa, GLiNER2,
 Qwen2, LayoutLMv3 and ModernBERT fused-chunker fixtures. Each added
 fixture runs five updates, starts QAT after one update and checks a
@@ -277,55 +205,3 @@ The script rolls a completed job back to the last warm-up checkpoint. It
 checks the best-epoch metadata, the atomic switch to a new generation and
 byte equality of both adapters and packed projections. This fixture does
 not evaluate a full-size GLiNER2 dataset or end-to-end serving bundle.
-
-The GLiDE merge suite passed 20 tests with one optional external reference
-skipped. Single-GPU runs used an NVIDIA GB10, Nix Zig 0.17.0 ReleaseFast
-training, Debug merge and the checked-in routing data, 24 train and 12
-held-out examples. All jobs used rank 4, alpha 3, learning rate 0.001,
-batch 8 and one epoch. QAT ran on updates 2 and 3. The controls used
-ordinary updates and the same quantized export.
-
-| GLiDE | Packed projections, bytes | PTQ reload NLL | QAT reload NLL | Absolute QAT simulation gap | Correct for both |
-|---|---:|---:|---:|---:|---:|
-| 0.4B | 8,564,928 | 1.10544730 | 1.10544872 | 1.82e-6 | 5/12 |
-| 0.8B | 11,698,496 | 1.20509211 | 1.20503622 | 6.28e-6 | 1/12 |
-| 2B | 40,108,352 | 1.11896951 | 1.11897489 | 3.04e-6 | 4/12 |
-
-An independent offline unpack of all six projection files reproduced
-the FP16 dense exports byte for byte. The 0.4B readout also trained,
-saved distinct rounded and master weights, and passed its internal reload
-check. QAT and PTQ each got 3/12 correct. CUDA context creation initially
-ran out of memory on the shared GPU during a readout launch and the 2B
-reload. Serial retries passed. No performance or quality advantage is
-established by these runs.
-
-### GLiDE readout baseline
-
-On a separate full-batch 0.4B check, PTQ and QAT reported identical
-initial train and evaluation NLLs of 1.20327934 and 1.10518238. The first
-active CUDA QAT objective differed from the simulated training baseline
-by 1.14e-8. The first ordinary PTQ update used the floating-point master
-and scored 1.20357963.
-
-### GLiDE-27B vision
-
-On the same GPU, two EuroSAT training images and two separate evaluation
-images exercised the last vision block (26), `mlp.linear_fc1`, rank 4,
-alpha 3, learning rate 0.0001, batch 1 and one epoch. Both updates used
-QAT. The adapter factors were finite and the B factor had nonzero norm.
-Initial, final and reloaded evaluation all scored 2/2. The simulated final
-NLL was 0.08927737. After merging and loading the checkpoint into a new
-readout session, initial NLL was 0.09038557, an absolute gap of 0.00111.
-The 5,268,224-byte GGUF decoded to the same 4,958,208 BF16 weights as the
-merged checkpoint. This small test checks execution and reload only.
-
-To repeat with local images, use the job above with the vision settings
-and split sizes in this section, `"qat": {"format": "q8_0"}` and explicit
-`"vision_modules": ["mlp.linear_fc1"]`. After merging, change the method to
-`readout`, remove `target`, `vision_modules` and `qat`, and set `model_dir`
-to the merged directory and `output_dir` to a fresh directory. Compare
-`initial_eval` in the new report to `final_eval` in the vision report.
-
-The ReleaseFast vision run selected the projection explicitly. A subsequent
-Debug CLI build verified that requesting unaligned `mlp.linear_fc2` now
-fails during preflight. The native tests cover the default selection.

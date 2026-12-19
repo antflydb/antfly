@@ -244,13 +244,10 @@ test {
     _ = @import("finetune/qat_cuda_test.zig");
     _ = @import("finetune/qat_codec.zig");
     _ = @import("finetune/lora_merge.zig");
-    _ = finetune.glide_training;
-    _ = finetune.glide_merge;
     _ = finetune.gliner2_qat;
     _ = finetune.moe_qat;
     _ = @import("finetune/inkling2_training_state.zig");
     _ = @import("finetune/cuda_lora_checkpoint.zig");
-    _ = @import("finetune/glide_vision.zig");
     _ = @import("finetune/test/bert_integration_test.zig");
     _ = @import("finetune/test/qwen2_integration_test.zig");
     _ = @import("finetune/test/deberta_integration_test.zig");

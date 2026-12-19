@@ -10,8 +10,8 @@ See [Distributed CUDA training](distributed-cuda.md) for the native Zig launcher
 
 ## Quantization-aware training
 
-[Weight-only Q8_0 and Q4_K training](qat.md) covers GLiDE decision, vision and readout
-jobs, routed expert captures, MoE output heads, GLiNER2 and GLiNER2.5 CUDA.
+[Weight-only Q8_0 and Q4_K training](qat.md) covers
+routed expert captures, MoE output heads, GLiNER2 and GLiNER2.5 CUDA.
 [Resident CUDA Q8_0 and Q4_K training](resident-qat.md) covers EmbeddingGemma2 and
 Inkling 2 Mini, live packed expert training, matched PTQ controls, checkpoint resume and dense export.
 [Gemma 4 text LoRA for quantized GGUF](gemma4-qat.md) covers the native CPU recipe,

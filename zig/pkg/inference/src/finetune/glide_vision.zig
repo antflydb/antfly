@@ -168,15 +168,11 @@ const Adapter = struct {
     left: CT = undefined,
     right: CT = undefined,
     dense: ?CT = null,
-    simulate: bool = false,
-    format: @import("qat.zig").Format = .q8_0,
-    alpha: f32 = 1,
 
     fn factors(a: Adapter) Frame.Factors {
         return .{ .left = a.left, .right = a.right, .inputs = a.input, .outputs = a.output, .rank = a.rank, .scale = a.scale };
     }
     fn effective(a: Adapter, f: *Frame, base: CT) !CT {
-        if (a.simulate) return f.own(try @import("qat.zig").mergedOperand(f.d.compute.allocator, f.d.cb, base, a.left, a.right, .{ .name = a.name, .rows = a.output, .cols = a.input, .alpha = a.alpha, .rank = a.rank }, a.format, .bf16, false));
         return f.materialize(a.factors(), base);
     }
     fn accumulate(a: *Adapter, f: *Frame, x: CT, dy: CT, n: usize) !void {
@@ -506,30 +502,8 @@ const Job = struct {
     }
 };
 
-fn selectedModules(cfg: train.Config) []const []const u8 {
-    if (cfg.vision_modules.len != 0) return cfg.vision_modules;
-    // GLiDE-27B fc2 has 4304 input columns, fc1 has 1152 and
-    // the merger has 4608. Select a full-block default for each format.
-    if (cfg.qat) |q| return switch (q.format) {
-        .q4_k => &.{"merger.linear_fc2"},
-        .q8_0 => &.{"mlp.linear_fc1"},
-    };
-    return &.{"mlp.linear_fc2"};
-}
-
-pub fn preflightQat(a: A, io: std.Io, cfg: train.Config) !void {
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const tmp = arena.allocator();
-    const path = try std.fs.path.join(tmp, &.{ cfg.model_dir, "config.json" });
-    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, tmp, .limited(16 * 1024 * 1024));
-    const c = try @import("../models/gpt.zig").parseConfig(tmp, data);
-    _ = try targets(tmp, c, cfg);
-}
-
 fn targets(a: A, c: Model, cfg: train.Config) ![]Adapter {
-    const requested = selectedModules(cfg);
-    if (c.vision_num_hidden_layers == 0 or c.vision_hidden_size == 0 or c.vision_intermediate_size == 0) return error.UnsupportedGlideBackbone;
+    const requested = if (cfg.vision_modules.len == 0) @as([]const []const u8, &.{"mlp.linear_fc2"}) else cfg.vision_modules;
     const depth = c.vision_num_hidden_layers;
     const h: usize = c.vision_hidden_size;
     const m: usize = c.vision_intermediate_size;
@@ -539,7 +513,6 @@ fn targets(a: A, c: Model, cfg: train.Config) ![]Adapter {
     for ((if (cfg.vision_layers == .all) @as(usize, 0) else depth - 1)..depth + 1) |i| {
         for (modules, shapes, 0..) |name, shape, index| {
             if ((index >= 4) != (i == depth) or !contains(requested, name)) continue;
-            if (cfg.qat != null and shape[0] % cfg.qat.?.format.width() != 0) return error.UnalignedQatVisionProjection;
             if (cfg.rank > @min(shape[0], shape[1])) return error.InvalidGlideAdapterConfig;
             const path = if (i == depth) try std.fmt.allocPrint(a, "model.visual.{s}.weight", .{name}) else try std.fmt.allocPrint(a, "model.visual.blocks.{d}.{s}.weight", .{ i, name });
             try list.append(a, .{ .name = path, .input = shape[0], .output = shape[1], .rank = cfg.rank, .scale = cfg.alpha / @as(f32, @floatFromInt(cfg.rank)) });
@@ -651,14 +624,6 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
     const local = try tmp.alloc(Row, global.rows.len / world.size);
     for (local, 0..) |*r, i| r.* = global.rows[world.rank + i * world.size];
     const training = Split{ .file = global.file, .rows = local };
-    if (cfg.qat) |q| {
-        try q.check(cfg.epochs * try std.math.divCeil(usize, training.rows.len, cfg.batch_size));
-        for (adapters) |*item| {
-            item.alpha = cfg.alpha;
-            item.format = q.format;
-            item.simulate = true;
-        }
-    }
     var t = try initTrainer(a, cb, adapters, cfg);
     t.collective = collective;
     defer t.deinit();
@@ -674,18 +639,12 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
         var start: usize = 0;
         while (start < training.rows.len) : (start += cfg.batch_size) {
             const batch = Split{ .file = training.file, .rows = training.rows[start..@min(start + cfg.batch_size, training.rows.len)] };
-            if (cfg.qat) |q| for (adapters) |*item| {
-                item.simulate = q.active(t.identity().optimizer_step);
-            };
             const loss = try update(j, &t, batch, if (cfg.capture_trajectory) stage.path else null);
             try losses.append(tmp, if (collective) |group| try group.meanLoss(&d.compute.ctx, loss) else loss);
         }
     }
     try update_window.finish(&d.compute.ctx, losses.items.len);
     if (collective) |group| try group.agree(&d.compute.ctx, try t.stateFingerprint(identity, null));
-    if (cfg.qat != null) for (adapters) |*item| {
-        item.simulate = true;
-    };
     const final_train = try train.globalMetrics(collective, &d.compute.ctx, try j.metrics(training, false));
     const final_eval = try j.metrics(evaluation, false);
     if (world.rank != 0) return;
@@ -701,15 +660,13 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
         .target = "vision",
         .backbone = "decoder",
         .vision_layers = cfg.vision_layers,
-        .vision_modules = selectedModules(cfg),
+        .vision_modules = if (cfg.vision_modules.len == 0) @as([]const []const u8, &.{"mlp.linear_fc2"}) else cfg.vision_modules,
         .target_weights = names,
         .rank = cfg.rank,
         .alpha = cfg.alpha,
         .projection_dtype = "bf16",
         .readout_dtype = "f32",
         .quantization = "none",
-        .qat = cfg.qat,
-        .qat_updates = if (cfg.qat) |q| q.count(losses.items.len) else 0,
         .updates = losses.items.len,
         .step_nll = losses.items,
         .initial_train = initial_train,
@@ -722,29 +679,6 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(tmp, &.{ stage.path, "report.json" }), .data = report });
     try stage.publish(cfg.output_dir);
     std.debug.print("GLiDE CUDA vision LoRA, {d} updates, train NLL {d:.5} -> {d:.5}, eval NLL {d:.5} -> {d:.5}\n", .{ losses.items.len, initial_train.nll, final_train.nll, initial_eval.nll, final_eval.nll });
-}
-
-test "QAT GLiDE CUDA vision validates the selected width before weight loading" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(path);
-    const config = try std.json.Stringify.valueAlloc(a, .{ .model_type = "qwen3_5", .text_config = .{ .hidden_size = 5120 }, .vision_config = .{ .hidden_size = 1152, .depth = 27, .spatial_merge_size = 2, .intermediate_size = 4304 } }, .{});
-    defer a.free(config);
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = config });
-    var cfg = train.Config{ .model_dir = path, .output_dir = "run", .train_file = "train", .eval_file = "eval", .method = .lora, .target = .vision, .qat = .{ .format = .q8_0 } };
-    try std.testing.expectEqualStrings("mlp.linear_fc1", selectedModules(cfg)[0]);
-    try preflightQat(a, io, cfg);
-    cfg.qat.?.format = .q4_k;
-    try std.testing.expectEqualStrings("merger.linear_fc2", selectedModules(cfg)[0]);
-    try preflightQat(a, io, cfg);
-    cfg.vision_modules = &.{"mlp.linear_fc1"};
-    try std.testing.expectError(error.UnalignedQatVisionProjection, preflightQat(a, io, cfg));
-    cfg.qat.?.format = .q8_0;
-    cfg.vision_modules = &.{"mlp.linear_fc2"};
-    try std.testing.expectError(error.UnalignedQatVisionProjection, preflightQat(a, io, cfg));
 }
 
 test "GLiDE CUDA vision selects every projection once and rejects invalid jobs" {

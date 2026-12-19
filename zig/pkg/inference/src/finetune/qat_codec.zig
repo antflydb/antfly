@@ -16,7 +16,6 @@
 //! Shared weight-only GGUF simulation and export contract.
 const std = @import("std");
 const codec = @import("../gguf/quant_codec.zig");
-const DType = @import("../backends/tensor.zig").DType;
 pub const Precision = enum {
     f16,
     bf16,
@@ -30,14 +29,6 @@ pub const Precision = enum {
                 const bits: u32 = @bitCast(value);
                 break :blk @bitCast((bits +% (0x7fff + ((bits >> 16) & 1))) & 0xffff0000);
             },
-        };
-    }
-    pub fn fromDtype(dtype: DType) Precision {
-        return switch (dtype) {
-            .f16 => .f16,
-            .bf16 => .bf16,
-            .f32 => .f32,
-            else => unreachable,
         };
     }
 };

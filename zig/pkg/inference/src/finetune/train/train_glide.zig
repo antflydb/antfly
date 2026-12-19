@@ -43,10 +43,8 @@ fn help() void {
         \\GLiDE-27B examples can include image_paths alongside text.
         \\Set target=vision and method=lora to train vision encoder adapters on native CUDA.
         \\vision_layers selects the last block (default) or all blocks. vision_modules lists
-        \\the adapted projections: attn.qkv, attn.proj, mlp.linear_fc1 (Q8_0 default), mlp.linear_fc2 (ordinary default),
-        \\merger.linear_fc1 and merger.linear_fc2 (Q4_K default).
-        \\Set qat={{"format":"q8_0","start_step":0}} or use "q4_k" for 256-aligned trained
-        \\projections or the readout. Use mode=ptq for a matched control. Excludes NF4.
+        \\the adapted projections: attn.qkv, attn.proj, mlp.linear_fc1, mlp.linear_fc2 (default),
+        \\merger.linear_fc1 and merger.linear_fc2.
         \\Requires model_dir, train_file, eval_file and a fresh output_dir.
         \\
     , .{});

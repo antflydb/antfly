@@ -38,7 +38,6 @@ fn help() void {
         \\usage: antfly inference finetune adapter merge glide <base> <adapter-dir> <output>
         \\Merge a GLiDE LoRA or QLoRA run (report.json and adapter_model.safetensors)
         \\into a new standalone checkpoint directory on CPU. Output must not exist.
-        \\Q8_0 jobs also write qat/projections.gguf and expand its values for dense serving.
         \\
     , .{});
 }

@@ -191,38 +191,6 @@ pub const Format = ref.Format;
 pub const GraphSchedule = ref.GraphSchedule;
 pub const Schedule = ref.Schedule;
 pub const roundTrip = ref.roundTrip;
-/// For resident trainers that merge with a single scaled FMA after the
-/// rank reduction. Do not silently substitute per-rank FP32 accumulation.
-pub fn mergedOperand(alloc: std.mem.Allocator, cb: *const ops.ComputeBackend, base: ops.CT, left: ops.CT, right: ops.CT, p: Projection, format: Format, precision: Precision, split: bool) !ops.CT {
-    const w = try cb.toFloat32(base, alloc);
-    defer alloc.free(w);
-    const a = try cb.toFloat32(left, alloc);
-    defer alloc.free(a);
-    const b = try cb.toFloat32(right, alloc);
-    defer alloc.free(b);
-    try p.check(w, a, b);
-    const scale = lora.effectiveScale(p.alpha, p.rank);
-    const n = format.width();
-    if (p.cols % n != 0) return error.InvalidQatShape;
-    for (0..w.len / n) |i| {
-        const row = i * n / p.cols;
-        const col = i * n % p.cols;
-        const values = w[i * n ..][0..n];
-        var buf: [256]f32 = undefined;
-        const delta = buf[0..n];
-        @memset(delta, 0);
-        for (0..p.rank) |r| {
-            const br = b[row * p.rank + r];
-            for (delta, a[r * p.cols + col ..][0..n]) |*d, x| d.* = @mulAdd(f32, br, x, d.*);
-        }
-        for (values, delta) |*v, d| v.* = precision.round(@mulAdd(f32, scale, d, precision.round(v.*)));
-        try format.simulate(values, precision, null);
-        if (split) for (values, delta) |*v, d| {
-            v.* -= scale * d;
-        };
-    }
-    return cb.residentTrainingPrimitive(&.{ .upload_f32 = .{ .values = w, .shape = &.{ @intCast(p.rows), @intCast(p.cols) } } }, .{});
-}
 
 test "QAT Q4_K merged bytes match GGUF weighted fit and reject crossing rows" {
     const alloc = std.testing.allocator;

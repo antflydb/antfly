@@ -18,8 +18,6 @@
 const std = @import("std");
 const st = @import("../models/safetensors.zig");
 const glide = @import("../models/glide.zig");
-const qat = @import("qat_codec.zig");
-const gguf = @import("../gguf/root.zig");
 const nf4 = @import("qlora_nf4.zig");
 const OwnedStagingDir = @import("checkpoint_publication.zig").OwnedStagingDir;
 const Allocator = std.mem.Allocator;
@@ -33,9 +31,6 @@ const report_name = "report.json";
 
 const Report = struct {
     method: enum { lora, qlora },
-    qat: ?qat.GraphSchedule = null,
-    updates: u64 = 0,
-    qat_updates: u64 = 0,
     quantization: []const u8,
     target_weights: []const []const u8,
     rank: usize,
@@ -60,10 +55,6 @@ const Pair = struct {
 const Targets = std.StringHashMapUnmanaged(Pair);
 
 fn adapters(a: Allocator, report: Report, reader: *const st.MMapReader) !Targets {
-    if (report.qat) |q| {
-        try q.check(report.updates);
-        if (report.method != .lora or report.qat_updates != q.count(report.updates)) return error.InvalidQatSchedule;
-    }
     if (report.rank == 0 or !(report.alpha > 0) or !std.math.isFinite(report.alpha)) return error.InvalidAdapterScale;
     if (!std.mem.eql(u8, report.quantization, if (report.method == .qlora) "nf4-block64" else "none"))
         return error.UnsupportedQuantization;
@@ -91,7 +82,17 @@ fn adapters(a: Allocator, report: Report, reader: *const st.MMapReader) !Targets
 }
 
 fn roundProjection(dtype: DType, value: f32) f32 {
-    return qat.Precision.fromDtype(dtype).round(value);
+    return switch (dtype) {
+        .f32 => value,
+        .f16 => @as(f16, @floatCast(value)),
+        .bf16 => blk: {
+            if (!std.math.isFinite(value)) return value;
+            const bits: u32 = @bitCast(value);
+            const rounded = bits +% (0x7fff + ((bits >> 16) & 1));
+            break :blk @bitCast(rounded & 0xffff0000);
+        },
+        else => unreachable,
+    };
 }
 
 fn reconstruct(block: []f32) void {
@@ -127,17 +128,13 @@ const Plan = struct {
     }
 };
 
-// Projection-only GGUF sidecar. The normal merged safetensors carry
-// the decoded values for dense-only serving. Never quantize those twice.
-const Overlay = qat.Overlay;
 const chunk_size = 16 * 1024;
 const Scratch = struct {
-    codes: [chunk_size / 32 * 34]u8,
     values: [chunk_size]f32,
     delta: [chunk_size]f32,
     encoded: [4 * chunk_size]u8,
 
-    fn write(self: *Scratch, w: *std.Io.Writer, raw: []const u8, source: DType, plan: Plan, report: Report, name: []const u8, overlay: ?Overlay) !void {
+    fn write(self: *Scratch, w: *std.Io.Writer, raw: []const u8, source: DType, plan: Plan, report: Report) !void {
         if (!plan.changed()) return w.writeAll(raw);
         const count = raw.len / source.byteSize();
         const scale = report.alpha / @as(f32, @floatFromInt(report.rank));
@@ -177,13 +174,6 @@ const Scratch = struct {
                     v.* = roundProjection(plan.dtype, @mulAdd(f32, scale, d, roundProjection(plan.dtype, v.*)));
                 }
             }
-            if (overlay) |out| {
-                const format = report.qat.?.format;
-                const codes = self.codes[0..try format.encodedLen(n)];
-                try format.simulate(values, qat.Precision.fromDtype(plan.dtype), codes);
-                const offset = out.offsets.get(name) orelse return error.AdapterTargetMismatch;
-                try out.file.writePositionalAll(out.io, codes, offset + start / format.width() * format.size());
-            }
             for (values, 0..) |v, i| {
                 if (!std.math.isFinite(v)) return error.NonFiniteMergedWeight;
                 switch (plan.dtype) {
@@ -213,7 +203,6 @@ const Export = struct {
     report: Report,
     targets: Targets,
     scratch: *Scratch,
-    overlay: ?Overlay,
 
     fn writeShard(self: Export, a: Allocator, shard: []const u8, expected: usize) !usize {
         const io = self.io;
@@ -271,7 +260,7 @@ const Export = struct {
         if (reader.mmap_region) |*region| region.adviseSequentialPrefix(reader.file_bytes.len);
         for (names, plans) |name, plan| {
             const meta = reader.header.tensors.get(name).?;
-            try self.scratch.write(w, try reader.rawTensorBytes(name), meta.dtype, plan, self.report, name, self.overlay);
+            try self.scratch.write(w, try reader.rawTensorBytes(name), meta.dtype, plan, self.report);
         }
         try w.flush();
         return offset;
@@ -390,17 +379,7 @@ pub fn merge(gpa: Allocator, io: std.Io, base_path: []const u8, run_path: []cons
             const count = try shards.getOrPutValue(a, v.string, 0);
             count.value_ptr.* += 1;
         }
-        const overlay = if (report.qat != null) blk: {
-            const matrices = try a.alloc(Overlay.Matrix, report.target_weights.len);
-            for (report.target_weights, matrices) |name, *matrix| {
-                const pair = targets.get(name).?;
-                matrix.* = .{ .name = name, .cols = pair.cols, .rows = pair.rows, .format = report.qat.?.format };
-            }
-            break :blk try Overlay.create(a, io, stage, matrices);
-        } else null;
-        defer if (overlay) |out| out.file.close(io);
         const exporter = Export{
-            .overlay = overlay,
             .io = io,
             .base = base,
             .stage = stage,
@@ -420,9 +399,6 @@ pub fn merge(gpa: Allocator, io: std.Io, base_path: []const u8, run_path: []cons
         var it = initial.iterator();
         while (it.next()) |entry| {
             const name = entry.key_ptr.*;
-            // Packed projections describe this merge only. Never inherit a base
-            // overlay, even when the new adapter is ordinary floating-point LoRA.
-            if (std.mem.eql(u8, name, "qat") or std.mem.startsWith(u8, name, "qat" ++ std.fs.path.sep_str)) continue;
             if (shards.contains(name) or std.mem.eql(u8, name, index_name)) continue;
             if (consolidated and std.mem.startsWith(u8, name, "model-") and std.mem.endsWith(u8, name, ".safetensors")) continue;
             if (entry.value_ptr.kind == .directory) {
@@ -631,69 +607,4 @@ test "GLiDE export detects source changes and preserves a concurrent destination
     const owner = try Dir.cwd().statFile(io, f.output, .{});
     try testing.expectError(error.PathAlreadyExists, staging.publish(f.output));
     try testing.expectEqual(owner.inode, (try Dir.cwd().statFile(io, f.output, .{})).inode);
-}
-
-test "GLiDE QAT merge stores exact GGUF bytes and expands them for serving" {
-    try checkMergedQuantization(.q8_0);
-    try checkMergedQuantization(.q4_k);
-}
-fn checkMergedQuantization(comptime format: qat.Format) !void {
-    const width = 256;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const f = try Fixture.init(a, tmp.dir);
-    var base: [2 * width]f32 = undefined;
-    for (&base, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) / 64;
-    var left: [width]f32 = @splat(0);
-    left[2] = 2;
-    try save(a, try std.fs.path.join(a, &.{ f.base, single }), &.{.{ .name = test_name, .shape = &.{ 2, width }, .data = &base }});
-    try save(a, try std.fs.path.join(a, &.{ f.run, adapter_name }), &.{
-        .{ .name = test_name ++ ".lora_A", .shape = &.{ 1, width }, .data = &left },
-        .{ .name = test_name ++ ".lora_B", .shape = &.{ 2, 1 }, .data = &.{ 1, -1 } },
-    });
-    var report = try std.json.parseFromSliceLeaky(Report, a, test_report, .{});
-    report.qat = .{ .format = format, .start_step = 1 };
-    report.updates = 3;
-    report.qat_updates = 2;
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "run/" ++ report_name, .data = try std.json.Stringify.valueAlloc(a, report, .{}) });
-    try f.execute();
-    const data = try Dir.cwd().readFileAlloc(testing.io, try std.fs.path.join(a, &.{ f.output, Overlay.path }), a, .limited(4096));
-    var file = try gguf.format.parse(a, data);
-    defer file.deinit(a);
-    try gguf.format.validateTensorDataRanges(&file, data.len);
-    const t = file.tensors[0];
-    try testing.expectEqualStrings(test_name, t.name);
-    try testing.expectEqualStrings(format.dtype().name(), t.tensor_type.name());
-    try testing.expectEqualSlices(u64, &.{ width, 2 }, t.dimensions);
-    base[2] += 4;
-    base[width + 2] -= 4;
-    const codes = switch (format) {
-        .q8_0 => try gguf.quant_codec.quantizeQ8_0FromF32(a, &base),
-        .q4_k => try gguf.quant_codec.quantizeQ4_KFromF32(a, &base),
-    };
-    try testing.expectEqualSlices(u8, codes, data[t.data_offset..]);
-    if (format == .q8_0) {
-        const next = try std.fs.path.join(a, &.{ f.run, "q4" });
-        report.qat.?.format = .q4_k;
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = "run/" ++ report_name, .data = try std.json.Stringify.valueAlloc(a, report, .{}) });
-        try merge(testing.allocator, testing.io, f.output, f.run, next);
-        const packed_data = try Dir.cwd().readFileAlloc(testing.io, try std.fs.path.join(a, &.{ next, Overlay.path }), a, .limited(4096));
-        var new_file = try gguf.format.parse(a, packed_data);
-        defer new_file.deinit(a);
-        try gguf.format.validateTensorDataRanges(&new_file, packed_data.len);
-        try testing.expectEqualStrings(qat.Format.q4_k.dtype().name(), new_file.tensors[0].tensor_type.name());
-
-        const plain = try std.fs.path.join(a, &.{ f.run, "plain" });
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = "run/" ++ report_name, .data = test_report });
-        try merge(testing.allocator, testing.io, next, f.run, plain);
-        try testing.expectError(error.FileNotFound, Dir.cwd().access(testing.io, try std.fs.path.join(a, &.{ plain, Overlay.path }), .{}));
-    }
-    var reader = try st.MMapReader.openFileAbsolute(a, try std.fs.path.join(a, &.{ f.output, single }));
-    defer reader.deinit();
-    const dense = try reader.rawTensorBytes(test_name);
-    try gguf.quant_codec.dequantizeToFloat32(t.tensor_type, codes, &base);
-    for (base, 0..) |v, i| try testing.expectEqual(@as(f16, @floatCast(v)), @as(f16, @bitCast(std.mem.readInt(u16, dense[2 * i ..][0..2], .little))));
 }
