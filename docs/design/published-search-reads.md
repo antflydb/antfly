@@ -64,6 +64,11 @@ validation as separate gates.
 
 ## Release evidence and remaining cases
 
+- December 18, main `ffa26e8ccb`. The same 70 apply and cohort tests
+  passed without leaks. A split destination rejects incomplete bootstrap,
+  wrong attempt and wrong final delta sequence before installing the head.
+  Cleanup preserves exact replay and rejects a changed copy. Still require
+  a replicated source seal and atomic metadata cutover before activation.
 - December 18, main `84b6dbdbb9`. Repeated the 70 storage and query
   checks below with the handoff embedded in the checksummed STL4 head.
   Truncation and parent corruption failed closed. Repeated the 8 frontier
