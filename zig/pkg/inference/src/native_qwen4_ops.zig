@@ -199,6 +199,12 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     // `prefill_s` reflects prompt compute. `--no-load-warmup` restores the
     // old, unseparated timing (load cost folded into `prefill_s`).
     var load_warmup = true;
+    // `--prefill-chunk N`: run the prompt through `qwen4.prefill` in chunks
+    // of up to N rows through one forward pass each, instead of one
+    // `qwen4.step` per prompt token. 1 (the default) keeps the old,
+    // per-token path byte for byte, so the two are an A/B pair for the
+    // same binary.
+    var prefill_chunk: usize = 1;
     var i: usize = 2;
     while (i + 1 < args.len) : (i += 2) {
         if (std.mem.eql(u8, args[i], "--backend")) {
@@ -209,8 +215,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10);
         } else if (std.mem.eql(u8, args[i], "--no-load-warmup")) {
             load_warmup = (try std.fmt.parseInt(u8, args[i + 1], 10)) == 0;
+        } else if (std.mem.eql(u8, args[i], "--prefill-chunk")) {
+            prefill_chunk = try std.fmt.parseInt(usize, args[i + 1], 10);
         } else return error.InvalidArguments;
     }
+    if (prefill_chunk > 1 and one_step != 0) return error.InvalidArguments;
     const gguf_path = try findGguf(allocator, io, dir);
     defer allocator.free(gguf_path);
     const tokenizer_path = try std.fs.path.join(allocator, &.{ dir, "tokenizer.json" });
@@ -275,10 +284,19 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     const load_ns = now() - load_started;
     const started = now();
     var next: u32 = 0;
-    for (prompt_ids[0..if (one_step != 0) @min(one_step, prompt_ids.len) else prompt_ids.len]) |id| {
-        const logits = try qwen4.step(cb, allocator, &constants, &seq, id);
+    if (prefill_chunk > 1 and prompt_ids.len > 0) {
+        const wide_ids = try allocator.alloc(i64, prompt_ids.len);
+        defer allocator.free(wide_ids);
+        for (wide_ids, prompt_ids) |*wide, id| wide.* = id;
+        const logits = try qwen4.prefill(cb, allocator, &constants, &seq, wide_ids, prefill_chunk);
         defer cb.free(logits);
         next = try qwen4.greedy(cb, allocator, logits);
+    } else {
+        for (prompt_ids[0..if (one_step != 0) @min(one_step, prompt_ids.len) else prompt_ids.len]) |id| {
+            const logits = try qwen4.step(cb, allocator, &constants, &seq, id);
+            defer cb.free(logits);
+            next = try qwen4.greedy(cb, allocator, logits);
+        }
     }
     if (one_step != 0) return;
     const prefilled = now();
@@ -293,11 +311,13 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         next = try qwen4.greedy(cb, allocator, logits);
     }
     const decode_ns = now() - prefilled;
-    std.debug.print("qwen4-ops: backend={s} prompt_tokens={d} load_s={d:.2} prefill_s={d:.2} decode_tok_per_s={d:.3}\nids:", .{
+    std.debug.print("qwen4-ops: backend={s} prompt_tokens={d} prefill_chunk={d} load_s={d:.2} prefill_s={d:.2} prefill_tok_per_s={d:.3} decode_tok_per_s={d:.3}\nids:", .{
         @tagName(backend),
         prompt_ids.len,
+        prefill_chunk,
         @as(f64, @floatFromInt(load_ns)) / 1e9,
         @as(f64, @floatFromInt(prefill_ns)) / 1e9,
+        @as(f64, @floatFromInt(prompt_ids.len)) / (@as(f64, @floatFromInt(prefill_ns)) / 1e9),
         @as(f64, @floatFromInt(out.items.len)) / (@as(f64, @floatFromInt(decode_ns)) / 1e9),
     });
     for (out.items) |id| std.debug.print(" {d}", .{id});

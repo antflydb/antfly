@@ -221,6 +221,11 @@ pub const Sequence = struct {
     /// Whether each step encodes into backend frames, submitted only at the
     /// step's host readbacks (router logits, the PLE gate) and its end.
     frames: bool = false,
+    /// Which slot of each recurrent layer's two-slot `conv`/`recurrent` ring
+    /// holds the *input* state for the next call, flipped once per call
+    /// (not derived from position, so a call can advance `pos` by more than
+    /// one row without reading and writing the same slot).
+    parity: usize = 0,
 
     pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, capacity: usize) !Sequence {
         var self: Sequence = .{ .allocator = allocator, .capacity = capacity, .k_cache = undefined, .v_cache = undefined, .conv = undefined, .recurrent = undefined, .ple_ring = undefined };
@@ -288,7 +293,11 @@ const Step = struct {
     allocator: std.mem.Allocator,
     constants: *const Constants,
     seq: *Sequence,
+    /// The base position of this call: the position of row 0.
     pos: usize,
+    /// The number of rows this call processes, starting at `pos`. Decode
+    /// (`step`) always uses 1; a prefill chunk uses up to its chunk size.
+    rows: usize = 1,
     name_buf: [128]u8 = undefined,
     framed: bool = false,
 
@@ -321,7 +330,7 @@ const Step = struct {
     fn project(self: *Step, input: CT, layer: ?usize, name: []const u8, in_dim: usize, out_dim: usize) !CT {
         const w = try self.weight(layer, name);
         defer self.cb.free(w);
-        return self.cb.linearNoBias(input, w, 1, in_dim, out_dim);
+        return self.cb.linearNoBias(input, w, self.rows, in_dim, out_dim);
     }
 
     /// `input * value` for a `[1, width]` row; a backend without a scalar
@@ -338,23 +347,26 @@ const Step = struct {
         return self.cb.multiply(input, row);
     }
 
-    /// Normalize each stream of a `[1, 8192]` row by itself, times the
-    /// per-stream weight `[1, 8192]`.
+    /// Normalize each stream of each of `self.rows` `[1, 8192]` rows by
+    /// itself, times the per-stream weight `[1, 8192]` (broadcast over
+    /// rows). Splitting each row's 8192 contiguous values into 4 separate
+    /// 2048-wide sub-rows is a pure reshape, so this generalizes to any row
+    /// count with no data movement beyond the existing single-row path.
     fn streamNorm(self: *Step, input: CT, stream_weight: CT) !CT {
-        const rows = (try self.cb.reshape2d(input, streams, hidden)) orelse return error.UnsupportedOperation;
-        defer self.cb.free(rows);
-        const normed = try self.cb.rmsNorm(rows, self.constants.ones, hidden, eps);
+        const split = (try self.cb.reshape2d(input, self.rows * streams, hidden)) orelse return error.UnsupportedOperation;
+        defer self.cb.free(split);
+        const normed = try self.cb.rmsNorm(split, self.constants.ones, hidden, eps);
         defer self.cb.free(normed);
-        const flat = (try self.cb.reshape2d(normed, 1, residual_width)) orelse return error.UnsupportedOperation;
+        const flat = (try self.cb.reshape2d(normed, self.rows, residual_width)) orelse return error.UnsupportedOperation;
         defer self.cb.free(flat);
         return self.cb.multiply(flat, stream_weight);
     }
 
-    /// A 2048-wide row repeated into every stream.
+    /// A 2048-wide row per `self.rows` repeated into every stream.
     fn broadcastStreams(self: *Step, row: CT) !CT {
-        const pair = try self.cb.concat(row, row, 1, hidden, hidden);
+        const pair = try self.cb.concat(row, row, self.rows, hidden, hidden);
         defer self.cb.free(pair);
-        return self.cb.concat(pair, pair, 1, 2 * hidden, 2 * hidden);
+        return self.cb.concat(pair, pair, self.rows, 2 * hidden, 2 * hidden);
     }
 
     const Mix = struct { mixed: CT, inject: ?CT };
@@ -402,7 +414,7 @@ const Step = struct {
         defer self.cb.free(gate);
         const doubled = try self.scale(gate, 2.0, streams);
         defer self.cb.free(doubled);
-        const expanded = try self.cb.linearNoBias(doubled, self.constants.stream_expand, 1, streams, residual_width);
+        const expanded = try self.cb.linearNoBias(doubled, self.constants.stream_expand, self.rows, streams, residual_width);
         defer self.cb.free(expanded);
         const repeated = try self.broadcastStreams(update);
         defer self.cb.free(repeated);
@@ -412,10 +424,13 @@ const Step = struct {
     }
 
     /// The hashed table row each of the 16 PLE heads reads at this position.
+    /// `self.pos` is this call's single row (the caller always runs `ple`
+    /// one row at a time, forcing `rows = 1` and `pos` to that row's
+    /// absolute position, even inside a multi-row prefill chunk).
     fn pleRows(self: *Step) [16]i64 {
         const ids = self.seq.tokens.items;
         const cfg = &self.constants.ple_cfg;
-        const at = ids.len - 1;
+        const at = self.pos;
         const p: i64 = if (at > 0) ids[at - 1] else end_of_text;
         const pp: i64 = if (at > 1 and p != end_of_text) ids[at - 2] else end_of_text;
         var rows: [16]i64 = undefined;
@@ -493,20 +508,51 @@ const Step = struct {
         return self.cb.add(res, update);
     }
 
+    /// PLE only ever processes one row at a time: its ring buffer read and
+    /// write is strictly position-ordered (a tap at `pos - 3` may land in
+    /// the same chunk) and its gate needs a host readback. A multi-row
+    /// chunk runs the single-row `ple` above once per row, in position
+    /// order, temporarily forcing `rows = 1` and `pos` to that row's
+    /// absolute position; this is a no-op for the existing single-row path.
+    fn pleChunk(self: *Step, res: CT) !CT {
+        if (self.rows == 1) return self.ple(res);
+        const saved_rows = self.rows;
+        const saved_pos = self.pos;
+        defer {
+            self.rows = saved_rows;
+            self.pos = saved_pos;
+        }
+        const zeros = try self.allocator.alloc(f32, saved_rows * residual_width);
+        defer self.allocator.free(zeros);
+        @memset(zeros, 0);
+        const output = try deviceF32(self.cb, zeros, saved_rows, residual_width);
+        errdefer self.cb.free(output);
+        for (0..saved_rows) |r| {
+            self.rows = 1;
+            self.pos = saved_pos + r;
+            const row_res = try self.cb.sliceRows2D(self.allocator, res, r, 1, residual_width);
+            defer self.cb.free(row_res);
+            const row_updated = try self.ple(row_res);
+            defer self.cb.free(row_updated);
+            if (!try self.cb.copyRows2D(self.allocator, output, r, row_updated, 0, 1, residual_width)) return error.UnsupportedOperation;
+        }
+        return output;
+    }
+
     fn attention(self: *Step, layer: usize, mixed: CT) !CT {
         errdefer std.log.err("qwen4 ops: attention failed", .{});
         const q_full = try self.project(mixed, layer, "attn_q.weight", hidden, attention_heads * attention_head_dim * 2);
         defer self.cb.free(q_full);
-        const split = try self.cb.splitPerHeadGate(q_full, 1, attention_heads, attention_head_dim);
+        const split = try self.cb.splitPerHeadGate(q_full, self.rows, attention_heads, attention_head_dim);
         defer self.cb.free(split.query);
         defer self.cb.free(split.gate);
         const raw_k = try self.project(mixed, layer, "attn_k.weight", hidden, kv_heads * attention_head_dim);
         defer self.cb.free(raw_k);
         const v = try self.project(mixed, layer, "attn_v.weight", hidden, kv_heads * attention_head_dim);
         defer self.cb.free(v);
-        const q_rows = (try self.cb.reshape2d(split.query, attention_heads, attention_head_dim)) orelse return error.UnsupportedOperation;
+        const q_rows = (try self.cb.reshape2d(split.query, self.rows * attention_heads, attention_head_dim)) orelse return error.UnsupportedOperation;
         defer self.cb.free(q_rows);
-        const k_rows = (try self.cb.reshape2d(raw_k, kv_heads, attention_head_dim)) orelse return error.UnsupportedOperation;
+        const k_rows = (try self.cb.reshape2d(raw_k, self.rows * kv_heads, attention_head_dim)) orelse return error.UnsupportedOperation;
         defer self.cb.free(k_rows);
         const q_norm_w = try self.weight(layer, "attn_q_norm.weight");
         defer self.cb.free(q_norm_w);
@@ -516,16 +562,16 @@ const Step = struct {
         defer self.cb.free(q_normed);
         const k_normed = try self.cb.rmsNorm(k_rows, k_norm_w, attention_head_dim, eps);
         defer self.cb.free(k_normed);
-        const q_flat = (try self.cb.reshape2d(q_normed, 1, attention_heads * attention_head_dim)) orelse return error.UnsupportedOperation;
+        const q_flat = (try self.cb.reshape2d(q_normed, self.rows, attention_heads * attention_head_dim)) orelse return error.UnsupportedOperation;
         defer self.cb.free(q_flat);
-        const k_flat = (try self.cb.reshape2d(k_normed, 1, kv_heads * attention_head_dim)) orelse return error.UnsupportedOperation;
+        const k_flat = (try self.cb.reshape2d(k_normed, self.rows, kv_heads * attention_head_dim)) orelse return error.UnsupportedOperation;
         defer self.cb.free(k_flat);
-        const q = try self.cb.rope(q_flat, 1, attention_head_dim, rope_dim, rope_theta, 1.0, self.pos, false);
+        const q = try self.cb.rope(q_flat, self.rows, attention_head_dim, rope_dim, rope_theta, 1.0, self.pos, false);
         defer self.cb.free(q);
-        const k = try self.cb.rope(k_flat, 1, attention_head_dim, rope_dim, rope_theta, 1.0, self.pos, false);
+        const k = try self.cb.rope(k_flat, self.rows, attention_head_dim, rope_dim, rope_theta, 1.0, self.pos, false);
         defer self.cb.free(k);
         const index = attentionIndex(layer);
-        const attended = try self.cb.cacheAppendAttention(self.allocator, q, k, v, self.seq.k_cache[index], self.seq.v_cache[index], self.pos, 1, attention_heads, kv_heads, attention_head_dim, 0);
+        const attended = try self.cb.cacheAppendAttention(self.allocator, q, k, v, self.seq.k_cache[index], self.seq.v_cache[index], self.pos, self.rows, attention_heads, kv_heads, attention_head_dim, 0);
         defer self.cb.free(attended);
         const gate = try self.cb.sigmoid(split.gate);
         defer self.cb.free(gate);
@@ -555,7 +601,11 @@ const Step = struct {
         const norm_w = try self.weight(layer, "ssm_norm.weight");
         defer self.cb.free(norm_w);
         const index = recurrentIndex(layer);
-        const parity = self.pos % 2;
+        // `seq.parity` names which slot holds the state to read, flipped
+        // once per `Step.run()` call regardless of how many rows that call
+        // processes; `self.pos % 2` would read and write the same slot for
+        // an even-sized multi-row chunk.
+        const parity = self.seq.parity;
         const request: ops.GatedDeltaStepRequest = .{
             .mixed = qkv,
             .z = z,
@@ -569,7 +619,7 @@ const Step = struct {
             .conv_out = self.seq.conv[index][1 - parity],
             .recurrent_in = self.seq.recurrent[index][parity],
             .recurrent_out = self.seq.recurrent[index][1 - parity],
-            .rows = 1,
+            .rows = self.rows,
             .key_heads = key_heads,
             .value_heads = value_heads,
             .key_head_dim = head_dim,
@@ -642,6 +692,44 @@ const Step = struct {
             std.log.warn("qwen4 ops: device-routed experts declined; routing on the host", .{});
             self.seq.device_routes = false;
         }
+        if (self.rows > 1) return self.moeHostRoutedChunk(layer, mixed, router);
+        return self.moeHostRouted(layer, mixed, router);
+    }
+
+    /// `mixed`/`router` cover more than one row and device routing is off
+    /// (or was just declined): host routing picks each row's experts by
+    /// reading its router logits back one row at a time, so route each row
+    /// of the chunk through the single-row host path below rather than
+    /// batching the rare, degraded fallback too.
+    fn moeHostRoutedChunk(self: *Step, layer: usize, mixed: CT, router: CT) !CT {
+        const saved_rows = self.rows;
+        defer self.rows = saved_rows;
+        var output: ?CT = null;
+        errdefer if (output) |tensor| self.cb.free(tensor);
+        for (0..saved_rows) |r| {
+            const mixed_row = try self.cb.sliceRows2D(self.allocator, mixed, r, 1, hidden);
+            defer self.cb.free(mixed_row);
+            const router_row = try self.cb.sliceRows2D(self.allocator, router, r, 1, experts);
+            defer self.cb.free(router_row);
+            self.rows = 1;
+            const row_result = try self.moeHostRouted(layer, mixed_row, router_row);
+            self.rows = saved_rows;
+            defer self.cb.free(row_result);
+            if (output == null) {
+                const zeros = try self.allocator.alloc(f32, saved_rows * hidden);
+                defer self.allocator.free(zeros);
+                @memset(zeros, 0);
+                output = try deviceF32(self.cb, zeros, saved_rows, hidden);
+            }
+            if (!try self.cb.copyRows2D(self.allocator, output.?, r, row_result, 0, 1, hidden)) return error.UnsupportedOperation;
+        }
+        return output.?;
+    }
+
+    /// Single-row host routing: read `router`'s 256 logits back, pick the
+    /// top 8, and combine them (packed `mulMatId` when available, else one
+    /// linear per expert).
+    fn moeHostRouted(self: *Step, layer: usize, mixed: CT, router: CT) !CT {
         const logits = try self.readback(router);
         defer self.allocator.free(logits);
         var ids: [top_k]u32 = undefined;
@@ -742,7 +830,7 @@ const Step = struct {
             .w3 = up_w,
             .w2 = down_w,
             .expert_scale = null,
-            .total = 1,
+            .total = self.rows,
             .hidden_size = hidden,
             .inter_size = expert_width,
             .num_experts = experts,
@@ -794,11 +882,11 @@ const Step = struct {
         defer self.cb.free(shared_activated);
         const shared = try self.project(shared_activated, layer, "ffn_down_shexp.weight", expert_width, hidden);
         defer self.cb.free(shared);
-        const shared_logit = try self.cb.linearNoBias(mixed, self.constants.shared_gate[layer], 1, hidden, 1);
+        const shared_logit = try self.cb.linearNoBias(mixed, self.constants.shared_gate[layer], self.rows, hidden, 1);
         defer self.cb.free(shared_logit);
         const shared_scale = try self.cb.sigmoid(shared_logit);
         defer self.cb.free(shared_scale);
-        const scale_row = try self.cb.linearNoBias(shared_scale, self.constants.ones_column, 1, 1, hidden);
+        const scale_row = try self.cb.linearNoBias(shared_scale, self.constants.ones_column, self.rows, 1, hidden);
         defer self.cb.free(scale_row);
         return self.cb.multiply(shared, scale_row);
     }
@@ -821,10 +909,10 @@ const Step = struct {
 
     fn forward(self: *Step) !CT {
         errdefer std.log.err("qwen4 ops: step at {d} failed", .{self.pos});
-        const token = self.seq.tokens.items[self.pos];
+        const ids = self.seq.tokens.items[self.pos..][0..self.rows];
         const table = try self.weight(null, "token_embd.weight");
         defer self.cb.free(table);
-        const embedded = self.cb.embeddingLookup(table, &.{token}, 1, hidden) catch |err| {
+        const embedded = self.cb.embeddingLookup(table, ids, self.rows, hidden) catch |err| {
             std.log.err("qwen4 ops: token embedding failed: {s}", .{@errorName(err)});
             return err;
         };
@@ -835,7 +923,7 @@ const Step = struct {
         for (0..layers) |layer| {
             errdefer std.log.err("qwen4 ops: in layer {d}", .{layer});
             if (layer == 1) {
-                const next = try self.ple(res);
+                const next = try self.pleChunk(res);
                 self.cb.free(res);
                 res = next;
             }
@@ -864,9 +952,20 @@ const Step = struct {
             // next, instead of idling until the frame submits.
             if (self.framed) self.cb.decoderRuntimeStreamFrame();
         }
+        // Flip the recurrent layers' ping-pong parity exactly once for this
+        // call, however many rows it advanced `pos` by.
+        self.seq.parity = 1 - self.seq.parity;
         const head = try self.mix(null, "output_hc", res, self.constants.output_norm);
         defer self.cb.free(head.mixed);
-        return self.project(head.mixed, null, "output.weight", hidden, vocab);
+        if (self.rows == 1) return self.project(head.mixed, null, "output.weight", hidden, vocab);
+        // Only the last row's logits pick the next generated token: skip
+        // the 248320-wide vocab projection for the discarded earlier rows.
+        const last = try self.cb.sliceRows2D(self.allocator, head.mixed, self.rows - 1, 1, hidden);
+        defer self.cb.free(last);
+        const saved_rows = self.rows;
+        self.rows = 1;
+        defer self.rows = saved_rows;
+        return self.project(last, null, "output.weight", hidden, vocab);
     }
 };
 
@@ -877,6 +976,33 @@ pub fn step(cb: *const ComputeBackend, allocator: std.mem.Allocator, constants: 
     errdefer _ = seq.tokens.pop();
     var state: Step = .{ .cb = cb, .allocator = allocator, .constants = constants, .seq = seq, .pos = seq.position() - 1 };
     return state.run();
+}
+
+/// Append `tokens` and run the prompt through in row-batched chunks of up
+/// to `chunk_size` rows each (the last chunk may be smaller) instead of one
+/// single-row `step` per token. Decode still goes through `step`, one row
+/// at a time; this is for prefill only. Returns the logits for the last
+/// token, `[1, vocab]` — the same tensor `step`-per-token would have left
+/// after the last token, since only the final row's logits are used to
+/// pick the next generated token.
+pub fn prefill(cb: *const ComputeBackend, allocator: std.mem.Allocator, constants: *const Constants, seq: *Sequence, tokens: []const i64, chunk_size: usize) !CT {
+    if (tokens.len == 0 or chunk_size == 0) return error.InvalidArguments;
+    if (seq.position() + tokens.len > seq.capacity) return error.SequenceTooLong;
+    var logits: ?CT = null;
+    errdefer if (logits) |tensor| cb.free(tensor);
+    var at: usize = 0;
+    while (at < tokens.len) {
+        const n = @min(chunk_size, tokens.len - at);
+        const base = seq.position();
+        try seq.tokens.appendSlice(seq.allocator, tokens[at..][0..n]);
+        errdefer seq.tokens.shrinkRetainingCapacity(seq.tokens.items.len - n);
+        var state: Step = .{ .cb = cb, .allocator = allocator, .constants = constants, .seq = seq, .pos = base, .rows = n };
+        const next = try state.run();
+        if (logits) |prior| cb.free(prior);
+        logits = next;
+        at += n;
+    }
+    return logits.?;
 }
 
 /// The greedy next token after `logits`.
