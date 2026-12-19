@@ -8358,3 +8358,338 @@ def test_mounted_retained_file_digest(tmp_path, fmt):
     target.write_bytes(b"edited")
     with pytest.raises(ValueError, match="mounted file differs"):
         evidence.verify_mounted_files(*args, inventory=pins)
+
+
+@pytest.fixture
+def standby_files(tmp_path):
+    directory = tmp_path / "standbys"
+    directory.mkdir()
+    checkpoint = directory / "checkpoint"
+    archive = directory / "roots.afver"
+    inventory = directory / "inventory.json"
+    checkpoint.write_bytes(b"metadata checkpoint")
+    archive.write_bytes(b"independent verifier archive")
+    copy = dict(
+        ref="seed-a",
+        checkpoint=checkpoint.name,
+        archive=archive.name,
+        checkpoint_sha256=hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+        archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+        enrollments=1,
+        pq_verifiers=1,
+    )
+    document = dict(version=1, copies=[copy])
+
+    def pin(binary):
+        inventory.write_text(json.dumps(document))
+        with binary.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        return dict(
+            path=str(inventory.relative_to(tmp_path)),
+            refs=["seed-a"],
+            sha256=hashlib.sha256(inventory.read_bytes()).hexdigest(),
+            antfly_sha256=digest,
+        )
+
+    return document, pin, checkpoint, archive
+
+
+@pytest.fixture
+def standby_plan(artifact_plan, standby_files):
+    plan, _, publish, now = artifact_plan
+    document, pin, checkpoint, archive = standby_files
+    plan["version"] = 8
+
+    def write(binary):
+        plan["standby_recovery"] = pin(binary)
+        return publish()
+
+    return plan, document, write, now, checkpoint, archive
+
+
+def _assert_standby_blocks_retirement(result):
+    assert result["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in result
+    fleet = result["fleet"]
+    assert fleet["standby_recovery"]["status"] == evidence.UNVERIFIED
+    assert all(row["status"] == evidence.UNVERIFIED for row in fleet["keys"])
+    previous = next(row for row in fleet["keys"] if row["key"] == "previous")
+    assert any(dep["scope_id"] == "roots" for dep in previous["dependencies"])
+
+
+@pytest.fixture
+def standby_cli(standby_files, tmp_path, monkeypatch):
+    import subprocess
+    from pathlib import Path
+
+    document, _, checkpoint, archive = standby_files
+    binary = tmp_path / "antfly"
+    binary.write_bytes(b"test verifier")
+    binary.chmod(0o700)
+    digest = document["copies"][0]["checkpoint_sha256"]
+    report = dict(
+        version=1,
+        checkpoint_sha256=digest,
+        output_sha256=digest,
+        size_bytes=checkpoint.stat().st_size,
+        enrollments=1,
+        pq_verifiers=1,
+        restored_rows=0,
+    )
+
+    def verify(args, **kwargs):
+        assert Path(args[0]) == binary
+        assert list(args[1:3]) == ["storage", "verify-checkpoint-verifiers"]
+        assert Path(args[3]) == checkpoint and Path(args[4]) == archive
+        if args[5] != digest:
+            return subprocess.CompletedProcess(args, 1, b"")
+        return subprocess.CompletedProcess(args, 0, json.dumps(report).encode())
+
+    monkeypatch.setattr(subprocess, "run", verify)
+    return binary, report
+
+
+@pytest.mark.parametrize("version", [7, 8])
+def test_standby_recovery_requires_pinned_evidence(standby_plan, standby_cli, version):
+    plan, _, write, now, _, _ = standby_plan
+    binary, _ = standby_cli
+    plan["version"] = version
+    path = write(binary)
+    result = evidence.reconcile(
+        path, lambda: now, antfly=binary, dependency_manifest=True
+    )
+    assert result["status"] == evidence.DEPENDENCY, result
+    assert result["dependency_manifest"]["key_index"]
+    assert result["fleet"]["standby_recovery"]["copy_count"] == 1
+    (path.parent / plan["standby_recovery"]["path"]).write_text("{}")
+    _assert_standby_blocks_retirement(
+        evidence.reconcile(path, lambda: now, antfly=binary, dependency_manifest=True)
+    )
+    if version == 8:
+        del plan["standby_recovery"]
+        path.write_text(json.dumps(plan))
+        with pytest.raises(ValueError):
+            evidence.reconcile(path, lambda: now, antfly=binary)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda rows: rows.clear(),
+        lambda rows: rows.append(dict(rows[0])),
+        lambda rows: rows[0].update(ref="seed-b"),
+        lambda rows: rows[0].update(archive_sha256="ab" * 32),
+        lambda rows: rows[0].update(checkpoint_sha256="ab" * 32),
+        lambda rows: rows[0].update(enrollments=0),
+        lambda rows: rows[0].update(enrollments=True),
+        lambda rows: rows[0].update(pq_verifiers=0),
+        lambda rows: rows[0].update(pq_verifiers=True),
+    ],
+)
+def test_standby_inventory_gaps_block_all_keys(standby_plan, standby_cli, change):
+    _, document, write, now, _, _ = standby_plan
+    binary, _ = standby_cli
+    change(document["copies"])
+    result = evidence.reconcile(
+        write(binary), lambda: now, antfly=binary, dependency_manifest=True
+    )
+    _assert_standby_blocks_retirement(result)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(restored_rows=1),
+        dict(restored_rows=False),
+        dict(enrollments=True),
+        dict(pq_verifiers=0),
+        dict(size_bytes=1),
+        dict(output_sha256="ab" * 32),
+        dict(checkpoint_sha256="ab" * 32),
+        dict(version=True),
+    ],
+)
+def test_standby_verification_gaps_block_all_keys(standby_plan, standby_cli, change):
+    _, _, write, now, _, _ = standby_plan
+    binary, report = standby_cli
+    report.update(change)
+    result = evidence.reconcile(
+        write(binary), lambda: now, antfly=binary, dependency_manifest=True
+    )
+    _assert_standby_blocks_retirement(result)
+
+
+def test_standby_recovery_rejects_replaced_binary(standby_plan, standby_cli):
+    _, _, write, now, _, _ = standby_plan
+    binary, _ = standby_cli
+    path = write(binary)
+    binary.write_bytes(b"replacement")
+    result = evidence.reconcile(
+        path, lambda: now, antfly=binary, dependency_manifest=True
+    )
+    _assert_standby_blocks_retirement(result)
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_BIN"), reason="requires the packaged CLI"
+)
+def test_standby_recovery_checks_hybrid_archive_before_clearance(
+    standby_plan, artifact_plan
+):
+    import struct
+    import subprocess
+    from pathlib import Path
+
+    _, document, write, now, checkpoint, archive = standby_plan
+    _, report, _, _ = artifact_plan
+    binary = Path(os.environ["ANTFLY_BIN"]).resolve()
+    public = hashlib.shake_256(b"test ML-DSA verifier").digest(2592)
+    identity = dict(
+        metadata_incarnation="0123456789abcdef0123456789abcdef",
+        node_id=7,
+        store_id=8,
+        root_incarnation=100,
+        public_key=list(
+            bytes.fromhex(
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+            )
+        ),
+        pq_key_id=list(
+            hashlib.sha256(b"antfly/root-key/v2/ml-dsa-87" + public).digest()
+        ),
+    )
+    key = f"metadata:{21:016x}:store-root-enrollment:{8:016x}:{100:032x}".encode()
+    checkpoint.write_bytes(
+        b"AFMCHK01"
+        + b"".join(
+            struct.pack("<IQ", len(k), len(v)) + k + v
+            for k, v in [
+                (key, json.dumps(identity).encode()),
+                (key + b":mldsa87", public),
+            ]
+        )
+    )
+    digest = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
+    archive.unlink()
+    subprocess.check_output(
+        [
+            binary,
+            "storage",
+            "archive-checkpoint-verifiers",
+            checkpoint,
+            archive,
+            digest,
+        ],
+        timeout=30,
+    )
+    copy = document["copies"][0]
+    copy.update(
+        checkpoint_sha256=digest,
+        archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+    )
+
+    # Eliminate the independent artifact blocker to isolate the seed decision.
+    for row in report["copies"]:
+        row["verification"]["wrapping_key_id"] = "current"
+    path = write(binary)
+    audit = path.parent / "roots.json"
+    rows = json.loads(audit.read_bytes())
+    for row in rows["copies"]:
+        row["wrapping_key_id"] = "current"
+    audit.write_text(json.dumps(rows))
+
+    def reconcile():
+        return evidence.reconcile(
+            path, lambda: now, antfly=binary, dependency_manifest=True
+        )
+
+    result = reconcile()
+    assert result["status"] == evidence.CLEAR, result
+    assert result["dependency_manifest"]["key_index"]
+    recovery = result["fleet"]["standby_recovery"]
+    assert recovery["status"] == "verified"
+    assert recovery["copies"][0]["pq_verifiers"] == 1
+
+    # A restorable seed still needs repair before it can authorize retirement.
+    checkpoint.write_bytes(b"AFMCHK01")
+    blocked = reconcile()
+    assert blocked["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in blocked
+    assert all(k["status"] == evidence.UNVERIFIED for k in blocked["fleet"]["keys"])
+
+
+def test_standby_recovery_rejects_hardlinked_archive(standby_plan, standby_cli):
+    plan, document, write, now, checkpoint, archive = standby_plan
+    binary, _ = standby_cli
+    other = checkpoint.with_name("other")
+    other.write_bytes(checkpoint.read_bytes())
+    alias = archive.with_name("alias")
+    alias.hardlink_to(archive)
+    document["copies"].append(
+        dict(
+            document["copies"][0],
+            ref="seed-b",
+            checkpoint=other.name,
+            archive=alias.name,
+        )
+    )
+    path = write(binary)
+    plan["standby_recovery"]["refs"].append("seed-b")
+    path.write_text(json.dumps(plan))
+    result = evidence.reconcile(
+        path, lambda: now, antfly=binary, dependency_manifest=True
+    )
+    _assert_standby_blocks_retirement(result)
+    assert "reused physical" in result["fleet"]["standby_recovery"]["reason"]
+
+
+@pytest.mark.parametrize("target", ["checkpoint", "archive", "binary"])
+def test_standby_recovery_rechecks_files_before_clearance(
+    standby_plan, standby_cli, monkeypatch, target
+):
+    import subprocess
+
+    _, _, write, now, checkpoint, archive = standby_plan
+    binary, _ = standby_cli
+    verify = subprocess.run
+
+    def swap(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        {"checkpoint": checkpoint, "archive": archive, "binary": binary}[
+            target
+        ].write_bytes(b"changed")
+        return result
+
+    monkeypatch.setattr(subprocess, "run", swap)
+    with pytest.raises(ValueError, match="changed during fleet reconciliation"):
+        evidence.reconcile(
+            write(binary), lambda: now, antfly=binary, dependency_manifest=True
+        )
+
+
+def test_standby_archive_is_required_through_rotation_resume(
+    rolling_plan, standby_files, standby_cli, tmp_path
+):
+    plan, _, document, reconcile = rolling_plan
+    inventory, pin, _, archive = standby_files
+    binary, _ = standby_cli
+    plan["standby_recovery"] = pin(binary)
+    document["voters"] = document["voters"][:1]
+    document["final"].clear()
+    previous = reconcile(rotation_progress=True, antfly=binary)
+    assert previous["status"] == evidence.PROGRESS, previous
+    checkpoint = tmp_path / "progress.json"
+    checkpoint.write_text(json.dumps(previous))
+    options = dict(rotation_progress=True, antfly=binary, resume_from=checkpoint)
+    assert reconcile(**options) == previous
+    archive.write_bytes(b"replaced")
+    result = reconcile(**options)
+    assert result["status"] == evidence.UNVERIFIED
+    assert [failure["check"] for failure in result["failures"]] == ["standby_recovery"]
+    # Even a newly pinned archive needs an independent rotation checkpoint.
+    inventory["copies"][0]["archive_sha256"] = hashlib.sha256(
+        archive.read_bytes()
+    ).hexdigest()
+    plan["standby_recovery"] = pin(binary)
+    with pytest.raises(ValueError):
+        reconcile(**options)

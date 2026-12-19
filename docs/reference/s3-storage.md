@@ -575,14 +575,14 @@ ID, wrapping key and reported cipher. For managed archives this includes
 each table's reported file cipher. The verifier compares the cipher for
 each role in a standalone Raft artifact as well.
 
-Version 3 through 7 plans require local and S3 archive reports to include
+Version 3 through 8 plans require local and S3 archive reports to include
 the authenticated stream ID in `object_id` as 32 lowercase hexadecimal
 digits. Rerun audits that predate this field and use the updated reports.
 Rewrapping can preserve the stream ID while changing the ciphertext.
 Keep both generations in the inventory as long as both are retained.
 
 For Compute Engine, add one `gcp-disk-retirement` scope per project to a
-version 3 through 7 plan. Use the
+version 3 through 8 plan. Use the
 [Compute Engine audit](backup-preflight.md#check-compute-engine-disks-and-snapshots-before-cloud-kms-retirement)
 and pin the SHA-256 digest of the exact report bytes as well as the independent
 inventory digest. The example shows the shape for a project with one region
@@ -617,7 +617,7 @@ or a missing snapshot scope also blocks clearance. This scope only verifies
 metadata. Versions 6 and 7 also require a separate restore receipt and
 mounted directory audit for every listed global and regional snapshot.
 
-For a version 3 through 7 local scope with destroyed copies, include
+For a version 3 through 8 local scope with destroyed copies, include
 `destruction_records` relative to the plan and pin the registry digest
 independently in `destruction_records_sha256`. The fleet verifier matches
 each destroyed copy and its confirmation time against the registry, then
@@ -655,7 +655,7 @@ The keys in `stores` are local inventory references. Each must identify
 a live `directory_key` under a verified `directory_envelope_roots` path.
 The values are expected replacement wrapping key IDs.
 
-For versions 4 through 7, account for every surviving `directory_key` in
+For versions 4 through 8, account for every surviving `directory_key` in
 every local inventory exactly once. Include live stores in the roster.
 Classify every other envelope in the trusted plan's `retained_directories`
 map, keyed by local scope ID. Each value is a nonempty list of inventory
@@ -1025,7 +1025,7 @@ recovery identity and pin the digest of the complete report before fleet
 verification.
 
 The verifier reads operator evidence offline. For a rolling rotation
-with backup recovery (versions 5–7), pin a successful restore report for
+with backup recovery (versions 5–8), pin a successful restore report for
 every audited S3 version and GCS generation. Version 3 and later plans
 can also opt in per scope. The [GCS recovery procedure](backup-preflight.md#reconcile-gcs-archive-recoveries-with-fleet-keys)
 covers GCS generations. Soft-deleted generations block that check.
@@ -1156,7 +1156,7 @@ provider key dependency inventory.
 
 Audit each restored directory before rewrapping keys. When the same
 snapshot appears in multiple inventories, including both EBS and AWS
-Backup, versions 6 and 7 compare every surviving inventory entry by format,
+Backup, versions 6 through 8 compare every surviving inventory entry by format,
 payload SHA-256 and separate envelope SHA-256 when present. Each combination
 must appear the same number of times. Local references and inventory order
 can differ. Matching directory keys alone cannot establish that a WAL segment,
@@ -1426,6 +1426,70 @@ mount. This includes verifying isolation from inaccessible source roots
 and accounting for shared storage underneath filesystem snapshots or
 clones. The offline verifier relies on those attestations. A successful
 file scan alone cannot establish query results or replication progress.
+
+#### Checking retained standby verifiers
+
+Use **version 8** for a fleet that requires the version 7 checks and
+retains metadata checkpoints with store-root enrollments. Versions 3
+through 7 can opt into the same check independently. Add this field to
+the trusted retirement plan. List every retained seed reference once.
+Obtain that roster independently from the retained seed catalog.
+
+```json
+{
+  "standby_recovery": {
+    "path": "retained/standbys.json",
+    "sha256": "<SHA-256 of the inventory file>",
+    "antfly_sha256": "<SHA-256 of the approved Antfly executable>",
+    "refs": ["orders-2026-12-14"]
+  }
+}
+```
+
+Keep the pinned inventory relative to the plan. Resolve checkpoint and
+archive paths relative to the inventory file. At trusted capture time,
+record the original `standalone_metadata.sha256` from `TOPOLOGY.json`.
+Use the [public verifier archive command](../../zig/ENCRYPTION.md#archiving-public-verifiers-for-a-metadata-standby-checkpoint)
+to obtain the archive digest and counts. Use lowercase hexadecimal
+SHA-256 values throughout. For example, a seed with one hybrid enrollment
+would have the following inventory.
+
+```json
+{
+  "version": 1,
+  "copies": [
+    {
+      "ref": "orders-2026-12-14",
+      "checkpoint": "orders/content/standalone-metadata.bin",
+      "checkpoint_sha256": "<trusted original checkpoint SHA-256>",
+      "archive": "verifiers/orders.afver",
+      "archive_sha256": "<archive output_sha256>",
+      "enrollments": 1,
+      "pq_verifiers": 1
+    }
+  ]
+}
+```
+
+Mount the copies read-only on an encrypted recovery host. Keep the
+approved executable in a trusted, immutable location. Supply its path
+explicitly on each reconciliation, including rotation progress and resume.
+
+```sh
+python3 scripts/verify_key_retirement_evidence.py "$TRUSTED_RETIREMENT_PLAN" \
+  --antfly "$ANTFLY_BIN" --dependency-manifest
+```
+
+Inspect `fleet.standby_recovery`. Each reference requires distinct files.
+The verifier checks the pinned executable and archive, then streams the
+checkpoint through `verify-checkpoint-verifiers`. The result must match
+the original digest, current size and both enrollment counts. Even a
+recoverable absence blocks clearance when `restored_rows` is nonzero.
+Repair into a new file and validate the complete seed before submitting
+fresh evidence. The check cannot discover seeds omitted from the plan,
+prove independent storage failure domains, or replace a restore and
+promotion drill. Continue to audit the volumes and backup objects holding
+these files for their encryption key dependencies.
 
 #### Earlier plan versions
 

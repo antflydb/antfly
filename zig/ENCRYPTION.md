@@ -4828,7 +4828,7 @@ copy and its generation's keyring. Restored directories must have distinct
 filesystem identities from each other and all visible source roots. Each
 restored file must have a single hard link. The command checks the input
 files and mounts again before returning one report across all supplied
-scopes. Version 7 fleet plans require this report alongside the earlier
+scopes. Version 7 and 8 fleet plans require this report alongside the earlier
 recovery checks.
 Versions 3 through 6 accept it independently. The operator still needs
 to account for every live owner, retained copy and cloud snapshot.
@@ -11747,6 +11747,14 @@ after promotion. Both drills and the four offline archive tests passed on
 stripped Debug CLI `e2c68c56b6b5` on macOS arm64. Never obtain the trusted
 digest from the damaged copy.
 
+For fleet retirement, pin all retained checkpoint and archive pairs in
+the [standby recovery inventory](../docs/reference/s3-storage.md#checking-retained-standby-verifiers).
+The verifier requires an intact checkpoint. A successful repair preview
+that would add rows still blocks clearance. Run the actual restore into
+a new protected location and validate the seed before updating the
+inventory. Public verifier retention is independent of the lifetime of
+a signing key or storage wrapping key.
+
 The [PostgreSQL recovery tests](e2e/antfly/test_pgwire_replication.py)
 exercise a populated table through `ALTER COLUMN ... SET NOT NULL`.
 Both a classical and a hybrid native owner preserve the row and reject a
@@ -12728,7 +12736,7 @@ to reject extra keys as well as missing keys. Include pending voters.
 Version 3 resume checkpoints bind retirement blockers to the evidence.
 Regenerate earlier PR checkpoints before resuming.
 
-For fleet retirement use a version 3 through 7 plan with independent inventory files
+For fleet retirement use a version 3 through 8 plan with independent inventory files
 for local, EBS, AWS Backup, S3 and GCS scopes. The verifier hashes each
 inventory and reconciles its retained resources against the report within
 the audit window. An omitted copy fails reconciliation even when the report
@@ -12764,9 +12772,9 @@ blocks EBS snapshot verification. These checks use local provider fixtures.
 Hosted recovery still requires independent evidence.
 
 Rerun older S3 audits that lack the authenticated stream ID in `object_id` before
-using them in version 3 through 7 plans. Local native primary archives must
+using them in version 3 through 8 plans. Local native primary archives must
 also agree on each group's wrapping key. Identical retained Lite files must report the same file
-ID and wrapping key. In versions 3 through 7, AWS Backup inventories
+ID and wrapping key. In versions 3 through 8, AWS Backup inventories
 must agree on the key for each shared recovery point ARN. For EC2 snapshots
 the primary key must also agree with the EBS inventory for the same region,
 account and snapshot ID. When the ARN omits the account, the verifier uses
@@ -12901,7 +12909,7 @@ Lite inspection for each requested Lite recovery. It also rejects conflicting
 owners for the same physical directory store ID across retained copies
 and voter inventories, including copies with rewrapped keys.
 
-For dedicated portable AFE prefixes, version 3 through 7 fleet plans can
+For dedicated portable AFE prefixes, version 3 through 8 fleet plans can
 pin a restore report for every GCS generation. Reconciliation checks
 provider metadata, the known document digest and the authenticated
 archive key against the fleet targets. Missing reports and soft-deleted
@@ -12922,7 +12930,7 @@ and the stripped CLI and SDK blocked retirement of a retained field key.
 It also rejected a mismatched protected column digest. Hosted recovery
 and provider identity checks remain open.
 
-For fleet plans 3–7, inventory audits of the same bucket must agree
+For fleet plans 3–8, inventory audits of the same bucket must agree
 on the S3 owner, region and default key or the GCS project and default
 key. GCS reports must also agree on the bucket creation time and
 metageneration. Historical metadata-only reports without either revision

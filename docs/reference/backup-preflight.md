@@ -1226,7 +1226,7 @@ Keep the report with the recovery workload's identity evidence.
 
 ### Reconcile GCS archive recoveries with fleet keys
 
-For a dedicated prefix of portable AFE backups, version 3 through 7
+For a dedicated prefix of portable AFE backups, version 3 through 8
 retirement plans can check the Antfly archive wrapping keys alongside
 the Cloud KMS keys. Run the generation audit first, then the restore
 drill above for each live and noncurrent generation. Keep the prefix

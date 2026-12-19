@@ -35,11 +35,13 @@ Pin keyrings in each cluster for an exact available-key set per voter.
 Version 5 further requires
 restore, cold reopen and read evidence for retained local backup payloads
 and every audited S3 object version. Use stable, unique key identifiers
-across the fleet for versions 2 through 7. Version 6 adds Compute Engine
+across the fleet for versions 2 through 8. Version 6 adds Compute Engine
 snapshot, EBS snapshot and AWS Backup recovery point drills with independent
 restored directory audits.
 Version 7 requires artifact_recovery for every retained filesystem artifact
 and replication spool root. Versions 3 through 6 can opt into this check.
+Version 8 adds standby_recovery, a pinned inventory and CLI build for
+retained standby verifier archives. Versions 3 through 7 can opt in.
 """
 
 import argparse
@@ -51,6 +53,7 @@ from bisect import bisect_left, bisect_right
 from datetime import UTC, datetime
 from pathlib import Path
 
+from recovery.standby import validate_pin as validate_standby_pin, verify_standby
 from recovery.archives import (
     archive_bindings,
     managed_table_inventory,
@@ -242,9 +245,13 @@ def read_archive_pins(entry, base):
 def read_plan(raw, base):
     plan = json.loads(raw, object_pairs_hook=unique_fields)
     fields = {"version", "not_before", "valid_until", "scopes"}
-    if isinstance(plan, dict) and plan.get("version") in (2, 3, 4, 5, 6, 7):
+    if isinstance(plan, dict) and plan.get("version") in range(2, 9):
         fields.add("fleet_retiring_keys")
-        if plan["version"] == 7 or (
+        if plan["version"] == 8 or (
+            plan["version"] >= 3 and "standby_recovery" in plan
+        ):
+            fields.add("standby_recovery")
+        if plan["version"] >= 7 or (
             plan["version"] >= 3 and "artifact_recovery" in plan
         ):
             fields.add("artifact_recovery")
@@ -258,12 +265,12 @@ def read_plan(raw, base):
         not isinstance(plan, dict)
         or plan.keys() != fields
         or type(plan["version"]) is not int
-        or plan["version"] not in (1, 2, 3, 4, 5, 6, 7)
+        or plan["version"] not in range(1, 9)
         or not isinstance(plan["scopes"], list)
         or not plan["scopes"]
     ):
         raise ValueError(
-            "expected a version 1, 2, 3, 4, 5, 6 or 7 retirement plan with required scopes"
+            "expected a version 1, 2, 3, 4, 5, 6, 7 or 8 retirement plan with required scopes"
         )
     start, end = timestamp(plan["not_before"]), timestamp(plan["valid_until"])
     if start >= end:
@@ -441,7 +448,7 @@ def read_plan(raw, base):
         scopes.add(unique_scope)
         entry["report"] = path
     fleet = set()
-    if plan["version"] in (2, 3, 4, 5, 6, 7):
+    if plan["version"] in range(2, 9):
         fleet = string_set(plan["fleet_retiring_keys"])
         selected = {
             key
@@ -459,11 +466,14 @@ def read_plan(raw, base):
         ("backup_recovery", "recovery_identity"),
         ("snapshot_recovery", "recovery_identity"),
         ("artifact_recovery", "recovery_identity"),
+        ("standby_recovery", "refs"),
     ):
         if name not in plan:
             continue
         recovery = plan[name]
         fields = {"path", "sha256", extra}
+        if name == "standby_recovery":
+            fields.add("antfly_sha256")
         if (
             name == "snapshot_recovery"
             and isinstance(recovery, dict)
@@ -493,6 +503,8 @@ def read_plan(raw, base):
             or not re.fullmatch("[0-9a-f]{64}", recovery["sha256"])
         ):
             raise ValueError(f"invalid {name} path, digest or {extra}")
+        if name == "standby_recovery":
+            validate_standby_pin(recovery)
         if extra == "recovery_identity":
             string_set([recovery[extra]])
         recovery["path"] = (base / recovery["path"]).absolute()
@@ -2358,10 +2370,13 @@ def reconcile(
     dependency_manifest=False,
     rotation_progress=False,
     resume_from=None,
+    antfly=None,
 ):
     plan_source = recovery_generation(plan_path.absolute())
     raw = plan_source[0].read_bytes()
     entries, start, end, targets, recoveries = read_plan(raw, plan_path.parent)
+    if antfly is not None and "standby_recovery" not in recoveries:
+        raise ValueError("--antfly requires a standby recovery inventory")
     if resume_from is not None and "rolling" not in recoveries.get(
         "voter_recovery", {}
     ):
@@ -2523,12 +2538,20 @@ def reconcile(
         previous = json.loads(
             checkpoint[0].read_bytes(), object_pairs_hook=unique_fields
         )
+
+    def observe_standby(path):
+        source = recovery_generation(path)
+        recovery_sources.append(source)
+        return source[1]
+
     for name, recovery in recoveries.items():
         try:
             source = recovery_generation(recovery["path"])
             recovery_sources.append(source)
             evidence = source[0].read_bytes()
-            if name in ("voter_recovery", "artifact_recovery"):
+            if name == "standby_recovery":
+                outcome = verify_standby(recovery, evidence, antfly, observe_standby)
+            elif name in ("voter_recovery", "artifact_recovery"):
                 if any(
                     entry["audit"] == LOCAL
                     and results[entry["id"]]["status"] == UNVERIFIED
@@ -2707,6 +2730,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plan", type=Path)
     parser.add_argument(
+        "--antfly",
+        type=Path,
+        help="trusted local Antfly executable for pinned standby recovery",
+    )
+    parser.add_argument(
         "--dependency-manifest",
         action="store_true",
         help="include component keys and their resource index for reconciled v3+ inventories",
@@ -2740,6 +2768,7 @@ def main(argv=None):
         report = reconcile(
             args.plan,
             lambda: datetime.now(UTC),
+            antfly=args.antfly,
             dependency_manifest=args.dependency_manifest,
             rotation_progress=args.rotation_progress,
             resume_from=args.resume_from,
