@@ -3004,6 +3004,14 @@ made zero field KMS requests after cold reopen. The successor-only file
 keyring opened the live generation and could neither verify nor reclaim
 the retained predecessor. The original key remains necessary for that copy.
 
+A separate run of the expanded ten-case local KMS suite passed with
+embedded library `44a03ea9551f`, the same CLI and TLS fixture. Both
+document fields and relational binary columns survived rewrap and cold
+reopen after revocation. The relational test rejected an old SQL grant,
+read the public column with a renewed grant without a KMS request, and
+recovered the private bytes with the replacement key alone. This run
+covered the embedded matrix only. Deployed routes require separate evidence.
+
 A repeat of all 40 cases on the same binaries retained the metadata
 coordinator's `signed_recovery` measurements. Publication took 17.513 s
 from the AES cipher policy change. The first verified read took 25.945 s

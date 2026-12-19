@@ -75,6 +75,28 @@ def _proof(secret, policy, grants, access, *, relational, auth_revision=7, catal
     return prefix + body + b":" + tag.hexdigest().encode()
 
 
+def _signed_table_schema(relational):
+    roles = ["1" * 32, "2" * 32, "3" * 32] if relational else ["reader", "writer", "decryptor"]
+    schema = {
+        "storage_mode": "protected_relational" if relational else "protected_document",
+        "managed_encryption": {
+            "field": "notes",
+            "read_role": roles[0],
+            "write_role": roles[1],
+            "decrypt_role": roles[2],
+        },
+    }
+    if relational:
+        row_schema = {
+            "type": "object",
+            "properties": {"visits": {"type": "integer"}, "notes": {"type": "blob"}},
+            "required": ["visits", "notes"],
+            "additionalProperties": False,
+        }
+        schema.update(version=1, default_type="row", document_schemas={"row": {"schema": row_schema}})
+    return roles, schema
+
+
 def _migration_config(tmp_path):
     secret = secrets.token_bytes(32)
     options = {"database": "main", "issuer": "hospital", "auth_revision": 7, "catalog_epoch": 4}
@@ -678,24 +700,7 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
         with os.fdopen(os.open(keyring, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
             json.dump({"active": "key", "keys": [{"id": "key", "key": secrets.token_hex(32)}]}, stream)
         options[provider] = str(keyring)
-    roles = ["1" * 32, "2" * 32, "3" * 32] if relational else ["reader", "writer", "decryptor"]
-    schema = {
-        "storage_mode": "protected_relational" if relational else "protected_document",
-        "managed_encryption": {
-            "field": "notes",
-            "read_role": roles[0],
-            "write_role": roles[1],
-            "decrypt_role": roles[2],
-        },
-    }
-    if relational:
-        row_schema = {
-            "type": "object",
-            "properties": {"visits": {"type": "integer"}, "notes": {"type": "blob"}},
-            "required": ["visits", "notes"],
-            "additionalProperties": False,
-        }
-        schema.update(version=1, default_type="row", document_schemas={"row": {"schema": row_schema}})
+    roles, schema = _signed_table_schema(relational)
     columns = "visits BIGINT NOT NULL, notes BYTEA NOT NULL" if relational else ""
     grants = json.dumps(schema["managed_encryption"])
     statement = f"CREATE TABLE reports({columns}) WITH (antfly.storage_mode='{schema['storage_mode']}', antfly.managed_encryption='{grants}')"

@@ -342,8 +342,8 @@ part of the second. Use the third to compare restore times across runs.
 The full cutover includes intentional failure and recovery exercises.
 
 Add `--embedded-library "$ANTFLY_LIBRARY"` with the path to the stripped
-native library to require eight more SDK cases and record its digest.
-Expect 40 passes with signed recovery or 38 without. The nine embedded
+native library to require nine more SDK cases and record its digest.
+Expect 41 passes with signed recovery or 39 without. The ten embedded
 cases, including the CLI archive restore, share strict loopback KMS checks.
 The fixture compares every KMS request with the proxy's negotiated group
 after shutdown. Each downgrade control must reach ClientHello and send
@@ -354,10 +354,12 @@ zero KMS requests to that endpoint.
   and checks the large document on a cold reopen with the recovery key.
 - Directory tests cover truncated archive retry, root and named table
   keys, rejected replacement endpoints and rewrap through the CLI.
-- Field rotation checks that a failed rewrap preserves the enrolled key
+- Document field and relational column rotation verify that a failed
+  rewrap preserves the enrolled key
   and a successful rewrap preserves valid grants. After revocation and
   cold reopen, stale grants and public reads must make no field KMS
-  requests. A renewed decrypt grant uses only the new wrapping key.
+  requests. The relational case also checks stale and renewed public SQL
+  projections. A renewed decrypt grant uses only the new wrapping key.
 - Managed file tests interrupt rewrap before copying, after staging and
   after publication, and exercise staged cancellation. A separate writer
   checks the fence. After rotation the recovery identity can read the

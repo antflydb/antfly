@@ -28,7 +28,7 @@ from pathlib import Path
 import pytest
 from kms_fixture import BACKUP, RECOVERY, WRITER, kms_server
 from test_file_encryption import write_ring
-from test_protected_tables import _migration_config, _proof
+from test_protected_tables import _migration_config, _proof, _signed_table_schema
 
 import antfly_embedded as af
 
@@ -430,14 +430,20 @@ def _directory_rewrap(tmp_path, kms, *, strict_env=None):
 
 
 @pytest.mark.parametrize("kms", ["strict_pq"], indirect=True)
-def test_sdk_strict_pq_field_rewrap_revocation(require_native, tmp_path, kms, monkeypatch):
+@pytest.mark.parametrize("relational", [False, True], ids=["document", "relational"])
+def test_sdk_strict_pq_field_rewrap_revocation(require_native, tmp_path, kms, monkeypatch, relational):
     ring, calls, denied, _, _, recovery_env = kms
-    secret, options, schema = _migration_config(tmp_path)
+    secret, options, _ = _migration_config(tmp_path)
+    (reader, author, decryptor), schema = _signed_table_schema(relational)
     writer = ring("writer", WRITER)
     replacement = ring("replacement", RECOVERY, cipher="aes256-gcm")
     options["field_keyring"] = str(writer)
     path = tmp_path / "main"
-    value = {"notes": secrets.token_hex(32), "v": 1}
+    visible = {"visits": 1}
+    private = secrets.token_bytes(32) if relational else None
+    value = visible if relational else {**visible, "notes": secrets.token_hex(32)}
+    expected = (value, private)
+    kwargs = {"private_bytes": private} if relational else {}
 
     original_ring = writer.read_text()
 
@@ -451,10 +457,10 @@ def test_sdk_strict_pq_field_rewrap_revocation(require_native, tmp_path, kms, mo
         db.create_table("reports", schema)
         table = db.protected_table("reports")
         policy = table.policy()["policy"]
-        write = _proof(secret, policy, ["writer"], "write", relational=False)
-        read = _proof(secret, policy, ["reader", "decryptor"], "read", relational=False)
-        table.put(write, "row", value)
-        assert table.get(read, "row", decrypt=True) == (value, None)
+        write = _proof(secret, policy, [author], "write", relational=relational)
+        read = _proof(secret, policy, [reader, decryptor], "read", relational=relational)
+        table.put(write, "row", value, **kwargs)
+        assert table.get(read, "row", decrypt=True) == expected
         original = table.key_dependencies(operator_secret=secret)
         assert original["field_wrapping_key_id"] == WRITER
         for control in _tls_controls():
@@ -477,12 +483,12 @@ def test_sdk_strict_pq_field_rewrap_revocation(require_native, tmp_path, kms, mo
             "field_wrapping_key_id": RECOVERY,
             "field_envelope_cipher": "aes256-gcm",
         }
-        assert table.get(read, "row", decrypt=True) == (value, None)
+        assert table.get(read, "row", decrypt=True) == expected
         db.set_protected_table_revisions(8, 4)
         with pytest.raises(af.errors.InvalidArgumentError):
             table.get(read, "row", decrypt=True)
         with pytest.raises(af.errors.InvalidArgumentError):
-            table.put(write, "row", {"notes": "stale"})
+            table.put(write, "row", value, **kwargs)
 
     writer.unlink()
     _use_recovery_identity(monkeypatch, recovery_env)
@@ -493,13 +499,18 @@ def test_sdk_strict_pq_field_rewrap_revocation(require_native, tmp_path, kms, mo
         table = db.protected_table("reports")
         with pytest.raises(af.errors.InvalidArgumentError):
             table.get(read, "row", decrypt=True)
-        public = _proof(secret, policy, ["reader"], "read", relational=False, auth_revision=8)
-        assert table.get(public, "row") == ({"v": 1}, None)
+        public = _proof(secret, policy, [reader], "read", relational=relational, auth_revision=8)
+        assert table.get(public, "row") == (visible, None)
         with pytest.raises(af.errors.InvalidArgumentError):
             table.get(public, "row", decrypt=True)
+        if relational:
+            query = "SELECT visits FROM reports WHERE visits = $1"
+            with pytest.raises(af.errors.InvalidArgumentError):
+                table.select(read, query, [1])
+            assert table.select(public, query, [1])["rows"] == [["1"]]
         assert len(calls) == before
-        renewed = _proof(secret, policy, ["reader", "decryptor"], "read", relational=False, auth_revision=8)
-        assert table.get(renewed, "row", decrypt=True) == (value, None)
+        renewed = _proof(secret, policy, [reader, decryptor], "read", relational=relational, auth_revision=8)
+        assert table.get(renewed, "row", decrypt=True) == expected
     assert set(calls[before:]) == {("TrentService.Decrypt", RECOVERY)}
 
 
