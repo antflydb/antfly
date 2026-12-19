@@ -67,6 +67,27 @@ pub const Schedule = struct {
             }
         }
     }
+    pub fn completed(self: *const Schedule, group: u64) bool {
+        const entry = self.entries.get(group) orelse return false;
+        return entry.complete;
+    }
+
+    /// A successful repair turn can race a later apply that starts a new
+    /// backfill under the same schema and root. Reopen only the completed
+    /// target. Never clear a pending repair's disk or operator backoff.
+    pub fn observeTargetDebt(self: *Schedule, group: u64, target: []const u8, indexes: anytype) void {
+        const entry = self.entries.getPtr(group) orelse return;
+        if (!entry.complete or entry.seen != self.epoch) return;
+        for (indexes) |index| {
+            if (!std.mem.eql(u8, index.name, target)) continue;
+            if (!index.backfill_active and !index.replay_catch_up_required and index.replay_applied_sequence >= index.replay_target_sequence) return;
+            entry.complete = false;
+            entry.retry_at_ms = 0;
+            self.append(group);
+            return;
+        }
+    }
+
     pub fn endSync(self: *Schedule, alloc: std.mem.Allocator) !void {
         var stale: std.ArrayListUnmanaged(u64) = .empty;
         defer stale.deinit(alloc);
@@ -132,6 +153,42 @@ pub const Schedule = struct {
         }
     }
 };
+
+test "schema repair reopens only the lagging target without disturbing delayed work" {
+    const a = std.testing.allocator;
+    var queue: Schedule = .{};
+    defer queue.deinit(a);
+    const identity: Identity = .{ .table_id = 1, .schema_hash = 2, .root_generation = 3, .ownership_generation = 4 };
+    queue.beginSync(0);
+    const route: Route = .{ .group_id = 6, .range_index = 0, .table_index = 0 };
+    try queue.observe(a, route, identity);
+    queue.finish(6, true, 0);
+    const target = "full_text_index_v1";
+    const Index = struct {
+        name: []const u8,
+        backfill_active: bool = false,
+        replay_catch_up_required: bool = false,
+        replay_applied_sequence: u64 = 5,
+        replay_target_sequence: u64 = 5,
+    };
+    var indexes = [_]Index{ .{ .name = "full_text_index_v0", .backfill_active = true }, .{ .name = target } };
+    queue.beginSync(1000);
+    try queue.observe(a, route, identity);
+    queue.observeTargetDebt(6, target, &indexes);
+    try std.testing.expect(queue.completed(6));
+    indexes[1].backfill_active = true;
+    queue.observeTargetDebt(6, target, &indexes);
+    try std.testing.expectEqual(route, queue.take(1000).?);
+    queue.finish(6, false, 2000);
+    queue.observeTargetDebt(6, target, &indexes);
+    try std.testing.expect(queue.take(1999) == null);
+    try std.testing.expectEqual(route, queue.take(2000).?);
+    queue.finish(6, true, 0);
+    indexes[1] = .{ .name = target, .replay_applied_sequence = 2, .replay_target_sequence = 3 };
+    queue.observeTargetDebt(6, target, &indexes);
+    try std.testing.expectEqual(route, queue.take(2000).?);
+    try std.testing.expectEqual(@as(usize, 1), queue.pending);
+}
 
 test "schema repair queue rotates debt and fences completed proofs" {
     const a = std.testing.allocator;

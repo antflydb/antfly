@@ -42,6 +42,43 @@ three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 pg_cdc_source = cdc.pg_cdc_source
 
 
+def _schema_progress_debug(cluster):
+    snapshots = cluster.metadata_snapshots()
+    hosts = {}
+    for snapshot in snapshots:
+        if snapshot is None:
+            continue
+        for store in snapshot.get("stores", []):
+            hosts[store["node_id"]] = [
+                {
+                    "group": status.get("group_id"),
+                    "epoch": status.get("schema_epoch"),
+                    "freshness": status.get("freshness"),
+                    "complete": status.get("target_observation_complete"),
+                    "source": status.get("source"),
+                    "identity": status.get("doc_identity"),
+                    "indexes": [
+                        (
+                            index.get("name"),
+                            index.get("doc_count"),
+                            index.get("backfill_active"),
+                            index.get("replay_applied_sequence"),
+                            index.get("replay_target_sequence"),
+                        )
+                        for index in status.get("indexes", [])[:8]
+                    ],
+                }
+                for status in store.get("runtime_statuses", [])[:8]
+            ]
+        break
+    return json.dumps(
+        {
+            "acks": [s.get("schema_progresses") for s in snapshots if s is not None],
+            "hosts": hosts,
+        }
+    )
+
+
 def wait_for_constraint_activation(
     cluster, session, table, *, timeout_s=90, tables_path="/tables"
 ):
@@ -53,11 +90,7 @@ def wait_for_constraint_activation(
         remaining = deadline - time.monotonic()
         assert remaining > 0, (
             f"constraint activation deadline exceeded for {table}: {last}",
-            [
-                snapshot.get("schema_progresses")
-                for snapshot in cluster.metadata_snapshots()
-                if snapshot is not None
-            ],
+            _schema_progress_debug(cluster),
             cluster.debug_logs(),
         )
         try:
@@ -409,6 +442,10 @@ class OwnerLinkFault:
                             {
                                 "observed_at": round(time.monotonic(), 3),
                                 "phase": progress.get("phase"),
+                                "snapshot_phase": progress.get("snapshot_phase"),
+                                "group": (scope.get("fence") or {}).get(
+                                    "owner_group_id"
+                                ),
                                 "sequence": progress.get("sequence"),
                                 "drained": value.get("drained"),
                                 "fenced": value.get("fence") is not None

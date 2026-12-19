@@ -2347,8 +2347,11 @@ def test_schema_rewrite_recovers_dependency_cohort(
             return None
 
         completed = wait_until(terminal, timeout_s=180)
+        with fault.lock:
+            progress = list(fault.merge_progress)
         assert completed and completed["phase"] == "succeeded", (
             f"job={completed}, observations={observations}, "
+            f"reply_dropped={fault.reply_dropped.is_set()}, progress={progress}, "
             f"owner_failures={fault.failed_responses()}\n{cluster.debug_logs()}"
         )
         if crash == "reply_loss":

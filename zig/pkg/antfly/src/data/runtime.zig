@@ -35774,7 +35774,7 @@ pub const DataServer = struct {
 
     fn collectStartupCatchUpRoutes(self: *DataServer, snapshot: anytype, local_group_ids: []const u64, deferred_groups: anytype, dirty_tables: *const @import("dirty_tables.zig").Queue.Batch, full_scan: bool, now_ms: u64) ![]@import("schema_repair_schedule.zig").Route {
         const Route = @import("schema_repair_schedule.zig").Route;
-        const TableRoute = struct { index: usize, schema_hash: u64 };
+        const TableRoute = struct { index: usize, schema_hash: u64, target_version: ?u32 = null };
         var tables: std.AutoHashMapUnmanaged(u64, TableRoute) = .empty;
         defer tables.deinit(self.alloc);
         for (snapshot.tables, 0..) |table, i| {
@@ -35793,7 +35793,7 @@ pub const DataServer = struct {
         const ownership_generation = self.local_group_status_generation.load(.acquire);
         for (snapshot.ranges, 0..) |range, i| {
             if (!containsSortedU64(local_group_ids, range.group_id)) continue;
-            const table_route = tables.get(range.table_id) orelse continue;
+            const table_route = tables.getPtr(range.table_id) orelse continue;
             const manifest_retry = self.manifest_health.needsRetry(range.group_id);
             const table_index = table_route.index;
             const table = snapshot.tables[table_index];
@@ -35805,6 +35805,22 @@ pub const DataServer = struct {
                     .root_generation = self.liveRuntimeWriteSource().visibleRootGenerationForRepair(range.group_id),
                     .ownership_generation = ownership_generation,
                 });
+                if (self.schema_repair_schedule.completed(range.group_id)) {
+                    if (try self.provisioned_storage.runtime_status_cache.snapshotGroupStatus(self.alloc, table.name, range.group_id)) |cached| {
+                        var status = cached;
+                        defer status.deinit(self.alloc);
+                        // Invalid descriptors are handled by the ordinary repair
+                        // turn. Do not block healthy groups during observation.
+                        const version = table_route.target_version orelse @import("../api/tables.zig").schemaVersionAlloc(self.alloc, table.schema_json) catch |err| switch (err) {
+                            error.OutOfMemory => return err,
+                            else => continue,
+                        };
+                        table_route.target_version = version;
+                        var name: [64]u8 = undefined;
+                        const target = try std.fmt.bufPrint(&name, "full_text_index_v{d}", .{version});
+                        self.schema_repair_schedule.observeTargetDebt(range.group_id, target, status.stats.indexes);
+                    }
+                }
             } else if (full_scan or manifest_retry or dirty_tables.contains(table.name) or containsSortedDeferredStartupCatchUpGroup(deferred_groups, range.group_id)) {
                 try ordinary.append(self.alloc, route);
             }
