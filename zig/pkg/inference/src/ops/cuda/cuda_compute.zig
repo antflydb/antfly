@@ -5178,6 +5178,12 @@ pub const CudaCompute = struct {
     /// decode: the FFN-down read always precedes the next write).
     activation_mul_q8_mirror: buffer_mod.DeviceBuffer = .{},
     activation_mul_q8_mirror_unavailable: bool = false,
+    /// Activation buffer of the tensor that last wrote the slot; an older
+    /// tensor that still carries the mirror view must not read it.
+    activation_mul_q8_mirror_owner: usize = 0,
+    /// Set once a one-row K-quant projection ran here: models with no such
+    /// consumer never pay for the mirror's quantize launch.
+    kquant_q8_1_row_seen: bool = false,
     decoder_runtime_next_dynamic_slot: usize = 1,
     decoder_runtime_family_state: CudaDecoderRuntimeFamilyState = .{},
     mapped_bf16_funding: ?readonly_bank.Funding = null,
@@ -21206,7 +21212,9 @@ fn borrowRmsQ8Mirror(self: ?*const CudaCompute, tensor: *const CudaTensor, rows:
 /// `antfly_quantize_gated_f32_q8_1_rows` kernel wrote (any 32-aligned width,
 /// not just the fused RMS producer's fixed widths): a single retained slot,
 /// so `q8_1_mirror_generation` stays 0 and skips the RMS ring check.
-fn borrowGenericQ8Mirror(tensor: *const CudaTensor, rows: usize, in_dim: usize) ?buffer_mod.DeviceBuffer {
+fn borrowGenericQ8Mirror(self: ?*const CudaCompute, tensor: *const CudaTensor, rows: usize, in_dim: usize) ?buffer_mod.DeviceBuffer {
+    if (self) |compute| if (tensor.q8_1_mirror.ptr != compute.activation_mul_q8_mirror.ptr or
+        tensor.buffer.ptr != compute.activation_mul_q8_mirror_owner) return null;
     if (rows != 1 or in_dim % 32 != 0 or tensor.elem_count != in_dim or
         tensor.buffer.len < in_dim * @sizeOf(f32) or tensor.dtype != .f32 or tensor.quant_type != null) return null;
     if (!tensor.q8_1_mirror_valid or tensor.q8_1_mirror.ptr == 0 or tensor.q8_1_mirror.len < in_dim / 32 * 36 or
@@ -21377,17 +21385,17 @@ test "CUDA generic Q8 mirror accepts any 32-aligned width but defers ring-owned 
         .q8_1_mirror_valid = true,
         .q8_1_mirror_generation = 0,
     };
-    try std.testing.expectEqual(tensor.q8_1_mirror.ptr, borrowGenericQ8Mirror(&tensor, 1, 3072).?.ptr);
-    try std.testing.expect(borrowGenericQ8Mirror(&tensor, 2, 3072) == null);
-    try std.testing.expect(borrowGenericQ8Mirror(&tensor, 1, 3071) == null);
+    try std.testing.expectEqual(tensor.q8_1_mirror.ptr, borrowGenericQ8Mirror(null, &tensor, 1, 3072).?.ptr);
+    try std.testing.expect(borrowGenericQ8Mirror(null, &tensor, 2, 3072) == null);
+    try std.testing.expect(borrowGenericQ8Mirror(null, &tensor, 1, 3071) == null);
     try std.testing.expect(borrowRmsQ8Mirror(null, &tensor, 1, 3072) == null);
     // A ring-owned mirror (nonzero generation) is the fused RMS producer's;
     // the generic borrow must not reinterpret it without ring validation.
     tensor.q8_1_mirror_generation = 7;
-    try std.testing.expect(borrowGenericQ8Mirror(&tensor, 1, 3072) == null);
+    try std.testing.expect(borrowGenericQ8Mirror(null, &tensor, 1, 3072) == null);
     tensor.q8_1_mirror_generation = 0;
     tensor.q8_1_mirror_valid = false;
-    try std.testing.expect(borrowGenericQ8Mirror(&tensor, 1, 3072) == null);
+    try std.testing.expect(borrowGenericQ8Mirror(null, &tensor, 1, 3072) == null);
 }
 
 fn sourceReductionThreadsPerSm(ctx: *const context_mod.CudaContext) !u32 {
@@ -29835,7 +29843,8 @@ fn kQuantQ8_1Available(self: *const CudaCompute, rows: usize, in_dim: usize) boo
 fn launchKQuantQ8_1Row(self: *CudaCompute, q6: bool, dst: buffer_mod.DeviceBuffer, input_tensor: *const CudaTensor, weight: buffer_mod.DeviceBuffer, in_dim: usize, out_dim: usize) !bool {
     if (in_dim % 256 != 0 or !cudaKQuantQ8_1Enabled() or self.kernels.q4_k_q8_1_gemv == null) return false;
     const input = input_tensor.buffer;
-    if (borrowRmsQ8Mirror(self, input_tensor, 1, in_dim) orelse borrowGenericQ8Mirror(input_tensor, 1, in_dim)) |mirror| {
+    self.kquant_q8_1_row_seen = true;
+    if (borrowRmsQ8Mirror(self, input_tensor, 1, in_dim) orelse borrowGenericQ8Mirror(self, input_tensor, 1, in_dim)) |mirror| {
         self.kernels.launchKQuantQ8_1Gemv(&self.ctx, q6, dst, mirror, weight, .{}, 1, 0, in_dim, out_dim, out_dim, 0, 1) catch |err| switch (err) {
             error.CudaKernelUnavailable, error.InvalidCudaState => return false,
             else => return err,
@@ -30452,7 +30461,7 @@ fn cudaActivationMultiplyQ8MirrorEnabled() bool {
 }
 
 fn tryActivationMultiplyQ8Mirror(self: *CudaCompute, tensor: *CudaTensor, gate: buffer_mod.DeviceBuffer, up: buffer_mod.DeviceBuffer, in_dim: usize, activation: u32) void {
-    if (!cudaActivationMultiplyQ8MirrorEnabled() or in_dim % 32 != 0 or self.kernels.quantize_gated_f32_q8_1_rows == null or
+    if (!cudaActivationMultiplyQ8MirrorEnabled() or !self.kquant_q8_1_row_seen or in_dim % 32 != 0 or self.kernels.quantize_gated_f32_q8_1_rows == null or
         self.activation_mul_q8_mirror_unavailable) return;
     const bytes = (in_dim / 32) * 36;
     if (self.activation_mul_q8_mirror.len < bytes) {
@@ -30471,6 +30480,7 @@ fn tryActivationMultiplyQ8Mirror(self: *CudaCompute, tensor: *CudaTensor, gate: 
     tensor.q8_1_mirror_valid = true;
     tensor.q8_1_mirror_generation = 0;
     tensor.owns_q8_1_mirror = false;
+    self.activation_mul_q8_mirror_owner = tensor.buffer.ptr;
 }
 
 fn activationMultiply(ctx: *anyopaque, gate: CT, up: CT, activation: ops.DecoderRuntimeActivationKind) anyerror!?CT {
