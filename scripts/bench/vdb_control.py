@@ -168,6 +168,9 @@ def prepare(root, trial, binary, bench, seed, oracle):
         "bench/vdb_scale.py": r["driver_sha256"],
         "bench/vdb_scale_sha256.json": r["input_manifest_sha256"],
     }
+    if "posting_probe" in identity:
+        files["bench/vdb_retirement.py"] = bench / "vdb_retirement.py"
+        expected["bench/vdb_retirement.py"] = identity["posting_probe"]
     seal(root / "inputs", files, identity, expected)
 
 
@@ -193,7 +196,12 @@ def matched(root, candidate):
     )
     if candidate is not None:
         other = load(candidate / "summary.json")
-        mismatched = [k for k, v in key(other).items() if identity[k] != v]
+        settings = key(other)
+        mismatched = sorted(
+            k
+            for k in identity.keys() | settings.keys()
+            if k not in identity or k not in settings or identity[k] != settings[k]
+        )
         check(not mismatched, "different trial settings: " + ", ".join(mismatched))
         if set(other["read_cap"]) != {"initial"}:
             verified_cap(

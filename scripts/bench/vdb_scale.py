@@ -1653,17 +1653,6 @@ def run(a):
     if track:
         import vdb_retirement as retirement
 
-        if (
-            a.native_macos
-            or not a.snapshot
-            or not a.prefix_oracle
-            or a.seed_only
-            or a.replay_probe
-            or a.scan_interference
-        ):
-            raise ValueError(
-                "posting lifecycle requires a seeded Linux prefix comparison"
-            )
     root = a.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
     name = "af-scale-" + hashlib.sha256(str(root).encode()).hexdigest()[:12]
@@ -2425,6 +2414,8 @@ def run(a):
                 root / "validation.jsonl",
                 sample=sample if profile_scans else None,
             )
+            if track:
+                retirement.check_validation(lifecycle, before)
             receipt.update(recall)
             receipt["replacement_warm"] = replacement_warm(
                 q,
@@ -2706,6 +2697,16 @@ def parse_args(argv=None):
         help="Short replay only. Suppress intermediate replacement witnesses during catch-up.",
     )
     a = p.parse_args(argv)
+    if a.posting_lifecycle and (
+        not a.snapshot
+        or a.replay_probe
+        or a.scan_interference
+        or a.skip_effort_sweep
+        or a.trace_inserts is not None
+    ):
+        p.error(
+            "posting lifecycle requires a seeded prefix comparison with restart rankings"
+        )
     if a.read_iops is not None and not a.read_iops_device:
         p.error("--read-iops requires --read-iops-device")
     if a.native_macos and (

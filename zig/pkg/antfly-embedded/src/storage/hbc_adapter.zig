@@ -6948,7 +6948,13 @@ const PostingPagePlan = struct {
             const map = root.retained_segments[span.segment].mappedBytes() orelse continue;
             if (span.end > map.len or map.ptr != root.segments[span.segment].payloadBytes().ptr) continue;
             if (PatchReadWindow.warmPrefix(map[span.start..span.end], 0) == len) continue;
+            // Pressure can change during dependency discovery or between
+            // spans. Count successful advice across interruptions as well.
+            if (scan) |progress| if (progress.adaptive_hints and charge > progress.hintAllowance()) break;
             std.posix.madvise(@alignCast(map.ptr + span.start), len, std.posix.MADV.WILLNEED) catch continue;
+            if (scan) |progress| if (progress.adaptive_hints) {
+                progress.hinted_in_window += charge;
+            };
             issued += charge;
             calls += 1;
         }
@@ -7448,20 +7454,12 @@ const checkpointInterruption = if (@hasDecl(@This(), "quickCheckpointInterruptio
 // metadata work and speculative payload pages before the next yield. No
 // scratch or borrowed generation reference outlives this checkpoint.
 const CheckpointPagePlan = struct {
-    adaptive: bool = false,
-
     through: usize = 0,
     hints: PageHintWindow = .{},
     plan: PostingPagePlan,
     direct_nodes: ?*const NodePatchBudget = null,
     origin: usize = 0,
 
-    fn allowance(self: *const @This(), scan: *const PostingCheckpointScan) usize {
-        if (self.adaptive) {
-            if (scan.manager) |manager| return RewriteWindow.Adaptive.hintLimit(manager.maintenancePressure());
-        }
-        return 8 * 1024 * 1024;
-    }
     fn advance(
         self: *@This(),
         root: *ExperimentalPostingReadState,
@@ -7473,7 +7471,8 @@ const CheckpointPagePlan = struct {
         self.hints.pending = &.{};
         self.origin = self.through;
         const end = @min(keys.len, self.through +| 512);
-        const budget = self.allowance(scan);
+        scan.hinted_in_window = 0;
+        const budget = scan.hintAllowance();
         if (budget == 0 or !PostingPagePlan.tryBegin(root)) {
             // A single demand fault can outlast the pressure that prevented
             // planning. Skip only the current key and cheap metadata before
@@ -8750,6 +8749,16 @@ const PostingCheckpointScan = struct {
     manager: ?*resource_manager_mod.ResourceManager = null,
     pacing: ?*PostingCheckpointPacing = null,
     visited: u8 = 0,
+
+    adaptive_hints: bool = false,
+    hinted_in_window: usize = 0,
+
+    fn hintAllowance(self: *const @This()) usize {
+        if (self.adaptive_hints) {
+            if (self.manager) |manager| return RewriteWindow.Adaptive.hintLimit(manager.maintenancePressure()) -| self.hinted_in_window;
+        }
+        return 8 * 1024 * 1024;
+    }
 
     fn visit(self: *PostingCheckpointScan) !void {
         const worker = self.pacing orelse return;
@@ -13674,6 +13683,7 @@ pub const HBCIndex = struct {
         // their own policies. The full writer needs a native base directory.
         const would_append_delta = checkpoint.delta_segment_count < managedPostingMaxDeltaSegments and !compact_obsolete_scans;
         const layout_eligible = would_append_delta and kind_override == null and
+            !self.generationRepairPending() and !self.treeLinkRepairPending() and
             broadCheckpointPrefix(trigger, source_wal_bytes) and
             root != null and root.?.vector_directory != null and
             self.resource_manager != null and !self.resource_manager.?.dense_posting_row_deltas;
@@ -17055,8 +17065,8 @@ pub const HBCIndex = struct {
         const plan_pages = builtin.os.tag == .linux and !compact_deltas and !resident_only and
             pacing != null and window == null and
             (adaptive_pages or @import("dense_perf_experiments.zig").enabledDefault("ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN", true));
+        scan.adaptive_hints = adaptive_pages;
         var pages: CheckpointPagePlan = .{
-            .adaptive = adaptive_pages,
             .plan = .{ .worker_alloc = alloc },
             .direct_nodes = if (direct_nodes) &node_budget else null,
         };
@@ -17080,7 +17090,7 @@ pub const HBCIndex = struct {
                 if (visited > pages.through) {
                     try pages.advance(root, keys, &latest, &repacked, &scan);
                 } else if (pages.hints.pending.len != 0 and experimentalPostingSegmentPatchKind(record_kind) != null) {
-                    pages.hints.remaining = @min(pages.hints.remaining, pages.allowance(&scan));
+                    pages.hints.remaining = @min(pages.hints.remaining, scan.hintAllowance());
                     if (pages.hints.remaining != 0) pages.hints.resumeHints(root, visited - pages.origin, &scan);
                 }
             }
@@ -32305,6 +32315,19 @@ test "checkpoint patch window primes only selected delta bytes without bypassing
     defer second.deinit();
     file[0] ^= 1;
     try std.testing.expectError(error.PostingSegmentChecksumMismatch, second.getValueWithReadHint(11, .base_patch, hint));
+}
+
+test "checkpoint patch window adaptive hints account for earlier advice as pressure changes" {
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    const mib = 1024 * 1024;
+    var scan: PostingCheckpointScan = .{ .manager = &manager, .adaptive_hints = true, .hinted_in_window = 3 * mib };
+    try std.testing.expectEqual(5 * mib, scan.hintAllowance());
+    manager.foreground_write_sessions.store(1, .release);
+    try std.testing.expectEqual(mib, scan.hintAllowance());
+    manager.foreground_query_sessions.store(1, .release);
+    try std.testing.expectEqual(0, scan.hintAllowance());
+    scan.adaptive_hints = false;
+    try std.testing.expectEqual(8 * mib, scan.hintAllowance());
 }
 
 test "checkpoint patch window retains only unissued hints on read pressure" {
