@@ -379,17 +379,25 @@ class SnapshotPaths:
 
     def __init__(self):
         self.paths = set()
+        self.envelopes = {}
         self.payloads = {}
         self.namespaces = set()
         self.checkpoints = {}
         self.trees = {}
 
     def include(self, inventory):
-        # check_mounts rejects shared paths before reading any mounted file.
-        self.payloads.update(inventory.payloads)
+        # Non-restored scopes may overlap. A later scope must never
+        # silently replace a commitment from an earlier audit.
+        for target, pins in (
+            (self.envelopes, inventory.envelopes),
+            (self.payloads, inventory.payloads),
+            (self.checkpoints, inventory.checkpoints),
+            (self.trees, inventory.trees),
+        ):
+            for path, pin in pins.items():
+                if target.setdefault(path, pin) != pin:
+                    raise ValueError("conflicting mounted inventory commitments")
         self.namespaces.update(inventory.namespaces)
-        self.checkpoints.update(inventory.checkpoints)
-        self.trees.update(inventory.trees)
 
     def register(self, base, item, audit):
         path = base / item["path"]
@@ -426,7 +434,10 @@ class SnapshotPaths:
             digest = item["sha256"]
             if self.payloads.setdefault(path, digest) != digest:
                 raise ValueError("conflicting snapshot payload digests")
-        elif item["format"] != "directory_key":
+        elif item["format"] == "directory_key":
+            if self.envelopes.setdefault(path, item["sha256"]) != item["sha256"]:
+                raise ValueError("conflicting mounted directory envelope audits")
+        else:
             raise ValueError("missing mounted verification for retained format")
 
 
@@ -515,7 +526,7 @@ def verify_mounted_files(
                 raise ValueError("duplicate mounted inventory tree")
             trees[root] = aggregate
     aggregate_only = object()
-    checked = checked_local = checked_payloads = 0
+    checked = checked_local = checked_payloads = local_payloads = 0
     while pending:
         path, scope, aggregate = pending.pop()
         if len(observed) >= max_entries:
@@ -527,11 +538,10 @@ def verify_mounted_files(
         directory = stat.S_ISDIR(info.st_mode)
         if not directory and not stat.S_ISREG(info.st_mode):
             raise ValueError("unexpected mounted snapshot member")
-        if (
-            scope in restored
-            and not isinstance(aggregate, MountedArtifact)
-            and path.name in {"artifact.key", "artifact.key.lock"}
-        ):
+        if not isinstance(aggregate, MountedArtifact) and path.name in {
+            "artifact.key",
+            "artifact.key.lock",
+        }:
             raise ValueError("unlisted mounted artifact key")
         if path in trees:
             if aggregate is not None or not directory:
@@ -572,11 +582,6 @@ def verify_mounted_files(
             finally:
                 os.close(fd)
             continue
-        # Live and retained local envelopes also anchor enrollment markers.
-        # Other live files participate only in physical isolation checks.
-        envelope = path.name == "directory.key" or path in envelopes
-        if scope not in restored and not envelope:
-            continue
         # Raft may hard-link snapshots within one restore. All names of
         # each restored inode must be accounted for by that same restore.
         if scope in restored and info.st_nlink > 1:
@@ -585,7 +590,7 @@ def verify_mounted_files(
         # Native Raft commitments exclude only these specific operational locks.
         if isinstance(aggregate, MountedRaft) and path in aggregate.locks:
             aggregate = None
-        if envelope:
+        if path.name == "directory.key" or path in envelopes:
             if path not in envelopes:
                 raise ValueError("unlisted mounted directory key")
             expected = envelopes[path]
@@ -601,7 +606,10 @@ def verify_mounted_files(
             raise ValueError("unlisted mounted lake cache key")
         elif path in payloads:
             expected = payloads[path]
-            checked_payloads += 1
+            if scope in restored:
+                checked_payloads += 1
+            else:
+                local_payloads += 1
         elif path in checkpoints.members or aggregate is not None:
             expected = aggregate_only
         else:
@@ -624,7 +632,10 @@ def verify_mounted_files(
         raise ValueError("incomplete mounted inventory trees")
     for aggregate in aggregates:
         aggregate.verify()
-    if checked_payloads != len(payloads) or not inventory.namespaces <= observed.keys():
+    if (
+        checked_payloads + local_payloads != len(payloads)
+        or not inventory.namespaces <= observed.keys()
+    ):
         raise ValueError("incomplete mounted payload coverage")
     if any(links.values()):
         raise ValueError("unaccounted hard link in mounted snapshot")
@@ -642,6 +653,7 @@ def verify_mounted_files(
         "verified_envelopes": checked,
         **({"verified_local_envelopes": checked_local} if checked_local else {}),
         "verified_payloads": checked_payloads,
+        **({"verified_local_payloads": local_payloads} if local_payloads else {}),
         **Counter(aggregate.counter for aggregate in aggregates),
         **({"verified_checkpoints": len(checkpoints.cuts)} if checkpoints.cuts else {}),
     }

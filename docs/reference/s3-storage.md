@@ -1255,9 +1255,13 @@ verifier compares paths offline. The operator must establish physical
 independence separately when the verifier cannot see the mounts.
 
 When all local inventories are accessible on one POSIX host, add
-`"verify_mounted_files": true` inside the trusted plan's `snapshot_recovery`
-object. Stop writers and keep the audited trees mounted and unchanged
-through verification. Use canonical absolute paths for coverage roots.
+`"verify_mounted_files": true` to the first recovery object present in this
+order — `snapshot_recovery`, `voter_recovery`, `backup_recovery`, then
+`artifact_recovery`. The verifier runs a single physical scan for the
+whole plan, including local-only plans without cloud snapshots. Setting
+the flag in another object or supplying a value other than `true` rejects
+the plan. Omit the flag for offline verification. Stop writers and keep
+the audited trees mounted and unchanged through verification. Use canonical absolute paths for coverage roots.
 Each local inventory's surviving files, envelopes and repository roots
 must also be accessible. Run the same fleet verifier against that plan.
 
@@ -1272,8 +1276,12 @@ marker requires the audited keys at its own physical paths. A changed or
 unlisted `directory.key` blocks the next restart and final clearance.
 The `mounted_files` result counts restored envelopes in `verified_envelopes`
 and reports any additional local envelopes in `verified_local_envelopes`.
-For restored stores it also rehashes individually pinned payloads, including
-WAL and index files.
+The scan also rehashes individually pinned archives, Lite files, WAL
+segments and index files. The counters `verified_payloads` and
+`verified_local_payloads` distinguish restored and other local paths.
+Every listed mirror is checked even when several files have identical
+content. Replacing a file after a successful recovery drill invalidates
+the next check if its digest changes.
 For a native repository it checks the manifest and each referenced blob,
 rejecting unexpected members. Each hashed file must retain its identity
 through the read. After building the dependency index or verifying a

@@ -7211,10 +7211,14 @@ def mounted_plan(mixed_snapshots, voter_plan, backup_plan, tmp_path):
             item["path"] = "replica/data-apply-groups/1/directory.key"
         path = tmp_path / item["path"]
         path.parent.mkdir(exist_ok=True, parents=True)
-        path.write_bytes(ref.encode())
-        if item["format"] == "directory_key":
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            item["sha256"] = copies[ref]["expected_sha256"] = digest
+        path.write_bytes(b"mirror" if item["format"] == "afe" else ref.encode())
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        item["sha256"] = copies[ref]["expected_sha256"] = digest
+        if item["format"] == "afe":
+            for row in backup_plan[3]["copies"]:
+                if row["source"].get("ref") == ref:
+                    row["sha256"] = digest
+        else:
             for voter in voters:
                 if ref in voter["stores"]:
                     voter["stores"][ref]["envelope_sha256"] = digest
@@ -7338,19 +7342,22 @@ def test_mounted_live_envelopes_match_local_inventory(mounted_plan, tmp_path, fa
     else:
         assert result["status"] == evidence.CLEAR, outcome
         assert outcome["mounted_files"]["verified_local_envelopes"] == 4
+        assert outcome["mounted_files"]["verified_local_payloads"] == 2
 
 
 @pytest.mark.parametrize(
     "relative",
     [
-        "replica/data-apply-groups/1",
-        "replica/2",
-        "replica/3",
-        "restored-compute-4",
-        "restored-ebs",
+        "replica/data-apply-groups/1/directory.key",
+        "replica/2/directory.key",
+        "replica/3/directory.key",
+        "restored-compute-4/directory.key",
+        "restored-ebs/directory.key",
+        "daily.afe",
+        "offline.afe",
     ],
 )
-def test_mounted_rolling_resume_rechecks_every_envelope(
+def test_mounted_rolling_resume_rechecks_envelopes_and_archives(
     mounted_plan, voter_plan, backup_plan, snapshot_plan, tmp_path, relative
 ):
     plan, _ = mounted_plan
@@ -7372,14 +7379,47 @@ def test_mounted_rolling_resume_rechecks_every_envelope(
     resumed = reconcile(**options)
     assert resumed["status"] == evidence.PROGRESS, resumed
     assert resumed["clusters"]["cluster-1"]["voter"] == "3"
-    key = tmp_path / relative / "directory.key"
-    key.write_bytes(bytes(key.stat().st_size))
+    target = tmp_path / relative
+    target.write_bytes(bytes(target.stat().st_size))
     rejected = reconcile(**options)
     assert rejected["status"] == evidence.UNVERIFIED, rejected
     assert "clusters" not in rejected
     assert [failure["check"] for failure in rejected["failures"]] == [
         "snapshot_recovery"
     ]
+
+
+def test_local_only_rolling_mount_rechecks_pinned_copies(
+    mounted_plan, voter_plan, backup_plan, tmp_path, monkeypatch
+):
+    plan, _ = mounted_plan
+    plan["version"] = 5
+    del plan["snapshot_recovery"]
+    plan["voter_recovery"]["retained_directories"] = {"local": ["generation"]}
+    plan["voter_recovery"]["verify_mounted_files"] = True
+    local_rolling_summary(backup_plan[3], 2)
+    backup_plan[5]()
+    _, _, _, reconcile = make_rolling_plan(voter_plan, "local")
+    result = reconcile(dependency_manifest=True)
+    assert result["status"] == evidence.CLEAR, result
+    counts = result["fleet"]["voter_recovery"]["mounted_files"]
+    assert counts["verified_local_envelopes"] == 4
+    assert counts["verified_local_payloads"] == 2
+    archive = tmp_path / "offline.afe"
+    index = evidence.key_reference_index
+
+    def change_archive(scopes):
+        result = index(scopes)
+        archive.write_bytes(b"other!")
+        return result
+
+    with monkeypatch.context() as changes:
+        changes.setattr(evidence, "key_reference_index", change_archive)
+        with pytest.raises(ValueError, match="mounted snapshot changed"):
+            reconcile(dependency_manifest=True)
+    progress = reconcile(rotation_progress=True)
+    assert progress["status"] == evidence.UNVERIFIED
+    assert "clusters" not in progress
 
 
 @pytest.mark.parametrize("provider", ["compute", "ebs", "vaults"])
@@ -7881,7 +7921,10 @@ def test_packaged_local_receipts_reconcile_with_fleet(voter_plan, tmp_path, caps
             "scopes": [archive_scope],
             "fleet_retiring_keys": ["archive"],
             "fleet_retiring_archive_ciphers": ["aes256-gcm", "xchacha20-poly1305"],
-            "backup_recovery": approved["backup_recovery"],
+            "backup_recovery": {
+                **approved["backup_recovery"],
+                "verify_mounted_files": True,
+            },
         },
     )
     fleet = evidence.reconcile(
@@ -7889,6 +7932,18 @@ def test_packaged_local_receipts_reconcile_with_fleet(voter_plan, tmp_path, caps
     )
     assert fleet["status"] == evidence.DEPENDENCY, fleet
     assert fleet["fleet"]["backup_recovery"]["copy_count"] == 3
+    mounted = fleet["fleet"]["backup_recovery"]["mounted_files"]
+    assert mounted["verified_local_payloads"] == 3
+    for target in (source, backup, mirror):
+        original = target.read_bytes()
+        target.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        changed = evidence.reconcile(
+            archive_plan, lambda: datetime.now(UTC), dependency_manifest=True
+        )
+        assert changed["status"] == evidence.UNVERIFIED, changed
+        assert "mounted file differs" in changed["fleet"]["backup_recovery"]["reason"]
+        assert "dependency_manifest" not in changed
+        target.write_bytes(original)
     for verdict in fleet["fleet"]["archive_ciphers"]:
         expected = {
             row["ref"]
@@ -8393,7 +8448,8 @@ def test_archive_reconciliation_keeps_independent_evidence():
 @pytest.mark.parametrize(
     "fault", [None, "blob", "manifest", "missing", "unlisted", "lock"]
 )
-def test_mounted_repository_rechecks_registered_objects(tmp_path, fault):
+@pytest.mark.parametrize("restored", [True, False])
+def test_mounted_repository_rechecks_registered_objects(tmp_path, fault, restored):
     root = tmp_path.resolve() / "restore"
     manifests = root / "manifests"
     blobs = root / "blobs" / "sha256"
@@ -8421,13 +8477,14 @@ def test_mounted_repository_rechecks_registered_objects(tmp_path, fault):
         (blobs / ("a" * 64)).write_bytes(b"unlisted")
     elif fault == "lock":
         lock.write_bytes(b"other")
-    args = ({root: "restored"}, {"restored"}, {})
+    args = ({root: "repo"}, {"repo"} if restored else set(), {})
     if fault:
         with pytest.raises(ValueError):
             evidence.verify_mounted_files(*args, inventory=pins)
     else:
         result = evidence.verify_mounted_files(*args, inventory=pins)
-        assert result["verified_payloads"] == 2
+        counter = "verified_payloads" if restored else "verified_local_payloads"
+        assert result[counter] == 2
 
 
 @pytest.mark.parametrize(
@@ -8672,11 +8729,11 @@ def test_mounted_checkpoint_replays_native_commitment(
         assert "dependency_manifest" not in result
 
 
-@pytest.mark.skipif(
-    not os.environ.get("ANTFLY_BIN"), reason="requires the packaged CLI"
-)
-@pytest.mark.parametrize("fmt", ["artifact_root", "pgwire_spool"])
-def test_mounted_native_artifact_inventory(tmp_path, fmt):
+@pytest.fixture(params=["artifact_root", "pgwire_spool"])
+def packaged_artifact(request, tmp_path):
+    if not os.environ.get("ANTFLY_BIN"):
+        pytest.skip("requires the packaged CLI")
+    fmt = request.param
     import struct
     import subprocess
 
@@ -8720,6 +8777,92 @@ def test_mounted_native_artifact_inventory(tmp_path, fmt):
         sha256=audit["sha256"],
         envelope_sha256=audit["envelope_sha256"],
     )
+    item.update(ref="retained", namespace=audit["namespace"])
+    target = root / ("artifact.key" if fmt == "pgwire_spool" else relative)
+    return root, ring, item, audit, target
+
+
+def test_packaged_mounted_artifact_retirement(packaged_artifact, retirement, capsys):
+    import shutil
+
+    import verify_artifact_recovery as recovery
+    import verify_retained_backup_keys as retention
+
+    root, ring, item, _, target = packaged_artifact
+    base = root.parent
+    cli = os.environ["ANTFLY_BIN"]
+    inventory = base / "inventory.json"
+    inventory.write_text(json.dumps({"version": 1, "copies": [item]}))
+    digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    option = (
+        "--spool-keyring" if item["format"] == "pgwire_spool" else "--artifact-keyring"
+    )
+    assert (
+        retention.main(
+            [
+                str(inventory),
+                "--antfly",
+                cli,
+                option,
+                str(ring),
+                "--retiring-key",
+                "old",
+            ]
+        )
+        == 0
+    )
+    plan, reports, publish, _ = retirement
+    reports["local"] = json.loads(capsys.readouterr().out)
+    entry = next(scope for scope in plan["scopes"] if scope["id"] == "local")
+    entry.update(inventory=inventory.name, inventory_sha256=digest)
+    entry["scope"]["directory_envelope_roots"] = []
+    restored = shutil.copytree(root, base / "cold")
+    drill = base / "drill.json"
+    scope = {
+        "inventory": inventory.name,
+        "inventory_sha256": digest,
+        "roots": {item["ref"]: {"path": restored.name, "keyring": ring.name}},
+    }
+    drill.write_text(json.dumps({"version": 1, "scopes": {"local": scope}}))
+    assert (
+        recovery.main([str(drill), "--antfly", cli, "--recovery-identity", "operator"])
+        == 0
+    )
+    receipt = base / "receipt.json"
+    receipt.write_text(capsys.readouterr().out)
+    plan.update(
+        version=3,
+        scopes=[entry],
+        fleet_retiring_keys=["old"],
+        artifact_recovery={
+            "path": receipt.name,
+            "sha256": hashlib.sha256(receipt.read_bytes()).hexdigest(),
+            "recovery_identity": "operator",
+            "verify_mounted_files": True,
+        },
+    )
+
+    def verify():
+        return evidence.reconcile(
+            publish(), lambda: datetime.now(UTC), dependency_manifest=True
+        )
+
+    result = verify()
+    assert result["status"] == evidence.CLEAR, result
+    assert (
+        result["fleet"]["artifact_recovery"]["mounted_files"]["verified_artifact_roots"]
+        == 1
+    )
+    target.write_bytes(bytes(target.stat().st_size))
+    rejected = verify()
+    assert rejected["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in rejected
+
+
+@pytest.mark.parametrize("restored", [True, False])
+def test_mounted_native_artifact_inventory(packaged_artifact, restored):
+    root, _, item, audit, target = packaged_artifact
+    base = root.parent
     pins = evidence.SnapshotPaths()
     pins.register(base, item, audit)
     inventory = evidence.SnapshotPaths()
@@ -8727,11 +8870,10 @@ def test_mounted_native_artifact_inventory(tmp_path, fmt):
 
     def verify():
         return evidence.verify_mounted_files(
-            {root: "restored"}, {"restored"}, {}, inventory=inventory
+            {root: "local"}, {"local"} if restored else set(), {}, inventory=inventory
         )
 
     assert verify()["verified_artifact_roots"] == 1
-    target = root / ("artifact.key" if fmt == "pgwire_spool" else relative)
     original = target.read_bytes()
     target.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
     with pytest.raises(ValueError, match="mounted artifact .* differs"):
@@ -8822,7 +8964,8 @@ def test_snapshot_mount_rechecks_artifact(
     "fault",
     [None, "changed", "moved", "missing", "unlisted_lock", "missing_tree", "domain"],
 )
-def test_mounted_raft_generation(tmp_path, ordinary, fault):
+@pytest.mark.parametrize("restored", [True, False])
+def test_mounted_raft_generation(tmp_path, ordinary, fault, restored):
     import struct
 
     root = tmp_path.resolve() / "node"
@@ -8878,7 +9021,7 @@ def test_mounted_raft_generation(tmp_path, ordinary, fault):
         ),
         dict(files=len(contents)),
     )
-    args = ({root: "restored"}, {"restored"}, envelopes)
+    args = ({root: "local"}, {"local"} if restored else set(), envelopes)
     # An empty directory contributes no member to a physical generation.
     if fault and (ordinary or fault != "missing_tree"):
         with pytest.raises(ValueError, match="mounted"):
@@ -8886,6 +9029,19 @@ def test_mounted_raft_generation(tmp_path, ordinary, fault):
     else:
         result = evidence.verify_mounted_files(*args, inventory=pins)
         assert result["verified_raft_generations"] == 1
+
+
+@pytest.mark.parametrize("fmt", ["directory_key", "afe", "raft_rotation_capture"])
+def test_shared_local_mount_rejects_conflicting_commitments(tmp_path, fmt):
+    merged = evidence.SnapshotPaths()
+    for digest in ("ab" * 32, "ab" * 32, "cd" * 32):
+        pins = evidence.SnapshotPaths()
+        pins.register(tmp_path, {"path": "same", "format": fmt, "sha256": digest}, {})
+        if digest == "cd" * 32:
+            with pytest.raises(ValueError, match="conflicting mounted inventory"):
+                merged.include(pins)
+        else:
+            merged.include(pins)
 
 
 def test_mounted_inventory_requires_a_verifier_for_every_retained_format(tmp_path):
@@ -8908,7 +9064,8 @@ def test_mounted_inventory_requires_a_verifier_for_every_retained_format(tmp_pat
 
 
 @pytest.mark.parametrize("fault", [None, "missing", "swapped", "extra"])
-def test_mounted_rotation_capture(tmp_path, fault):
+@pytest.mark.parametrize("restored", [True, False])
+def test_mounted_rotation_capture(tmp_path, fault, restored):
     root = tmp_path.resolve() / "capture"
     root.mkdir()
     tree = hashlib.sha256(b"antfly/raft/retained-rotation-capture/v1\0")
@@ -8929,7 +9086,7 @@ def test_mounted_rotation_capture(tmp_path, fault):
         dict(format="raft_rotation_capture", path=root.name, sha256=tree.hexdigest()),
         {},
     )
-    args = ({root: "restored"}, {"restored"}, {})
+    args = ({root: "local"}, {"local"} if restored else set(), {})
     if fault:
         with pytest.raises(ValueError, match="mounted rotation capture"):
             evidence.verify_mounted_files(*args, inventory=pins)

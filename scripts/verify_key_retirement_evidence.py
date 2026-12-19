@@ -497,6 +497,21 @@ def read_plan(raw, base):
             )
         ):
             raise ValueError("invalid fleet archive cipher targets")
+    # One scan covers all local scopes. Snapshot plans also use the restore
+    # identities for hard-link and physical isolation checks.
+    mount_owner = next(
+        (
+            name
+            for name in (
+                "snapshot_recovery",
+                "voter_recovery",
+                "backup_recovery",
+                "artifact_recovery",
+            )
+            if name in plan
+        ),
+        None,
+    )
     recoveries = {}
     for name, extra in (
         ("voter_recovery", "roster"),
@@ -512,7 +527,7 @@ def read_plan(raw, base):
         if name == "standby_recovery":
             fields.add("antfly_sha256")
         if (
-            name == "snapshot_recovery"
+            name == mount_owner
             and isinstance(recovery, dict)
             and "verify_mounted_files" in recovery
         ):
@@ -2252,8 +2267,6 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now, *, generation
     }
     used = set()
     restored_copies = {}
-    mounted_keys = {}
-    mounted_inventory = SnapshotPaths()
     envelope_count = 0
     for row in rows:
         entry, audit, _ = reports[row["scope_id"]]
@@ -2288,8 +2301,6 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now, *, generation
             or stores.keys() != string_set(retained.get(local, []))
         ):
             raise ValueError("incomplete retained snapshot envelope coverage")
-        if recovery.get("verify_mounted_files"):
-            mounted_inventory.include(scan.snapshot_paths)
         for provider_id in snapshot_identities(audit, row["source"]):
             restored_copies.setdefault(provider_id, []).append(local_audit["copies"])
         if scan.resources is not None:
@@ -2307,42 +2318,41 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now, *, generation
 
     for mounts in restored_copies.values():
         check_shared_contents(mounts)
+    result = {
+        "status": "verified",
+        "copy_count": len(rows),
+        "envelope_count": envelope_count,
+    }
+    check_local_mounts(
+        reports, used, result, generations, recovery.get("verify_mounted_files")
+    )
+    return result
+
+
+def check_local_mounts(reports, restored, result, generations, verify):
     owners = check_mounts(
         (
             (scope, entry["scope"], scan.snapshot_paths.paths)
             for scope, (entry, _, scan) in reports.items()
             if entry["audit"] == LOCAL
         ),
-        used,
+        restored,
     )
-    result = {
-        "status": "verified",
-        "copy_count": len(rows),
-        "envelope_count": envelope_count,
-    }
-    if recovery.get("verify_mounted_files"):
-        # Enrollment markers in any mounted scope require the envelope at
-        # that exact path. Non-restored scopes may share a path only when
-        # their audited contents agree.
-        for local_entry, audit, scan in reports.values():
-            if local_entry["audit"] != LOCAL:
-                continue
-            for copy in audit["copies"]:
-                relative = scan.directory_paths.get(copy["ref"])
-                if relative is None:
-                    continue
-                path = local_entry["inventory"].parent / relative
-                digest = copy["expected_sha256"]
-                if mounted_keys.setdefault(path, digest) != digest:
-                    raise ValueError("conflicting mounted directory envelope audits")
-        result["mounted_files"] = verify_mounted_files(
-            owners,
-            used,
-            mounted_keys,
-            inventory=mounted_inventory,
-            generations=generations,
-        )
-    return result
+    if not verify:
+        return
+    if not owners:
+        raise ValueError("mounted verification requires a local inventory")
+    inventory = SnapshotPaths()
+    for entry, _, scan in reports.values():
+        if entry["audit"] == LOCAL:
+            inventory.include(scan.snapshot_paths)
+    result["mounted_files"] = verify_mounted_files(
+        owners,
+        restored,
+        inventory.envelopes,
+        inventory=inventory,
+        generations=generations,
+    )
 
 
 def local_recovery_check(copy):
@@ -2608,6 +2618,9 @@ def reconcile(
     entries, start, end, targets, fleet_ciphers, recoveries = read_plan(
         raw, plan_path.parent
     )
+    collect_mounts = "snapshot_recovery" in recoveries or any(
+        recovery.get("verify_mounted_files") for recovery in recoveries.values()
+    )
     if antfly is not None and "standby_recovery" not in recoveries:
         raise ValueError("--antfly requires a standby recovery inventory")
     if resume_from is not None and "rolling" not in recoveries.get(
@@ -2701,9 +2714,7 @@ def reconcile(
                     report,
                     inventory[0].read_bytes(),
                     fleet.directory_paths if "voter_recovery" in recoveries else None,
-                    snapshot_paths=fleet.snapshot_paths
-                    if "snapshot_recovery" in recoveries
-                    else None,
+                    snapshot_paths=fleet.snapshot_paths if collect_mounts else None,
                 )
                 if bindings:
                     fleet.envelope_bindings = bindings
@@ -2870,6 +2881,8 @@ def reconcile(
                 )
                 if cloud:
                     outcome.update(cloud, status="verified")
+            if name != "snapshot_recovery" and recovery.get("verify_mounted_files"):
+                check_local_mounts(reports, set(), outcome, mounts, True)
             if dependency_manifest:
                 for _, _, scan in reports.values():
                     scan.receipts.require_complete(name)
@@ -2921,10 +2934,7 @@ def reconcile(
             manifest["archive_cipher_index"] = archive_cipher_index(manifest["scopes"])
 
     def check_current():
-        if (
-            fleet_result
-            and fleet_result.get("snapshot_recovery", {}).get("status") == "verified"
-        ):
+        if any("mounted_files" in fleet_result[name] for name in recoveries):
             mounts.check()
         if not current_generations(
             [source for key in reports for source in observed[key]] + recovery_sources

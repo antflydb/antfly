@@ -13380,7 +13380,11 @@ and restored copies on every invocation. Local tests resumed a three-voter
 rollout against mounted fixtures for Compute Engine and AWS. Changing a
 restarted voter key, a pending voter key or a restored key blocked the next
 restart. The scan also rehashes individually pinned payloads and native
-repository members in the restored copies. It also recomputes primary and index
+repository members across all local scopes. With no snapshot report,
+enable `verify_mounted_files` on the voter report pin, or on the backup
+report pin for an archive-only plan. A packaged CLI drill restored an
+encrypted Lite file and two portable archive copies. Changing any of the
+three files after the drill blocked the mounted retirement check. It also recomputes primary and index
 checkpoint digests in authenticated manifest order using the `run_ids`
 from [native checkpoint verification](pkg/antfly-embedded/src/storage/db/managed_primary_transfer.zig).
 The [mounted scan](../scripts/recovery/snapshots.py) hashes each ciphertext
@@ -13391,6 +13395,10 @@ For filesystem artifact roots and pgwire spools the same walk recomputes
 the [native inventory](pkg/antfly/src/serverless/artifacts/root_audit.zig)
 from path-bound file digests, retaining one leaf per file. Packaged CLI
 tests cover both formats, including renames and same-size changes.
+A standalone version 3 plan with `artifact_recovery.verify_mounted_files`
+verified each retained root against an independent cold copy. A same-size
+change to the original encrypted object or spool key after that drill
+blocked clearance and withheld the dependency manifest.
 The same registry covers [ordinary and physical Raft generations](pkg/antfly/src/raft/storage/retained_physical_generation.zig)
 and [rotation captures](pkg/antfly/src/raft/storage/retained_cohort_evidence.zig).
 It checks each generation's native member count and digest, including
