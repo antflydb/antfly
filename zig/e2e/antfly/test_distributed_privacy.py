@@ -30,7 +30,36 @@ three_by_three_backup_cluster = _cluster_fixture
 def test_distributed_privacy_scan_survives_cold_majorities(
     three_by_three_backup_cluster, replicated_api, mode
 ):
-    cluster = three_by_three_backup_cluster
+    _exercise_scan(three_by_three_backup_cluster, replicated_api, mode)
+
+
+@both_replication_backends
+def test_distributed_privacy_scan_recovers_lost_submission_reply(
+    three_by_three_backup_cluster, replicated_api, monkeypatch
+):
+    client = type(replicated_api)
+    post = client.post
+    accepted = []
+
+    def lose_reply(self, path, *args, **kwargs):
+        if not path.endswith("/privacy/scans"):
+            return post(self, path, *args, **kwargs)
+        assert not accepted, "scan submission replayed after an unknown outcome"
+        result = post(self, path, *args, **kwargs)
+        accepted.append(result["scan_id"])
+        response = requests.Response()
+        response.status_code = 409
+        response._content = b'{"code":"privacy_mutation_outcome_unknown"}'
+        response.raise_for_status()
+
+    monkeypatch.setattr(client, "post", lose_reply)
+    observed = _exercise_scan(
+        three_by_three_backup_cluster, replicated_api, "redact_for_search_and_ai"
+    )
+    assert accepted == [observed]
+
+
+def _exercise_scan(cluster, replicated_api, mode):
     table, saved = _assert_empty_privacy_and_null_source(
         replicated_api, mode, hosted=True
     )
@@ -93,12 +122,40 @@ def test_distributed_privacy_scan_survives_cold_majorities(
     # checkpoint store. The boundary sorts before the existing document.
     # Submit through one address and observe the same job through the other.
     submit = short if mode == "monitor" else path
-    restarted = reader.post(submit + "/scans", {"limit": 1, "from_key": "a" * 8192})
+    previous = reader.get(path)
+    assert previous["scan_id"] == saved["scan_id"]
+    try:
+        restarted = reader.post(submit + "/scans", {"limit": 1, "from_key": "a" * 8192})
+    except requests.HTTPError as error:
+        response = error.response
+        if (
+            response is None
+            or response.status_code != 409
+            or response.json().get("code") != "privacy_mutation_outcome_unknown"
+        ):
+            raise
+
+        # Only this test writes the table. Never repeat the non-idempotent
+        # POST. A new scan under the unchanged policy must be observable.
+        def admitted():
+            status = reader.get(path)
+            assert status["etag"] == previous["etag"]
+            assert status["policy_version"] == saved["policy_version"]
+            scan_id = status["scan_id"]
+            if not scan_id or scan_id == previous["scan_id"]:
+                return None
+            return reader.get(f"{path}/scans/{scan_id}")
+
+        restarted = wait_until(admitted, timeout_s=30)
+        assert restarted is not None, (response.text, cluster.debug_logs())
+    assert restarted["policy_version"] == saved["policy_version"]
     assert "from_key" not in restarted
     assert restarted["scan_id"] != saved["scan_id"]
 
     def completed():
         scan = reader.get(f"{path}/scans/{restarted['scan_id']}")
+        assert scan["scan_id"] == restarted["scan_id"]
+        assert scan["policy_version"] == saved["policy_version"]
         assert "from_key" not in scan
         assert scan["phase"] not in ("failed", "superseded"), scan
         return scan["phase"] == "succeeded"
@@ -117,3 +174,4 @@ def test_distributed_privacy_scan_survives_cold_majorities(
         )
         assert response.status_code == expected, response.text[:500]
     assert reader.get(path)["policy_version"] == saved["policy_version"]
+    return restarted["scan_id"]
