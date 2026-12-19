@@ -2019,6 +2019,14 @@ class AwsEncryptionTest(unittest.TestCase):
             self.assertEqual((status, report["status"]), (1, "retirement_dependency"))
             self.assertEqual(downloads, ["v/1+", "v2"])
             self.assertEqual(report["delete_marker_count"], 1)
+            self.assertEqual(
+                report["latest_versions"],
+                [
+                    dict(
+                        object_key=object_key, version_id="delete-3", delete_marker=True
+                    )
+                ],
+            )
             for copy in report["copies"]:
                 self.assertRegex(copy["object_id"], r"^[0-9a-f]{32}$")
                 self.assertIn(copy["payload_format"], ("embedded", "other"))
@@ -2055,6 +2063,41 @@ class AwsEncryptionTest(unittest.TestCase):
             self.assertEqual(status, 1)
             self.assertTrue(report["bucket_default_uses_retiring_key"])
             self.assertEqual(report["copies"], [])
+
+            self.assertEqual(report["latest_versions"], [])
+            deleted = {"DeleteMarkers": listing["DeleteMarkers"]}
+            status, report, _ = retire(
+                "--retiring-key", "unused", copies=(), initial=deleted, final=deleted
+            )
+            self.assertEqual(status, 0)
+            self.assertEqual(report["copies"], [])
+            self.assertEqual(
+                report["latest_versions"],
+                [
+                    dict(
+                        object_key=object_key, version_id="delete-3", delete_marker=True
+                    )
+                ],
+            )
+            live = {
+                "Versions": [
+                    listing["Versions"][0],
+                    dict(listing["Versions"][1], IsLatest=True),
+                ]
+            }
+            status, report, _ = retire(
+                "--retiring-key", "unused", initial=live, final=live
+            )
+            self.assertEqual(status, 0)
+            self.assertEqual(
+                report["latest_versions"],
+                [dict(object_key=object_key, version_id="v2", delete_marker=False)],
+            )
+            for invalid in ({"Versions": listing["Versions"]}, {**listing, **live}):
+                status, report, _ = retire(
+                    "--retiring-key", "unused", initial=invalid, final=invalid
+                )
+                self.assertEqual((status, report), (2, {"status": "unverified"}))
 
             for options in (
                 {"copies": (entries["v2"],)},

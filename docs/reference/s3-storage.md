@@ -417,6 +417,19 @@ only for a scope with no retained data versions. Keep writers, replication,
 policy changes, and lifecycle actions that affect the prefix paused while
 collecting evidence and until the retirement decision takes effect.
 [Amazon S3 version listing](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html)
+
+The S3 audit records one entry in `latest_versions` for every listed key,
+including keys whose current version is a delete marker. Each entry
+contains `object_key`, `version_id` and the boolean `delete_marker`.
+Refresh older S3 retirement reports that lack this evidence before
+running fleet reconciliation. The inventory schema stays unchanged.
+
+Overlapping prefix audits in the same bucket must agree on each current
+object version. A missing current object in one scope also blocks
+retirement. For GCS this comparison uses live generations. For S3 it
+includes the latest delete markers. Retained versions behind a marker
+continue to count toward recovery key dependencies.
+
 Use an Antfly CLI that reports the authenticated `payload_format`. For
 an embedded archive containing managed tables, add `"format": "managed_afe"`,
 `tables` with all managed table names, `ordinary_tables` with any ordinary

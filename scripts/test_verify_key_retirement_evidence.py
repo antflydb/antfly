@@ -151,7 +151,17 @@ def retirement(tmp_path):
         "s3",
         evidence.S3,
         bucket,
-        dict(**bucket, bucket_key_arn="current", copies=[s3_copy]),
+        dict(
+            **bucket,
+            bucket_key_arn="current",
+            copies=[s3_copy],
+            latest_versions=[
+                dict(
+                    object_key="vault/backup", version_id="pinned", delete_marker=False
+                )
+            ],
+            delete_marker_count=0,
+        ),
         ciphers=("aes256-gcm",),
     )
 
@@ -1114,6 +1124,8 @@ def test_disjoint_prefixes_reconcile_bucket_defaults(
     if not same_bucket:
         inventory["bucket"] = scope["scope"]["bucket"] = report["bucket"] = "other"
     inventory["copies"] = report["copies"] = []
+    if provider == "s3":
+        report["latest_versions"] = []
     raw = json.dumps(inventory).encode()
     (tmp_path / scope["inventory"]).write_bytes(raw)
     scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
@@ -1121,6 +1133,12 @@ def test_disjoint_prefixes_reconcile_bucket_defaults(
     ).hexdigest()
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
     if provider == "s3":
+        report["delete_marker_count"] = 1
+        assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+        report["latest_versions"] = [
+            dict(object_key="empty/removed", version_id="marker", delete_marker=True)
+        ]
+        assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
         report["bucket_key_arn"] = "arn:aws:kms:us-west-2:111111111111:key/other"
     else:
         report["bucket_default_kms_key_name"] = (
@@ -1179,6 +1197,12 @@ def test_overlapping_prefixes_bind_provider_versions(
     plan["scopes"].append(scope)
     prefix = "vault/b" if provider == "s3" else "cold/o"
     inventory["prefix"] = scope["scope"]["prefix"] = report["prefix"] = prefix
+    if provider == "s3" and "version_id" in change:
+        # Both scans have the same latest delete marker. Retained
+        # versions can use distinct wrapping keys below that marker.
+        for audit in (report, reports["s3"]):
+            audit["latest_versions"][0].update(version_id="marker", delete_marker=True)
+            audit["delete_marker_count"] = 1
     report["copies"][0].update(change)
     for key, value in change.items():
         if key in inventory["copies"][0]:
@@ -1198,6 +1222,94 @@ def test_overlapping_prefixes_bind_provider_versions(
 
 
 @pytest.mark.parametrize(
+    "change",
+    [
+        lambda r: r.pop("latest_versions"),
+        lambda r: r.update(latest_versions=[]),
+        lambda r: r["latest_versions"].append(r["latest_versions"][0]),
+        lambda r: r["latest_versions"][0].update(version_id="missing"),
+        lambda r: r["latest_versions"][0].update(delete_marker=0),
+        lambda r: r["latest_versions"][0].update(delete_marker=True),
+        lambda r: r["latest_versions"][0].update(
+            version_id="deleted", delete_marker=True
+        ),
+        lambda r: r.update(delete_marker_count=-1),
+    ],
+)
+def test_s3_retirement_requires_consistent_head_evidence(inventories, change):
+    _, reports, write, now = inventories
+    change(reports["s3"])
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+
+
+@pytest.mark.parametrize("missing", ["parent", "child"])
+@pytest.mark.parametrize(
+    "provider,marker", [("s3", False), ("s3", True), ("gcs", False)]
+)
+def test_overlapping_inventories_reject_missing_current_key(
+    inventories, tmp_path, missing, provider, marker
+):
+    plan, reports, write, now = inventories
+    parent = next(s for s in plan["scopes"] if s["id"] == provider)
+    child = deepcopy(parent)
+    child.update(id="overlap", report="overlap.json", inventory="overlap.inventory")
+    child["scope"]["prefix"] = "vault/b" if provider == "s3" else "cold/o"
+    plan["scopes"].append(child)
+    reports["overlap"] = deepcopy(reports[provider])
+    original = json.loads((tmp_path / parent["inventory"]).read_bytes())
+    for name, scope in (("parent", parent), ("child", child)):
+        report = reports[scope["id"]]
+        inventory = deepcopy(original)
+        inventory["prefix"] = report["prefix"] = scope["scope"]["prefix"]
+        if name == missing or marker:
+            inventory["copies"] = report["copies"] = []
+        if provider == "gcs":
+            if name != missing:
+                for item in (inventory["copies"][0], report["copies"][0]):
+                    item["state"] = "live"
+                    item.pop("restore_token")
+        elif name == missing:
+            report["latest_versions"] = []
+        elif marker:
+            report["latest_versions"][0].update(
+                version_id="deleted", delete_marker=True
+            )
+            report["delete_marker_count"] = 1
+        raw = json.dumps(inventory).encode()
+        (tmp_path / scope["inventory"]).write_bytes(raw)
+        scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == [provider, "overlap"]
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_overlapping_s3_heads_must_agree(inventories, tmp_path, deleted):
+    plan, reports, write, now = inventories
+    scope = deepcopy(next(s for s in plan["scopes"] if s["id"] == "s3"))
+    inventory = json.loads((tmp_path / scope["inventory"]).read_bytes())
+    report = reports["overlap"] = deepcopy(reports["s3"])
+    scope.update(id="overlap", report="overlap.json", inventory="overlap.inventory")
+    plan["scopes"].append(scope)
+    inventory["prefix"] = scope["scope"]["prefix"] = report["prefix"] = "vault/b"
+    if deleted:
+        report["delete_marker_count"] = 1
+    else:
+        inventory["copies"][0]["version_id"] = report["copies"][0]["version_id"] = "new"
+    report["latest_versions"][0].update(version_id="new", delete_marker=deleted)
+    raw = json.dumps(inventory).encode()
+    (tmp_path / scope["inventory"]).write_bytes(raw)
+    scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+        raw
+    ).hexdigest()
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["s3", "overlap"]
+
+
+@pytest.mark.parametrize(
     "state,bucket_change,object_change,conflict",
     [
         ("soft_deleted", {}, {}, False),
@@ -1210,7 +1322,7 @@ def test_overlapping_prefixes_bind_provider_versions(
         ("noncurrent", {}, {"generation": "13"}, False),
         ("live", {}, {}, False),
         ("live", {}, {"generation": "13"}, True),
-        ("live", {}, {"generation": "13", "state": "noncurrent"}, False),
+        ("live", {}, {"generation": "13", "state": "noncurrent"}, True),
     ],
 )
 def test_gcs_fleet_reconciles_bucket_and_object_revisions(

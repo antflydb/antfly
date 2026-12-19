@@ -47,6 +47,7 @@ import hashlib
 import json
 import re
 import sys
+from bisect import bisect_left, bisect_right
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -107,6 +108,7 @@ from verify_aws_storage_encryption import (
     VerificationError,
     backup_vault_inventory,
     s3_retirement_inventory,
+    s3_version_ref,
     S3_KMS_ALGORITHMS,
 )
 from verify_gcp_disk_retirement import (
@@ -583,6 +585,28 @@ def raft_binding(copy):
     return fmt, identity, wrappers
 
 
+def validate_s3_heads(report, identities):
+    keys = {key for key, _ in identities}
+    heads = set()
+    deleted = 0
+    for row in evidence_rows(report["latest_versions"]):
+        ref = s3_version_ref(report["prefix"], row["object_key"], row["version_id"])
+        key = ref[0]
+        marker = row["delete_marker"]
+        if type(marker) is not bool or key in heads or marker == (ref in identities):
+            raise ValueError("inconsistent S3 latest version evidence")
+        heads.add(key)
+        deleted += marker
+    count = report["delete_marker_count"]
+    if (
+        type(count) is not int
+        or count < deleted
+        or (count and not heads)
+        or not keys.issubset(heads)
+    ):
+        raise ValueError("incomplete S3 latest version evidence")
+
+
 def retained_bindings(entry, report, scan):
     """Compare independently pinned versions as well as identical bytes."""
     yield from scan.envelope_bindings
@@ -626,10 +650,6 @@ def retained_bindings(entry, report, scan):
     # distinct versions. GCS restore tokens distinguish soft-deleted copies.
     if "inventory" in entry and entry["audit"] == GCS:
         for copy in report["copies"]:
-            if copy["state"] == "live":
-                # Overlapping scans must agree on the current generation,
-                # even when they share no retained generation IDs.
-                yield ("gcs_live", report["bucket"], copy["name"]), copy["generation"]
             generation = (GCS, report["bucket"], *gcs_identity(copy)[:3])
             yield (
                 generation,
@@ -828,6 +848,60 @@ def retained_bindings(entry, report, scan):
             yield from retained_archive_bindings(copy, fmt, local=local)
 
 
+def conflicting_object_heads(reports):
+    """All scans covering an object must agree on its current version or deletion."""
+    buckets = {}
+    for scope_id, (entry, report, _) in reports.items():
+        provider = entry["audit"]
+        if provider in (S3, GCS):
+            buckets.setdefault((provider, report["bucket"]), {})[scope_id] = report
+    for (provider, _), scopes in buckets.items():
+        if len(scopes) < 2:
+            continue
+        # Historical copies remain independently inventoried. An S3 delete
+        # marker has an explicit version. GCS returns no live row on deletion.
+        views = {}
+        for scope_id, report in scopes.items():
+            if provider == S3:
+                views[scope_id] = {
+                    row["object_key"]: (row["version_id"], row["delete_marker"])
+                    for row in report["latest_versions"]
+                }
+            else:
+                views[scope_id] = {
+                    row["name"]: row["generation"]
+                    for row in report["copies"]
+                    if row["state"] == "live"
+                }
+        heads, counts, conflicts = {}, {}, set()
+        for view in views.values():
+            for key, head in view.items():
+                counts[key] = counts.get(key, 0) + 1
+                if heads.setdefault(key, head) != head:
+                    conflicts.add(key)
+        # Each prefix covers one contiguous interval. Count expected reports
+        # without scanning every key for every prefix.
+        keys = sorted(heads)
+        delta = [0] * (len(keys) + 1)
+        incomplete = set()
+        for scope_id, report in scopes.items():
+            prefix = report["prefix"]
+            start = bisect_left(keys, prefix)
+            end = bisect_right(keys, prefix, lo=start, key=lambda k: k[: len(prefix)])
+            delta[start] += 1
+            delta[end] -= 1
+            if end - start != len(views[scope_id]):
+                incomplete.add(scope_id)
+        covering = 0
+        for i, key in enumerate(keys):
+            covering += delta[i]
+            if covering != counts[key]:
+                conflicts.add(key)
+        for scope_id, view in views.items():
+            if scope_id in incomplete or not conflicts.isdisjoint(view):
+                yield scope_id
+
+
 def fleet_status(targets, reports, results):
     by_key = {
         key: {"key": key, "dependencies": [], "unresolved": []}
@@ -846,6 +920,10 @@ def fleet_status(targets, reports, results):
                 results[scope_id].update(
                     status=UNVERIFIED, reason="conflicting fleet envelope bindings"
                 )
+    for scope_id in conflicting_object_heads(reports):
+        results[scope_id].update(
+            status=UNVERIFIED, reason="conflicting current object versions"
+        )
     missing = []
     for identity, result in results.items():
         if result["status"] == UNVERIFIED:
@@ -1108,6 +1186,7 @@ def cloud_status(mode, report, keys, ciphers, fleet):
         identities = {(copy["object_key"], copy["version_id"]) for copy in copies}
         if len(identities) != len(copies):
             raise ValueError("duplicate S3 version evidence")
+        validate_s3_heads(report, identities)
         if fleet:
             string_set([report["bucket_key_arn"]])
         matches.append(default_in_use(report["bucket_key_arn"], "bucket"))

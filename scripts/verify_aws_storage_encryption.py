@@ -994,6 +994,19 @@ def list_s3_retirement_versions(audit, scope, prefix):
                     raise VerificationError("invalid S3 version size or ETag")
                 entry += size, etag
             entries[ref] = entry
+    # The listing covers every version, including delete markers. Each
+    # object has exactly one head, even when a deletion hides retained data.
+    heads = set()
+    keys = set()
+    for entries in (versions, markers):
+        for (key, _), entry in entries.items():
+            keys.add(key)
+            if entry[0]:
+                if key in heads:
+                    raise VerificationError("multiple latest S3 versions")
+                heads.add(key)
+    if heads != keys:
+        raise VerificationError("missing latest S3 version")
     return versions, markers
 
 
@@ -1180,6 +1193,12 @@ def verify_s3_retirement(audit, recover, args):
         "recovery_principal": identity["Arn"],
         "recovery_role_id": args.recovery_role_id,
         "delete_marker_count": len(markers),
+        "latest_versions": [
+            {"object_key": key, "version_id": version, "delete_marker": deleted}
+            for entries, deleted in ((versions, False), (markers, True))
+            for (key, version), entry in sorted(entries.items())
+            if entry[0]
+        ],
         "inventory_sha256": hashlib.sha256(raw).hexdigest(),
         "region": args.region,
         "retiring_keys": sorted(retiring_keys),
