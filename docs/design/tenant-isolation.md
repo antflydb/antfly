@@ -230,10 +230,21 @@ The unrestricted changefeed service remains operator-only.
 
 ### Atomic point writes across tables
 
-`COMMIT TENANT TRANSACTION` groups up to 128 point mutations across up to
-eight managed document tables. Enable `sql_transactions` on each table
-and in the private grant. Each target needs durable changes, point SQL
-writes, a tenant-leading key, read and write access and an active policy.
+`COMMIT TENANT TRANSACTION` defaults to 128 point mutations and eight
+managed document tables. The operator can configure
+`tenant_isolation.transaction_limits` on each server. Valid settings
+allow 1–4,096 statements and 1–64 tables. The statement budget counts every input
+across the entire transaction. Each distinct logical target consumes one
+table slot. The private control table is outside this count. Enforce the
+statement budget before allocating plans and the table budget before
+catalog lookup. Reuse compiler scratch space between statements and
+retain the bound table name, key and serialized patch in the request.
+The 2 MiB envelope, per-statement SQL limit, deadline and storage admission
+checks still apply.
+
+Enable `sql_transactions` on each table and in the private grant. Each
+target needs durable changes, point SQL writes, a tenant-leading key,
+read and write access and an active policy.
 Replica targets, delegated callers and extra credential filters are
 ineligible. Use the first statement's table as the anchor. Resolve every
 target against the same catalog revision and reject duplicate physical
@@ -248,8 +259,11 @@ SELECT obligations. The coordinator publishes all data participants and
 one private control participant together. The latter guards the grant,
 stream heads and new receipt key and includes change events, optional
 after-images, posting changes and the receipt. Each table keeps its own
-stream. Consumers polling separate logs can observe a commit at different
-times.
+stream. Larger participants use the existing 128-key event format,
+with at most 32 positions per table. The coordinator guards one head
+per table and advances it to the last position in the same commit.
+A fragment is never submitted as a separate write transaction. Consumers
+polling separate logs can observe a commit at different times.
 
 The receipt key is `tr1/<SHA-256 of grant key>/<request ID>`. Its digest
 covers the parsed request and ordered authorization scopes with explicit
@@ -332,8 +346,38 @@ verifies the entire file, checking scope, owner, head, key order and page
 bounds, and computes the archive ID over the encrypted bytes. It rewinds
 the same immutable file, verifies the header and authenticates each page
 again before submission. Earlier committed pages must end on the saved
-checkpoint. Memory use scales with page size. The page format supports
-full restores. Offline incremental replay uses the in-memory format.
+checkpoint. Memory use scales with page size.
+
+### Bounded-memory incremental recovery
+
+The Go SDK can produce an encrypted increment from a verified page
+snapshot. It binds the segment to a digest of the ordered key and document
+pairs, source, tenant, owner column, format version, grant scope and head.
+This digest has a separate domain from the in-memory format. Random
+encryption headers and page boundaries are excluded from the logical
+identity. A recovery worker can regenerate an intermediate file and
+continue a previously recorded chain. The destination restore checkpoint
+still requires the identical encrypted file when resuming partial uploads.
+
+Offline replay authenticates the entire base and validates the complete
+segment through its declared head. Every fragment must belong to the
+expected commit range and pass the same key and owner checks as in-memory
+replay. Log changes arrive in commit order. Stage the latest value or
+tombstone per key and flush a sorted run after 4,096 keys or 4 MiB of
+changes, checking the threshold after each complete frame. Two runs at
+the same level merge into the next level, with the newer value winning
+on ties. Keep tombstones through the final merge so a deleted base row
+cannot reappear. Temporary files have independent random keys held only
+in memory. Authenticate each record against its ordinal and retain the
+expected record count in the reader.
+
+Rewind the immutable base and merge the ordered changes with its verified
+rows. Check the original encrypted archive ID again. Pack output pages
+up to 128 rows and 1 MiB of encoded row data, then write the authenticated
+empty terminal page. Incomplete files fail restore preflight. Working
+memory depends on frame and page sizes, the pending changes and a fixed
+number of run descriptors. Temporary disk usage depends on changed keys
+and values. Keep the previous generation until the new one is durable.
 
 `RESTORE TENANT DOCUMENTS` requires `restore_rows` on the managed target
 and private grant, a local unfiltered writer, whole-tenant visibility and
@@ -767,8 +811,9 @@ tenant. The two measured passes took 674.6 seconds in total.
 The skewed pass added one request for `t0` per ordinary request. The p99
 for the other 24,999 tenants increased by 7.3% in this pair of passes.
 The driver accepts up to 100,000 tenants. This run measured 25,000 with
-one row per tenant. Physical host loss, network partitions and sustained
-production capacity still require separate tests.
+one row per tenant. This read benchmark covers ordinary operation.
+The separate loopback tests exercise Raft partitions. Physical host loss
+and sustained production capacity need deployment-specific tests.
 
 ### Sustained local baseline and outage checks
 
@@ -901,6 +946,72 @@ incremental backup byte for byte. Both covered a multi-fragment update
 and a tombstone. The streaming fixture rejected a truncated file, lost
 its reader after the first three inserts, then resumed and verified all
 nine rows. Running restore again kept the same row count.
+
+### Transaction admission and recovery measurements
+
+The local transaction fixture admitted 4,096 inserts across nine managed
+tables. It rejected a tenth target and a 4,097th statement. A key from a
+different tenant at the last position left all nine stream heads at zero.
+The valid request committed once and returned the recorded decision on retry.
+The first table produced 31 fragments of 128 keys and one of 120. Each
+of the other eight tables produced one entry. The default profile still
+rejected a request for 129 distinct keys.
+
+A Go test merged 10,000 base rows with out-of-order keys, repeated changes
+and tombstones across multiple encrypted runs. It verified 15,001 output
+rows and applied another increment to a regenerated intermediate file.
+Separate checks covered an empty base, a damaged run, a replaced base,
+foreign data, a truncated segment and loss of the reader on pass two.
+
+On the same Apple M4 Max, a single file-backed benchmark replayed a
+133.5 MiB snapshot of 131,072 rows plus one insert and one deletion.
+With `GOMEMLIMIT=32MiB`, peak process RSS including setup was 29.9 MiB.
+Replay took 2.93 seconds with output sent to `io.Discard`. This exercises
+base-size scaling. A large increment also needs scratch I/O and room for
+its change frames. To repeat the measurement, run the following from
+`go/pkg/sdk` and measure the test process separately from the compiler.
+
+```sh
+GOWORK=off GOEXPERIMENT=simd go test -c -o ../../../zig/.zig-cache/tenant-sdk-test .
+GOMEMLIMIT=32MiB /usr/bin/time -l ../../../zig/.zig-cache/tenant-sdk-test \
+  -test.run='^$' -test.bench='^BenchmarkApplyTenantSnapshotSegment$' -test.benchtime=1x
+```
+
+The six-client workload on the server with
+[configurable admission](https://github.com/antflydb/antfly/commit/7741b27c0be5354d808640bcfdee9c14424c6d11)
+covered 10,000 tenants with eight documents each on one host. Uniform
+traffic completed 10,000 reads at 113.4 reads/s. Skewed traffic completed
+20,000 reads at 114.6 reads/s. The p99 excluding the hot tenant was
+109.2 ms and 104.4 ms respectively. All 240,000 returned rows matched,
+with zero retries. An earlier attempt running fault injection concurrently
+on the same host stopped on HTTP 500 during local socket exhaustion.
+The reported pair ran separately from fault injection.
+
+A separate recovery test encrypted nine base documents and a two-fragment
+increment from a 129-statement SDK transaction. The source cluster shut
+down before the restore worker started. A fresh cluster used its own
+policies and a new destination credential with no source table or log
+access. A truncated file failed before the first insert. After a simulated
+reader failure at 128 committed rows, the worker resumed, repeated the
+restore and verified all 138 labels and the exact count.
+
+### Local Raft partitions
+
+Two loopback fixtures used three metadata voters and three data voters
+with separate storage roots. Test-only TCP proxies interrupted Raft
+traffic. API listeners remained reachable and no process was stopped
+during a partition. The metadata fixture isolated the elected leader
+in both directions, waited for the majority to elect a successor, then
+withdrew one tenant's grant. No ingress returned rows to that tenant.
+The successor continued serving a second tenant. The data fixture
+blocked incoming Raft messages at all three stores and required an
+explicit unavailability or SQL deadline response without rows for the
+permitted tenant. After each partition healed, all three ingresses had
+to serve the permitted tenant and return HTTP 403 for the revoked one.
+
+These cases exercise lost Raft connectivity on one machine. They do
+not establish independent host failure, zone isolation or capacity for
+a particular deployment.
 
 ## Design references
 

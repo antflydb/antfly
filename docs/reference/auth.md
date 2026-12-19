@@ -572,13 +572,31 @@ target table as the second parameter.
 
 In Go call `CommitTenantTransaction(ctx, "documents", id, statements)`
 with `[]sdk.TenantStatement`. Use a unique ID of 1–64 ASCII letters,
-digits, underscores or hyphens. Submit 1–128 statements across at most
-eight tables in the default namespace, with one operation per table/key
-pair. The envelope limit is 2 MiB and each SQL string can use 16 KiB.
+digits, underscores or hyphens. By default a request admits 1–128
+statements across at most eight tables in the default namespace. Submit
+one operation per table/key pair. The envelope limit is 2 MiB and each
+SQL string can use 16 KiB.
 Use single-row inserts or exact `_id` updates and deletes with literals
 or parameters. Omit expressions, RETURNING and conflict clauses. Every
 update or delete must match one visible row. A denial or conflict aborts
 the complete request.
+
+After upgrading every peer, set `transaction_limits` inside
+`tenant_isolation` on every ingress to change these defaults. For example,
+this fragment admits 512 statements across 12 tables.
+
+```json
+{"transaction_limits":{"statements":512,"tables":12}}
+```
+
+The permitted ranges are 1–4,096 statements in total and 1–64 distinct
+managed tables. Either field can be omitted to keep its default. Changing
+these limits grants no permissions. Keep the same configuration on retry
+ingresses. Larger requests still have to fit the byte, deadline and
+storage budgets. Each affected table can advance by several 128-key log
+entries in one atomic commit. Use the raw log's `first` and `last` fields
+to group that table's entries. Avoid splitting an atomic operation into
+separate requests to get around admission limits.
 
 The JSON result in the `transaction` column reports `id`, `rows_affected`
 and `status`. Treat `committed`, `committed_pending` and
@@ -720,8 +738,9 @@ return err
 Store each successful archive privately with authenticated provenance.
 Its SHA-256 checksum detects corruption. An archive holds document data
 and a logical position. Recreate schema, permissions, policies and grants
-separately. Size the worker for the whole archive in memory when using
-`BackupTenantDocuments` or applying an offline log segment.
+separately. The in-memory APIs `BackupTenantDocuments`,
+`AdvanceTenantBackup` and `ApplyTenantLogSegment` need room for the
+entire archive. For larger tenants use the page format below.
 
 Use a dedicated random 32-byte key per tenant for encrypted files.
 Keep keys separate from the data. Rotate before 2³² encrypted messages
@@ -744,6 +763,39 @@ after the SDK succeeds and the output is durably flushed and closed.
   Verification completes before the first database request. Retry with
   exactly the same file after an interruption. Use `FollowTenantLog`
   with the saved cursor for subsequent replication.
+
+**Incremental recovery with bounded memory.** Start with a file from
+`WriteTenantSnapshot`. With source replication permission and
+`raw_changes` enabled on the table and grant, call
+`client.WriteTenantSnapshotSegment(ctx, writer, base, tenantID, source, key)`.
+Read the base from its beginning. Save the encrypted segment and the
+returned cursor together. This operation checks the entire base, then
+reads changes through the first observed head. Take a fresh snapshot if
+the scope changes or the required history is unavailable.
+
+To recover offline, open the immutable base as an `io.ReadSeeker` and
+the segment as an `io.Reader`. Write to a separate private file.
+
+```go
+end, err := sdk.ApplyTenantSnapshotSegment(
+    ctx, next, base, segment, tenantID, source, key, scratchDir,
+)
+if err == nil && end != expectedCursor {
+    err = errors.New("unexpected recovery position")
+}
+if err == nil { err = next.Sync() }
+return errors.Join(err, next.Close())
+```
+
+Use a private scratch directory with space for encrypted changes and
+intermediate merges. An empty `scratchDir` selects the system temporary
+directory. Files named `tenant-delta-*` left by a crash contain encrypted
+records with process-local keys. Retire them after the worker stops.
+Discard the output on any error and keep the previous base. A successful
+file can be restored directly or used as the base for the next increment.
+Keep an independently recorded cursor for every generation. Replaying
+the chain generates fresh ciphertext. Resume a partially committed restore
+with the exact file used to start it.
 
 For restore, set `restore_rows` on the destination table and in its
 writer's private grant. Enable `document_api`, `document_writes`,
@@ -1644,7 +1696,17 @@ original process is offline. The suite
 also exercises existing SQL key layouts, snapshot restarts, logical log
 delivery and private grant replacement. The Go restore probe checks a
 native transform, incremental backup, multiple insert pages, lost client
-progress, duplicate resumption and a complete readback.
+progress, duplicate resumption and a complete readback. The streaming
+test saves an encrypted base and a two-fragment increment, shuts down
+the source and restores to a fresh cluster with a new local credential.
+
+The transaction test exercises admission above both defaults, a rejected
+last key, a single 4,096-statement commit on nine tables and a retry.
+Two loopback tests interrupt Raft connections while keeping API sockets
+open. One isolates the metadata leader during grant withdrawal. The
+other cuts all data voters off from each other. Each requires successful
+authorized reads and explicit denials after recovery. Run capacity tests
+separately from fault injection to avoid competing for loopback sockets.
 
 The fixture starts three metadata and three data processes with separate
 storage. It kills the grants shard leader, checks the surviving quorum,
