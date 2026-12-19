@@ -429,6 +429,37 @@ def test_encrypted_restore_reopens_mixed_size_rows_without_archive(require_nativ
         assert db.check()["valid"]
 
 
+def test_encrypted_restore_preserves_text_field_selection_after_reopen(require_native, tmp_path):
+    source, archive, target = (tmp_path / name for name in ("source.aflite", "backup.afe", "target.aflite"))
+    writer, transfer, reader = (write_ring(tmp_path / name) for name in ("writer", "transfer", "reader"))
+    index = "full_text_index_v0"
+    row = {"term": "searchabletoken", "payload": "opaquevaluetoken " + "v" * (1024 * 1024)}
+
+    def verify(db):
+        assert db.lookup("row") == row
+        for field, token, expected in (("term", "searchabletoken", ["row"]), ("payload", "opaquevaluetoken", [])):
+            request = {"full_text_index": index, "full_text_search": {"field": field, "match": token}, "limit": 2}
+            hits = db.search(request)["responses"][0]["hits"]["hits"]
+            assert [hit["_id"] for hit in hits] == expected
+
+    with af.create(source, file_keyring=writer) as db:
+        assert db.delete_index(index)
+        db.add_index({"name": index, "kind": "full_text", "config_json": json.dumps({"field": "term"})})
+        db.batch_json({"inserts": {"row": row}})
+        db.run_until_idle()
+        verify(db)
+        db.backup_to_file(archive, keyring=transfer)
+    with af.create(target, file_keyring=reader) as db:
+        db.import_encrypted_file(archive, keyring=transfer)
+        verify(db)
+    archive.unlink()
+    transfer.unlink()
+    writer.unlink()
+    with af.open_readonly(target, file_keyring=reader) as db:
+        verify(db)
+        assert db.check()["valid"]
+
+
 def test_encrypted_restore_large_relational_value_survives_index_update(require_native, tmp_path):
     source, archive, target = (tmp_path / name for name in ("source.aflite", "backup.afe", "target.aflite"))
     writer, transfer, reader = (write_ring(tmp_path / name) for name in ("writer", "transfer", "reader"))

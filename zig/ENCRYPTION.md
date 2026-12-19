@@ -1464,6 +1464,47 @@ versus 32–58 seconds previously. Even primary staging varied from 43 to
 83 seconds on the same archive. Repeat on an isolated host before
 attributing the elapsed time difference to a particular implementation.
 
+### Large payloads and full-text selection during encrypted restore
+
+The [archive benchmark](../scripts/bench/embedded_archive_restore.py)
+can isolate the cost of including an opaque payload in a text index.
+Prepare two fixtures with `--encrypted-source --rows 16 --value-bytes 3145728
+--index-searches 16 --vector-dimensions 768 --primary-dense`, adding
+`--term-only` to the second. Both store the same deterministic documents
+with 4 MiB base64 payloads, dense vectors and external sparse vectors.
+The second configures the full-text index with `{"field":"term"}`.
+Use this projection only when the payload should be excluded from text
+search. It leaves the payload available to document readers. Field access
+still requires the appropriate authorization policy.
+
+The [SDK regression](../py/packages/embedded/tests/test_file_encryption.py)
+checks both a searchable term and a nonmatching payload before backup,
+after restore and on a cold reopen. The benchmark verifies the text
+configuration, row contents and two passes of text, dense and sparse
+searches in both the restoring process and a separate reader.
+
+On macOS arm64, `compare --trials 3 --cold-reopen` with stripped
+ReleaseFast baseline-CPU libraries passed all 12 restores without native
+errors or worker retries. These are medians. The archive SHA-256 prefixes
+were `42688d37e475` (default) and `e0f18e35f795` (term only).
+
+| Text projection | SDK SHA-256 prefix | Peak RSS through primary | Peak RSS through close | Activation | Restore through close | Cold reader peak RSS |
+|---|---|---:|---:|---:|---:|---:|
+| Default | `0998d7700acd` | 164 MiB | 765 MiB | 6.972 s | 10.620 s | 372 MiB |
+| Default | `cf84daa67032` | 165 MiB | 763 MiB | 6.994 s | 10.375 s | 373 MiB |
+| Term only | `0998d7700acd` | 163 MiB | 233 MiB | 0.690 s | 1.857 s | 215 MiB |
+| Term only | `cf84daa67032` | 162 MiB | 233 MiB | 0.697 s | 1.855 s | 213 MiB |
+
+The [backfill cursor buffers](pkg/antfly-embedded/src/storage/db/catalog/text_backfill_keys.zig)
+in `cf84daa67032` preserve the exclusive scan position separately from
+the last mapped document. They reserve space before changing either
+position so allocation failure can unwind safely. The difference between
+builds is small. Text activation still dominates memory when the full
+payload is indexed. A separate three-pair allocator comparison on the
+default fixture with `0998d7700acd` measured median peaks of 734 MiB
+normally and 762 MiB with `--low-memory-candidate`. The alternate allocator
+gave no consistent improvement for this workload.
+
 ### Mixed text and vector restore on encrypted APFS
 
 A staged restore opens its private generation with background index replay

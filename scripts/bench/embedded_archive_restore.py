@@ -145,6 +145,18 @@ def seed_table(table, entries, size, *, indexed, dimensions=0):
         del batch
 
 
+def verify_term_projection(table):
+    indexes = [
+        index for index in table.list_indexes() if index["name"] == DEFAULT_TEXT_INDEX
+    ]
+    if (
+        len(indexes) != 1
+        or indexes[0]["kind"] != "full_text"
+        or json.loads(indexes[0]["config_json"]) != {"field": "term"}
+    ):
+        raise ValueError("missing or changed term-only text projection")
+
+
 def prepare(
     root,
     rows,
@@ -152,14 +164,19 @@ def prepare(
     *,
     encrypted_source=False,
     without_text=False,
+    term_only=False,
     index_searches=0,
     vector_dimensions=0,
     primary_dense=False,
 ):
     import antfly_embedded as af
 
+    if term_only and (without_text or not index_searches):
+        raise ValueError("term-only text requires index searches and text indexing")
     root.mkdir(mode=0o700, parents=True)
     info = {"rows": rows, "value_bytes": size, "without_text": without_text}
+    if term_only:
+        info["term_only"] = True
     if primary_dense:
         info["primary_dense"] = True
     if vector_dimensions:
@@ -177,8 +194,19 @@ def prepare(
         )
         with af.create(source, file_keyring=source_key) as db:
             if index_searches:
-                if without_text and not db.delete_index(DEFAULT_TEXT_INDEX):
+                if (without_text or term_only) and not db.delete_index(
+                    DEFAULT_TEXT_INDEX
+                ):
                     raise ValueError("expected the default text index")
+                if term_only:
+                    db.add_index(
+                        {
+                            "name": DEFAULT_TEXT_INDEX,
+                            "kind": "full_text",
+                            "config_json": json.dumps({"field": "term"}),
+                        }
+                    )
+                    verify_term_projection(db)
                 if vector_dimensions:
                     for name, (kind, config) in vector_indexes(
                         vector_dimensions, primary_dense=primary_dense
@@ -277,6 +305,8 @@ def verify_restored(path, recovery, info):
         verification["peak_through_search_bytes"] = peak_rss_bytes()
     with af.open_readonly(path, file_keyring=recovery) as db:
         if searches:
+            if info.get("term_only"):
+                verify_term_projection(db)
             if dimensions := info.get("vector_dimensions"):
                 verify_vectors(db, info["rows"], dimensions)
             verification["segments"] = [
@@ -759,6 +789,11 @@ def main():
         help="drop both default text indexes before seeding to isolate primary restore cost",
     )
     create.add_argument(
+        "--term-only",
+        action="store_true",
+        help="index only the term field while preserving the full document payload",
+    )
+    create.add_argument(
         "--index-searches",
         type=int,
         default=0,
@@ -859,6 +894,8 @@ def main():
             parser.error(
                 "index searches require text or vector indexing and a count between zero and rows"
             )
+        if args.term_only and (args.without_text or not args.index_searches):
+            parser.error("--term-only requires --index-searches and text indexing")
         if args.primary_dense and not args.vector_dimensions:
             parser.error("--primary-dense requires --vector-dimensions")
         if args.vector_dimensions and (
@@ -875,6 +912,7 @@ def main():
             args.value_bytes,
             encrypted_source=args.encrypted_source,
             without_text=args.without_text,
+            term_only=args.term_only,
             index_searches=args.index_searches,
             vector_dimensions=args.vector_dimensions,
             primary_dense=args.primary_dense,

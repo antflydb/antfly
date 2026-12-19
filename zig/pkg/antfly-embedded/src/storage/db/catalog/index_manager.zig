@@ -23888,6 +23888,8 @@ pub const IndexManager = struct {
         };
     }
 
+    const TextBackfillKeys = @import("text_backfill_keys.zig");
+
     fn backfillTextIndex(self: *IndexManager, store: *docstore_mod.DocStore, entry: *TextIndex, resume_from: ?[]const u8) !void {
         if (builtin.is_test) test_text_backfill_invocations += 1;
         self.beginTextBackfill(entry, resume_from == null);
@@ -23918,8 +23920,8 @@ pub const IndexManager = struct {
 
         var flushed_batches: usize = 0;
         var saw_visible_doc = false;
-        var batch_last_doc_key: ?[]const u8 = null;
-        defer if (batch_last_doc_key) |buf| self.alloc.free(buf);
+        var keys = TextBackfillKeys{ .allocator = self.alloc };
+        defer keys.deinit();
 
         const flush_batch = struct {
             fn run(
@@ -23959,8 +23961,7 @@ pub const IndexManager = struct {
             }
         }.run;
 
-        var scan_lower_buf: ?[]u8 = if (resume_from) |buf| try self.alloc.dupe(u8, buf) else null;
-        defer if (scan_lower_buf) |buf| self.alloc.free(buf);
+        var scan_lower_buf: ?[]const u8 = resume_from;
         // Private restore builds one index at a time. Amortize its durable
         // segment and progress writes over more source bytes while keeping
         // the document cap and the shorter cooperative repair budget.
@@ -23972,16 +23973,12 @@ pub const IndexManager = struct {
         var reached_end = false;
 
         while (!reached_end) {
-            var page_last_seen_key: ?[]u8 = null;
-            defer if (page_last_seen_key) |buf| self.alloc.free(buf);
-
             const ScanState = struct {
                 manager: *IndexManager,
                 text_entry: *TextIndex,
                 lower_exclusive: ?[]const u8,
                 mapped_docs: *std.ArrayListUnmanaged(mapper.MapperDoc),
-                batch_last_doc_key: *?[]const u8,
-                page_last_seen_key: *?[]u8,
+                keys: *TextBackfillKeys,
                 saw_visible_doc: *bool,
                 scan_budget: usize,
                 doc_limit: usize,
@@ -23991,11 +23988,6 @@ pub const IndexManager = struct {
                 scanned: usize = 0,
                 stopped_early: bool = false,
 
-                fn rememberKey(state: *@This(), key: []const u8) !void {
-                    if (state.page_last_seen_key.*) |old| state.manager.alloc.free(old);
-                    state.page_last_seen_key.* = try state.manager.alloc.dupe(u8, key);
-                }
-
                 fn scanEntry(scan_ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!backend_scan.ScanAction {
                     const state: *@This() = @ptrCast(@alignCast(scan_ctx orelse return error.InvalidArgument));
                     if (state.lower_exclusive) |exclusive| {
@@ -24003,7 +23995,7 @@ pub const IndexManager = struct {
                     }
                     state.scanned += 1;
                     if (isMetadataKey(key) or !state.manager.keyInRange(key) or !try textIndexShouldConsumeDoc(state.manager, state.text_entry, key)) {
-                        try state.rememberKey(key);
+                        try state.keys.remember(key, false);
                         if (state.scanned >= state.scan_budget) {
                             state.stopped_early = true;
                             return .stop;
@@ -24028,7 +24020,7 @@ pub const IndexManager = struct {
                     const doc_bytes = @sizeOf(mapper.MapperDoc) +| doc_id.len +| doc.retainedBytes();
                     if (state.mapped_docs.items.len > 0 and state.source_bytes +| doc_bytes > state.source_target_bytes) {
                         // Do not consume this key. The next page resumes after
-                        // page_last_seen_key and visits it again. Including the
+                        // the last consumed key and visits it again. Including the
                         // crossing document here created a one-document tail
                         // segment for almost every rebuild page.
                         state.manager.alloc.free(doc_id);
@@ -24054,10 +24046,7 @@ pub const IndexManager = struct {
                     doc_id_owned = false;
                     doc_owned = false;
                     state.source_bytes +|= doc_bytes;
-                    try state.rememberKey(key);
-
-                    if (state.batch_last_doc_key.*) |old| state.manager.alloc.free(old);
-                    state.batch_last_doc_key.* = try state.manager.alloc.dupe(u8, key);
+                    try state.keys.remember(key, true);
 
                     if (state.mapped_docs.items.len >= state.doc_limit or
                         state.source_bytes >= state.source_target_bytes or
@@ -24075,8 +24064,7 @@ pub const IndexManager = struct {
                 .text_entry = entry,
                 .lower_exclusive = scan_lower_buf,
                 .mapped_docs = &mapped_docs,
-                .batch_last_doc_key = &batch_last_doc_key,
-                .page_last_seen_key = &page_last_seen_key,
+                .keys = &keys,
                 .saw_visible_doc = &saw_visible_doc,
                 .scan_budget = scan_budget_per_page,
                 .doc_limit = backfill_doc_limit,
@@ -24084,17 +24072,11 @@ pub const IndexManager = struct {
                 .schema_views = &schema_views,
             };
             try backend_scan.scanWithContext(&runtime_store.store, if (scan_lower_buf) |buf| buf else lower, if (upper) |buf| buf else "", .{}, &scan_state, ScanState.scanEntry);
-            reached_end = !scan_state.stopped_early or page_last_seen_key == null;
-
-            if (page_last_seen_key) |seen| {
-                if (scan_lower_buf) |old| self.alloc.free(old);
-                scan_lower_buf = try self.alloc.dupe(u8, seen);
-            }
+            scan_lower_buf = keys.advance();
+            reached_end = !scan_state.stopped_early or scan_lower_buf == null;
 
             if (mapped_docs.items.len > 0) {
-                try flush_batch(self, store, entry, rebuild_state, &mapped_docs, batch_last_doc_key.?, &flushed_batches);
-                if (batch_last_doc_key) |old| self.alloc.free(old);
-                batch_last_doc_key = null;
+                try flush_batch(self, store, entry, rebuild_state, &mapped_docs, keys.document.items, &flushed_batches);
             }
         }
 
@@ -24139,8 +24121,8 @@ pub const IndexManager = struct {
 
         var flushed_batches: usize = 0;
         var saw_visible_doc = false;
-        var batch_last_doc_key: ?[]const u8 = null;
-        defer if (batch_last_doc_key) |buf| self.alloc.free(buf);
+        var keys = TextBackfillKeys{ .allocator = self.alloc };
+        defer keys.deinit();
 
         const flush_batch = struct {
             fn run(
@@ -24209,8 +24191,7 @@ pub const IndexManager = struct {
             if (resume_from == null or std.mem.order(u8, cursor, resume_from.?) == .gt) cursor else resume_from
         else
             resume_from;
-        var scan_lower_buf: ?[]u8 = if (effective_resume) |buf| try self.alloc.dupe(u8, buf) else null;
-        defer if (scan_lower_buf) |buf| self.alloc.free(buf);
+        var scan_lower_buf: ?[]const u8 = effective_resume;
         const limits = textBackfillLimits(if (yield_check != null) .bounded else .ordinary);
         const backfill_doc_limit = limits.docs;
         const backfill_source_target_bytes = limits.bytes;
@@ -24219,16 +24200,13 @@ pub const IndexManager = struct {
 
         while (!reached_end) {
             try checkRepairCancelled(cancel_check);
-            var page_last_seen_key: ?[]u8 = null;
-            defer if (page_last_seen_key) |buf| self.alloc.free(buf);
 
             const ScanState = struct {
                 manager: *IndexManager,
                 text_entry: *TextIndex,
                 lower_exclusive: ?[]const u8,
                 mapped_docs: *std.ArrayListUnmanaged(mapper.MapperDoc),
-                batch_last_doc_key: *?[]const u8,
-                page_last_seen_key: *?[]u8,
+                keys: *TextBackfillKeys,
                 saw_visible_doc: *bool,
                 scan_budget: usize,
                 doc_limit: usize,
@@ -24238,11 +24216,6 @@ pub const IndexManager = struct {
                 scanned: usize = 0,
                 stopped_early: bool = false,
 
-                fn rememberKey(state: *@This(), key: []const u8) !void {
-                    if (state.page_last_seen_key.*) |old| state.manager.alloc.free(old);
-                    state.page_last_seen_key.* = try state.manager.alloc.dupe(u8, key);
-                }
-
                 fn scanEntry(scan_ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
                     const state: *@This() = @ptrCast(@alignCast(scan_ctx orelse return error.InvalidArgument));
                     if (state.lower_exclusive) |exclusive| {
@@ -24250,7 +24223,7 @@ pub const IndexManager = struct {
                     }
                     state.scanned += 1;
                     if (isMetadataKey(key) or !state.manager.keyInRange(key) or !try textIndexShouldConsumeDoc(state.manager, state.text_entry, key)) {
-                        try state.rememberKey(key);
+                        try state.keys.remember(key, false);
                         if (state.scanned >= state.scan_budget) {
                             state.stopped_early = true;
                             return .stop;
@@ -24293,10 +24266,7 @@ pub const IndexManager = struct {
                     doc_id_owned = false;
                     doc_owned = false;
                     state.source_bytes +|= doc_bytes;
-                    try state.rememberKey(key);
-
-                    if (state.batch_last_doc_key.*) |old| state.manager.alloc.free(old);
-                    state.batch_last_doc_key.* = try state.manager.alloc.dupe(u8, key);
+                    try state.keys.remember(key, true);
 
                     if (state.mapped_docs.items.len >= state.doc_limit or
                         state.source_bytes >= state.source_target_bytes or
@@ -24314,8 +24284,7 @@ pub const IndexManager = struct {
                 .text_entry = entry,
                 .lower_exclusive = scan_lower_buf,
                 .mapped_docs = &mapped_docs,
-                .batch_last_doc_key = &batch_last_doc_key,
-                .page_last_seen_key = &page_last_seen_key,
+                .keys = &keys,
                 .saw_visible_doc = &saw_visible_doc,
                 .scan_budget = scan_budget_per_page,
                 .doc_limit = backfill_doc_limit,
@@ -24323,12 +24292,8 @@ pub const IndexManager = struct {
                 .schema_views = &schema_views,
             };
             try store.scanReadTxnWithContext(read_txn, if (scan_lower_buf) |buf| buf else lower, if (upper) |buf| buf else "", .{}, &scan_state, ScanState.scanEntry);
-            reached_end = !scan_state.stopped_early or page_last_seen_key == null;
-
-            if (page_last_seen_key) |seen| {
-                if (scan_lower_buf) |old| self.alloc.free(old);
-                scan_lower_buf = try self.alloc.dupe(u8, seen);
-            }
+            scan_lower_buf = keys.advance();
+            reached_end = !scan_state.stopped_early or scan_lower_buf == null;
 
             if (mapped_docs.items.len > 0) {
                 try flush_batch(
@@ -24337,15 +24302,13 @@ pub const IndexManager = struct {
                     entry,
                     rebuild_state,
                     &mapped_docs,
-                    batch_last_doc_key.?,
+                    keys.document.items,
                     &flushed_batches,
                     read_txn,
                     cancel_check,
                     capacity_check,
                     resumable,
                 );
-                if (batch_last_doc_key) |old| self.alloc.free(old);
-                batch_last_doc_key = null;
             }
             if (!reached_end) if (yield_check) |check| {
                 if (check.requested()) {
@@ -54676,6 +54639,44 @@ test "native residual scratch reuses capacity and releases its bounded reservati
         session.endResidualScratch();
     }
     try std.testing.expectEqual(@as(u64, 0), resource_manager.sliceStats(.dense_search_working_set).used_bytes);
+}
+
+test "text backfill retains separate scan and document positions across page reuse" {
+    var keys = IndexManager.TextBackfillKeys{ .allocator = std.testing.allocator };
+    defer keys.deinit();
+    try std.testing.expect(keys.advance() == null);
+    var transient = "row".*;
+    try keys.remember(&transient, true);
+    @memset(&transient, 0);
+    try keys.remember("skipped", false);
+    const lower = keys.advance().?;
+    try std.testing.expectEqualStrings("row", keys.document.items);
+    try keys.remember("second-page", true);
+    try std.testing.expectEqualStrings("skipped", lower);
+    try std.testing.expectEqualStrings("second-page", keys.advance().?);
+    try keys.remember("third", false);
+    try std.testing.expectEqualStrings("third", keys.advance().?);
+    try std.testing.expect(keys.advance() == null);
+}
+
+test "text backfill can retry either cursor allocation failure without losing progress" {
+    for (0..2) |offset| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var keys = IndexManager.TextBackfillKeys{ .allocator = failing.allocator() };
+        defer keys.deinit();
+        try keys.remember("first", true);
+        failing.fail_index = failing.alloc_index + offset;
+        failing.resize_fail_index = failing.resize_index;
+        const large: *const [4096]u8 = &@splat('z');
+        try std.testing.expectError(error.OutOfMemory, keys.remember(large, true));
+        try std.testing.expectEqualStrings("first", keys.seen.items);
+        try std.testing.expectEqualStrings("first", keys.document.items);
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        try keys.remember(large, true);
+        try std.testing.expectEqualStrings(large, keys.advance().?);
+        try std.testing.expectEqualStrings(large, keys.document.items);
+    }
 }
 
 test "text backfill isolates merge admission and preserves unrelated in-flight work" {

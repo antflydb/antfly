@@ -661,3 +661,43 @@ def test_restore_counts_page_faults_and_cpu_through_close_only(tmp_path, monkeyp
     assert result["restore_system_seconds"] == 1
     assert result["restore_minor_faults"] == 60
     assert result["restore_major_faults"] == 3
+
+
+def test_term_only_projection_requires_exact_index_config():
+    from embedded_archive_restore import DEFAULT_TEXT_INDEX, verify_term_projection
+
+    index = {
+        "name": DEFAULT_TEXT_INDEX,
+        "kind": "full_text",
+        "config_json": '{"field":"term"}',
+    }
+
+    class Table:
+        def list_indexes(self):
+            return indexes
+
+    indexes = [index]
+    verify_term_projection(Table())
+    for indexes in (
+        [],
+        [index, index],
+        [{**index, "config_json": "{}"}],
+        [{**index, "config_json": '{"fields":["term"]}'}],
+        [{**index, "kind": "sparse_vector"}],
+    ):
+        with pytest.raises(ValueError, match="term-only"):
+            verify_term_projection(Table())
+
+
+@pytest.mark.parametrize("options", [[], ["--without-text", "--index-searches", "1"]])
+def test_term_only_requires_text_searches(monkeypatch, tmp_path, options):
+    import sys
+    import embedded_archive_restore as bench
+
+    root = tmp_path / "fixture"
+    monkeypatch.setattr(
+        sys, "argv", ["bench", "prepare", str(root), "--term-only", *options]
+    )
+    with pytest.raises(SystemExit, match="2"):
+        bench.main()
+    assert not root.exists()
