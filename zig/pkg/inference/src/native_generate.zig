@@ -1860,7 +1860,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                         },
                     );
                     print(
-                        "cuda_generate_graph_capture_counts: begins={d} replays={d} discards={d} instantiates={d} update_successes={d} update_failures={d} update_unavailable={d} scalar_updates={d} persistent_replays={d} capacity_skips={d}\n",
+                        "cuda_generate_graph_capture_counts: begins={d} replays={d} discards={d} instantiates={d} update_successes={d} update_failures={d} update_unavailable={d} scalar_updates={d} persistent_replays={d} capacity_skips={d} route_downgrades={d}\n",
                         .{
                             generate_stats.cuda_graph_capture_begins,
                             generate_stats.cuda_graph_capture_replays,
@@ -1872,6 +1872,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                             generate_stats.cuda_graph_capture_scalar_updates,
                             generate_stats.cuda_graph_capture_persistent_replays,
                             generate_stats.cuda_graph_capture_capacity_skips,
+                            generate_stats.capture_route_downgrades,
                         },
                     );
                     print(
@@ -3122,6 +3123,7 @@ fn cudaStatsCompactJson(
         \\"graph_capture_scalar_updates":{d},
         \\"graph_capture_persistent_replays":{d},
         \\"graph_capture_capacity_skips":{d},
+        \\"graph_capture_route_downgrades":{d},
         \\"temp_arena_plan_observations":{d},
         \\"temp_arena_plan_activations":{d},
         \\"temp_arena_plan_invalidations":{d},
@@ -3155,6 +3157,7 @@ fn cudaStatsCompactJson(
             stats.cuda_graph_capture_scalar_updates,
             stats.cuda_graph_capture_persistent_replays,
             stats.cuda_graph_capture_capacity_skips,
+            stats.capture_route_downgrades,
             stats.cuda_temp_arena_plan_observations,
             stats.cuda_temp_arena_plan_activations,
             stats.cuda_temp_arena_plan_invalidations,
@@ -4692,6 +4695,7 @@ fn writeJsonTiming(
                 \\"graph_capture_scalar_updates":{d},
                 \\"graph_capture_persistent_replays":{d},
                 \\"graph_capture_capacity_skips":{d},
+                \\"graph_capture_route_downgrades":{d},
                 \\"temp_arena_plan_observations":{d},
                 \\"temp_arena_plan_activations":{d},
                 \\"temp_arena_plan_invalidations":{d},
@@ -4719,6 +4723,7 @@ fn writeJsonTiming(
                     cuda_stats.cuda_graph_capture_scalar_updates,
                     cuda_stats.cuda_graph_capture_persistent_replays,
                     cuda_stats.cuda_graph_capture_capacity_skips,
+                    cuda_stats.capture_route_downgrades,
                     cuda_stats.cuda_temp_arena_plan_observations,
                     cuda_stats.cuda_temp_arena_plan_activations,
                     cuda_stats.cuda_temp_arena_plan_invalidations,
@@ -5508,6 +5513,7 @@ fn writeJsonTiming(
                 \\"graph_capture_scalar_updates":{d},
                 \\"graph_capture_persistent_replays":{d},
                 \\"graph_capture_capacity_skips":{d},
+                \\"graph_capture_route_downgrades":{d},
                 \\"temp_arena_plan_observations":{d},
                 \\"temp_arena_plan_activations":{d},
                 \\"temp_arena_plan_invalidations":{d},
@@ -5527,6 +5533,7 @@ fn writeJsonTiming(
                     cuda_stats.cuda_graph_capture_scalar_updates,
                     cuda_stats.cuda_graph_capture_persistent_replays,
                     cuda_stats.cuda_graph_capture_capacity_skips,
+                    cuda_stats.capture_route_downgrades,
                     cuda_stats.cuda_temp_arena_plan_observations,
                     cuda_stats.cuda_temp_arena_plan_activations,
                     cuda_stats.cuda_temp_arena_plan_invalidations,

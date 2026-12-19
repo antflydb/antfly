@@ -1207,6 +1207,15 @@ pub const RuntimeStats = struct {
     cuda_graph_capture_scalar_updates: usize = 0,
     cuda_graph_capture_persistent_replays: usize = 0,
     cuda_graph_capture_capacity_skips: usize = 0,
+    /// A route that would have taken a faster capture-safe kernel declined
+    /// because the retained buffer it needs (the RMS q8_1 ring, the
+    /// activation-multiply q8_1 mirror, a decoder-replay argmax scratch
+    /// bank) was not yet funded and capture forbids `cuMemAlloc`
+    /// (`error.CudaGraphCaptureUnsafeTempAlloc`). Counted wherever that
+    /// error is caught and the caller falls back to a slower kernel instead
+    /// of propagating the decline; zero once a model's step pre-funds its
+    /// retained buffers before the first capture.
+    capture_route_downgrades: usize = 0,
     cuda_temp_arena_plan_observations: usize = 0,
     cuda_temp_arena_plan_activations: usize = 0,
     cuda_temp_arena_plan_invalidations: usize = 0,
@@ -21287,7 +21296,10 @@ fn tryRmsQ8Mirror(
     // Prefill rows reach here first, outside capture: retain the ring then.
     if (self.rms_q8_ring.ptr == 0 and !self.rms_q8_ring_unavailable) {
         self.rms_q8_ring = allocRetainedDeviceBuffer(self, rms_q8_ring_slots * rms_q8_ring_slot_bytes) catch |err| switch (err) {
-            error.CudaGraphCaptureUnsafeTempAlloc => .{},
+            error.CudaGraphCaptureUnsafeTempAlloc => downgrade: {
+                self.stats.capture_route_downgrades += 1;
+                break :downgrade .{};
+            },
             else => return err,
         };
         if (self.rms_q8_ring.ptr == 0) self.rms_q8_ring_unavailable = true;
@@ -29855,7 +29867,10 @@ fn launchKQuantQ8_1Row(self: *CudaCompute, q6: bool, dst: buffer_mod.DeviceBuffe
     if (!kQuantQ8_1Available(self, 1, in_dim)) return false;
     const layout = try ProjectionArgmaxScratch.Layout.init(0, (in_dim / 32) * 36, 0);
     var scratch = ProjectionArgmaxScratch.acquireForDecoderReplay(self, layout, &.{}) catch |err| switch (err) {
-        error.CudaGraphCaptureUnsafeTempAlloc => return false,
+        error.CudaGraphCaptureUnsafeTempAlloc => {
+            self.stats.capture_route_downgrades += 1;
+            return false;
+        },
         else => return err,
     };
     defer scratch.deinit(self);
@@ -30468,6 +30483,7 @@ fn tryActivationMultiplyQ8Mirror(self: *CudaCompute, tensor: *CudaTensor, gate: 
         if (self.activation_mul_q8_mirror.ptr != 0) releaseDeviceBuffer(self, &self.activation_mul_q8_mirror);
         self.activation_mul_q8_mirror = allocRetainedDeviceBuffer(self, bytes) catch |err| switch (err) {
             error.CudaGraphCaptureUnsafeTempAlloc => {
+                self.stats.capture_route_downgrades += 1;
                 self.activation_mul_q8_mirror_unavailable = true;
                 return;
             },
