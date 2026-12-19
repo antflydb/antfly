@@ -23,6 +23,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -519,6 +520,169 @@ def test_sdk_strict_pq_field_rewrap_revocation(require_native, tmp_path, kms, mo
         renewed = _proof(secret, policy, [reader, decryptor], "read", relational=relational, auth_revision=8)
         assert table.get(renewed, "row", decrypt=True) == expected
     assert set(calls[before:]) == {("TrentService.Decrypt", RECOVERY)}
+
+
+@pytest.mark.parametrize("kms", ["strict_pq"], indirect=True)
+def test_sdk_strict_pq_retained_field_rotation(require_native, tmp_path, kms):
+    binary = os.environ.get("ANTFLY_BINARY")
+    if not binary:
+        pytest.skip("set ANTFLY_BINARY to the packaged CLI")
+    ring, calls, _, _, _, recovery_env = kms
+    secret, options, _ = _migration_config(tmp_path)
+    stream = ring("stream", BACKUP)
+    fields = ring("fields", WRITER)
+    replacement = ring("replacement", RECOVERY, cipher="aes256-gcm")
+    config = json.loads(fields.read_bytes())
+    config["keys"].extend(json.loads(replacement.read_bytes())["keys"])
+    fields.write_text(json.dumps(config))
+    options["field_keyring"] = str(fields)
+    authority = tmp_path / "authority.json"
+    authority.write_text(json.dumps(options))
+    operator = tmp_path / "operator.key"
+    with os.fdopen(os.open(operator, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+        out.write(secret)
+    source = tmp_path / "source"
+    names = ["reports", "vitals"]
+    copies = []
+    with af.open(source, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        for name in names:
+            relational = name == "vitals"
+            roles, schema = _signed_table_schema(relational)
+            db.create_table(name, schema)
+            table = db.protected_table(name)
+            write = _proof(secret, table.policy()["policy"], [roles[1]], "write", relational=relational)
+            if relational:
+                table.put(write, "row", {"visits": 2}, private_bytes=secrets.token_bytes(64))
+            else:
+                table.put(write, "row", {"visits": 1, "notes": secrets.token_hex(64)})
+        for ref, rotate in (("before", None), ("partial", "reports"), ("after", "vitals")):
+            if rotate:
+                assert db.protected_table(rotate).rewrap_key("field", RECOVERY, operator_secret=secret)
+            archive = tmp_path / f"{ref}.afe"
+            db.backup_to_file(archive, keyring=stream, tables=names)
+            copies.append(
+                dict(
+                    ref=ref,
+                    format="managed_afe",
+                    path=archive.name,
+                    tables=names,
+                    sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+                )
+            )
+    shutil.rmtree(source)
+    verifier = Path(__file__).resolve().parents[4] / "scripts/verify_retained_backup_keys.py"
+    scopes = []
+    scratch = tmp_path / "audit"
+    scratch.mkdir()
+
+    def audit(retained, env, code, *, scope=None, retiring=WRITER):
+        inventory = tmp_path / f"{scope or 'retained'}.json"
+        inventory.write_text(json.dumps(dict(version=1, copies=retained)))
+        result = subprocess.run(
+            [
+                sys.executable,
+                verifier,
+                inventory,
+                "--antfly",
+                binary,
+                "--archive-keyring",
+                stream,
+                "--managed-options",
+                authority,
+                "--managed-operator-secret",
+                operator,
+                "--staging-dir",
+                scratch,
+                "--require-key-descriptors",
+                "--retiring-key",
+                retiring,
+            ],
+            capture_output=True,
+            timeout=60,
+            env=env,
+        )
+        assert result.returncode == code, (result.stdout, result.stderr)
+        assert not list(scratch.iterdir())
+        if scope:
+            report = tmp_path / f"{scope}-report.json"
+            report.write_bytes(result.stdout)
+            scopes.append(
+                dict(
+                    id=scope,
+                    audit="retained-backup-keys",
+                    scope=dict(repository_roots=[], directory_envelope_roots=[]),
+                    inventory=inventory.name,
+                    inventory_sha256=hashlib.sha256(inventory.read_bytes()).hexdigest(),
+                    report=report.name,
+                    retiring_keys=[retiring],
+                    retiring_archive_ciphers=[],
+                    key_dependency_version=1,
+                )
+            )
+        return json.loads(result.stdout)["copies"]
+
+    before, partial, after = audit(copies, None, 1)
+    for row, keys in ((before, [WRITER, WRITER]), (partial, [RECOVERY, WRITER]), (after, [RECOVERY, RECOVERY])):
+        assert row["status"] == ("requires_key" if WRITER in keys else "verified_other_key")
+        assert row["wrapping_key_id"] == BACKUP
+        assert [item["table"] for item in row["tables"]] == names
+        assert [item["key_dependencies"]["field"]["key_reference"] for item in row["tables"]] == keys
+    start = len(calls)
+    inaccessible = audit(copies, recovery_env, 2)
+    assert ("TrentService.Decrypt", WRITER) in calls[start:]
+    for row in inaccessible[:2]:
+        assert row["status"] == "unverified" and row["reason"] == "managed_recovery_failed"
+    assert inaccessible[2]["status"] == "verified_other_key"
+    # Scope clearance to the successor-only inventory. The earlier copies
+    # are still present and their full inventory must continue to block.
+    audit(copies[:2], None, 0, scope="historical", retiring="other-retiring-key")
+    fields.unlink()
+    authority.write_text(json.dumps(dict(options, field_keyring=str(replacement))))
+    start = len(calls)
+    (current,) = audit(copies[2:], recovery_env, 0, scope="current")
+    assert current["tables"] == after["tables"]
+    assert set(calls[start:]) == {("TrentService.Decrypt", key) for key in (BACKUP, RECOVERY)}
+    # Neither audit selected a key required by its own copies. The fleet
+    # must match the current scope's retirement target across both scopes.
+    plan = tmp_path / "plan.json"
+    now = datetime.now(UTC)
+    plan.write_text(
+        json.dumps(
+            dict(
+                version=3,
+                scopes=scopes,
+                fleet_retiring_keys=[WRITER, "other-retiring-key"],
+                not_before=(now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                valid_until=(now + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            )
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, verifier.with_name("verify_key_retirement_evidence.py"), plan, "--dependency-manifest"],
+        capture_output=True,
+        timeout=60,
+    )
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    fleet = json.loads(result.stdout)
+    statuses = {row["id"]: row for row in fleet["scopes"]}
+    assert statuses["historical"]["audit_status"] == "verified_clear"
+    assert statuses["historical"]["status"] == "retirement_dependency"
+    assert statuses["current"]["status"] == "verified_clear"
+    history = next(row for row in fleet["dependency_manifest"]["scopes"] if row["id"] == "historical")
+    assert sorted(
+        (item["resource"]["ref"], component["member"])
+        for item in history["resources"]
+        for component in item["components"]
+        if component["role"] == "field" and component["key_reference"] == WRITER
+    ) == [("before", "reports"), ("before", "vitals"), ("partial", "vitals")]
+    blocked = next(row for row in fleet["fleet"]["keys"] if row["key"] == WRITER)
+    assert blocked["status"] == "retirement_dependency"
+    assert blocked["dependencies"] == [
+        dict(scope_id="historical", ref=ref, format="managed_afe") for ref in ("before", "partial")
+    ]
+    for copy in copies:
+        assert hashlib.sha256((tmp_path / copy["path"]).read_bytes()).hexdigest() == copy["sha256"]
 
 
 @pytest.mark.parametrize("kms", ["strict_pq"], indirect=True)

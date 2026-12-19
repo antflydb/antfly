@@ -342,8 +342,8 @@ part of the second. Use the third to compare restore times across runs.
 The full cutover includes intentional failure and recovery exercises.
 
 Add `--embedded-library "$ANTFLY_LIBRARY"` with the path to the stripped
-native library to require thirteen more SDK cases and record its digest.
-Expect 45 passes with signed recovery or 43 without. The fourteen embedded
+native library to require fourteen more SDK cases and record its digest.
+Expect 46 passes with signed recovery or 44 without. The fifteen embedded
 cases, including the CLI archive restore, share strict loopback KMS checks.
 The fixture compares every KMS request with the proxy's negotiated group
 after shutdown. Each downgrade control must reach ClientHello and send
@@ -355,11 +355,16 @@ zero KMS requests to that endpoint.
 - Directory tests cover truncated archive retry, root and named table
   keys, rejected replacement endpoints and rewrap through the CLI.
 - Document field and relational column rotation verify that a failed
-  rewrap preserves the enrolled key
-  and a successful rewrap preserves valid grants. After revocation and
+  rewrap preserves the enrolled key and a successful rewrap preserves
+  valid grants. After revocation and
   cold reopen, stale grants and public reads must make no field KMS
   requests. The relational case also checks stale and renewed public SQL
   projections. A renewed decrypt grant uses only the new wrapping key.
+- The retained archive test rotates the document and relational field keys
+  separately. It checks that fleet reconciliation finds both pre-rotation
+  tables and the unrotated table in the intermediate backup. Recovery with
+  only the new field key must verify the final backup and fail closed on
+  both earlier generations.
 - Plaintext migration tests resume a staged or renamed file after removing
   the source. Failed TLS checks and independently denied file and field keys
   must preserve the pending job and file digest. A separate recovery identity

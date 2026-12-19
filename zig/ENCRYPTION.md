@@ -13747,6 +13747,19 @@ simulated S3 and GCS recovery. A second valid decrypt-capable grant passed
 as a version 1 reader and failed as the version 2 public reader for both
 table types. This checks the supplied grants at restore time only.
 
+The [strict loopback KMS suite](../py/packages/embedded/tests/test_kms_encryption.py)
+passed all fifteen cases with CLI `341c4bc308bb` and embedded library
+`3ddd6ab1632e`. One drill took three encrypted backups while rotating a
+document field and a relational column separately. The historical and
+current scopes each cleared their own selected key. The version 3 fleet
+plan matched the current scope's retirement target against the historical
+inventory and blocked retirement. Its dependency manifest identified
+both tables in the first backup and the relational table in the second.
+With access to the original field key denied, the audit reported both
+earlier copies as unverified. The last copy remained recoverable. No
+keys or retained backups were retired. This exercise used local files,
+the real SDK and CLI, and an emulated AWS KMS endpoint.
+
 For fleet plans 3–8, inventory audits of the same bucket must agree
 on the S3 owner, region and default key or the GCS project and default
 key. GCS reports must also agree on the bucket creation time and

@@ -95,6 +95,7 @@ SDK_RECOVERY = {
         "test_sdk_strict_pq_archive_cold_recovery": ("strict_pq",),
         "test_sdk_strict_pq_directory_recovery": ("strict_pq",),
         "test_sdk_strict_pq_directory_rewrap": ("strict_pq",),
+        "test_sdk_strict_pq_retained_field_rotation": ("strict_pq",),
         "test_sdk_strict_pq_field_rewrap_revocation": (
             "document-strict_pq",
             "relational-strict_pq",
