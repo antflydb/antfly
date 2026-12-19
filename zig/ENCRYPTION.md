@@ -11658,17 +11658,18 @@ checkpoint. The imported journal verified the old receipt while rejecting
 its reuse for a fresh installation. Substituting the successor’s ML-DSA-87
 signature or removing the predecessor’s verifier failed checkpoint
 verification. Keep the original public enrollment in metadata for the
-lifetime of any dependent receipt. This drill covers a superseded root
-with retained public keys. It does not recover missing enrollment rows.
+lifetime of any dependent receipt. The drill also removed the predecessor's
+two public records from a checkpoint copy and used the independent
+archive below to reconstruct the original checkpoint before import.
 
 [Checkpoint verification](pkg/antfly/src/metadata/schema_validation/retained.zig)
 checks each retained classical or hybrid preparation, observation, historical proof,
 parent and root epoch against the public enrollment of the original
 signing store and root incarnation. This includes completed jobs. Keep
 that enrollment and its public verifier for as long as recovery depends
-on these records. A successor's enrollment cannot replace it. Antfly
-does not yet archive retired verifiers separately. Snapshot installation
-and standby replay preserve both classical and hybrid enrollment rows.
+on these records. A successor's enrollment cannot replace it. Snapshot
+installation and standby replay preserve both classical and hybrid
+enrollment rows.
 A classical enrollment may acquire its first post-quantum verifier.
 It cannot be removed or replaced by another identity.
 
@@ -11683,6 +11684,39 @@ The bootstrap certificate and its enclosed preparation each bind their
 own mode. This replaces the earlier PR-only hybrid schema encoding.
 Recovery still requires the authenticated historical checkpoint and
 original public enrollment.
+
+#### Archiving public verifiers for a metadata standby checkpoint
+
+Use a consistent, authenticated metadata HA checkpoint and the original
+lowercase SHA-256 recorded in the trusted seed inventory. Run offline
+in a private directory on an encrypted volume. Keep the digest separately
+from both artifacts. The raw checkpoint contains sensitive metadata.
+
+```sh
+antfly storage archive-checkpoint-verifiers \
+  metadata.checkpoint roots.afver "$TRUSTED_CHECKPOINT_SHA256"
+antfly storage restore-checkpoint-verifiers \
+  incomplete.checkpoint roots.afver recovered.checkpoint "$TRUSTED_CHECKPOINT_SHA256"
+```
+
+The [archive writer](pkg/antfly/src/metadata/verifier_archive.zig)
+streams the checkpoint once. The `AFVER001` file contains the original
+digest, public store identities and their enrolled ML-DSA-87 verifiers.
+It excludes private signing keys, activation markers, receipts and
+application rows. Protect this identity inventory in independent storage.
+Keep one archive per retained checkpoint. The command reports the input
+checkpoint digest, output digest, byte length, enrollment and verifier
+counts, and number of rows restored. It rejects an empty enrollment set.
+
+Recovery merges missing enrollment rows into a fresh file. Existing
+enrollments must agree byte for byte. The command publishes only if the
+result matches the trusted digest, leaves existing destinations alone
+and never changes a live store. An intact input can be used for a drill
+and should report zero restored rows. Normal standby import must still
+verify the complete seed and enforce its protocol floors. Lost policy
+markers, unrelated damage, a missing original digest or missing private
+signing keys require a separate recovery source. This format applies
+only to the metadata checkpoint inside a seed.
 
 The [PostgreSQL recovery tests](e2e/antfly/test_pgwire_replication.py)
 exercise a populated table through `ALTER COLUMN ... SET NOT NULL`.

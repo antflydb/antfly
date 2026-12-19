@@ -79844,9 +79844,31 @@ test "managed table file journal fences metadata voters, encrypted placements, s
 
     const retired_path = try std.fmt.allocPrint(scratch, "{s}-retired-checkpoint", .{path});
     const retained = try restored.exportHotStandbyCheckpoint(std.testing.io, retired_path);
+    const archive = @import("../verifier_archive.zig");
+    const verifier_path = try std.fmt.allocPrint(scratch, "{s}-verifiers", .{path});
+    const incomplete_path = try std.fmt.allocPrint(scratch, "{s}-incomplete", .{path});
+    const repaired_path = try std.fmt.allocPrint(scratch, "{s}-repaired", .{path});
+    const saved = try archive.run(a, std.testing.io, retired_path, null, verifier_path, retained.sha256);
+    try std.testing.expectEqual(@as(u64, 2), saved.enrollments);
+    try std.testing.expectEqual(@as(u64, 2), saved.pq_verifiers);
+    try std.testing.expect(saved.size_bytes < retained.size_bytes);
+    {
+        var txn = try restored.store.beginWriteTxn();
+        defer txn.abort();
+        var buf: [256]u8 = undefined;
+        try txn.delete(try store_root_enrollment.pqKey(&buf, group, identity.store_id, identity.root_incarnation));
+        try txn.delete(addrs[2]);
+        try std.testing.expectError(error.InvalidMetadataHACheckpoint, verifyRelationCheckpointTxn(a, &txn));
+        _ = try restored.writeHotStandbyCheckpointTxn(std.testing.io, incomplete_path, &txn);
+    }
+    try std.testing.expectError(error.InvalidVerifierArchive, archive.run(a, std.testing.io, incomplete_path, verifier_path, repaired_path, valid.sha256));
+    const repaired = try archive.run(a, std.testing.io, incomplete_path, verifier_path, repaired_path, retained.sha256);
+    try std.testing.expectEqual(@as(u64, 2), repaired.restored_rows);
+    try std.testing.expectEqual(retained.size_bytes, repaired.size_bytes);
+    try std.testing.expectEqual(std.fmt.bytesToHex(retained.sha256, .lower), repaired.output_sha256);
     var recovered = try ApplyStore.init(a, .{ .root_dir = try std.fmt.allocPrint(scratch, "{s}-retired-import", .{path}) });
     defer recovered.deinit();
-    try recovered.importHotStandbyCheckpoint(std.testing.io, retired_path, retained.size_bytes);
+    try recovered.importHotStandbyCheckpoint(std.testing.io, repaired_path, retained.size_bytes);
     try std.testing.expectError(error.StoreRootEnrollmentChanged, recovered.managedTableFileControlJson(a, group, .{ .preflight = hybrid }));
     {
         var txn = try recovered.store.beginWriteTxn();
