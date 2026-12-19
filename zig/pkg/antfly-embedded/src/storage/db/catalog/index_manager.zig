@@ -16305,7 +16305,7 @@ pub const IndexManager = struct {
     }
 
     pub fn generationContext(self: *const IndexManager) index_generation_manifest.Context {
-        return .{ .files = self.generation_storage, .parent = self.protection.owner(.graph) };
+        return self.protection.bindGeneration(self.generation_storage);
     }
 
     /// Converts an already-authenticated native backup projection into the

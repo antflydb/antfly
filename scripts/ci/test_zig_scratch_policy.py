@@ -1578,6 +1578,9 @@ class StorageKeyPolicy(unittest.TestCase):
         manager = (db / "catalog/index_manager.zig").read_text()
         self.assertIn("self.protection.openIndex(kind, cfg.name)", manager)
         self.assertIn("self.protection.bindRebuild(", manager)
+        self.assertIn(
+            "self.protection.bindGeneration(self.generation_storage)", manager
+        )
         # Check new catalog modules and repair paths too.
         methods = {
             "directory_text",

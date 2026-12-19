@@ -106514,6 +106514,7 @@ test "db directory encryption binds index protection to the mounted primary acro
             try std.testing.expectEqual(format.includes(.posting_segments), dense_scope.posting != null);
             try std.testing.expectEqual(format.includes(.sparse), sparse_scope.directory != null);
             try std.testing.expectEqual(format.includes(.graph), graph_scope.parent != null);
+            try std.testing.expect(db.core.index_manager.generationContext().parent == graph_scope.parent);
             try std.testing.expectEqual(format.includes(.vector_wal), protection.vectors() != null);
             for (std.enums.values(Format)) |minimum| {
                 const expected = if (format.includes(minimum)) mounted else null;
@@ -106532,6 +106533,7 @@ test "db directory encryption binds index protection to the mounted primary acro
         var plain = try DB.open(a, dir.path(), opts);
         defer plain.close();
         const actual = plain.core.index_manager.protection;
+        try std.testing.expect(plain.core.index_manager.generationContext().parent == null);
         try std.testing.expect(actual != .directory);
         try std.testing.expectEqual(policy.protectScratch(), actual.protectScratch());
         try std.testing.expectEqual(policy.protectScratch(), plain.index_backends.protection.protectScratch());

@@ -86,6 +86,12 @@ pub const IndexProtection = union(enum) {
         return self.owner(.vector_wal);
     }
 
+    /// Generation manifests and rebuild receipts share the graph enrollment
+    /// threshold. The manifest derives a separate key per publication path.
+    pub fn bindGeneration(self: IndexProtection, files: ?lsm_backend_mod.Storage) @import("derived/index_generation_manifest.zig").Context {
+        return .{ .files = files, .parent = self.owner(.graph) };
+    }
+
     pub fn bindRebuild(self: IndexProtection, state: Rebuild, name: []const u8, kind: Kind) Rebuild {
         // Rebuild receipts across all kinds joined the graph enrollment.
         return state.withProtection(self.owner(.graph), name, @tagName(kind));
