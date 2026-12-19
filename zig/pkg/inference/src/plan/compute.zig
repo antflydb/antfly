@@ -657,6 +657,34 @@ pub const PlanCompute = struct {
         self.step = .{ .position = position, .length = length };
     }
 
+    /// `beginStep` plus extra per-step dynamic scalars a model's calls
+    /// derive from the cache position besides `position` and `length`
+    /// themselves, such as a sliding window's visible start
+    /// (`position -| window`). Each equals a fixed function of `position`
+    /// for the life of the key, so once a call's argument matches one, it
+    /// keeps matching: unlike `position` or `length`, such a derived value
+    /// can equal `position` by coincidence at a low position (0, before a
+    /// window's offset takes hold), which binds the wrong slot on the very
+    /// first recording; the next forward's call then mismatches, is
+    /// re-recorded unguided, and binds the right slot from then on, since
+    /// after that the values no longer coincide. Extra values past the
+    /// dynamic array's remaining room are dropped (and so hashed as plain
+    /// values, which still works as long as they are constant once a step
+    /// stops changing them, e.g. a saturated tap-history count).
+    pub fn beginStepWithExtra(self: *PlanCompute, key: u64, position: usize, length: usize, extra: []const u64) void {
+        var buf: [4]u64 = undefined;
+        buf[0] = position;
+        buf[1] = length;
+        var n: usize = 2;
+        for (extra) |value| {
+            if (n >= buf.len) break;
+            buf[n] = value;
+            n += 1;
+        }
+        self.beginDynamic(key, buf[0..n]);
+        self.step = .{ .position = position, .length = length };
+    }
+
     fn hashScalar(self: *PlanCompute, hasher: *std.hash.Wyhash, value: anytype) void {
         const index = self.sig_scalars;
         self.sig_scalars +|= 1;
@@ -3341,6 +3369,52 @@ test "hashOperand recurses into a nested plain struct so an embedded dynamic sca
         plan.sig_slots = @as(u64, plan.dynamic_len) << 60;
         var hasher = std.hash.Wyhash.init(0);
         try hashOperand(plan, &hasher, Request, .{ .attention = .{ .start = position } });
+        out.* = hasher.final();
+    }
+    try std.testing.expectEqual(hashes[0], hashes[1]);
+}
+
+test "beginStepWithExtra slots a sliding-window start derived from position" {
+    // Inkling 2's local/windowed layers pass
+    // `position -| sliding_window_size` as a paged-attention range's
+    // `visible_start`. That value is a fixed function of `position`, not
+    // `position` or `length` themselves, so without its own slot it
+    // hashes as a plain value that differs every step once the window
+    // takes hold, breaking the guide on every windowed layer's call.
+    // `beginStepWithExtra` registers it as a third dynamic scalar so a
+    // call signature built from `{position, length, visible_start}`
+    // matches across steps the same way `beginStep`'s `{position,
+    // length}` already does.
+    const Range = struct { visible_start: u32, visible_end: u32 };
+    const Request = struct { range: Range };
+
+    const native = @import("../ops/native_compute.zig");
+    const compute_factory = @import("../backends/compute_factory.zig");
+    const a = std.testing.allocator;
+    const store = try a.create(native.WeightStore);
+    defer a.destroy(store);
+    store.* = .{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
+    defer store.deinitOwned();
+    const cb = try compute_factory.createNative(a, store, null, null, .{ .prepare_native_weight_matrices = false });
+    defer cb.deinit();
+
+    const plan = try PlanCompute.create(a, cb, .{});
+    defer plan.destroy();
+
+    const window: usize = 1024;
+    var hashes: [2]u64 = undefined;
+    for ([_]usize{ 2000, 2050 }, &hashes) |position, *out| {
+        const length = position + 1;
+        const visible_start = position -| window;
+        plan.beginStepWithExtra(0, position, length, &.{visible_start});
+        // Mirrors `signature()`'s per-call reset.
+        plan.sig_scalars = 0;
+        plan.sig_slots = @as(u64, plan.dynamic_len) << 60;
+        var hasher = std.hash.Wyhash.init(0);
+        try hashOperand(plan, &hasher, Request, .{ .range = .{
+            .visible_start = @intCast(visible_start),
+            .visible_end = @intCast(length),
+        } });
         out.* = hasher.final();
     }
     try std.testing.expectEqual(hashes[0], hashes[1]);

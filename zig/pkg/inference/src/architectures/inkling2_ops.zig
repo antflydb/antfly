@@ -721,12 +721,28 @@ const Step = struct {
         return self.linear(heads_out, layer.out, q_width, hidden_width, false);
     }
 
+    /// `moeSelectRoutesTensor`/`moeRoutedExperts`'s `layer_index` is read by
+    /// neither backend for Inkling 2 (it only feeds the A4B resident-bundle
+    /// lookup, which Inkling 2's block-scaled format always skips), but the
+    /// plan still hashes it as a plain scalar. Layer 0..23's raw index walks
+    /// the same small range as a decode step's position, so `position`'s
+    /// own dynamic slot keeps mis-claiming one layer's `layer_index` every
+    /// step (the plan's first, guide-less forward binds whichever layer's
+    /// index equals its own position; the next forward's real position
+    /// differs, which is a genuine divergence that self-heals, but the
+    /// unguided tail it re-records immediately rebinds the *next* layer the
+    /// same way, since that layer's index now equals the position doing the
+    /// re-recording). Offsetting it out of any realistic position range
+    /// breaks the coincidence without changing what the backends see as
+    /// "which layer" (they never compare it to anything else).
+    const layer_index_guard: usize = 1 << 32;
+
     fn experts(self: *Step, index: usize, input: CT) !CT {
         const text = self.model.text;
         const layer = &self.model.layers[index];
         const logits = try self.linear(input, layer.router, self.hidden(), text.n_routed_experts, true);
         const routes = (try self.cb.moeSelectRoutesTensor(&.{
-            .layer_index = index,
+            .layer_index = index +% layer_index_guard,
             .router_logits = logits,
             .total = 1,
             .num_experts = text.n_routed_experts,
@@ -738,7 +754,7 @@ const Step = struct {
         _ = try self.keep(routes.ids);
         _ = try self.keep(routes.weights);
         return self.need(try self.cb.moeRoutedExperts(&.{
-            .layer_index = index,
+            .layer_index = index +% layer_index_guard,
             .input = input,
             .route_ids = routes.ids,
             .route_weights = routes.weights,
@@ -904,7 +920,14 @@ pub fn stepPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, alloc
 
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
-        plan.beginStep(plan_mod.key("inkling2-ops-step", &.{}), position, position + 1);
+        // Local layers' attention range starts at `position -| window`
+        // (`hybrid_paged.zig`'s `StagedRange.visible_start` for the sliding
+        // group), which grows with position but is not `position` or
+        // `length` itself; without its own dynamic slot it hashes as a
+        // plain value that is different every step, so the guide breaks on
+        // every local layer's `pagedRelativeAttention` call once past the
+        // window.
+        plan.beginStepWithExtra(plan_mod.key("inkling2-ops-step", &.{}), position, position + 1, &.{position -| @as(usize, text.sliding_window_size)});
         var forward = plan.backend();
         var state: Step = .{ .cb = &forward, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &append, .position = @intCast(position) };
         var detached: [visit_count][4]?CT = @splat(@splat(null));
