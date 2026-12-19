@@ -29,6 +29,34 @@ pub fn inferenceCompileMaxRss(os: std.Target.Os.Tag, shared: bool, measured_darw
     return (if (os == .macos and measured_darwin) @as(u64, 8) else 12) * gib;
 }
 
+pub fn nativeInferenceCompileMaxRss(host: std.Target, target: std.Target, profile: struct {
+    optimize: std.lang.Optimize,
+    inference_optimize: std.lang.Optimize,
+    strip: bool,
+    sanitize_thread: bool = false,
+}, fallback: u64) u64 {
+    // Apple Silicon to ARM64 Linux musl peaked at 14,183,366,656 bytes.
+    if (host.os.tag == .macos and host.cpu.arch == .aarch64 and
+        target.os.tag == .linux and target.cpu.arch == .aarch64 and target.abi == .musl and
+        profile.strip and profile.optimize == .fast and profile.inference_optimize == .fast and !profile.sanitize_thread)
+        return @max(fallback, 17 * 1024 * 1024 * 1024);
+    return fallback;
+}
+
+test "Apple Silicon static Linux inference archive reserves measured peak" {
+    const host = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos });
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl });
+    const gib = 1024 * 1024 * 1024;
+    const storage_peak = 20_788_314_112;
+    try std.testing.expect(nativeStorageCompileMaxRss(host, target, .fast, true, 16 * gib) >= storage_peak + storage_peak / 4);
+    try std.testing.expectEqual(16 * gib, nativeStorageCompileMaxRss(host, target, .fast, false, 16 * gib));
+    const peak = 14_183_366_656;
+    const claim = nativeInferenceCompileMaxRss(host, target, .{ .optimize = .fast, .inference_optimize = .fast, .strip = true }, 12 * gib);
+    try std.testing.expect(claim >= peak + peak / 4);
+    try std.testing.expectEqual(20 * gib, nativeInferenceCompileMaxRss(host, target, .{ .optimize = .fast, .inference_optimize = .fast, .strip = true }, 20 * gib));
+    try std.testing.expectEqual(12 * gib, nativeInferenceCompileMaxRss(host, target, .{ .optimize = .fast, .inference_optimize = .debug, .strip = true }, 12 * gib));
+}
+
 test "qualified inference core keeps peak margin and fits beside API compilation" {
     const gib = 1024 * 1024 * 1024;
     const claim = inferenceCompileMaxRss(.macos, true, true, false);
@@ -47,7 +75,11 @@ pub fn storageCompileMaxRss(os: std.Target.Os.Tag, measured_sdk27: bool, measure
 
 /// Physical storage has a separate compiler owner from the runtime adapter.
 /// Apply native measurements only to their qualified host/target/profile.
-pub fn nativeStorageCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, fallback: u64) u64 {
+pub fn nativeStorageCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool, fallback: u64) u64 {
+    // Stripped Apple Silicon to Linux musl storage reached 20,788,314,112 bytes.
+    if (strip and optimize == .fast and host.os.tag == .macos and host.cpu.arch == .aarch64 and
+        target.os.tag == .linux and target.cpu.arch == .aarch64 and target.abi == .musl)
+        return @max(fallback, 25 * 1024 * 1024 * 1024);
     if (std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
         host.os.tag == .linux and host.cpu.arch == .x86_64 and
         target.os.tag == .linux and target.cpu.arch == .x86_64 and target.abi == .gnu and
@@ -64,11 +96,11 @@ test "native Debug storage covers its peak and retains small compiler overlap" {
     const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
     const gib: u64 = 1024 * 1024 * 1024;
     const peak: u64 = 17_237_008_384;
-    const claim = nativeStorageCompileMaxRss(linux, linux, .debug, 16 * gib);
+    const claim = nativeStorageCompileMaxRss(linux, linux, .debug, false, 16 * gib);
     try std.testing.expect(claim >= peak + peak / 10);
     try std.testing.expect(claim + 2 * gib <= 20 * gib);
-    try std.testing.expectEqual(16 * gib, nativeStorageCompileMaxRss(linux, linux, .fast, 16 * gib));
-    try std.testing.expectEqual(24 * gib, nativeStorageCompileMaxRss(linux, linux, .debug, 24 * gib));
+    try std.testing.expectEqual(16 * gib, nativeStorageCompileMaxRss(linux, linux, .fast, false, 16 * gib));
+    try std.testing.expectEqual(24 * gib, nativeStorageCompileMaxRss(linux, linux, .debug, false, 24 * gib));
 }
 
 test "cross Darwin provider claims retain peak margins and admit storage with inference" {

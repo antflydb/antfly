@@ -70,6 +70,7 @@ pub const Executor = struct {
         notify_indexes: *const fn (ptr: *anyopaque, sequence: u64, index_names: []const []const u8) void,
         notify_except_kind: *const fn (ptr: *anyopaque, sequence: u64, excluded_kind: types.IndexKind) void,
         force_sequence: *const fn (ptr: *anyopaque, sequence: u64) void,
+        prioritize_backlog: *const fn (ptr: *anyopaque, sequence: u64) void,
         admit_backlog_bytes: *const fn (ptr: *anyopaque, bytes: u64) anyerror!BacklogAdmission,
         commit_backlog_admission: *const fn (ptr: *anyopaque, sequence: u64, admission: *BacklogAdmission) void,
         track_backlog_bytes: *const fn (ptr: *anyopaque, sequence: u64, bytes: u64) anyerror!void,
@@ -153,6 +154,10 @@ pub const Executor = struct {
 
     pub fn notifyExceptKind(self: *Executor, sequence: u64, excluded_kind: types.IndexKind) void {
         self.vtable.notify_except_kind(self.ptr, sequence, excluded_kind);
+    }
+
+    pub fn prioritizeBacklog(self: *Executor, sequence: u64) void {
+        self.vtable.prioritize_backlog(self.ptr, sequence);
     }
 
     pub fn forceSequence(self: *Executor, sequence: u64) void {
@@ -570,6 +575,7 @@ const manual_vtable = Executor.VTable{
     .notify_indexes = manualNotifyIndexes,
     .notify_except_kind = manualNotifyExceptKind,
     .force_sequence = manualForceSequence,
+    .prioritize_backlog = manualForceSequence,
     .admit_backlog_bytes = manualAdmitBacklogBytes,
     .commit_backlog_admission = manualCommitBacklogAdmission,
     .track_backlog_bytes = manualTrackBacklogBytes,
@@ -730,6 +736,7 @@ const io_threaded_vtable = Executor.VTable{
     .notify_indexes = ioThreadedNotifyIndexes,
     .notify_except_kind = ioThreadedNotifyExceptKind,
     .force_sequence = ioThreadedForceSequence,
+    .prioritize_backlog = ioThreadedPrioritizeBacklog,
     .admit_backlog_bytes = ioThreadedAdmitBacklogBytes,
     .commit_backlog_admission = ioThreadedCommitBacklogAdmission,
     .track_backlog_bytes = ioThreadedTrackBacklogBytes,
@@ -812,6 +819,11 @@ fn ioThreadedNotifyIndexes(ptr: *anyopaque, sequence: u64, index_names: []const 
 fn ioThreadedNotifyExceptKind(ptr: *anyopaque, sequence: u64, excluded_kind: types.IndexKind) void {
     const runtime: *io_threaded_runtime_mod.DerivedRuntime = @ptrCast(@alignCast(ptr));
     runtime.notifyExceptKind(sequence, excluded_kind);
+}
+
+fn ioThreadedPrioritizeBacklog(ptr: *anyopaque, sequence: u64) void {
+    const runtime: *io_threaded_runtime_mod.DerivedRuntime = @ptrCast(@alignCast(ptr));
+    runtime.prioritizeBacklog(sequence);
 }
 
 fn ioThreadedForceSequence(ptr: *anyopaque, sequence: u64) void {
