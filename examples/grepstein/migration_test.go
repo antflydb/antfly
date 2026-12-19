@@ -417,7 +417,7 @@ func TestCombinedPDFPageProof(t *testing.T) {
 		var body struct {
 			Index string `json:"full_text_index"`
 		}
-		if err != nil || json.Unmarshal(raw, &body) != nil || !strings.Contains(string(raw), "provenance.source_sha256") {
+		if err != nil || json.Unmarshal(raw, &body) != nil || (strings.Contains(string(raw), "filter_query") && !strings.Contains(string(raw), "provenance.source_sha256")) {
 			http.Error(w, "missing proof", 400)
 			return
 		}
@@ -459,5 +459,45 @@ func TestCombinedPDFPageProof(t *testing.T) {
 		if tc.want == 1 && (len(pages[0].Evidence) != 2 || !pages[0].Evidence[1].Generated) {
 			t.Fatal(pages)
 		}
+	}
+}
+
+func TestDistinctCombinedRanks(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Index string `json:"full_text_index"`
+			Limit int
+		}
+		if json.NewDecoder(r.Body).Decode(&body) != nil {
+			http.Error(w, "bad request", 400)
+			return
+		}
+		hits := []map[string]string{}
+		for i := 0; i < min(35, body.Limit); i++ {
+			n := i
+			if body.Index == "visual" {
+				n = 34 - i
+			}
+			hits = append(hits, map[string]string{"_id": fmt.Sprint(n)})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"hits": map[string]any{"hits": hits}})
+	}))
+	defer server.Close()
+	cs := []explorerCollection{{tableURL: server.URL}, {tableURL: server.URL}}
+	seen := map[string]bool{}
+	for page := 0; page < 2; page++ {
+		ids, more, err := combinedRanks(t.Context(), server.Client(), cs, []map[string]any{{"full_text_index": "pdf"}, {"full_text_index": "visual"}}, page*20)
+		if err != nil || more != (page == 0) || len(ids) != 20-page*5 {
+			t.Fatal(ids, more, err)
+		}
+		for _, id := range ids {
+			if seen[id] {
+				t.Fatal("repeated", id)
+			}
+			seen[id] = true
+		}
+	}
+	if len(seen) != 35 {
+		t.Fatal(seen)
 	}
 }

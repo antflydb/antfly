@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -59,10 +61,21 @@ func qualifyMediaUnits(ctx context.Context, client *http.Client, tableURL, id, s
 	return qualifyProducerUnits(ctx, client, tableURL, id, source, expected, profile, corpusUnits)
 }
 func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string) (int, error) {
-	return walkQualifiedUnits(ctx, client, tableURL, id, source, expected, profile, unitsArtifact, nil, -1)
+	return walkQualifiedUnits(ctx, client, tableURL, id, source, expected, profile, unitsArtifact, nil, -1, false)
 }
 
-func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, export *recordExport, expectedAttempts int) (int, error) {
+func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, export *recordExport, expectedAttempts int, requirePDFIdentity bool) (int, error) {
+	var expectedPDF string
+	if requirePDFIdentity && profile.Evidence == pdfPageEvidence && unitsArtifact != corpusUnits {
+		uri, err := url.Parse(source)
+		if err != nil {
+			return 0, err
+		}
+		expectedPDF = strings.TrimSuffix(path.Base(uri.Path), path.Ext(uri.Path))
+		if !pdfDigestPattern.MatchString(expectedPDF) {
+			return 0, fmt.Errorf("%s: missing candidate PDF digest", id)
+		}
+	}
 	attempts := 0
 	visual := strings.HasPrefix(unitsArtifact, "document_units_captions_")
 	pageSize := 100
@@ -77,7 +90,7 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 			body["fields"] = []string{"provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
 		}
 		if profile.Evidence == pdfPageEvidence && !visual && unitsArtifact != corpusUnits && export == nil {
-			body["fields"] = []string{"text", "provenance.method", "provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
+			body["fields"] = []string{"text", "provenance.source_sha256", "provenance.method", "provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
 		}
 		if cursor != nil {
 			body["search_after"] = cursor
@@ -112,6 +125,7 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 						Source struct {
 							Text       *string `json:"text"`
 							Provenance struct {
+								Digest  string `json:"source_sha256"`
 								Quality struct {
 									Status   string `json:"status"`
 									Verified bool   `json:"human_verified"`
@@ -160,6 +174,9 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 		hits := page.Hits.Hits
 		for _, hit := range hits {
 			unit := hit.Source
+			if expectedPDF != "" && unit.Provenance.Digest != expectedPDF {
+				return 0, fmt.Errorf("%s: page %d differs from candidate PDF digest", id, units+1)
+			}
 			text := ""
 			if unit.Text != nil {
 				text = *unit.Text

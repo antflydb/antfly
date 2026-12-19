@@ -204,7 +204,23 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 					payloads[i]["limit"] = min(8, 20/len(selected))
 				}
 			}
-			if mode != "graph" {
+			var combinedIDs []string
+			more := false
+			if combined {
+				combinedIDs, more, err = combinedRanks(r.Context(), client, selected, payloads, page*20)
+				if err != nil {
+					writeExplorerSearchError(w, mode, err)
+					return
+				}
+				for i, p := range payloads {
+					if len(combinedIDs) == 0 {
+						payloads[i] = nil
+						continue
+					}
+					p["filter_query"] = map[string]any{"ids": combinedIDs}
+					p["limit"] = len(combinedIDs)
+				}
+			} else if mode != "graph" {
 				offsets, err := collectionOffsets(r.Context(), client, selected, payloads, page*20)
 				if err != nil {
 					writeExplorerSearchError(w, mode, err)
@@ -256,8 +272,7 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			more := false
-			if mode != "graph" {
+			if !combined && mode != "graph" {
 				more, err = trimCollectionPage(results)
 				if err != nil {
 					http.Error(w, "Invalid query response", 502)
@@ -271,6 +286,23 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 					http.Error(w, "Invalid page evidence", 502)
 					return
 				}
+				rank := make(map[string]int, len(combinedIDs))
+				for n, id := range combinedIDs {
+					rank[id] = n
+				}
+				found := map[string]bool{}
+				for _, page := range pages {
+					if _, ok := rank[page.ID]; !ok {
+						http.Error(w, "Unexpected source", 502)
+						return
+					}
+					found[page.ID] = true
+				}
+				if len(found) != len(rank) {
+					http.Error(w, "Search changed. Retry this page.", 409)
+					return
+				}
+				slices.SortStableFunc(pages, func(a, b combinedPage) int { return rank[a.ID] - rank[b.ID] })
 				result["pages"] = pages
 			}
 			json.NewEncoder(w).Encode(result)
@@ -365,42 +397,12 @@ func collectionOffsets(ctx context.Context, client *http.Client, cs []explorerCo
 	if skip == 0 {
 		return offsets, nil
 	}
-	work, ctx := errgroup.WithContext(ctx)
-	for i, c := range cs {
-		work.Go(func() error {
-			probe := map[string]any{"limit": skip, "fields": []string{}, "hierarchy": map[string]any{"group_by": map[string]string{"level": "source"}}}
-			for _, key := range []string{"full_text_search", "full_text_index", "semantic_search", "indexes", "timeout_ms"} {
-				if v, ok := payloads[i][key]; ok {
-					probe[key] = v
-				}
-			}
-			raw, err := corpusRequestWithContext(ctx, client, http.MethodPost, c.tableURL+"/query", probe)
-			if err != nil {
-				return err
-			}
-			row, err := collectionResult(raw)
-			if err != nil {
-				return err
-			}
-			var hits struct {
-				Hits []struct {
-					ID string `json:"_id"`
-				}
-			}
-			if json.Unmarshal(row["hits"], &hits) != nil || hits.Hits == nil || len(hits.Hits) > skip {
-				return fmt.Errorf("incomplete rank probe")
-			}
-			for _, hit := range hits.Hits {
-				if hit.ID == "" {
-					return fmt.Errorf("invalid rank probe identity")
-				}
-			}
-			counts[i] = len(hits.Hits)
-			return nil
-		})
-	}
-	if err := work.Wait(); err != nil {
+	ranks, err := probeRanks(ctx, client, cs, payloads, skip)
+	if err != nil {
 		return nil, err
+	}
+	for i, ids := range ranks {
+		counts[i] = len(ids)
 	}
 	for i, offset := range allocateRanks(counts, skip) {
 		offsets[i] = rankOffset{offset, counts[i] < skip && counts[i] == offset}
@@ -533,3 +535,78 @@ func combinePages(cs []explorerCollection, groups []map[string]json.RawMessage) 
 }
 
 var pdfDigest = regexp.MustCompile("^[0-9a-f]{64}$")
+
+func probeRanks(ctx context.Context, client *http.Client, cs []explorerCollection, payloads []map[string]any, skip int) ([][]string, error) {
+	ranks := make([][]string, len(cs))
+	work, ctx := errgroup.WithContext(ctx)
+	for i, c := range cs {
+		work.Go(func() error {
+			probe := map[string]any{"limit": skip, "fields": []string{}, "hierarchy": map[string]any{"group_by": map[string]string{"level": "source"}}}
+			for _, key := range []string{"full_text_search", "full_text_index", "semantic_search", "indexes", "timeout_ms"} {
+				if v, ok := payloads[i][key]; ok {
+					probe[key] = v
+				}
+			}
+			raw, err := corpusRequestWithContext(ctx, client, http.MethodPost, c.tableURL+"/query", probe)
+			if err != nil {
+				return err
+			}
+			row, err := collectionResult(raw)
+			if err != nil {
+				return err
+			}
+			var hits struct {
+				Hits []struct {
+					ID string `json:"_id"`
+				}
+			}
+			if json.Unmarshal(row["hits"], &hits) != nil || hits.Hits == nil || len(hits.Hits) > skip {
+				return fmt.Errorf("incomplete rank probe")
+			}
+			seen := map[string]bool{}
+			for _, hit := range hits.Hits {
+				if hit.ID == "" || seen[hit.ID] {
+					return fmt.Errorf("invalid rank probe identity")
+				}
+				seen[hit.ID] = true
+				ranks[i] = append(ranks[i], hit.ID)
+			}
+
+			return nil
+		})
+	}
+	if err := work.Wait(); err != nil {
+		return nil, err
+	}
+
+	return ranks, nil
+}
+
+// Each ranked stream has unique sources, so its first skip+21 IDs suffice
+// even if both streams are identical. Expand only the selected source window
+// in both indexes, including matches ranked far apart in the two streams.
+func combinedRanks(ctx context.Context, client *http.Client, cs []explorerCollection, payloads []map[string]any, skip int) ([]string, bool, error) {
+	ranks, err := probeRanks(ctx, client, cs, payloads, skip+21)
+	if err != nil {
+		return nil, false, err
+	}
+	ids := make([]string, 0, 20)
+	seen := make(map[string]bool, skip+21)
+	for n := 0; n < skip+21; n++ {
+		for _, stream := range ranks {
+			if n >= len(stream) || seen[stream[n]] {
+				continue
+			}
+			id := stream[n]
+			seen[id] = true
+			if len(seen) <= skip {
+				continue
+			}
+			if len(ids) == 20 {
+				return ids, true, nil
+			}
+			ids = append(ids, id)
+		}
+	}
+	return ids, false, nil
+}

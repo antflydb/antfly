@@ -1634,8 +1634,12 @@ ordinals beyond 10,000. Prefer smaller source records for deep navigation.
 With a caption collection named `visual`, try
 `/api/search?collection=combined:visual&q=drive` in Explorer or add
 `--with-captions captions_v1` to the literal PDF `grep` command.
-Only hits on the same result page with matching source, version, PDF digest
-and original page are grouped. Legacy hits without digests stay separate.
+Combined search interleaves the two source rankings, keeping the first
+occurrence of each source. It expands up to 20 distinct sources per page
+against both indexes and groups evidence by version, PDF digest and original
+page. Legacy hits without digests stay separate. Rankings can change during
+writes. Candidate validation requires the published digest on each page,
+including skipped pages and abstentions.
 The public API accepts the same collection selector on `/v1/search` and
 `/v1/grep.json`.
 

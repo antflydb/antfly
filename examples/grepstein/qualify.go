@@ -525,7 +525,7 @@ func qualifyRecordExport(ctx context.Context, client *http.Client, tableURL stri
 			return q, nil
 		}
 	}
-	segments, err := walkQualifiedUnits(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact, export, q.OCRAttempted)
+	segments, err := walkQualifiedUnits(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact, export, q.OCRAttempted, true)
 	if err != nil {
 		return q, err
 	}

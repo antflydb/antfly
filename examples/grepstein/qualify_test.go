@@ -233,9 +233,11 @@ func TestOCRFailureGuidance(t *testing.T) {
 }
 
 func servePDFUnits(w http.ResponseWriter, source string, pages []int) {
+	name, _, _ := strings.Cut(source, "?")
+	digest := strings.TrimSuffix(filepath.Base(name), ".pdf")
 	hits := []any{}
 	for _, n := range pages {
-		hits = append(hits, map[string]any{"_id": fmt.Sprint("page:", n), "_source": map[string]any{"text": "", "provenance": map[string]any{"source_url": source, "page_number": n}}})
+		hits = append(hits, map[string]any{"_id": fmt.Sprint("page:", n), "_source": map[string]any{"text": "", "provenance": map[string]any{"source_url": source, "source_sha256": digest, "page_number": n}}})
 	}
 	json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "hits": map[string]any{"hits": hits}}}})
 }
@@ -330,7 +332,7 @@ func TestExportUnitProjection(t *testing.T) {
 			}))
 			defer server.Close()
 			out := recordExport{enc: json.NewEncoder(io.Discard), generation: 1, first: 1}
-			_, err := walkQualifiedUnits(t.Context(), server.Client(), server.URL, "doc", "source", 1, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, &out, -1)
+			_, err := walkQualifiedUnits(t.Context(), server.Client(), server.URL, "doc", "source", 1, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, &out, -1, true)
 			if tc == "blank" && err != nil || tc == "missing" && (err == nil || !strings.Contains(err.Error(), "missing unit text")) {
 				t.Fatal(err)
 			}
