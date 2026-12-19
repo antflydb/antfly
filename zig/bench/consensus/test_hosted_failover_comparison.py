@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from hosted_catalog_recovery import ContendedCounter
 from hosted_failover_comparison import PROFILES, arguments, retained_storage, verify
 
 
@@ -43,6 +44,43 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(
                 ["quepaxa" if item == "raft" else item for item in raft], quepaxa
             )
+
+    def test_contended_updates_require_per_writer_progress_and_atomic_labels(self):
+        self.assertIn("--mixed-contended", arguments("antfly", "raft", "contended"))
+        self.assertNotIn("--mixed-contended", arguments("antfly", "raft", "steady"))
+        reader = ContendedCounter(2, 3, writer=0)
+        first = {
+            "count": 3,
+            "writer_0": 1,
+            "writer_1": 2,
+            "last_writer": 1,
+            "label": "queuedindexeven",
+        }
+        reader.check(first, 1, True)
+        second = first | {"writer_0": 2, "count": 4, "last_writer": 0}
+        for change in (
+            {"count": 5},
+            {"label": "queuedindexodd"},
+            {"writer_0": 1, "writer_1": 3, "last_writer": 1, "label": "queuedindexodd"},
+            {"writer_1": 1, "count": 3},
+        ):
+            with self.subTest(change=change), self.assertRaises(AssertionError):
+                reader.check(second | change, 2, True)
+        reader.check(second, 2, True)
+        cold = ContendedCounter(2, 3)
+        with self.assertRaises(AssertionError):
+            cold.check(second | {"count": 6, "writer_1": 4}, 3, True)
+        cold.check(
+            {
+                "count": 6,
+                "writer_0": 3,
+                "writer_1": 3,
+                "last_writer": 1,
+                "label": "queuedindexodd",
+            },
+            3,
+            True,
+        )
 
     def test_ambiguous_writes_cannot_replace_missing_acknowledgements(self):
         measured = {

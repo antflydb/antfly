@@ -249,8 +249,37 @@ REQUEST_DISPATCH_UNAVAILABLE = (
 )
 
 
+class ContendedCounter:
+    """Track every contributor seen by one reader of the shared document."""
+
+    def __init__(self, clients, iterations, writer=None):
+        self.previous = [0] * clients
+        self.iterations = iterations
+        self.writer = writer
+
+    def check(self, document, count, indexed):
+        current = [document[f"writer_{i}"] for i in range(len(self.previous))]
+        assert all(
+            type(value) is int and prior <= value <= self.iterations
+            for prior, value in zip(self.previous, current, strict=True)
+        ), (self.previous, document)
+        assert document["count"] == sum(current), document
+        if self.writer is None:
+            # Seeding and both cold voters must agree on every contribution.
+            assert current == [count] * len(current), document
+        else:
+            assert current[self.writer] == count, (self.writer, count, document)
+        if indexed:
+            # A different writer can win between acknowledgement and read.
+            last = document["last_writer"]
+            assert type(last) is int and 0 <= last < len(current), document
+            assert not count or current[last] > 0, document
+            assert document["label"] == mixed_index_label(current[last]), document
+        self.previous = current
+
+
 def assert_mixed_document(
-    reader, key, count, indexed, *, cold=False, admission=None, label=None
+    reader, key, count, indexed, *, cold=False, admission=None, label=None, counter=None
 ):
     deadline = time.monotonic() + 8
     retries = Counter()
@@ -279,6 +308,9 @@ def assert_mixed_document(
                 return retries
             assert status == 200, (status, body)
             document = json.loads(body)
+            if counter is not None:
+                counter.check(document, count, indexed)
+                return retries
             assert document["count"] == count, (key, document)
             if indexed:
                 assert document["label"] == (label or mixed_index_label(count)), (
@@ -1039,6 +1071,7 @@ def measure_public_mixed_rows(
     write_admission_limit=None,
     read_concurrency=None,
     row_lifecycle=False,
+    contended=False,
     catalog_creates=0,
     catalog_concurrency=1,
     catalog_kind="sequence",
@@ -1047,10 +1080,11 @@ def measure_public_mixed_rows(
 ):
     table_path = "/db/v1/tables/placed"
     batch_url = writer + table_path + "/batch"
-    keys = [f"mixed-{index:06d}" for index in range(clients)]
+    keys = [f"mixed-{index:06d}" for index in range(1 if contended else clients)]
     index_names = MIXED_FULL_TEXT_INDEXES.get(profile, ())
     indexed = bool(index_names)
-    assignments = [(key, index % len(readers)) for index, key in enumerate(keys)]
+    assignments = [(keys[i % len(keys)], i % len(readers)) for i in range(clients)]
+    final_counter = ContendedCounter(clients, iterations) if contended else None
     admissions = [
         BoundedSemaphore(read_concurrency) if read_concurrency is not None else None
         for _ in readers
@@ -1085,13 +1119,17 @@ def measure_public_mixed_rows(
             assert result["status"] == "committed", result
             return result, retries
 
-    for key, voter in assignments:
+    for key, voter in assignments[: len(keys)]:
         document = {"count": 0}
+        if contended:
+            document.update({f"writer_{i}": 0 for i in range(clients)})
+            if indexed:
+                document["last_writer"] = 0
         if indexed:
             document["label"] = mixed_index_label(0)
         result, _ = write({"inserts": {key: document}})
         assert result["inserted"] == 1, result
-        assert_mixed_document(readers[voter], key, 0, indexed)
+        assert_mixed_document(readers[voter], key, 0, indexed, counter=final_counter)
 
     catalog_names = mixed_catalog_names(catalog_creates)
     catalog_receipts = []
@@ -1110,12 +1148,20 @@ def measure_public_mixed_rows(
         "reads_after_delete",
     )
 
-    def run_client(key, voter):
+    def run_client(client, key, voter):
         operations = [{"op": "$inc", "path": "count", "value": 1}]
         if indexed:
             operations.append(
                 {"op": "$set", "path": "label", "value": mixed_index_label(0)}
             )
+        counter = None
+        if contended:
+            counter = ContendedCounter(clients, iterations, client)
+            operations.append({"op": "$inc", "path": f"writer_{client}", "value": 1})
+            if indexed:
+                operations.append(
+                    {"op": "$set", "path": "last_writer", "value": client}
+                )
         batch = {"transforms": [{"key": key, "operations": operations}]}
 
         writes = []
@@ -1142,7 +1188,12 @@ def measure_public_mixed_rows(
             begin = time.monotonic_ns()
             read_retries.update(
                 assert_mixed_document(
-                    readers[voter], key, count, indexed, admission=admissions[voter]
+                    readers[voter],
+                    key,
+                    count,
+                    indexed,
+                    admission=admissions[voter],
+                    counter=counter,
                 )
             )
             reads.append(time.monotonic_ns() - begin)
@@ -1189,7 +1240,10 @@ def measure_public_mixed_rows(
         sample_voters(voters) as resources,
         ThreadPoolExecutor(max_workers=clients + catalog_workers) as pool,
     ):
-        futures = [pool.submit(run_client, key, voter) for key, voter in assignments]
+        futures = [
+            pool.submit(run_client, i, key, voter)
+            for i, (key, voter) in enumerate(assignments)
+        ]
         catalog_futures = [
             pool.submit(
                 create_mixed_catalog_objects,
@@ -1236,8 +1290,10 @@ def measure_public_mixed_rows(
             assert_mixed_index(
                 reader, keys, iterations, index_name, row_lifecycle=row_lifecycle
             )
-    for key, voter in assignments:
-        assert_mixed_document(readers[voter], key, iterations, indexed)
+    for key, voter in assignments[: len(keys)]:
+        assert_mixed_document(
+            readers[voter], key, iterations, indexed, counter=final_counter
+        )
     latencies = {
         kind: summarize_latency_ns(
             sample for result in results for sample in result["samples"][kind]
@@ -1309,6 +1365,7 @@ def measure_public_mixed_rows(
                 "full_text_indexes": index_names,
                 "clients": clients,
                 "pairs_per_client": iterations,
+                "writers_per_key": clients if contended else 1,
                 "write_admission_limit_override": write_admission_limit,
                 "read_concurrency_limit": read_concurrency,
                 "read_voters": len(readers),
@@ -4654,6 +4711,7 @@ def assert_initial_placement(
     wal_disk_full=False,
     wal_disk_full_scope="wal",
     mixed_row_lifecycle=False,
+    mixed_contended=False,
     mixed_catalog_creates=0,
     mixed_catalog_concurrency=1,
     mixed_catalog_kind="sequence",
@@ -9165,6 +9223,7 @@ def assert_initial_placement(
                     mixed_rows[1],
                     mixed_profile in MIXED_FULL_TEXT_INDEXES,
                     cold=True,
+                    counter=ContendedCounter(*mixed_rows) if mixed_contended else None,
                 )
                 if mixed_row_lifecycle:
                     assert_mixed_document(
@@ -9228,6 +9287,7 @@ def assert_initial_placement(
                     ),
                     "all_counters_verified_ms": round((verified - start) / 1e6, 3),
                     "recovered_counters": len(keys),
+                    "verified_increments": mixed_rows[0] * mixed_rows[1],
                     **(
                         {"verified_deleted_documents": len(keys)}
                         if mixed_row_lifecycle
@@ -9548,6 +9608,7 @@ def assert_initial_placement(
                                 checkpoint=checkpoints[0],
                                 profile=mixed_profile,
                                 row_lifecycle=mixed_row_lifecycle,
+                                contended=mixed_contended,
                                 catalog_creates=mixed_catalog_creates,
                                 catalog_concurrency=mixed_catalog_concurrency,
                                 catalog_kind=mixed_catalog_kind,
@@ -9745,6 +9806,7 @@ def assert_initial_placement(
                             metadata_backend=metadata_backend,
                             profile=mixed_profile,
                             row_lifecycle=mixed_row_lifecycle,
+                            contended=mixed_contended,
                             catalog_creates=mixed_catalog_creates,
                             catalog_concurrency=mixed_catalog_concurrency,
                             catalog_kind=mixed_catalog_kind,
@@ -11789,6 +11851,11 @@ if __name__ == "__main__":
         help="Kill the initial writer during matched public inserts and strong reads, then verify the cold majority",
     )
     parser.add_argument(
+        "--mixed-contended",
+        action="store_true",
+        help="Increment one shared document and verify every client contribution on both cold voters",
+    )
+    parser.add_argument(
         "--mixed-row-lifecycle",
         action="store_true",
         help="Add timed insert/delete pairs with strong reads and cold tombstone verification",
@@ -12074,6 +12141,15 @@ if __name__ == "__main__":
         parser.error(
             "--mixed-catalog-concurrency must be between 1 and the number of creates"
         )
+    if args.mixed_contended and (
+        not args.mixed_rows
+        or args.mixed_rows[0] < 2
+        or args.mixed_row_lifecycle
+        or args.mixed_voter_crash
+    ):
+        parser.error(
+            "--mixed-contended requires at least two clients and excludes lifecycle and voter-crash inserts"
+        )
     if args.mixed_voter_crash and (
         not args.mixed_rows
         or args.mixed_rows[0] < 2
@@ -12226,6 +12302,7 @@ if __name__ == "__main__":
                 mixed_rows=args.mixed_rows,
                 mixed_profile=args.mixed_profile,
                 mixed_row_lifecycle=args.mixed_row_lifecycle,
+                mixed_contended=args.mixed_contended,
                 mixed_catalog_creates=args.mixed_catalog_creates,
                 mixed_catalog_concurrency=args.mixed_catalog_concurrency,
                 mixed_catalog_kind=args.mixed_catalog_kind,

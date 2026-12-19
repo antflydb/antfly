@@ -683,7 +683,8 @@ Run from `zig/` on an otherwise idle host. Supply a new output directory.
 The runner selects the same combined executable for both roles and checks
 its SHA-256 before and after every trial. Two rounds reverse engine order
 to reduce bias from running one engine first. Each engine starts with a
-fresh cluster for steady traffic, metadata voter loss and data voter loss.
+fresh cluster for independent writes, contended writes, metadata voter loss
+and data voter loss.
 
 ```sh
 zig build antfly -Doptimize=ReleaseFast -Dstrip=true
@@ -692,9 +693,21 @@ uv run --no-project --with psutil python bench/consensus/hosted_failover_compari
 ```
 
 Each trial uses 16 clients and 25 indexed writes and strong reads per
-client. Steady and metadata fault trials also create 16 sequences and
-verify all 17 catalog receipts including setup. The data fault trial
-accounts separately for acknowledged writes and ambiguous outcomes.
+client. The two steady workloads and the metadata fault trial also create
+16 sequences and verify all 17 catalog receipts including setup.
+
+The contended profile adds `--mixed-contended` to the steady command. All
+16 clients increment the same document. Each transform increments the total
+and a writer-specific counter together, then sets the writer ID and search
+label. Each strong read must include the client's latest increment, preserve
+every contribution that client has seen, and match the sum and last writer's
+label. Both cold data voters must recover exactly 25 increments per writer
+and the final index entries. The extra fields add work, so compare backends
+within this profile. The independent workload still uses one document per
+client.
+
+The data fault trial accounts separately for acknowledged writes and
+ambiguous outcomes.
 Compare engines within each profile. Data voter loss measures acknowledged
 writes per second while the other profiles measure mixed operations per
 second. The runner retains individual logs and writes `comparison.json`

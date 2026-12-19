@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 HARNESS = Path(__file__).with_name("hosted_catalog_recovery.py").resolve()
-PROFILES = ("steady", "metadata_crash", "public_voter_crash")
+PROFILES = ("steady", "contended", "metadata_crash", "public_voter_crash")
 
 
 def digest(binary):
@@ -49,6 +49,8 @@ def arguments(binary, engine, profile):
         "--mixed-read-concurrency",
         "8",
     ]
+    if profile == "contended":
+        args.append("--mixed-contended")
     if profile == "metadata_crash":
         args.append("--mixed-metadata-crash")
     return args
@@ -62,7 +64,7 @@ def verify(rows, engine, profile):
                 raise ValueError(f"{name} used the wrong {role}")
         return row
 
-    measured = phase(profile)
+    measured = phase("steady" if profile == "contended" else profile)
     if not (
         measured["data_backend"] == measured["metadata_backend"] == engine
         and measured["default_full_text"]
@@ -106,7 +108,9 @@ def verify(rows, engine, profile):
         and measured["updates"]["count"] == measured["strong_reads"]["count"] == 400
         and measured["catalog_creates"]["count"] == 16
         and measured["catalog_creates"]["verified_exact_receipt"]
-        and data["recovered_counters"] == 16
+        and measured["writers_per_key"] == (16 if profile == "contended" else 1)
+        and data["recovered_counters"] == (1 if profile == "contended" else 16)
+        and data["verified_increments"] == 400
         and data["verified_voters"] == 2
         and catalog["verified_catalog_creates"]
         == catalog["verified_catalog_receipts"]
