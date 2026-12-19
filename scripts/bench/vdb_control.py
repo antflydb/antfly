@@ -32,7 +32,7 @@ from vdb_compare import (
     read,
     verified_cap,
 )
-from vdb_scale import MATCHED_LIMITS, serving_phases
+from vdb_scale import valid_read_iops, MATCHED_LIMITS, serving_phases
 from vdb_scale_inputs import digest
 
 DRIVER_FILES = (
@@ -68,7 +68,7 @@ def key(receipt):
     cap = receipt.get("read_cap", {}).get("initial")
     check(isinstance(cap, dict), "preflight incomplete, no verified read cap")
     check(
-        cap.get("riops") == 300
+        valid_read_iops(cap.get("riops"))
         and cap.get("device")
         and cap.get("path")
         and MATCHED_LIMITS.items() <= cap.items(),

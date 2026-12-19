@@ -302,18 +302,28 @@ def run_cmd(*cmd, timeout=180):
     return subprocess.check_output(["docker", *cmd], text=True, timeout=timeout).strip()
 
 
-def read_cap_args(device):
+READ_IOPS = (300, 3000, 6000)
+
+
+def valid_read_iops(rate):
+    return type(rate) is int and rate in READ_IOPS
+
+
+def read_cap_args(device, rate=300):
+    if not valid_read_iops(rate) or (device is None and rate != 300):
+        raise ValueError("invalid read IOPS tier or missing data device")
     if device is None:
         return []
     if not re.fullmatch(r"/dev/[A-Za-z0-9][A-Za-z0-9_.-]*", device):
         raise ValueError("expected a guest block device such as /dev/vdb")
-    return ["--device-read-iops", f"{device}:300"]
+    return ["--device-read-iops", f"{device}:{rate}"]
 
 
 MATCHED_LIMITS = {"cpus": 4, "memory_bytes": 8 << 30, "swap_bytes": 0}
 
 
-def read_cap(name, device):
+def read_cap(name, device, rate=300):
+    read_cap_args(device, rate)
     # Docker charges I/O to the whole disk even when /data is on a
     # partition. Inspect the actual mount rather than trusting a flag.
     raw = run_cmd(
@@ -349,9 +359,9 @@ def read_cap(name, device):
     limits = [line.split()[1:] for line in lines[5:] if line.split()[:1] == lines[:1]]
     if len(limits) != 1 or [
         item for item in limits[0] if item.startswith("riops=")
-    ] != ["riops=300"]:
-        raise ValueError("missing 300 read IOPS limit on data disk")
-    return {"device": lines[0], "path": device, "riops": 300, **MATCHED_LIMITS}
+    ] != [f"riops={rate}"]:
+        raise ValueError(f"missing {rate} read IOPS limit on data disk")
+    return {"device": lines[0], "path": device, "riops": rate, **MATCHED_LIMITS}
 
 
 class ReadinessDeadline(TimeoutError):
@@ -1653,7 +1663,9 @@ def run(a):
         args = [*args, "-e", "ANTFLY_BENCH_WRITE_STALL_TRACE=1"]
     profile_scans = getattr(a, "profile_scans", False)
     disk = getattr(a, "read_iops_device", None)
-    cap_args = read_cap_args(disk)
+    rate = getattr(a, "read_iops", None)
+    rate = 300 if rate is None else rate
+    cap_args = read_cap_args(disk, rate)
     receipt = {
         "container": name,
         "binary_sha256": digest(binary),
@@ -2134,7 +2146,7 @@ def run(a):
             run_cmd("cp", str(binary), name + ":/antfly")
         start()
         if disk:
-            receipt["read_cap"] = {"initial": read_cap(name, disk)}
+            receipt["read_cap"] = {"initial": read_cap(name, disk, rate)}
         wait(lambda: call("") is not None, 60)
         for table in () if seed else TABLES:
             call(
@@ -2220,7 +2232,7 @@ def run(a):
                 sample,
             )
             if disk:
-                receipt["read_cap"]["pre_restart"] = read_cap(name, disk)
+                receipt["read_cap"]["pre_restart"] = read_cap(name, disk, rate)
             if not ready("replacement", offset) or not ready("serve", a.preload):
                 raise ValueError("restored indexes lost readiness")
             stop()
@@ -2363,7 +2375,7 @@ def run(a):
         receipt["after_validation"] = sample()
         receipt["validation_s"] = clock() - validation_start
         if disk:
-            receipt["read_cap"]["pre_restart"] = read_cap(name, disk)
+            receipt["read_cap"]["pre_restart"] = read_cap(name, disk, rate)
         stop()
         t = clock()
         start()
@@ -2484,7 +2496,7 @@ def run(a):
             receipt["recovery_audit"] = result
             save()
         if disk:
-            receipt["read_cap"]["reopened"] = read_cap(name, disk)
+            receipt["read_cap"]["reopened"] = read_cap(name, disk, rate)
         stop()
         if not native:
             restart["database_opens"] = collect_restart_profiles(
@@ -2594,7 +2606,13 @@ def parse_args(argv=None):
     )
     p.add_argument(
         "--read-iops-device",
-        help="Limit the Docker guest data disk (e.g. /dev/vdb) to 300 read IOPS",
+        help="Limit the Docker guest data disk (e.g. /dev/vdb) to the selected read IOPS",
+    )
+    p.add_argument(
+        "--read-iops",
+        type=int,
+        choices=READ_IOPS,
+        help="Guest data disk read IOPS cap (default 300 with --read-iops-device)",
     )
     p.add_argument(
         "--scan-interference",
@@ -2615,6 +2633,8 @@ def parse_args(argv=None):
         help="Short replay only. Suppress intermediate replacement witnesses during catch-up.",
     )
     a = p.parse_args(argv)
+    if a.read_iops is not None and not a.read_iops_device:
+        p.error("--read-iops requires --read-iops-device")
     if a.native_macos and (
         a.snapshot
         or a.seed_only

@@ -9011,3 +9011,24 @@ bytes, build and publication cost, and any increase in reader preparation
 I/O. The fixture uses a single sealed extent per delta and may read
 resident WAL pages. Production checkpoints can span larger or multiple
 extents. This experiment alone cannot establish sustained throughput.
+
+### Matched read IOPS tiers
+
+For a capped VectorDBBench trial, pass `--read-iops-device /dev/vdb`
+with `--read-iops 300`, `--read-iops 3000` or `--read-iops 6000`.
+Omitting the rate with a device retains the 300 IOPS stress test.
+Native trials omit both arguments. Record the effective device,
+CPU quota, memory limit and swap setting at startup, before restart
+and on reopening. Pair only runs from the same tier and seed.
+A cap sets an upper bound on guest read operations. Measure achieved
+throughput separately. Host caches, write bandwidth and queue depth
+can differ from those of a deployed volume.
+
+Use the 300 IOPS trial to expose stalls and check progress. Report
+timeouts, skipped arrivals, checkpoint output, admission waits and
+latency even when the system fails a performance target. Use 3,000
+and 6,000 IOPS to compare performance under less restrictive caps.
+Retain the same durability, ordered ranking, visibility, recovery and
+isolation requirements across tiers. The driver keeps the existing
+latency thresholds in every report. A faster tier cannot erase a
+failure at another tier.

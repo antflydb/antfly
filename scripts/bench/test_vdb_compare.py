@@ -724,6 +724,17 @@ class CompareTests(unittest.TestCase):
             compare(trials)
         for limits in checks.values():
             limits["cpus"] = 4
+        for rate in (3000, 6000):
+            for limits in checks.values():
+                limits["riops"] = rate
+            self.assertEqual(compare(trials)["matched"]["read_cap"]["riops"], rate)
+            base["read_cap"] = {k: dict(v, riops=300) for k, v in checks.items()}
+            with self.assertRaisesRegex(ValueError, "unmatched read limits"):
+                compare(trials)
+            base["read_cap"] = checks
+            checks["reopened"]["riops"] = 300
+            with self.assertRaisesRegex(ValueError, "inconsistent read limit"):
+                compare(trials)
         checks["reopened"]["riops"] = 301
         with self.assertRaisesRegex(ValueError, "inconsistent read limit"):
             compare(trials)
