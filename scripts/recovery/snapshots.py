@@ -67,31 +67,42 @@ def snapshot_identities(report, source):
         )
 
 
-def snapshot_inventory(reports):
-    """Index immutable recovery points, excluding live volumes and disks."""
-    required = {}
+def snapshot_entries(reports):
+    """Yield immutable recovery points, excluding live volumes and disks."""
     for scope, (entry, audit, _) in reports.items():
         if entry["audit"] == EBS:
             for snapshot in audit["snapshots"]:
-                required[scope, snapshot["snapshot_id"]] = (
-                    snapshot["kms_key_arn"],
-                    sorted(snapshot["associated_kms_key_arns"]),
+                yield (
+                    (scope, snapshot["snapshot_id"]),
+                    (
+                        snapshot["kms_key_arn"],
+                        sorted(snapshot["associated_kms_key_arns"]),
+                    ),
                 )
         elif entry["audit"] == VAULTS:
             for vault in audit["vaults"]:
                 for point in vault["recovery_points"]:
-                    required[scope, vault["vault_arn"], point["recovery_point_arn"]] = (
-                        point["kms_key_arn"],
-                        [],
+                    yield (
+                        (scope, vault["vault_arn"], point["recovery_point_arn"]),
+                        (
+                            point["kms_key_arn"],
+                            [],
+                        ),
                     )
         elif entry["audit"] == GCP_DISK:
             for copy in audit["copies"]:
                 if "/snapshots/" in copy["resource"]:
-                    required[scope, audit["project"], copy["resource"], copy["id"]] = (
-                        copy["kms_key_name"],
-                        [],
+                    yield (
+                        (scope, audit["project"], copy["resource"], copy["id"]),
+                        (
+                            copy["kms_key_name"],
+                            [],
+                        ),
                     )
-    return required
+
+
+def snapshot_inventory(reports):
+    return dict(snapshot_entries(reports))
 
 
 def snapshot_observation(mode, row, fields):

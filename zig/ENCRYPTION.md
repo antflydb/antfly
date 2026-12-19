@@ -28,7 +28,11 @@ verify recovery from a retained copy after rotation.
 For a rolling recovery, use the [operator checkpoint procedure](../docs/reference/s3-storage.md#resuming-rolling-recovery-checks)
 after every planned voter store has been rewrapped and audited. The
 [shared rolling verifier](../scripts/recovery/rolling.py) checks restart
-order, per-group quorum and successor key availability. On resume it derives
+order, per-group quorum and successor key availability. The fleet verifier
+requires recovery evidence for audited backups, snapshots, artifact roots
+and Pgwire spools before it can report the next restart or clear retirement.
+A voter-only rolling plan is insufficient when those copies exist.
+On resume it derives
 the earlier restart decision from the pinned roster and the corresponding
 prefix of verified receipts. The saved checkpoint must match that decision,
 including its next voter, scope, required keys and readiness set.

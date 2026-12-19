@@ -86,6 +86,7 @@ from recovery.snapshots import (
     SnapshotPaths,
     check_mounts,
     check_shared_contents,
+    snapshot_entries,
     snapshot_identities,
     snapshot_inventory,
     snapshot_observation,
@@ -2333,6 +2334,37 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now, *, generation
     return result
 
 
+def local_recovery_check(copy):
+    if copy["status"] == "destruction_confirmed":
+        return None
+    if copy["format"] in BACKUP_FORMATS:
+        return "backup_recovery"
+    if copy["format"] in ARTIFACT_ROOTS:
+        return "artifact_recovery"
+    return None
+
+
+def require_rolling_drills(reports, recoveries):
+    """Derive mandatory evidence from audited copies, independent of plan version."""
+    missing = set()
+    if "snapshot_recovery" not in recoveries and any(snapshot_entries(reports)):
+        missing.add("snapshot_recovery")
+    for entry, report, _ in reports.values():
+        if entry["audit"] == LOCAL:
+            for copy in report["copies"]:
+                check = local_recovery_check(copy)
+                if check and check not in recoveries:
+                    missing.add(check)
+        elif (
+            entry["audit"] in (S3, GCS)
+            and report["copies"]
+            and "backup_recovery" not in recoveries
+        ):
+            missing.add("backup_recovery")
+    if missing:
+        raise ValueError("rolling inventory requires " + ", ".join(sorted(missing)))
+
+
 def match_artifact_recovery(recovery, raw, reports, now):
     """Bind each cold-open verification to its own audited copy, even for mirrors."""
     rows = recovery_rows(recovery, raw)
@@ -2341,10 +2373,7 @@ def match_artifact_recovery(recovery, raw, reports, now):
         if entry["audit"] != LOCAL:
             continue
         for copy in report["copies"]:
-            if (
-                copy["status"] == "destruction_confirmed"
-                or copy["format"] not in ARTIFACT_ROOTS
-            ):
+            if local_recovery_check(copy) != "artifact_recovery":
                 continue
             required[scope_id, copy["ref"]] = (
                 entry["inventory_sha256"],
@@ -2433,10 +2462,7 @@ def match_backup_recovery(
         completed = timestamp(report["completed_at"])
         for copy in report["copies"]:
             if entry["audit"] == LOCAL:
-                if (
-                    copy["status"] == "destruction_confirmed"
-                    or copy["format"] not in BACKUP_FORMATS
-                ):
+                if local_recovery_check(copy) != "backup_recovery":
                     continue
                 if rolling and version != 2:
                     raise ValueError(
@@ -2782,6 +2808,8 @@ def reconcile(
                         recovery, evidence, reports, verification_time()
                     )
                 else:
+                    if "rolling" in recovery:
+                        require_rolling_drills(reports, recoveries)
                     outcome = match_voter_recovery(
                         recovery,
                         evidence,

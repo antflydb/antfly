@@ -796,6 +796,23 @@ After rewrapping and auditing **all** planned voter stores, use
 The verifier reads evidence offline. The operator owns live membership
 and readiness checks, restart scheduling, durable checkpoints and cancellation.
 
+The verifier derives the required recovery reports from the audited
+inventory before approving a rolling checkpoint or final retirement.
+An older plan that omits a required report returns exit 2. Update the
+plan before starting the rollout. Changing it during a rollout requires
+a fresh checkpoint sequence.
+
+| Audited copies | Required report |
+|---|---|
+| Local backups, S3 versions or GCS generations including soft-deleted generations | `backup_recovery` in version 5 or later |
+| Compute Engine snapshots, EBS snapshots or AWS Backup recovery points | `snapshot_recovery` in version 6 or later |
+| Local artifact roots or Pgwire spools | `artifact_recovery` in version 4 or later, mandatory from version 7 |
+
+Confirmed local destructions and empty cloud prefixes require no backup
+drill. Live disks and volumes alone require no snapshot drill. The verifier
+checks only the scopes in the trusted inventory. Reconcile that inventory
+with the deployment before approving it.
+
 Start the version 2 voter report with `{"version":2,"voters":[],"final":{}}`.
 Pin its digest under `voter_recovery.sha256` in the trusted plan. All other
 evidence required by that plan version must already be present. On each

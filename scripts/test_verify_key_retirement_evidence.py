@@ -5233,8 +5233,19 @@ def test_mixed_rollouts_cannot_establish_one_cluster_recovery(voter_plan):
 
 
 @pytest.fixture
-def rolling_plan(voter_plan):
-    return make_rolling_plan(voter_plan, "gcs")
+def rolling_plan(voter_plan, tmp_path):
+    # Exercise voter-only plans with an audited empty prefix. A retained
+    # generation requires its own drill, even if it is soft-deleted.
+    plan, reports, document, reconcile = make_rolling_plan(voter_plan, "gcs")
+    entry = next(scope for scope in plan["scopes"] if scope["id"] == "gcs")
+    inventory = tmp_path / entry["inventory"]
+    raw = json.dumps({"version": 1, **entry["scope"], "copies": []}).encode()
+    inventory.write_bytes(raw)
+    reports["gcs"]["copies"] = []
+    entry["inventory_sha256"] = reports["gcs"]["inventory_sha256"] = hashlib.sha256(
+        raw
+    ).hexdigest()
+    return plan, reports, document, reconcile
 
 
 def make_rolling_plan(voter_plan, cloud):
@@ -5392,12 +5403,53 @@ def test_rolling_rotation_rejects_incomplete_or_inconsistent_evidence(
     assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
 
 
-@pytest.mark.parametrize("version", [1, 2])
-def test_rolling_local_backup_recovery_requires_detailed_receipts(
-    voter_plan, backup_plan, version
+def assert_missing_rolling_drill(reconcile, name):
+    result = reconcile(dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED, result
+    assert name in result["fleet"]["voter_recovery"]["reason"]
+    assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
+    assert "dependency_manifest" not in result
+    progress = reconcile(rotation_progress=True)
+    assert progress["status"] == evidence.UNVERIFIED, progress
+    assert "clusters" not in progress
+    assert any(name in row["reason"] for row in progress["failures"])
+
+
+@pytest.mark.parametrize(
+    "scope,required",
+    [
+        ("gcs", "backup_recovery"),
+        ("s3", "backup_recovery"),
+        ("ebs", "snapshot_recovery"),
+        ("vaults", "snapshot_recovery"),
+    ],
+)
+def test_rolling_plan_requires_retained_cloud_drills(voter_plan, scope, required):
+    _, _, _, reconcile = make_rolling_plan(voter_plan, scope)
+    assert_missing_rolling_drill(reconcile, required)
+
+
+def test_rolling_plan_requires_retained_local_drill(voter_plan, backup_plan):
+    plan, _, _, reconcile = make_rolling_plan(voter_plan, "local")
+    plan["version"] = 4
+    del plan["backup_recovery"]
+    assert_missing_rolling_drill(reconcile, "backup_recovery")
+
+
+def test_rolling_compute_snapshot_requires_drill_but_live_disks_do_not(
+    voter_plan, compute_plan
 ):
-    plan, _, _, summary, _, publish, _ = backup_plan
-    _, _, _, reconcile = make_rolling_plan(voter_plan, "local")
+    _, reports, _, inventory, publish, _ = compute_plan
+    _, _, _, reconcile = make_rolling_plan(voter_plan, "compute")
+    publish()
+    assert_missing_rolling_drill(reconcile, "snapshot_recovery")
+    del inventory["copies"][2:], reports["compute"]["copies"][2:]
+    publish()
+    result = reconcile()
+    assert result["status"] == evidence.CLEAR, result
+
+
+def local_rolling_summary(summary, version):
     summary["copies"].pop()  # No cloud scopes in this rollout.
     summary["version"] = version
     if version == 2:
@@ -5410,6 +5462,32 @@ def test_rolling_local_backup_recovery_requires_detailed_receipts(
                 "envelope_cipher": "aes256-gcm",
                 "wrapping_key_id": "temporary",
             }
+
+
+def test_rolling_artifact_roots_require_drill_even_with_voter_receipts(
+    voter_plan, artifact_plan, backup_plan
+):
+    _, _, publish, _ = artifact_plan
+    _, _, _, summary, _, _, _ = backup_plan
+    plan, _, _, reconcile = make_rolling_plan(voter_plan, "roots")
+    plan["version"] = 5
+    plan["voter_recovery"]["retained_directories"] = {"local": ["generation"]}
+    local_rolling_summary(summary, 2)
+    publish()
+    del plan["snapshot_recovery"]
+    verified = reconcile()
+    assert verified["status"] == evidence.CLEAR, verified
+    del plan["artifact_recovery"]
+    assert_missing_rolling_drill(reconcile, "artifact_recovery")
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_rolling_local_backup_recovery_requires_detailed_receipts(
+    voter_plan, backup_plan, version
+):
+    plan, _, _, summary, _, publish, _ = backup_plan
+    _, _, _, reconcile = make_rolling_plan(voter_plan, "local")
+    local_rolling_summary(summary, version)
     # Neither plan explicitly pins a schema. The rolling policy sets the floor.
     assert "report_version" not in plan["backup_recovery"]
     publish()
@@ -5539,9 +5617,9 @@ def pin_gcs_recovery(
 
 @pytest.mark.parametrize("managed", [False, True])
 def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
-    rolling_plan, tmp_path, managed
+    voter_plan, tmp_path, managed
 ):
-    plan, reports, document, reconcile = rolling_plan
+    plan, reports, document, reconcile = make_rolling_plan(voter_plan, "gcs")
     entry, audit, source = live_gcs_generation(plan, reports, tmp_path, size=512)
     local = tmp_path / "local-recovery.json"
     local.write_text(
@@ -6643,9 +6721,9 @@ def test_rotation_resume_rejects_rewritten_history(rolling_plan, tmp_path, chang
 
 
 def test_rotation_progress_cli_never_clears_a_retained_dependency(
-    voter_plan, tmp_path, capsys
+    voter_plan, rolling_plan, tmp_path, capsys
 ):
-    plan, reports, document, _ = make_rolling_plan(voter_plan, "gcs")
+    plan, reports, document, _ = rolling_plan
     publish = voter_plan[4]
     reports["local"]["copies"][0]["wrapping_key_id"] = (
         reports["gcs"]["retiring_keys"][0] + "/cryptoKeyVersions/3"
@@ -6678,9 +6756,9 @@ def test_rotation_progress_cli_never_clears_a_retained_dependency(
 
 
 def test_rotation_progress_publishes_only_verified_checkpoints(
-    voter_plan, tmp_path, capsys
+    voter_plan, rolling_plan, tmp_path, capsys
 ):
-    _, _, document, _ = make_rolling_plan(voter_plan, "gcs")
+    _, _, document, _ = rolling_plan
     path = voter_plan[4](document)
     first = tmp_path / "first.json"
     second = tmp_path / "second.json"
@@ -6706,11 +6784,11 @@ def test_rotation_progress_publishes_only_verified_checkpoints(
 
 @pytest.mark.parametrize("failure", ["file", "link", "directory"])
 def test_rotation_checkpoint_publication_failure(
-    voter_plan, tmp_path, capsys, monkeypatch, failure
+    voter_plan, rolling_plan, tmp_path, capsys, monkeypatch, failure
 ):
     from recovery import rolling
 
-    _, _, document, _ = make_rolling_plan(voter_plan, "gcs")
+    _, _, document, _ = rolling_plan
     path = voter_plan[4](document)
     output = tmp_path / "next.json"
     synced = []
