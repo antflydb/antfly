@@ -4327,16 +4327,7 @@ const ExperimentalPostingReadState = struct {
             .base, .quantized_checkpoint, .posting_state, .node_range, .vector_leaf, .vector_metadata, .index_metadata, .row_chunk => try self.setBorrowed(record.posting_id, record.kind, record.payload),
             .mutation => {
                 if (record.payload.len < 6) return error.CorruptedPostingPatch;
-                const target: vectorindex_posting_wal.RecordKind = switch (record.payload[5]) {
-                    @backingInt(vectorindex_posting_wal.RecordKind.base) => .base,
-                    @backingInt(vectorindex_posting_wal.RecordKind.quantized_checkpoint) => .quantized_checkpoint,
-                    @backingInt(vectorindex_posting_wal.RecordKind.posting_state) => .posting_state,
-                    @backingInt(vectorindex_posting_wal.RecordKind.node_range) => .node_range,
-                    @backingInt(vectorindex_posting_wal.RecordKind.vector_leaf) => .vector_leaf,
-                    @backingInt(vectorindex_posting_wal.RecordKind.vector_metadata) => .vector_metadata,
-                    @backingInt(vectorindex_posting_wal.RecordKind.index_metadata) => .index_metadata,
-                    else => return error.InvalidPostingPatchTarget,
-                };
+                const target = try vectorindex_posting_wal.replacementPatchTarget(record.payload[5]);
                 // Recovery borrows or temporarily reconstructs one base; it
                 // must not permanently pin every historical patch in the
                 // query cache while materializing the committed WAL tail.
