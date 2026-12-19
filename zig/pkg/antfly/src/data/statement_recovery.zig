@@ -25,6 +25,43 @@ pub fn operationDeadline(now: u64) u64 {
     return now +| 5 * std.time.ns_per_s;
 }
 
+const Proof = @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.FrozenProof;
+
+/// Recovery operations read a fresh durable decision and take independent
+/// proposal barriers. Their leader lease must survive their own completed
+/// seal and retirement entries. This is never an append or read proof.
+pub fn checkContinuation(previous: Proof, current: Proof) !void {
+    if (previous.local_mount == null or previous.incarnation == 0 or previous.applied_index == 0 or previous.term == 0)
+        return error.ReadUnavailable;
+    try previous.requireMount(current.local_mount);
+    if (previous.incarnation != current.incarnation or previous.term != current.term) return error.NotLeader;
+    if (current.applied_index < previous.applied_index) return error.ReadUnavailable;
+}
+
+test "retained read client search cohort recovery continues beyond its own seal on the same leader" {
+    const initial: Proof = .{ .incarnation = 2, .term = 3, .applied_index = 10, .local_mount = 5 };
+    var sealed = initial;
+    sealed.applied_index += 1;
+    try checkContinuation(initial, initial);
+    try checkContinuation(initial, sealed);
+    // Append barriers still require the exact sampled position.
+    try std.testing.expectError(error.ReadUnavailable, initial.validate(sealed.incarnation, sealed.term, true, sealed.applied_index));
+    try std.testing.expectError(error.ReadUnavailable, checkContinuation(sealed, initial));
+    var next = sealed;
+    next.applied_index += 1;
+    try checkContinuation(sealed, next);
+    next.local_mount = null;
+    try std.testing.expectError(error.NotLeader, checkContinuation(sealed, next));
+    next.local_mount = 6;
+    try std.testing.expectError(error.NotLeader, checkContinuation(sealed, next));
+    next = sealed;
+    next.incarnation += 1;
+    try std.testing.expectError(error.NotLeader, checkContinuation(sealed, next));
+    next = sealed;
+    next.term += 1;
+    try std.testing.expectError(error.NotLeader, checkContinuation(sealed, next));
+}
+
 pub const Action = enum { resolve, seal, retire, purge };
 
 fn sameDecision(a: Probe, b: Probe) bool {

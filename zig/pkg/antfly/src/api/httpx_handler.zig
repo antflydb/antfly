@@ -6076,6 +6076,7 @@ pub const AntflyApiHandler = struct {
             const result = distributed_txn.readStatementParticipant(reader, ctx.allocator, params.group_id, params.table_name, body, deadline_ns) catch |err| switch (err) {
                 error.InvalidParticipantRequest => return textResponse(ctx, 400, "invalid participant request"),
                 error.TopologyChanged, error.CatalogGenerationChanged => return textResponse(ctx, 409, "topology changed"),
+                error.RaftApplyWriterUnavailable, error.StorageBusy, error.ReadUnavailable => return textResponse(ctx, 503, @import("http_client.zig").ApiHttpClient.statement_participant_busy),
                 else => return textResponse(ctx, 503, "statement participant unavailable"),
             };
             return ctx.json(result);

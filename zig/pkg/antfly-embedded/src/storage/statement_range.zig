@@ -451,9 +451,6 @@ pub const MetadataReceipt = struct {
     }
 };
 
-/// Recover proposal bounds from the same applied root as its receipt.
-/// No coordinator state is needed, even after an election. This is a
-/// proposal only. Apply revalidates the predecessor and assignment.
 /// Only minted after the baseline transaction has committed or its
 /// exact durable receipt has been verified. A read probe cannot sign.
 pub const InstalledBaseline = struct {
@@ -465,8 +462,17 @@ pub const InstalledBaseline = struct {
 pub const TimelineProbe = struct {
     binding: Binding,
     progress: Progress,
+
+    /// A nonblocking probe returns null only for apply contention.
+    /// Missing durable state is a distinct error from Progress.load.
+    /// Propagate that error without retrying or installing a baseline.
+    pub fn require(owner: anytype, lineage: [16]u8) !TimelineProbe {
+        return try owner.probeTimeline(lineage) orelse error.RaftApplyWriterUnavailable;
+    }
 };
 
+/// Recover proposal bounds from the same applied root as its receipt.
+/// Apply revalidates the predecessor and assignment.
 pub const Progress = struct {
     owner: Owner,
     position: @import("db/types.zig").OrderedApplyReceipt,
@@ -503,7 +509,7 @@ pub fn verifyBaseline(txn: anytype, entry: Entry, instant: Time) !void {
     const state = try State.decode((try raw(txn, &state_key)) orelse return error.MissingTimelineBaseline, entry.owner);
     if (state.entry.term != entry.term or state.entry.index != entry.index or
         state.row_position != entry.index or state.close_position != entry.index or
-        state.debts != 0 or state.closed != instant or state.last != instant)
+        state.debts != 0 or state.closed != instant or state.last != instant or state.row_since != instant)
         return error.InvalidTimelineBaseline;
 }
 
@@ -536,6 +542,77 @@ fn orderedKey(t: Time, id: Id) [debt_prefix.len + 32]u8 {
     return debt_prefix ++ buf ++ id;
 }
 
+fn requireDrained(txn: anytype) !void {
+    const alloc = if (comptime @hasField(@TypeOf(txn.*), "allocator")) txn.allocator else txn.alloc;
+    if (try @import("transactions.zig").TxnManager.hasRelationLifetimeDebtInView(alloc, txn))
+        return error.TimelineDrainRequired;
+}
+
+fn installDrained(txn: anytype, entry: Entry, instant: Time) !void {
+    const initial = State{
+        .entry = entry,
+        .closed = instant,
+        .row_position = entry.index,
+        .last = instant,
+        .row_since = instant,
+        .close_position = entry.index,
+        .debts = 0,
+    };
+    try txn.put(&state_key, &initial.encode());
+}
+
+/// Capture a parent only inside a fenced transition. Validate both the
+/// owner receipt and the durable vote/decision journals in this same view.
+/// Metadata must keep this parent fenced until cutover or rollback.
+pub fn drainedParent(txn: anytype, owner: Owner) !Progress {
+    const progress = try Progress.load(txn, owner);
+    const state = try State.decode((try raw(txn, &state_key)) orelse return error.MissingTimelineBaseline, owner);
+    if (state.debts != 0) return error.TimelineDrainRequired;
+    {
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        inline for (.{ intent_prefix, debt_prefix, decision_prefix }) |key| {
+            if (try cursor.seekAtOrAfter(&key)) |row| {
+                if (std.mem.startsWith(u8, row.key, &key)) return error.TimelineDrainRequired;
+            }
+        }
+    }
+    try requireDrained(txn);
+    return progress;
+}
+
+/// Input is the complete authenticated parent cover from the transition.
+/// A split has one source and a merge has two. Only logical clocks cross
+/// ranges. Raft terms, indices and physical identities remain local.
+pub fn successorFloor(owner: Owner, parents: []const Progress) !Time {
+    try owner.validate();
+    if (parents.len != 1 and parents.len != 2) return error.InvalidTimelineOwner;
+    var floor = Time.tick(0);
+    for (parents, 0..) |parent, i| {
+        try parent.owner.validate();
+        if (!std.meta.eql(owner.lineage, parent.owner.lineage) or
+            (i != 0 and std.meta.eql(parent.owner, parents[0].owner))) return error.InvalidTimelineOwner;
+        if (parent.position.index == 0 or parent.position.term == 0) return error.InvalidTimelinePosition;
+        if (!valid(parent.last) or !valid(parent.closed)) return error.InvalidTimelineRecord;
+        if (@backingInt(parent.last) > @backingInt(floor)) floor = parent.last;
+        if (@backingInt(parent.closed) > @backingInt(floor)) floor = parent.closed;
+    }
+    return floor;
+}
+
+/// Reuse a drained parent database only at its exact certified receipt.
+/// A new destination uses ordinary baseline installation instead.
+pub fn rebindParent(txn: anytype, entry: Entry, parent: Progress, floor: Time) !void {
+    try entry.owner.validate();
+    if (!std.meta.eql(parent.owner.lineage, entry.owner.lineage)) return error.InvalidTimelineOwner;
+    if (entry.predecessor != parent.position.index or entry.index <= entry.predecessor or entry.term < parent.position.term)
+        return error.InvalidTimelinePosition;
+    if (!valid(floor) or @backingInt(floor) < @backingInt(parent.last) or @backingInt(floor) < @backingInt(parent.closed))
+        return error.InvalidTimelineBaseline;
+    if (!std.meta.eql(parent, try drainedParent(txn, parent.owner))) return error.InvalidTimelinePosition;
+    try installDrained(txn, entry, floor);
+}
+
 pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
     try entry.owner.validate();
     if (entry.term == 0 or entry.index <= entry.predecessor) return error.InvalidTimelinePosition;
@@ -555,19 +632,8 @@ pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
         // Recheck the drain inside the baseline write transaction. An
         // earlier control-plane sample cannot exclude a racing BEGIN or
         // an unresolved participant whose rows are not yet visible.
-        const alloc = if (comptime @hasField(@TypeOf(txn.*), "allocator")) txn.allocator else txn.alloc;
-        if (try @import("transactions.zig").TxnManager.hasRelationLifetimeDebtInView(alloc, txn))
-            return error.TimelineDrainRequired;
-        const initial = State{
-            .entry = entry,
-            .closed = command.baseline,
-            .row_position = entry.index,
-            .last = command.baseline,
-            .row_since = command.baseline,
-            .close_position = entry.index,
-            .debts = 0,
-        };
-        try txn.put(&state_key, &initial.encode());
+        try requireDrained(txn);
+        try installDrained(txn, entry, command.baseline);
         return;
     };
     if (s.entry.index != entry.predecessor or s.entry.term > entry.term) return error.InvalidTimelinePosition;

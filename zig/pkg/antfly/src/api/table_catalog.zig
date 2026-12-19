@@ -112,6 +112,7 @@ pub const CatalogSource = struct {
         restore_plan_for_group: ?*const fn (ptr: *anyopaque, table_name: []const u8, group_id: u64) anyerror!?[16]u8 = null,
         /// Snapshot slices and all transitively referenced bytes must remain
         /// valid until the matching `free_admin_snapshot` call returns.
+        transaction_snapshot: ?*const fn (ptr: *anyopaque, request: @import("antfly_local_sources").api_operation.RequestContext) anyerror!?metadata_api.AdminSnapshot = null,
         admin_snapshot: *const fn (ptr: *anyopaque) anyerror!metadata_api.AdminSnapshot,
         admin_snapshot_with_budget: ?*const fn (*anyopaque, RoutingBudget) anyerror!metadata_api.AdminSnapshot = null,
         free_admin_snapshot: *const fn (ptr: *anyopaque, snapshot: *metadata_api.AdminSnapshot) void,
@@ -261,6 +262,28 @@ pub const CatalogSource = struct {
     pub fn requireArtifactPublicationRouting(self: CatalogSource) !void {
         if (self.vtable.acquire_routing_generation == null and self.vtable.admin_snapshot_with_budget == null)
             return error.CatalogRoutingUnavailable;
+    }
+
+    // Epochs bind both range ownership and the activated timeline. A
+    // diagnostic cache can still contain the old epoch after the routing
+    // owner has begun enforcing the new one. Read the transition records
+    // and the ranges together from the metadata authority.
+    fn transactionSnapshot(self: CatalogSource, request_budget: RoutingBudget) !metadata_api.AdminSnapshot {
+        const owner = decisionCatalog(self);
+        try request_budget.checkpoint();
+        if (owner.vtable.transaction_snapshot) |capture| {
+            var snapshot = (try capture(owner.ptr, .{
+                .deadline_ns = request_budget.deadline_ns,
+                .deadline_io = request_budget.io,
+                .cancellation = request_budget.cancellation,
+            })) orelse return error.MetadataLinearizableReadUnavailable;
+            errdefer owner.freeAdminSnapshot(&snapshot);
+            try request_budget.checkpoint();
+            return snapshot;
+        }
+        if (request_budget.deadline_ns != null or request_budget.cancellation.ptr != null)
+            return self.adminSnapshotWithBudget(request_budget);
+        return self.adminSnapshot();
     }
 
     pub fn adminSnapshot(self: CatalogSource) !metadata_api.AdminSnapshot {
@@ -1901,10 +1924,7 @@ pub fn transactionRoutingSnapshotWithBudget(
     table_name: []const u8,
     budget: RoutingBudget,
 ) !?TransactionRoutingSnapshot {
-    var snapshot = if (budget.deadline_ns != null or budget.cancellation.ptr != null)
-        try catalog.adminSnapshotWithBudget(budget)
-    else
-        try catalog.adminSnapshot();
+    var snapshot = try catalog.transactionSnapshot(budget);
     var transferred = false;
     defer if (!transferred) catalog.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return null;
@@ -2056,7 +2076,7 @@ pub fn transactionTopologyEpoch(
     catalog: CatalogSource,
     table_name: []const u8,
 ) !u64 {
-    var snapshot = try catalog.adminSnapshot();
+    var snapshot = try catalog.transactionSnapshot(catalog.budget(null));
     defer catalog.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return 0;
     try validateTransactionTopologyStableSnapshot(&snapshot, table.*);
@@ -2169,7 +2189,7 @@ pub fn validateTransactionEpoch(alloc: std.mem.Allocator, catalog: CatalogSource
 /// Select the final Raft owner's route from the very snapshot that passed
 /// decision admission. The leader rechecks this fence under its proposal gate.
 pub fn checkedTransactionRoute(alloc: std.mem.Allocator, catalog: CatalogSource, table_name: []const u8, expected_epoch: u64, decision: bool, group: ?u64) !?metadata_api.CatalogRouteFence {
-    var snapshot = try catalog.adminSnapshot();
+    var snapshot = try catalog.transactionSnapshot(catalog.budget(null));
     defer catalog.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
     try validateTransactionTopologyStableSnapshot(&snapshot, table.*);
@@ -2301,7 +2321,7 @@ pub fn validateTransactionTopologyStable(
     catalog: CatalogSource,
     table_name: []const u8,
 ) !void {
-    var snapshot = try catalog.adminSnapshot();
+    var snapshot = try catalog.transactionSnapshot(catalog.budget(null));
     defer catalog.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
     return validateTransactionTopologyStableSnapshot(&snapshot, table.*);

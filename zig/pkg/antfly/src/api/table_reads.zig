@@ -3660,6 +3660,12 @@ pub const ProvisionedTableReadSource = struct {
                 .remote => |remote| {
                     const executor = self.source.distributedInternalExecutor();
                     if (self.consistency != .stale) try Client.admit(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns);
+                    // A failed capture can leave an unconsumed remote
+                    // preparation. A successful pin transferred ownership.
+                    if (self.prepared_remote) |*prior| {
+                        prior.deinit();
+                        self.prepared_remote = null;
+                    }
                     self.prepared_remote = try Client.Ranked.prepare(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.encoded, req.execution_deadline_ns, self.admission_deadline_ns, req.cancellation);
                 },
             }
@@ -3767,7 +3773,7 @@ pub const ProvisionedTableReadSource = struct {
         var last_retry: ?anyerror = null;
         errdefer {
             if (platform_time.monotonicNs() >= deadline)
-                std.log.warn("statement admission expired err={s} local={} shards={d} attempts={d} busy_captures={d} projection_retries={d} elapsed_ms={d} queued_polls={d} shared={} offers={d} phase={s} group={d} last_busy_group={d} busy_by_phase={any}", .{ @errorName(last_retry orelse error.Timeout), local, prepared.group_ids.len, attempts, busy_captures, projection_retries, (platform_time.monotonicNs() -| start) / std.time.ns_per_ms, queued_polls, turn.queue != null, turn.offers, @tagName(turn.phase), turn.group, turn.last_busy_group, turn.conflicts });
+                std.log.warn("statement admission expired err={s} local={} shards={d} attempts={d} busy_captures={d} window_retries={d} projection_retries={d} elapsed_ms={d} queued_polls={d} shared={} offers={d} phase={s} group={d} last_busy_group={d} busy_by_phase={any} waiting_group={d} lower={d} upper={d} lag={d}", .{ @errorName(last_retry orelse error.Timeout), local, prepared.group_ids.len, attempts, busy_captures, turn.window_retries, projection_retries, (platform_time.monotonicNs() -| start) / std.time.ns_per_ms, queued_polls, turn.queue != null, turn.offers, @tagName(turn.phase), turn.group, turn.last_busy_group, turn.conflicts, turn.waiting_group, turn.waiting_lower, turn.waiting_upper, turn.waiting_lag });
         }
         defer turn.leave();
         var jitter = std.Random.DefaultPrng.init(start ^ @intFromPtr(prepared));
@@ -3848,7 +3854,7 @@ pub const ProvisionedTableReadSource = struct {
             admission_error = error.Timeout;
             // Once capture has contended, keep the admitted exact cut.
             // Giving it up to prefer a projection can starve a valid scan.
-            if (busy_captures != 0 or now >= prefer_until or projection_retries >= 8 or !cohort.projectionPending()) return candidate;
+            if (busy_captures != 0 or turn.window_retries != 0 or now >= prefer_until or projection_retries >= 8 or !cohort.projectionPending()) return candidate;
             last_retry = null;
             projection_retries += 1;
             // No projection has executed yet. Drop all readers and owners

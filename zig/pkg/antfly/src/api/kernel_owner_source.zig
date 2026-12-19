@@ -10185,7 +10185,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (lease.entry.frozen_population_scope != null or !residentObservationMatches(lease.entry, &descriptor)) return error.InvalidTimelineOwner;
         }
         const timeline = try lease.owner().timelineOwner(table, group);
-        const progress = try timeline.probeTimeline(lineage) orelse return error.MissingTimelineBaseline;
+        const progress = try @import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe.require(timeline, lineage);
         const participant = if (id) |key| try timeline.participant(lineage, key) else null;
         try controls.check();
         return .{ .progress = progress, .participant = participant };
