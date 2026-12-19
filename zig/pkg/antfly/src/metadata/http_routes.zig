@@ -20,12 +20,31 @@ pub const StatementPreparationRequest = struct {
     name: []const u8,
     digest: [32]u8,
     split_receiver: ?u64 = null,
+    parent: ?enum { freeze, retire } = null,
 
     pub fn validate(self: @This()) !void {
-        if (self.split_receiver == 0) return error.InvalidTableTransitionFence;
+        if (self.split_receiver == 0 or (self.parent != null and
+            (self.split_receiver == null or std.mem.allEqual(u8, &self.digest, 0)))) return error.InvalidTableTransitionFence;
         if (self.table == 0 or self.name.len == 0 or self.name.len > 1024 or
             !std.unicode.utf8ValidateSlice(self.name) or std.mem.indexOfScalar(u8, self.name, 0) != null)
             return error.InvalidTableTransitionFence;
+    }
+};
+
+pub const StatementParentReply = struct {
+    receiver: u64,
+    descriptor_base64: []const u8,
+    retirement: ?[32]u8 = null,
+
+    pub fn encode(a: std.mem.Allocator, receiver: u64, bytes: []const u8, retirement: ?[32]u8) !@This() {
+        const encoded = try StatementSplitReply.encode(a, receiver, bytes, @splat(0));
+        return .{ .receiver = receiver, .descriptor_base64 = encoded.decision_base64, .retirement = retirement };
+    }
+
+    pub fn decode(self: @This(), a: std.mem.Allocator, receiver: u64, retire: bool) ![]u8 {
+        if ((self.retirement != null) != retire) return error.InvalidTableTransitionFence;
+        const frame = StatementSplitReply{ .receiver = self.receiver, .decision_base64 = self.descriptor_base64, .parent_key = @splat(0) };
+        return frame.decode(a, receiver);
     }
 };
 
@@ -57,6 +76,24 @@ pub const StatementSplitReply = struct {
         return bytes;
     }
 };
+
+test "statement split reply binds the receiver and distinguishes freeze from retirement" {
+    const a = std.testing.allocator;
+    var input = StatementPreparationRequest{ .name = "table", .table = 1, .digest = @splat(1), .parent = .freeze };
+    try std.testing.expectError(error.InvalidTableTransitionFence, input.validate());
+    input.split_receiver = 23;
+    try input.validate();
+    const bytes = [_]u8{ 255, 0, 33, 11 };
+    for ([_]bool{ false, true }) |retire| {
+        const reply = try StatementParentReply.encode(a, 23, &bytes, if (retire) @as([32]u8, @splat(1)) else null);
+        defer a.free(reply.descriptor_base64);
+        try std.testing.expectError(error.InvalidTableTransitionFence, reply.decode(a, 24, retire));
+        try std.testing.expectError(error.InvalidTableTransitionFence, reply.decode(a, 23, !retire));
+        const payload = try reply.decode(a, 23, retire);
+        defer a.free(payload);
+        try std.testing.expectEqualSlices(u8, &bytes, payload);
+    }
+}
 
 test "statement split reply binds the receiver and preserves binary keys" {
     const a = std.testing.allocator;

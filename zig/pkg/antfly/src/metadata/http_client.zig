@@ -482,6 +482,24 @@ pub const MetadataHttpClient = struct {
 
     /// The caller owns decision bytes allocated by self.alloc. Accept
     /// only the exact committed cut and its matching frozen parent.
+    pub fn fetchStatementParent(self: *MetadataHttpClient, a: std.mem.Allocator, base_uri: []const u8, table: u64, name: []const u8, group: u64, digest: [32]u8, retire: bool, budget: RequestBudget) !@import("storage/statement_activation.zig").Split.ParentGrant {
+        const Freeze = @import("storage/statement_activation.zig").Split.Freeze;
+        if (self.internal_service == null) return error.Unauthorized;
+        try ensureRoutingBudget(budget);
+        const input = routes.StatementPreparationRequest{ .table = table, .name = name, .digest = digest, .split_receiver = group, .parent = if (retire) .retire else .freeze };
+        try input.validate();
+        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{});
+        defer self.alloc.free(body);
+        var reply = try self.fetchCatalogReadAt(routes.StatementParentReply, base_uri, .POST, routes.Routes.internal_statement_preparation, body, budget);
+        defer reply.deinit();
+        const bytes = try reply.value.decode(a, group, retire);
+        if (!std.meta.eql(Freeze.identity(bytes), digest)) return error.InvalidTableTransitionFence;
+        const descriptor = try Freeze.read(a, bytes);
+        if (descriptor.prior.table != table) return error.InvalidTableTransitionFence;
+        try ensureRoutingBudget(budget);
+        return .{ .descriptor = descriptor, .retirement = reply.value.retirement };
+    }
+
     pub fn fetchStatementSplitDelivery(self: *MetadataHttpClient, base_uri: []const u8, table: u64, name: []const u8, group: u64, digest: [32]u8, budget: RequestBudget) !@import("storage/statement_activation.zig").Split.Delivery {
         const activation = @import("storage/statement_activation.zig");
         if (self.internal_service == null) return error.Unauthorized;
@@ -703,7 +721,7 @@ pub const MetadataHttpClient = struct {
             .method = method,
             .uri = uri,
             .timeout_ms = default_request_timeout_ms,
-            .max_response_bytes = if (Result == routes.StatementSplitReply) routes.StatementSplitReply.wire_limit else if (Result == @import("storage/statement_activation.zig").Intent) 4 * 1024 * 1024 else if (Result == metadata_api.CatalogRoutingChangeToken or Result == metadata_api.PrivacyPolicyBinding or Result == metadata_api.OwnerReadiness or Result == metadata_api.DecisionAdmission) 4096 else null,
+            .max_response_bytes = if (Result == routes.StatementSplitReply or Result == routes.StatementParentReply) routes.StatementSplitReply.wire_limit else if (Result == @import("storage/statement_activation.zig").Intent) 4 * 1024 * 1024 else if (Result == metadata_api.CatalogRoutingChangeToken or Result == metadata_api.PrivacyPolicyBinding or Result == metadata_api.OwnerReadiness or Result == metadata_api.DecisionAdmission) 4096 else null,
         };
         if (method == .POST) {
             request.body = body orelse "{}";
@@ -729,7 +747,7 @@ pub const MetadataHttpClient = struct {
         defer resp.deinit(self.alloc);
         // A leader rejected this exact prepared cut. Trying another peer
         // cannot make that obsolete installation request authoritative.
-        if ((Result == @import("storage/statement_activation.zig").Intent or Result == routes.StatementSplitReply) and resp.status == 409)
+        if ((Result == @import("storage/statement_activation.zig").Intent or Result == routes.StatementSplitReply or Result == routes.StatementParentReply) and resp.status == 409)
             return error.InvalidTableTransitionFence;
         try requireCatalogReadStatus(resp);
         var parsed = try parseJson(Result, self.alloc, resp.body);

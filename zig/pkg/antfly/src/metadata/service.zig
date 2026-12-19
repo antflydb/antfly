@@ -11313,8 +11313,7 @@ pub const MetadataHttpService = struct {
     pub const ParentInstaller = struct {
         ptr: *anyopaque,
         node: u64,
-        freeze: *const fn (*anyopaque, u64, u64, transition_state.SplitTransitionRecord, api_operation.RequestContext) anyerror!TimelineActivation.Split.Frozen,
-        release: *const fn (*anyopaque, u64, u64, transition_state.SplitTransitionRecord, TimelineActivation.Split.Freeze, api_operation.RequestContext) anyerror!TimelineActivation.Ack,
+        deliver: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64, bool) anyerror!@import("../api/distributed_txn.zig").ParentReply,
     };
 
     /// Scan only the existing active transition index. The cursor controls
@@ -11342,23 +11341,50 @@ pub const MetadataHttpService = struct {
         _ = try store.pendingStatementFreeze(a, group, table, .{ .deadline_ns = deadline }) orelse return;
         const descriptor = try self.statementSealAuthority(a, term, row, request);
         const ranges = descriptor.prior.ranges;
-        // Check the complete delivery path before touching any parent.
-        for (ranges) |route| if (route.placement.node != parents.node) return error.RemoteOwnerUnavailable;
-        request.deadline_ns = deadline +| @as(u64, @intCast(ranges.len)) * 2 * std.time.ns_per_s;
         const Split = TimelineActivation.Split;
-        if (row.phase == .cutover_pending) {
-            const proofs = try a.alloc(Split.Frozen, ranges.len);
-            for (ranges, proofs) |route, *proof| {
-                try request.ensureActive();
-                proof.* = try parents.freeze(parents.ptr, term, route.group, row, request);
-            }
-            return self.decideStatementSplit(term, .{ .prior = descriptor.prior, .split = descriptor.split, .sequence = descriptor.sequence, .proofs = proofs }, request);
+        const id = Split.Freeze.identity(try descriptor.encode(a));
+        const retire = row.phase == .rolling_back;
+        const challenge = if (retire) try self.statementRetirementChallenge(term, descriptor.prior, descriptor.split.fence_generation, row, request) else null;
+        const plan = try descriptor.split.prepare(a, TimelineActivation.Receipt.from(descriptor.prior), descriptor.prior);
+        const stores = try store.listStores(a, group);
+        defer store.freeStores(a, stores);
+        const recipients = try a.alloc(usize, ranges.len);
+        // Verify every enrolled root before the first seal. The apply
+        // transaction independently rechecks the complete cover.
+        for (ranges, recipients) |route, *slot| {
+            const place = route.placement;
+            slot.* = for (stores, 0..) |item, index| {
+                if (item.node_id == place.node and item.store_id == place.store and item.live and
+                    item.replica_root_incarnation == place.root and (place.node == parents.node or item.api_url.len != 0)) break index;
+            } else return error.InvalidTimelineOwner;
         }
-        const replies = try a.alloc(TimelineActivation.Ack, ranges.len);
-        for (ranges, replies) |route, *reply| {
+        request.deadline_ns = deadline +| @as(u64, @intCast(ranges.len)) * 2 * std.time.ns_per_s;
+        const rpc = @import("../api/distributed_txn.zig");
+        var client = @import("../api/http_client.zig").ApiHttpClient.init(a, self.raft.host.http_host.request_executor);
+        _ = client.withInternalServiceAuth(self.internal_service_secret, self.internal_service_issuer);
+        const proofs = try a.alloc(Split.Frozen, if (retire) 0 else ranges.len);
+        const replies = try a.alloc(TimelineActivation.Ack, if (retire) ranges.len else 0);
+        const name = row.table_contract.table_name;
+        for (ranges, recipients, 0..) |route, index, ordinal| {
             try request.ensureActive();
-            reply.* = try parents.release(parents.ptr, term, route.group, row, descriptor, request);
+            if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
+            const candidate = stores[index];
+            const until = @min(request.deadline_ns.?, platform_time.monotonicNs() +| 2 * std.time.ns_per_s);
+            const reply = if (candidate.node_id == parents.node)
+                try parents.deliver(parents.ptr, a, route.group, name, table, id, until, retire)
+            else
+                try rpc.fetchStatementParent(&client, candidate.api_url, route.group, name, table, id, until, retire);
+            if (challenge) |digest| {
+                if (reply != .retired) return error.InvalidTimelineOwner;
+                try reply.retired.verify(digest, route, candidate.replica_root_public_key);
+                replies[ordinal] = reply.retired;
+            } else {
+                if (reply != .frozen) return error.InvalidTimelineOwner;
+                try reply.frozen.verify(&plan, ordinal, descriptor.sequence, candidate.replica_root_public_key);
+                proofs[ordinal] = reply.frozen;
+            }
         }
+        if (!retire) return self.decideStatementSplit(term, .{ .prior = descriptor.prior, .split = descriptor.split, .sequence = descriptor.sequence, .proofs = proofs }, request);
         const evidence = try std.json.Stringify.valueAlloc(a, Split.Retirement{ .prior = descriptor.prior, .acknowledgments = replies }, .{});
         var terminal = row;
         terminal.phase = .rolled_back;
@@ -11687,6 +11713,32 @@ pub const MetadataHttpService = struct {
 
     /// Read-only authority for a single rollback barrier. The data leader
     /// captures its exact prefix before this call. Never cache the result.
+    pub fn statementParentGrant(self: *MetadataHttpService, a: std.mem.Allocator, term: u64, table: u64, name: []const u8, receiver: u64, expected: [32]u8, retire: bool, context: api_operation.RequestContext) !TimelineActivation.Split.ParentGrant {
+        const request = try context.platformDeadline();
+        try request.ensureActive();
+        if (request.deadline_ns == null or !metadata_api.statement_split_decoder_ready) return error.InvalidTableTransitionFence;
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        const group = self.metadata_group_id;
+        const bytes = try store.pendingStatementFreeze(a, group, table, .{ .deadline_ns = request.deadline_ns, .cancellation = request.cancellation }) orelse return error.InvalidTableTransitionFence;
+        const Freeze = TimelineActivation.Split.Freeze;
+        if (!std.meta.eql(expected, Freeze.identity(bytes))) return error.InvalidTableTransitionFence;
+        const hint = try Freeze.read(a, bytes);
+        if (hint.split.transition == 0) return error.InvalidTableTransitionFence;
+        const row = try store.nextActiveSplitTransition(a, group, hint.split.transition - 1) orelse return error.InvalidTableTransitionFence;
+        if (row.transition_id != hint.split.transition or row.table_contract.table_id != table or
+            !std.mem.eql(u8, name, row.table_contract.table_name) or
+            (if (retire) row.phase != .rolling_back else row.phase != .cutover_pending)) return error.InvalidTableTransitionFence;
+        // The candidate and index above are only hints. Check exact bytes
+        // and phase after a linearizable barrier in the captured term.
+        const grant = try self.statementSealAuthority(a, term, row, request);
+        if (!std.mem.eql(u8, bytes, try grant.encode(a))) return error.InvalidTableTransitionFence;
+        for (grant.prior.ranges) |route| {
+            if (route.group == receiver) break;
+        } else return error.InvalidTimelineOwner;
+        const challenge = if (retire) try self.statementRetirementChallenge(term, grant.prior, grant.split.fence_generation, row, request) else null;
+        return .{ .descriptor = grant, .retirement = challenge };
+    }
+
     /// Resolve a pending seal exclusively from this leader's replicated
     /// descriptor. A rolling-back owner may use it only for release.
     pub fn statementSealAuthority(self: *MetadataHttpService, a: std.mem.Allocator, term: u64, row: transition_state.SplitTransitionRecord, context: api_operation.RequestContext) !TimelineActivation.Split.Freeze {
@@ -23386,6 +23438,7 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         try svc.advanceStatementSplit(decision_term, step, request);
         const rolling = step.record;
         try std.testing.expectError(error.InvalidTableTransitionFence, svc.statementSealAuthority(a, decision_term, rolling, request));
+        try std.testing.expectError(error.InvalidTableTransitionFence, svc.statementParentGrant(a, decision_term, 99, "docs", owner.group, @splat(1), true, request));
         const retirement_digest = try svc.statementRetirementChallenge(decision_term, prior_cover, step.generation, rolling, request);
         try std.testing.expectError(error.InvalidTableTransitionFence, svc.statementRetirementChallenge(decision_term, prior_cover, step.generation + 1, rolling, request));
         try std.testing.expectError(error.NotLeader, svc.statementRetirementChallenge(decision_term + 1, prior_cover, step.generation, rolling, request));

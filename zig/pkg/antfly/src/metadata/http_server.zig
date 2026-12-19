@@ -294,6 +294,7 @@ pub const AdminSource = struct {
         ensure_schema_reader_readiness: ?*const fn (ptr: *anyopaque, request: operation.RequestContext) anyerror!metadata_api.StoreDecoderReadiness = null,
         linearizable_snapshot: ?*const fn (ptr: *anyopaque, request: operation.RequestContext) anyerror!metadata_api.AdminSnapshot = null,
         provisioning_snapshot: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, node_id: u64) anyerror!@import("restore_staging.zig").ProvisioningSnapshot = null,
+        statement_parent: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementParentReply = null,
         statement_split_delivery: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementSplitReply = null,
         statement_preparation: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!@import("storage/statement_activation.zig").Intent = null,
         restore_staging_authority: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: @import("restore_staging.zig").AuthorityRequest) anyerror!@import("restore_staging.zig").AuthorityResponse = null,
@@ -828,6 +829,7 @@ pub const AdminSource = struct {
                 .admin_snapshot = metadataHttpServiceAdminSnapshot,
                 .provisioning_snapshot = metadataHttpServiceProvisioningSnapshot,
                 .statement_preparation = metadataHttpServiceStatementPreparation,
+                .statement_parent = metadataHttpServiceStatementParent,
                 .statement_split_delivery = metadataHttpServiceStatementSplitDelivery,
                 .restore_staging_authority = metadataHttpServiceRestoreStagingAuthority,
                 .routing_snapshot = metadataHttpServiceRoutingSnapshot,
@@ -1055,6 +1057,15 @@ pub const AdminSource = struct {
     fn metadataServiceRestoreStagingAuthority(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: @import("restore_staging.zig").AuthorityRequest) !@import("restore_staging.zig").AuthorityResponse {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
         return captureRestoreStagingAuthority(service.MetadataService, svc, alloc, request, input);
+    }
+
+    fn metadataHttpServiceStatementParent(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementParentReply {
+        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+        const receiver = input.split_receiver orelse return error.InvalidTableTransitionFence;
+        const action = input.parent orelse return error.InvalidTableTransitionFence;
+        const term = try svc.statementLeaderTerm(request);
+        const grant = try svc.statementParentGrant(alloc, term, input.table, input.name, receiver, input.digest, action == .retire, request);
+        return routes.StatementParentReply.encode(alloc, receiver, try grant.descriptor.encode(alloc), grant.retirement);
     }
 
     fn metadataHttpServiceStatementSplitDelivery(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementSplitReply {
@@ -2975,6 +2986,16 @@ pub const MetadataHttpServer = struct {
         var scratch = std.heap.ArenaAllocator.init(ctx.allocator);
         defer scratch.deinit();
         const request = requestContext(ctx);
+        if (parsed.value.parent != null) {
+            const lookup = self.source.vtable.statement_parent orelse return ctx.status(503).text("split parent unavailable");
+            const reply = lookup(self.source.ptr, scratch.allocator(), request, parsed.value) catch |err| switch (err) {
+                error.InvalidTableTransitionFence, error.InvalidTimelineOwner => return ctx.status(409).text("split phase changed"),
+                else => return metadataReadError(ctx, err),
+            };
+            try ctx.setHeader("Cache-Control", "no-store");
+            request.ensureActive() catch |err| return metadataReadError(ctx, err);
+            return ctx.json(reply);
+        }
         if (parsed.value.split_receiver != null) {
             const lookup = self.source.vtable.statement_split_delivery orelse return ctx.status(503).text("split delivery unavailable");
             const reply = lookup(self.source.ptr, scratch.allocator(), request, parsed.value) catch |err| switch (err) {

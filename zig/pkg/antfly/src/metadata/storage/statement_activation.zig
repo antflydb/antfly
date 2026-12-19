@@ -341,6 +341,13 @@ pub const Split = struct {
 
     /// Persist before asking any parent to freeze. The sequence and
     /// physical placements must survive a metadata leadership change.
+    /// Resolved after capturing the data-leader prefix. Only rollback
+    /// carries a challenge for an unsealed acknowledgment.
+    pub const ParentGrant = struct {
+        descriptor: Freeze,
+        retirement: ?[32]u8,
+    };
+
     pub const Freeze = struct {
         prior: Intent,
         split: Split,

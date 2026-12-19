@@ -69,6 +69,18 @@ validation as separate gates.
 
 ### Main qualification checkpoints
 
+- [x] Verify pending split recovery under the main V4 metadata decoder.
+  At `a14e747ccd` the metadata, live voter and compiled storage owner
+  suites passed 8, 8 and 2 tests respectively. At `79bfd6e962`, 25
+  storage, worker and runtime checks passed including snapshot install
+  across a skipped decision and rollback regression. At `84d7c1b761`
+  the storage suite also round-tripped a legacy pending split after a
+  V4 no-op. Use `zig build antfly-statement-frontier-test antfly-statement-frontier-worker-test antfly-data-runtime-test -Dtest-filter='protocol preflight' -Dstrip=true -j1`.
+  For the compiled adapter run `zig build history-resolution-routed-test -Dstorage-owner-source-test-filter='compiled timeline owner' -Dstrip=true -j1`.
+- [ ] Interrupt an online split after one parent seals, elect new metadata
+  and data leaders independently, and check exact copy identity, recovery
+  from durable state, ordered rollback and eventual write availability.
+  Require a live test before enabling ordinary split admission.
 - [x] On main at `932e36213e` with the stricter activation probe,
   run the procedure above with `ANTFLY_HOURLY_RETIREMENT=1` on December 19.
   All five hourly cases passed with 411 concurrent reads, no mixed batches,

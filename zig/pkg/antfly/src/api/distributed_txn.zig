@@ -128,8 +128,71 @@ const StatementInstallAck = @import("../metadata/storage/statement_activation.zi
 
 const OwnerProof = @import("../metadata/storage/statement_activation.zig").OwnerProof;
 const StatementSuccessorAck = @import("../metadata/storage/statement_activation.zig").Split.Installed;
-pub const InstallationReply = union(enum) { installed: StatementInstallAck, owner: OwnerProof, successor: StatementSuccessorAck };
+const SplitFrozen = @import("../metadata/storage/statement_activation.zig").Split.Frozen;
+pub const ParentReply = union(enum) { frozen: SplitFrozen, retired: StatementInstallAck };
+
+// Logical times are non-exhaustive enums. Encode their integer values
+// explicitly and keep the largest signed proof within the 1 KiB RPC cap.
+const FrozenWire = struct {
+    lineage: [16]u8,
+    incarnation: [16]u8,
+    term: u64,
+    index: u64,
+    last: u128,
+    closed: u128,
+    plan: [32]u8,
+    bounds: [32]u8,
+    copy: [32]u8,
+    signature: [64]u8,
+
+    fn encode(proof: SplitFrozen) !FrozenWire {
+        const p = proof.progress;
+        const seal = p.seal orelse return error.InvalidInstallRequest;
+        try seal.validate();
+        return .{
+            .lineage = p.owner.lineage,
+            .incarnation = p.owner.incarnation,
+            .term = p.position.term,
+            .index = p.position.index,
+            .last = @backingInt(p.last),
+            .closed = @backingInt(p.closed),
+            .plan = seal.plan,
+            .bounds = seal.bounds,
+            .copy = seal.copy,
+            .signature = proof.signature,
+        };
+    }
+
+    fn decode(self: FrozenWire) !SplitFrozen {
+        const proof = SplitFrozen{ .progress = .{
+            .owner = .{ .lineage = self.lineage, .incarnation = self.incarnation },
+            .position = .{ .term = self.term, .index = self.index },
+            .last = @fromBackingInt(self.last),
+            .closed = @fromBackingInt(self.closed),
+            .seal = .{ .plan = self.plan, .bounds = self.bounds, .copy = self.copy },
+        }, .signature = self.signature };
+        try proof.progress.seal.?.validate();
+        return proof;
+    }
+};
+
+pub const InstallationReply = union(enum) {
+    installed: StatementInstallAck,
+    owner: OwnerProof,
+    successor: StatementSuccessorAck,
+    frozen: FrozenWire,
+    retired: StatementInstallAck,
+
+    fn parentReply(self: @This(), retire: bool) !ParentReply {
+        return switch (self) {
+            .frozen => |wire| if (!retire) .{ .frozen = try wire.decode() } else error.InvalidInstallRequest,
+            .retired => |ack| if (retire) .{ .retired = ack } else error.InvalidInstallRequest,
+            else => error.InvalidInstallRequest,
+        };
+    }
+};
 pub const StatementInstaller = struct {
+    parent: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64, bool) anyerror!ParentReply = null,
     successor: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!StatementSuccessorAck = null,
     inspect: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64, bool) anyerror!OwnerProof = null,
     ptr: *anyopaque,
@@ -139,6 +202,7 @@ pub const StatementInstaller = struct {
 /// The request identifies durable metadata. It never supplies the
 /// placement, predecessor, signing key or a purported Raft position.
 const StatementInstallRequest = struct {
+    parent: ?enum { freeze, retire } = null,
     successor: bool = false,
     drain: bool = false,
     inspect: bool = false,
@@ -148,6 +212,7 @@ const StatementInstallRequest = struct {
     digest: [32]u8,
 
     fn validate(self: @This(), group_id: u64, table_name: []const u8) !void {
+        if (self.parent != null and (self.successor or self.inspect or self.drain)) return error.InvalidInstallRequest;
         if ((self.drain and !self.inspect) or (self.successor and self.inspect)) return error.InvalidInstallRequest;
         if (group_id == 0 or self.group != group_id or self.table_id == 0 or
             std.mem.allEqual(u8, &self.digest, 0) or !std.mem.eql(u8, self.table, table_name) or
@@ -163,6 +228,14 @@ pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator,
     defer parsed.deinit();
     try parsed.value.validate(group_id, table_name);
     _ = try remainingDeadlineTimeoutMs(deadline_ns);
+    if (parsed.value.parent) |action| {
+        const handle = installer.parent orelse return error.InvalidInstallRequest;
+        const reply = try handle(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns, action == .retire);
+        return switch (reply) {
+            .frozen => |proof| if (action == .freeze) .{ .frozen = try FrozenWire.encode(proof) } else error.InvalidInstallRequest,
+            .retired => |ack| if (action == .retire) .{ .retired = ack } else error.InvalidInstallRequest,
+        };
+    }
     if (parsed.value.successor) {
         const deliver = installer.successor orelse return error.InvalidInstallRequest;
         const ack = try deliver(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns);
@@ -196,8 +269,20 @@ pub fn fetchStatementSuccessor(client: *http_client_mod.ApiHttpClient, base_uri:
     return reply.successor;
 }
 
-fn fetchInstallationReply(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64, mode: enum { installed, inspect, drain, successor }) !InstallationReply {
+/// The metadata leader verifies the signed proof against the selected
+/// parent slot. The endpoint accepts identifiers only, never a peer plan.
+pub fn fetchStatementParent(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64, retire: bool) !ParentReply {
+    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, deadline_ns, if (retire) .retire else .freeze);
+    return reply.parentReply(retire);
+}
+
+fn fetchInstallationReply(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64, mode: enum { installed, inspect, drain, successor, freeze, retire }) !InstallationReply {
     const request = StatementInstallRequest{
+        .parent = switch (mode) {
+            .freeze => .freeze,
+            .retire => .retire,
+            else => null,
+        },
         .inspect = mode == .inspect or mode == .drain,
         .drain = mode == .drain,
         .successor = mode == .successor,
@@ -213,6 +298,7 @@ fn fetchInstallationReply(client: *http_client_mod.ApiHttpClient, base_uri: []co
         .inspect = request.inspect,
         .drain = request.drain,
         .successor = if (request.successor) @as(?bool, true) else null,
+        .parent = request.parent,
         .group = group_id,
         .table = table_name,
         .table_id = table_id,
@@ -6778,6 +6864,21 @@ fn implementationTests() type {
         test "distributed txn acknowledgement windows reject misdirected and expired installations before dispatch" {
             const Receiver = struct {
                 calls: usize = 0,
+                wrong_reply: bool = false,
+
+                fn receiveParent(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, name: []const u8, table_id: u64, digest: [32]u8, until: u64, retire: bool) !ParentReply {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    const result = try accept(ptr, alloc, group, name, table_id, digest, until);
+                    if (retire != self.wrong_reply) return .{ .retired = result };
+                    return .{ .frozen = .{ .progress = .{
+                        .owner = .{ .lineage = @splat(255), .incarnation = @splat(255) },
+                        .position = .{ .term = std.math.maxInt(u64), .index = std.math.maxInt(u64) },
+                        .last = @fromBackingInt(std.math.maxInt(u128) - 1),
+                        .closed = @fromBackingInt(std.math.maxInt(u128) - 2),
+                        .seal = .{ .plan = @splat(255), .bounds = @splat(255), .copy = @splat(255) },
+                    }, .signature = @splat(255) } };
+                }
+
                 fn receiveSplit(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, name: []const u8, table_id: u64, digest: [32]u8, until: u64) !StatementSuccessorAck {
                     const ack = try accept(ptr, alloc, group, name, table_id, digest, until);
                     return .{
@@ -6833,6 +6934,45 @@ fn implementationTests() type {
             const parsed = try std.json.parseFromSlice(InstallationReply, a, encoded, .{});
             defer parsed.deinit();
             try std.testing.expectEqualDeep(reply, parsed.value);
+            enabled.parent = Receiver.receiveParent;
+            for ([_]bool{ false, true }) |retire| {
+                var parent = command;
+                parent.parent = if (retire) .retire else .freeze;
+                const input = try std.json.Stringify.valueAlloc(a, parent, .{});
+                defer a.free(input);
+                const before = receiver.calls;
+                try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "docs", input, deadline));
+                try std.testing.expectError(error.Timeout, installStatement(enabled, a, 42, "docs", input, 0));
+                for (1..8) |flags| {
+                    var invalid = parent;
+                    invalid.inspect = flags & 1 != 0;
+                    invalid.drain = flags & 2 != 0;
+                    invalid.successor = flags & 4 != 0;
+                    const mixed = try std.json.Stringify.valueAlloc(a, invalid, .{});
+                    defer a.free(mixed);
+                    try std.testing.expectError(error.InvalidInstallRequest, installStatement(enabled, a, 42, "docs", mixed, deadline));
+                }
+                try std.testing.expectEqual(before, receiver.calls);
+                const result = try installStatement(enabled, a, 42, "docs", input, deadline);
+                const wire = try std.json.Stringify.valueAlloc(a, result, .{});
+                defer a.free(wire);
+                try std.testing.expect(wire.len <= 1024);
+                const response = try std.json.parseFromSlice(InstallationReply, a, wire, .{});
+                defer response.deinit();
+                const received = try response.value.parentReply(retire);
+                if (retire) {
+                    try std.testing.expectEqualDeep(ack.installed, received.retired);
+                } else {
+                    try std.testing.expectEqual(std.math.maxInt(u128) - 1, @backingInt(received.frozen.progress.last));
+                    try std.testing.expectEqualDeep(result.frozen, try FrozenWire.encode(received.frozen));
+                }
+                try std.testing.expectError(error.InvalidInstallRequest, response.value.parentReply(!retire));
+                try std.testing.expectError(error.InvalidInstallRequest, ack.parentReply(retire));
+                try std.testing.expectError(error.InvalidInstallRequest, reply.parentReply(retire));
+                receiver.wrong_reply = true;
+                try std.testing.expectError(error.InvalidInstallRequest, installStatement(enabled, a, 42, "docs", input, deadline));
+                receiver.wrong_reply = false;
+            }
         }
 
         test "distributed txn acknowledgement windows bind ordinary writes without explicit catalog guards" {
