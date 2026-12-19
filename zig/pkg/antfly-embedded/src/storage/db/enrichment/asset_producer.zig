@@ -258,6 +258,7 @@ pub const Request = struct {
     /// Only producers that generated the inline media themselves may set this
     /// value. User-authored fields and URLs remain untrusted by default.
     inline_media_trusted: bool = false,
+    require_complete_generation: bool = false,
     /// Stable source fingerprint for opt-in producer/inference profiling.
     source_fingerprint: ?[]const u8 = null,
     /// Stable per-item identity used when compatible requests from different
@@ -398,6 +399,8 @@ pub const Producer = struct {
     invocation_context: InvocationContext = .{},
 
     pub const VTable = struct {
+        /// All callbacks verify a terminal stop when requested.
+        verifies_generation_completion: bool = false,
         produce: *const fn (ptr: *anyopaque, alloc: Allocator, request: Request) anyerror![]u8,
         produce_with_context: ?*const fn (ptr: *anyopaque, alloc: Allocator, request: Request, context: InvocationContext) anyerror![]u8 = null,
         produce_batch: ?*const fn (ptr: *anyopaque, alloc: Allocator, requests: []const Request) anyerror![][]u8 = null,
@@ -719,6 +722,9 @@ pub const Producer = struct {
         requests: []const Request,
     ) !?inference_work.InvocationMemoryPlan {
         if (requests.len == 0) return null;
+        if (!self.vtable.verifies_generation_completion) for (requests) |request| {
+            if (request.require_complete_generation) return error.UnsupportedInferenceFeature;
+        };
         if (self.vtable.invocation_memory_for_requests == null and
             self.vtable.invocation_memory_for_requests_with_context == null)
         {
@@ -1602,4 +1608,17 @@ test "asset producer preserves legacy native batch under request context" {
         },
     ));
     try std.testing.expectEqual(@as(usize, 2), probe.batch_calls);
+}
+
+test "visual descriptions reject text-only generation callbacks before dispatch" {
+    const Stub = struct {
+        fn produce(_: *anyopaque, _: Allocator, _: Request) ![]u8 {
+            unreachable;
+        }
+    };
+    var context: u8 = 0;
+    const producer = Producer{ .ptr = &context, .vtable = &.{ .produce = Stub.produce } };
+    const req = Request{ .producer_type = .generator, .config_json = "{}", .source_text = "", .require_complete_generation = true };
+    try std.testing.expectError(error.UnsupportedInferenceFeature, producer.produce(std.testing.allocator, req));
+    try std.testing.expectError(error.UnsupportedInferenceFeature, producer.produceBatchReported(std.testing.allocator, &.{req}));
 }
