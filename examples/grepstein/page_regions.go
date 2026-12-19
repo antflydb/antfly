@@ -54,6 +54,7 @@ func (regions *pageRegionsList) UnmarshalJSON(raw []byte) error {
 }
 
 type pageGeometry struct {
+	Method  string          `json:"method"`
 	Page    int             `json:"page_number"`
 	Box     [4]float64      `json:"page_bbox"`
 	Regions pageRegionsList `json:"text_regions"`
@@ -104,7 +105,14 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 			return
 		}
 		children := map[string]any{"level": "unit", "parent": map[string]string{"level": "source", "id": id}}
-		if c.TextIndex == "" || c.TextIndex == corpusTextIndex {
+		if c.Profile == "captions" {
+			p, err := visualPipeline(c.TextIndex)
+			if err != nil {
+				failed()
+				return
+			}
+			children["artifact"] = p.units
+		} else if c.TextIndex == "" || c.TextIndex == corpusTextIndex {
 			children["artifact"] = corpusUnits
 		} else {
 			children["index_alias"] = c.TextIndex
@@ -117,11 +125,11 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 			_, skipDone := body["search_after"]
 			skip := local > 1 && !skipDone
 			body["limit"] = n
-			body["fields"] = []string{"provenance.page_number", "provenance.page_bbox", "provenance.text_regions"}
+			body["fields"] = []string{"provenance.page_number", "provenance.page_bbox", "provenance.text_regions", "provenance.method"}
 			if skip {
 				body["fields"] = []string{"unit_id"}
 			}
-			raw, err := corpusRequestWithContext(r.Context(), client, "POST", c.tableURL+"/query", body)
+			raw, err := corpusRequestHeaders(r.Context(), client, "POST", c.tableURL+"/query", body, http.Header{"Prefer": {"retained-snapshot"}}, nil)
 			var res struct {
 				Errors    bool
 				Responses []struct {
@@ -154,7 +162,7 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 			}
 			hit := group.Hits.Hits[n-1]
 			if skip {
-				if len(hit.Sort) != 2 {
+				if len(hit.Sort) != 2 || (c.Profile == "captions" && group.Snapshot == "") {
 					conflict()
 					return
 				}
@@ -178,7 +186,16 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{"box": geometry.Box, "regions": geometry.Regions})
+			out := map[string]any{"box": geometry.Box, "regions": geometry.Regions}
+			if c.Profile == "captions" {
+				if children["artifact"] != hit.Hierarchy.Artifact.Name || !captionMethod(geometry.Method) {
+					conflict()
+					return
+				}
+				out["generated"] = true
+				out["method"] = geometry.Method
+			}
+			json.NewEncoder(w).Encode(out)
 			return
 		}
 	}

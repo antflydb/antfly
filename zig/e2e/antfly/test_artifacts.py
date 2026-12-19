@@ -3289,3 +3289,214 @@ def test_unreachable_pdf_error_identity_and_successful_repair_clear_debt(statefu
         "manifest": recovered,
         "issues": stateful_api.post(issues_path, {"kind": "asset", "limit": 100}),
     }
+
+
+@pytest.mark.parametrize(
+    ("executor", "case"),
+    [
+        ("reader", "ok"),
+        ("reader", "page"),
+        ("generator", "page"),
+        ("generator", "external"),
+        ("reader", "transcription"),
+        ("generator", "ok"),
+        ("reader", "text"),
+        ("reader", "truncated"),
+        ("generator", "truncated"),
+        ("reader", "malformed"),
+        ("generator", "abstain"),
+    ],
+)
+def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, case):
+    server = pdf_ocr_e2e_server
+    caption = (
+        "![image](10,10,900,900) Green rectangle\n![footer](0,950,1000,1000) FOOTER"
+    )
+    page = case in ("page", "transcription", "external")
+    success = case in ("ok", "page", "external")
+    if page:
+        caption = "CAPTION: Green rectangle" if success else "Printed text only"
+    if case == "truncated":
+        server.truncate_reads = True
+        server.generator_finish_reason = "length"
+    if case == "malformed":
+        caption = "![image](100,200,10,400) Invalid"
+    if case == "abstain":
+        caption = "NONE"
+    if executor == "reader":
+        model = "example/unlisted-reader@" + "a" * 40
+        server.recovery_model = model
+        server.whole_page_text = caption
+    else:
+        model = "example/unlisted-vlm@" + "b" * 40
+        server.generator_model = model
+        server.generator_text = caption
+    table = f"visual_{time.time_ns()}"
+    stateful_api.create_table(table, num_shards=1)
+    artifact = _document_units_asset_enrichment()
+    artifact["producer_json"]["config"].update(
+        route_preset="explicit_only",
+        routes=[{"extractor": {"type": "pdf", "unit": "page"}}],
+        ocr={
+            "mode": "visual_descriptions",
+            "render": {"dpi": 72, "resolution": "model_input"},
+            executor: {
+                "provider": "antfly",
+                "model": model,
+                "api_url": server.reader_api_url,
+            },
+        },
+    )
+    if case == "external":
+        model = "openai/vision-2026@" + "b" * 40
+        ocr = artifact["producer_json"]["config"]["ocr"]
+        ocr["caption_revision"] = model.split("@")[1]
+        ocr["generator"] = {
+            "provider": "openai",
+            "model": "vision-2026",
+            "url": server.base_url + "/v1",
+            "api_key": "fixture",
+        }
+    if page:
+        artifact["producer_json"]["config"]["ocr"]["caption_format"] = "page"
+    artifact["producer_json"] = json.dumps(artifact["producer_json"])
+    artifact["execution"] = {"batch_items": 1, "max_output_tokens_per_item": 512}
+    name = "document_units_captions_v1"
+    stateful_api.put(f"{_table_artifact_path(table, name)}/enrichment", artifact)
+    if success:
+        chunks = "document_chunks_captions_v1"
+        stateful_api.put(
+            f"{_table_artifact_path(table, chunks)}/enrichment",
+            {
+                "kind": "chunk",
+                "source_artifact_name": name,
+                "field": "text",
+                "chunk_size": 512,
+                "chunk_overlap": 0,
+                "full_text_index": True,
+            },
+        )
+        stateful_api.post(
+            f"/tables/{table}/indexes/caption_text",
+            {"type": "full_text", "sources": [{"artifact": chunks, "field": "text"}]},
+        )
+    raw = (
+        _region_window_pdf(3)
+        if case == "text"
+        else _region_window_pdf(1, labeled_plate=True)
+    )
+    stateful_api.batch_write(
+        table,
+        inserts={
+            "pdf": {
+                "filename": "test.pdf",
+                "mime_type": "application/pdf",
+                "url": "data:application/pdf;base64," + base64.b64encode(raw).decode(),
+                "version": "1",
+            }
+        },
+        sync_level="write",
+    )
+
+    def published():
+        try:
+            result = stateful_api.get(
+                _document_artifact_path(table, "pdf", name) + "?detail=raw"
+            )
+        except requests.HTTPError as exc:
+            if exc.response.status_code != 404:
+                raise
+            return None
+        return result if result.get("unit_count") else None
+
+    manifest = wait_until(published, timeout_s=40, interval_s=0.25)
+    assert manifest, server.stats()
+    failed = case in ("truncated", "malformed", "transcription")
+    assert manifest["ocr_failed_count"] == int(failed), (manifest, server.stats())
+    if case == "text":
+        assert manifest["unit_count"] == 3
+        assert not server.stats()["requests"]
+
+    response = stateful_api.post(
+        f"/tables/{table}/query",
+        {
+            "fields": ["text", "provenance"],
+            "limit": 1,
+            "order_by": [{"field": "_hierarchy.position"}],
+            "hierarchy": {
+                "children": {
+                    "parent": {"level": "source", "id": "pdf"},
+                    "level": "unit",
+                    "artifact": name,
+                }
+            },
+        },
+    )
+    unit = response["responses"][0]["hits"]["hits"][0]["_source"]
+    if not failed:
+        assert unit["provenance"]["ocr_attempted"] is (case != "text")
+        assert unit["provenance"]["ocr_used"] is success
+    if case == "malformed":
+        assert len(server.stats()["requests"]) == 1
+    if not success:
+        assert not unit["text"]
+        if failed:
+            assert json.loads(manifest["manifest_json"])["incomplete_unit_count"] == 1
+        else:
+            assert unit["provenance"]["method"] == (
+                "visual_skipped" if case == "text" else "visual_abstained"
+            )
+        return
+    assert unit["text"] == "Green rectangle", unit
+    provenance = unit["provenance"]
+    method = "visual_page_description" if page else "visual_description"
+    assert provenance["method"] == method
+    assert provenance["reader_revision"] == model.split("@")[1]
+    assert len(provenance["text_regions"]) == 1
+    assert provenance["text_regions"][0]["span"] == [0, 15]
+    assert provenance["reader_model"] == model.split("@")[0]
+
+    def matches(term):
+        result = stateful_api.post(
+            f"/tables/{table}/query",
+            {
+                "full_text_index": "caption_text",
+                "full_text_search": {"field": "text", "match": term},
+                "hierarchy": {
+                    "group_by": {
+                        "level": "source",
+                        "matches": {"limit": 3, "fields": ["text"]},
+                    },
+                    "ancestors": {
+                        "unit": {
+                            "fields": ["provenance.method", "provenance.page_number"]
+                        }
+                    },
+                },
+                "fields": ["text"],
+                "limit": 4,
+            },
+        )["responses"][0]
+        assert result["status"] == 200, result
+        return result["hits"]["hits"]
+
+    assert wait_until(lambda: len(matches("rectangle")) == 1, timeout_s=30)
+    hit = matches("rectangle")[0]["hierarchy"]["matches"][0]
+    ancestor = hit["hierarchy"]["ancestors"]["unit"]
+    assert ancestor["artifact_name"] == name, ancestor
+    assert ancestor.get("document", ancestor)["provenance"]["method"] == method, (
+        ancestor
+    )
+    assert not matches("footer")
+    if case == "external":
+        request = server.generator_calls[0]
+        assert request["model"] == "vision-2026"
+        assert "data:image/png;base64," in json.dumps(request["messages"])
+        assert "CAPTION:" in json.dumps(request["messages"])
+        return
+    if executor == "generator":
+        assert server.generator_calls[0]["max_tokens"] == 512
+    elif page:
+        assert "CAPTION:" in server.stats()["requests"][0]["prompt"]
+    else:
+        assert server.stats()["requests"][0]["prompt"] == "grounding"

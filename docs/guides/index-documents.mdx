@@ -228,6 +228,59 @@ A mark inside a cell, overlapping text, or unsupported page artwork keeps the
 page eligible for OCR under the usual quality settings. Use `ocr.mode: "always"`
 to send even a verified empty form to the configured reader.
 
+To search for photos or diagrams, register a **separate** document extraction
+artifact and full-text index for generated descriptions. Keep the existing
+transcription producer and review history. The following producer config
+reuses a pinned LightOnOCR reader.
+
+```json
+{
+  "route_preset": "explicit_only",
+  "routes": [{"extractor": {"type": "pdf", "unit": "page"}}],
+  "ocr": {
+    "mode": "visual_descriptions",
+    "reader": {
+      "provider": "antfly",
+      "model": "lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a"
+    },
+    "render": {"resolution": "model_input", "dpi": 150, "max_dimension": 1600, "max_pixels": 2000000}
+  }
+}
+```
+
+Choose one image-capable `reader` or `generator` that accepts explicit
+instructions. Pin Antfly models with `@<revision>`. For an external provider,
+use its normal model name and set `ocr.caption_revision` to the 40- or
+64-character lowercase hex revision of the deployment. This records your
+declared revision. Antfly cannot verify a remote deployment's weights.
+
+Choose `ocr.caption_format` according to the model's output capabilities.
+
+- `grounding` (reader default) requests native image grounding, as supported
+  by LightOnOCR-3.
+- `regions` (generator default) requests descriptions with normalized boxes.
+  Readers that follow the same instructions can use it too.
+- `page` accepts one whole-page description prefixed with `CAPTION:` or
+  `NONE` for abstention. The full-page box identifies the source page.
+  It conveys no object location.
+
+Upgrade every replica before staging visual descriptions. The first
+caption catalog raises the replicated artifact protocol for that group.
+Removing the caption producer does not lower the protocol.
+
+This mode sets the prompt and requires a single explicit PDF route.
+Set `execution.batch_items`
+and `execution.max_output_tokens_per_item` on the new artifact to bound
+each batch. Each producer schedules its own reads.
+
+Pages with possible non-text artwork qualify even when embedded text is
+good. Text-only pages can skip inference. A page may yield up to eight
+descriptions, each up to 2048 bytes. Printed text and printed captions
+stay in the literal pipeline. Inspect `provenance.method` for
+`visual_description`, `visual_page_description`, `visual_skipped`, `visual_abstained` or `visual_failed`.
+The generated text has byte spans and PDF boxes in `provenance.text_regions`.
+Verify any match against the source page before using it as evidence.
+
 For raw image requests, LightOnOCR’s default transcription mode can recognize a
 leading ruled table on an opaque, lossless PNG or simple lossless WebP. For a
 verified grid, `/read` returns the row and column counts in `data[].tables`.

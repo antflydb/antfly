@@ -117,6 +117,9 @@ pub const Ops = struct {
     pub fn box(doc: *c.Document, page: usize) !c.Box {
         return reader(doc).value.extractPageBox(page);
     }
+    pub fn visuals(doc: *c.Document, page: usize) !bool {
+        return reader(doc).value.pageMayHaveVisuals(page);
+    }
     pub fn rotation(doc: *c.Document, page: usize) !?i32 {
         return reader(doc).value.extractPageRotation(page);
     }

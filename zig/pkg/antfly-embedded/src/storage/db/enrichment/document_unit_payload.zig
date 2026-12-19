@@ -131,7 +131,7 @@ pub fn decodeAlloc(alloc: Allocator, raw: []const u8, expected: Identity) !Owned
     inline for (@typeInfo(extraction.Unit).@"struct".field_names, @typeInfo(extraction.Unit).@"struct".field_types, @typeInfo(extraction.Unit).@"struct".field_attrs) |reflected_name, field_type, field_attrs| {
         if (comptime std.mem.eql(u8, reflected_name, "tables_json")) {
             if (object.get("tables")) |tables| if (tables != .null) {
-                if (tables != .array or (version != .v7 and version != .v11)) return error.InvalidDocumentExtractionManifest;
+                if (tables != .array or (version != .v7 and version != .v8 and version != .v11)) return error.InvalidDocumentExtractionManifest;
                 unit.tables_json = try std.json.Stringify.valueAlloc(owned, tables, .{});
             };
             continue;
@@ -182,6 +182,12 @@ fn validateFormatMirrors(object: std.json.ObjectMap, provenance: std.json.Object
             std.mem.eql(u8, reflected_name, "text") or std.mem.eql(u8, reflected_name, "method") or
             std.mem.eql(u8, reflected_name, "char_start") or std.mem.eql(u8, reflected_name, "char_end") or std.mem.eql(u8, reflected_name, "transcript_spans");
         if (!excluded) {
+            if (comptime std.mem.eql(u8, reflected_name, "reader_model") or std.mem.eql(u8, reflected_name, "reader_revision")) {
+                if (format.get(reflected_name)) |item| {
+                    if (!matches(field_type, @field(unit, reflected_name), item)) return error.InvalidDocumentExtractionManifest;
+                } else if (@field(unit, reflected_name) != null) return error.InvalidDocumentExtractionManifest;
+                continue;
+            }
             if (comptime std.mem.eql(u8, reflected_name, "ocr_recovery")) {
                 if (format.get(reflected_name)) |item| {
                     if (!matches(field_type, unit.ocr_recovery, item)) return error.InvalidDocumentExtractionManifest;
@@ -259,6 +265,8 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
         .ocr_embedded_quality = unit.ocr_embedded_quality,
         .quality = quality,
         .ocr_output_quality = unit.ocr_output_quality,
+        .reader_model = unit.reader_model,
+        .reader_revision = unit.reader_revision,
         .ocr_recovery = unit.ocr_recovery,
         .ocr_confidence = unit.ocr_confidence,
         .ocr_bbox = unit.ocr_bbox,
@@ -289,6 +297,8 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
             .ocr_embedded_quality = unit.ocr_embedded_quality,
             .quality = quality,
             .ocr_output_quality = unit.ocr_output_quality,
+            .reader_model = unit.reader_model,
+            .reader_revision = unit.reader_revision,
             .ocr_recovery = unit.ocr_recovery,
             .ocr_confidence = unit.ocr_confidence,
             .ocr_bbox = unit.ocr_bbox,
@@ -330,6 +340,8 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
                 .ocr_trigger_reasons = unit.ocr_trigger_reasons,
                 .ocr_embedded_quality = unit.ocr_embedded_quality,
                 .ocr_output_quality = unit.ocr_output_quality,
+                .reader_model = unit.reader_model,
+                .reader_revision = unit.reader_revision,
                 .ocr_recovery = unit.ocr_recovery,
                 .ocr_confidence = unit.ocr_confidence,
                 .ocr_bbox = unit.ocr_bbox,
@@ -599,4 +611,20 @@ test "OCR sampling persisted v5 refuses tampering unknown versions and unhashed 
         }
     };
     try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Check.run, .{});
+}
+
+test "visual descriptions bind the reader revision to the stored document unit payload" {
+    const a = std.testing.allocator;
+    var unit = extraction.Unit{ .unit_id = @constCast("page:1"), .unit_type = @constCast("page"), .method = @constCast("visual_page_description"), .text = @constCast("green rectangle"), .reader_model = @constCast("example/vision"), .reader_revision = @constCast("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") };
+    const fp = try fingerprints.fingerprintAlloc(a, unit);
+    defer a.free(fp);
+    try std.testing.expect(std.mem.startsWith(u8, fp, "duf8:"));
+    const raw = try encodeAlloc(a, "doc", "units", unit, fp, "input", "application/pdf", .{ .range_id = "range:0" });
+    defer a.free(raw);
+    var saved = try decodeAlloc(a, raw, .{ .document = "doc", .producer = "units", .unit = unit.unit_id });
+    defer saved.deinit();
+    try std.testing.expectEqualStrings(unit.reader_model.?, saved.unit.reader_model.?);
+    try std.testing.expectEqualStrings(unit.reader_revision.?, saved.unit.reader_revision.?);
+    unit.reader_revision = @constCast("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    try std.testing.expect(!try fingerprints.matchesPersistedFingerprint(a, unit, fp));
 }
