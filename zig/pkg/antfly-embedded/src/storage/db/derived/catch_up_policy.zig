@@ -152,6 +152,8 @@ pub fn isRecoverableAdmissionError(err: anyerror) bool {
         error.CapacityObservationStale,
         error.PostingWalTooLarge,
         error.PostingRowBackpressure,
+        error.PostingCheckpointInFlight,
+        error.PostingPublicationFenceBusy,
         error.StorageDescriptorPressure,
         error.ProcessFdQuotaExceeded,
         error.SystemFdQuotaExceeded,

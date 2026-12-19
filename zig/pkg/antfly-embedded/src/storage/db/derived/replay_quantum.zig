@@ -59,7 +59,7 @@ test "interactive scheduling makes progress under continuous pressure and drains
 // The builder still accepts an oversized first record as a single unit.
 pub const DenseApplyBudget = struct {
     const second = @import("std").time.ns_per_s;
-    const target = 3 * second;
+    pub const target = 3 * second;
     const hard = 8 * second;
     const floor = 256;
 

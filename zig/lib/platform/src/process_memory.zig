@@ -548,6 +548,25 @@ fn timevalNs(value: anytype) u64 {
     return seconds_ns +| microseconds_ns;
 }
 
+/// OS-attributed storage traffic, including all threads in this process.
+/// These counters exclude page-cache hits and can lag asynchronous writes.
+pub const DiskBytes = struct { read: u64, written: u64 };
+
+pub fn processDiskBytes() ?DiskBytes {
+    if (builtin.os.tag == .linux) {
+        var buf: [4096]u8 = undefined;
+        const data = readSmallLinuxFile("/proc/self/io", &buf) orelse return null;
+        return .{
+            .read = parseProcStatusBytes(data, "read_bytes:") orelse return null,
+            .written = parseProcStatusBytes(data, "write_bytes:") orelse return null,
+        };
+    }
+    if (builtin.os.tag != .macos) return null;
+    var info: darwin.rusage_info_current = std.mem.zeroes(darwin.rusage_info_current);
+    if (darwin.proc_pid_rusage(darwin.getpid(), darwin.RUSAGE_INFO_CURRENT, @ptrCast(&info)) != 0) return null;
+    return .{ .read = info.ri_diskio_bytesread, .written = info.ri_diskio_byteswritten };
+}
+
 /// Low-overhead OS memory-pressure sample for hot qualification loops. This
 /// intentionally excludes allocator-zone enumeration, which is expensive and
 /// can double-count allocations when zones overlap.
