@@ -758,6 +758,36 @@ wrote more bytes in both shared-document trials. These observations leave
 contention performance open. Neither the local interruption times nor the
 sampled resource costs establish multi-host capacity.
 
+#### December 19 repeat after the HTTP listener change
+
+A [second 16-trial run](results/hosted-paired-failover-2026-12-19-repeat-macos-arm64.jsonl)
+used the same profiles and reversed order on the same macOS arm64 host.
+All trials passed cold verification with stripped ReleaseFast executable
+`2c70441511cd2c55cb0c5213ab92f16bdf61f1d5ae97011a2c828b9193a926c1`.
+
+| Profile and metric | Raft | QuePaxa |
+| --- | ---: | ---: |
+| Independent documents, mixed operations/s | 715, 679 | 819, 813 |
+| Independent documents, update p99 (ms) | 49, 55 | 65, 60 |
+| Independent documents, strong read p99 (ms) | 47, 55 | 37, 35 |
+| Independent documents, sampled peak cluster RSS (MiB) | 1,531, 1,547 | 2,862, 2,672 |
+| Shared document, mixed operations/s | 697, 661 | 303, 389 |
+| Shared document, update p99 (ms) | 49, 55 | 138, 109 |
+| Shared document, strong read p99 (ms) | 54, 53 | 27, 40 |
+| Metadata voter loss, first new catalog commit (ms) | 3,380, 4,453 | 38, 24 |
+| Data voter loss, acknowledged writes/s | 84, 69 | 398, 194 |
+| Data voter loss, first new write acknowledgment (ms) | 3,103, 4,539 | 24, 18 |
+| Data voter loss, longest acknowledgment gap (ms) | 3,103, 4,539 | 25, 1,069 |
+| Data voter loss, acknowledged write p99 (ms) | 130, 118 | 73, 1,289 |
+
+The second QuePaxa data fault trial had a 1,069 ms gap despite acknowledging
+a new write 18 ms after the fault. Keep both interruption measures. The
+shared-document workload also exercises a different queue path. The
+[QuePaxa row batch](../../pkg/antfly/src/data/quepaxa_table.zig) stops at a
+repeated document key. Any optimization that groups those commands must
+preserve their order, individual outcomes and counter visibility. The
+measurements alone do not isolate the cost of that check.
+
 #### Paired ReleaseFast results on macOS arm64, December 18
 
 The [12 individual trials](results/hosted-paired-failover-2026-12-18-macos-arm64.jsonl) used
