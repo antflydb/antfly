@@ -394,6 +394,25 @@ A second search after an ACL withdrawal and a record revision took 2.38
 seconds. These measurements cover the published collection path. The
 bounded primary document query has a different size limit and cost.
 
+At [b5b1f1b4ed](https://github.com/antflydb/antfly/commit/b5b1f1b4ed2f8da57b35e070c48e919978c57990)
+the local cluster ran three metadata and three data processes with six
+clients and 10,000 tenants. Every response matched the expected tenant.
+Mounted integration tests shared the host during the sweep.
+
+| Workload | Reads | Retries | Reads/s | Overall p99 | Endpoint p99 in ms |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Uniform | 10,000 | 0 | 109.0 | 111.0 ms | 113.1, 116.1, 102.3 |
+| Skewed | 20,000 | 0 | 114.5 | 106.1 ms | 108.3, 107.0, 101.8 |
+
+These rates describe SELECT workloads. The separate correctness test ran
+a job with one tenant slot, changed the source during a one-key page copy,
+executed a joined UPDATE, replayed a delete and repeated cutover. It checked
+both tables after the handoff and replaced the credential grant without
+changing its application revision. The mounted SDK test also sealed a
+legacy source, resumed the sealed plan and confirmed that a direct write
+was denied. VOPR replayed all 24 modeled orderings of the two worker
+attempts, cancellation and cutover followed by recovery.
+
 ## Design references
 
 - [PostgreSQL row security](https://www.postgresql.org/docs/current/ddl-rowsecurity.html)
