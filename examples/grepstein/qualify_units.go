@@ -74,7 +74,7 @@ func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, s
 			body["fields"] = []string{"provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
 		}
 		if profile.Evidence == pdfPageEvidence && unitsArtifact != corpusUnits && export == nil {
-			body["fields"] = []string{"text", "provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
+			body["fields"] = []string{"text", "provenance.method", "provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
 		}
 		if cursor != nil {
 			body["search_after"] = cursor
@@ -115,6 +115,7 @@ func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, s
 								} `json:"quality"`
 								Model           string `json:"reader_model"`
 								Revision        string `json:"reader_revision"`
+								Method          string `json:"method"`
 								Status          string `json:"extraction_status"`
 								Page            int    `json:"page_number"`
 								Source          string `json:"source_url"`
@@ -192,6 +193,9 @@ func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, s
 					return 0, fmt.Errorf("%s: incomplete extraction on PDF page %d", id, units+1)
 				}
 				if unitsArtifact != corpusUnits {
+					if unit.Provenance.Method == "ocr_photo_candidate" && !literalStamp.MatchString(strings.TrimSpace(text)) {
+						return 0, fmt.Errorf("%s: unverified photo candidate on page %d", id, units+1)
+					}
 					if err := candidateEvidence(id, units+1, text); err != nil {
 						return 0, err
 					}
@@ -253,7 +257,8 @@ func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, s
 // consistency check only and is never used to manufacture searchable text.
 var stampedWindow = regexp.MustCompile(`^doj-[0-9]+:EFTA([0-9]{8})\.pdf:p([0-9]{7})$`)
 var pageStamp = regexp.MustCompile(`\bEFTA[0-9]{8}\b`)
-var figureMarkup = regexp.MustCompile(`(?i)</?figure\b`)
+var literalStamp = regexp.MustCompile(`^[A-Z]{2,10}[0-9]{6,30}$`)
+var figureMarkup = regexp.MustCompile(`(?i)</?figure\b|!\[image(:| (description:|of |[0-9]))`)
 
 func candidateEvidence(id string, page int, text string) error {
 	if figureMarkup.MatchString(text) {

@@ -78,8 +78,21 @@ pub const Projection = struct {
     }
 };
 
+fn nextMarker(text: []const u8) ?usize {
+    for (text, 0..) |c, i| switch (c) {
+        '!' => {
+            if (!std.ascii.startsWithIgnoreCase(text[i..], "![image")) continue;
+            const tail = text[i + 7 ..];
+            if (std.mem.startsWith(u8, tail, ":") or std.ascii.startsWithIgnoreCase(tail, " description:") or std.ascii.startsWithIgnoreCase(tail, " of ") or (tail.len > 1 and tail[0] == ' ' and std.ascii.isDigit(tail[1]))) return i;
+        },
+        '<' => if (std.ascii.startsWithIgnoreCase(text[i..], "<figure") or std.ascii.startsWithIgnoreCase(text[i..], "</figure")) return i,
+        else => {},
+    };
+    return null;
+}
+
 pub fn hasFigure(text: []const u8) bool {
-    return std.ascii.findIgnoreCase(text, "<figure") != null or std.ascii.findIgnoreCase(text, "</figure") != null;
+    return nextMarker(text) != null;
 }
 
 /// Only structured PDF OCR is projected. Native PDF text and explicit image
@@ -93,26 +106,47 @@ pub fn project(a: Allocator, native: []const u8, raw: []const u8) !?Projection {
     var prefix = raw.len;
     if (figure) {
         var rest = raw;
-        while (rest.len > 0) {
-            const start = std.ascii.findIgnoreCase(rest, "<figure") orelse rest.len;
-            const end = std.ascii.findIgnoreCase(rest, "</figure") orelse rest.len;
-            if (end < start) {
-                result.clearRetainingCapacity();
-                prefix = 0;
-                break;
-            }
-            if (start == rest.len) {
-                try result.appendSlice(a, rest);
-                break;
-            }
-            prefix = @min(prefix, start);
+        while (nextMarker(rest)) |start| {
+            prefix = @min(prefix, raw.len - rest.len + start);
             try result.appendSlice(a, rest[0..start]);
-            if (end == rest.len or !std.mem.startsWith(u8, rest[end + 8 ..], ">")) break;
-            const close = end - start;
-            if (std.ascii.findIgnoreCase(rest[start + 7 .. start + close], "<figure") != null) break;
-            rest = rest[start + close + 9 ..];
+            rest = rest[start..];
+            if (rest[0] == '!') {
+                const end = std.mem.indexOfScalar(u8, rest, ']') orelse {
+                    rest = "";
+                    break;
+                };
+                if (std.mem.indexOfScalar(u8, rest[2..end], '[') != null) {
+                    rest = "";
+                    break;
+                }
+                rest = rest[end + 1 ..];
+                if (std.mem.startsWith(u8, rest, "(")) {
+                    const target = std.mem.indexOfScalar(u8, rest, ')') orelse {
+                        rest = "";
+                        break;
+                    };
+                    rest = rest[target + 1 ..];
+                }
+            } else {
+                if (rest[1] == '/') {
+                    result.clearRetainingCapacity();
+                    prefix = 0;
+                    rest = "";
+                    break;
+                }
+                const end = std.ascii.findIgnoreCase(rest, "</figure>") orelse {
+                    rest = "";
+                    break;
+                };
+                if (std.ascii.findIgnoreCase(rest[7..end], "<figure") != null) {
+                    rest = "";
+                    break;
+                }
+                rest = rest[end + 9 ..];
+            }
             if (result.items.len != 0 and rest.len != 0) try result.append(a, '\n');
         }
+        try result.appendSlice(a, rest);
     }
     const text = if (figure) result.items else raw;
     const trimmed = std.mem.trimEnd(u8, text, &std.ascii.whitespace);

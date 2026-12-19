@@ -700,13 +700,12 @@ crops must corroborate the embedded text in reading order. Changing the
 recovery model changes the recipe identity.
 
 If the only embedded text is a stamped identifier, an alternate reader can
-use one of these calls for the whole page (`quality_retry`). The replacement
-must retain that identifier and add meaningful text, pass quality checks and
-preserve existing geometry. A failed attempt leaves the original failure in
-place. Pages with more embedded text still require band corroboration.
+use one of these calls for the whole page (`quality_retry`). Even a correct stamp
+cannot confirm other text on the page. The alternate output goes to review
+metadata and the original failure stays open for a verified correction. Pages with more embedded text still require band corroboration.
 
 For structured PDF OCR, Antfly excludes generated `<figure>` descriptions
-from literal text. Inspect `pdf_evidence` in the unit's `ocr_output_quality`
+and Markdown image descriptions from literal text. Inspect `pdf_evidence` in the unit's `ocr_output_quality`
 JSON for the review flag and original reader response (up to 8192 bytes).
 If the native text has one standalone stamp, a matching final OCR stamp
 can recover a single lost leading zero or spaces splitting its prefix.
