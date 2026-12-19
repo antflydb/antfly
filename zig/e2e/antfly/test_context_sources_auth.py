@@ -3746,3 +3746,108 @@ def test_retrieval_rechecks_grant_after_model_call(
     fresh = run()
     assert fresh.status_code == 200, (fresh.text, echo_generator.errors)
     assert fresh.json()["generation"] == answer
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("derived_artifact_auth_api", ["encrypted-raft"], indirect=True)
+def test_lineage_wait_loses_admission_across_regrant(
+    derived_artifact_auth_api: AuthApi,
+    echo_generator,  # noqa: F811
+    monkeypatch,
+):
+    """A timeout and a completed refresh both carry private source identifiers."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    api = derived_artifact_auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    for name in ("orgs", "people"):
+        api.create_table(name, {"num_shards": 1})
+    _create_user(api, "observer", [("people", "read"), ("orgs", "read")])
+    source = "org-confidential"
+    initial = "Original private organization"
+    updated = "Replacement private organization"
+    api.batch_write(
+        "orgs", {"inserts": {source: {"title": initial}}, "sync_level": "full_index"}
+    )
+    api.put(
+        "/tables/people/artifacts/brief/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "org": {
+                    "document": {"table": "orgs", "key_from": "/ref"},
+                    "fields": ["title"],
+                }
+            },
+        ),
+    )
+    api.batch_write(
+        "people",
+        {
+            "inserts": {"person": {"body": "subject", "ref": source}},
+            "sync_level": "enrichments",
+        },
+    )
+    assert _wait_until(
+        _statement_containing(api, "people", "person", "brief", initial), timeout=60
+    )
+    path = api.url + "/tables/people/documents/person/artifacts/brief/dependencies"
+
+    def dependencies(wait_ms):
+        return requests.get(
+            path,
+            auth=("observer", "observer"),
+            params={"freshness": "require_current", "wait_timeout_ms": wait_ms},
+            timeout=30,
+        )
+
+    fresh = dependencies(5000)
+    assert fresh.status_code == 200 and source in fresh.text, fresh.text
+    started = threading.Event()
+    resume = threading.Event()
+    reply = echo_generator.reply
+
+    def pause_refresh(body):
+        response = reply(body)
+        if updated.encode() in response:
+            started.set()
+            assert resume.wait(30), "refresh never released"
+        return response
+
+    monkeypatch.setattr(echo_generator, "reply", pause_refresh)
+    permissions = "/auth/v1/users/observer/permissions"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            api.batch_write(
+                "orgs",
+                {"inserts": {source: {"title": updated}}, "sync_level": "full_index"},
+            )
+            assert started.wait(45), echo_generator.errors
+            short = pool.submit(dependencies, 3000)
+            long = pool.submit(dependencies, 20000)
+            # A separate short poll must observe the stale dependency before
+            # changing grants. Keep the generator blocked until the first
+            # in-flight request would have returned a timeout with lineage.
+            pending = dependencies(500)
+            assert pending.status_code == 409 and source in pending.text, pending.text
+            assert not short.done() and not long.done()
+            removed = api.request_raw(
+                "DELETE", permissions + "?resource=orgs&resourceType=table"
+            )
+            assert removed.status_code == 204, removed.text
+            assert dependencies(0).status_code == 403
+            api.post(
+                permissions,
+                {"resource": "orgs", "resource_type": "table", "type": "read"},
+            )
+            assert dependencies(0).status_code == 409
+            denied = short.result(timeout=10)
+            assert denied.status_code == 403 and source not in denied.text, denied.text
+            assert not long.done()
+        finally:
+            resume.set()
+        denied = long.result(timeout=25)
+        assert denied.status_code == 403 and source not in denied.text, denied.text
+    fresh = dependencies(5000)
+    assert fresh.status_code == 200 and source in fresh.text, fresh.text
+    assert not echo_generator.errors

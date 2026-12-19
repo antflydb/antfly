@@ -7260,6 +7260,12 @@ current result and a timeout can name source documents. If authorization
 changed, either result becomes HTTP 403 without the source names. This
 check cannot retract a response already handed to the transport.
 
+The [encrypted Raft lineage test](e2e/antfly/test_context_sources_auth.py)
+pauses generation while two dependency requests wait for fresh data.
+After revoking and restoring the observer's source grant, both the timeout
+and the completed refresh return HTTP 403 without the source ID. A new
+request with the restored grant returns the updated lineage.
+
 Use [revoke_cluster_access.py](../scripts/revoke_cluster_access.py) with
 Python and Requests to remove one direct assignment on every listed
 coordinator. Supply the password through `ANTFLY_POLICY_ADMIN_PASSWORD`
