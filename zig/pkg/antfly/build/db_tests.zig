@@ -201,6 +201,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db full text repair yields resumes after reopen",
             "index repair resumes promptly only for runnable material progress",
             "storage owner reports a resumable full text repair page",
+            "storage owner reports targeted text replay",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });

@@ -2300,7 +2300,43 @@ pub fn repairStorageKernelOwnerDb(
         .repair_pending
     else
         .complete;
+    // Finishing the durable build intent does not cover writes committed
+    // during that build. Keep the schema scheduler polling until the local
+    // text projection catches up. Re-arm even an unchanged worker target
+    // after a dependency wait, without blocking under the owner lease.
+    if (result.state == .complete and advance_index_repair) {
+        if (target_index_name) |name| {
+            const entry = db.core.textIndexEntry(name) orelse return result;
+            if (entry.source_artifact_names.len != 0 or entry.chunk_name != null) return result;
+            const resident = db.executor.appliedSequence(name) orelse return result;
+            const applied = @max(resident, try db.core.loadAppliedSequence(alloc, name));
+            const target = try db.managedIndexReplayTargetSequence(alloc, name, .full_text, applied);
+            if (target > applied) {
+                db.executor.notifyIndexes(target, &.{name});
+                result.state = .repair_pending;
+            }
+        }
+    }
     return result;
+}
+
+test "storage owner reports targeted text replay after the build intent retires" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/replay-owner", .{tmp.sub_path});
+    defer alloc.free(path);
+    var db = try db_mod.DB.open(alloc, path, .{ .executor = .{ .backend = .manual }, .start_optional_runtime_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    const name = "full_text_index_v1";
+    try db.addIndex(.{ .name = name, .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"text\":\"late\"}" }}, .sync_level = .write });
+    const pending = try repairStorageKernelOwnerDb(alloc, &db, name, true, .{});
+    try std.testing.expectEqual(.repair_pending, pending.state);
+    try std.testing.expectEqual(0, pending.repair_attempted);
+    try db.runDerivedUntilTargets(db.core.nextDerivedSequence(), &.{name});
+    const done = try repairStorageKernelOwnerDb(alloc, &db, name, true, .{});
+    try std.testing.expectEqual(.complete, done.state);
 }
 
 test "storage owner reports a resumable full text repair page as pending work" {

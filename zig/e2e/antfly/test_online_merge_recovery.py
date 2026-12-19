@@ -64,6 +64,14 @@ def _schema_progress_debug(cluster):
                             index.get("backfill_active"),
                             index.get("replay_applied_sequence"),
                             index.get("replay_target_sequence"),
+                            {
+                                key: value
+                                for key, value in index.items()
+                                if key.startswith(
+                                    ("index_repair_", "projection_checkpoint_")
+                                )
+                                and value
+                            },
                         )
                         for index in status.get("indexes", [])[:8]
                     ],
