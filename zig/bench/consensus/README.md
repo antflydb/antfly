@@ -701,7 +701,12 @@ The contended profile adds `--mixed-contended` to the steady command. All
 and a writer-specific counter together, then sets the writer ID and search
 label. Each strong read must include the client's latest increment, preserve
 every contribution that client has seen, and match the sum and last writer's
-label. Both cold data voters must recover exactly 25 increments per writer
+label. After timing ends, the checker orders all snapshots by total count
+and verifies that the 400 increments and 400 reads admit a single order
+consistent with their invocation and response times. It checks the indexed
+last writer at each prefix. This covers the counter history only. Catalog
+operations and index queries are checked separately.
+Both cold data voters must recover exactly 25 increments per writer
 and the final index entries. The extra fields add work, so compare backends
 within this profile. The independent workload still uses one document per
 client.

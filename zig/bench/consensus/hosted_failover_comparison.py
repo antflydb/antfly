@@ -109,6 +109,7 @@ def verify(rows, engine, profile):
         and measured["catalog_creates"]["count"] == 16
         and measured["catalog_creates"]["verified_exact_receipt"]
         and measured["writers_per_key"] == (16 if profile == "contended" else 1)
+        and measured["counter_history_verified"] == (profile == "contended")
         and data["recovered_counters"] == (1 if profile == "contended" else 16)
         and data["verified_increments"] == 400
         and data["verified_voters"] == 2

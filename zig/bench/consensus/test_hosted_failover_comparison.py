@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from hosted_catalog_recovery import ContendedCounter
+from hosted_catalog_recovery import ContendedCounter, check_counter_history
 from hosted_failover_comparison import PROFILES, arguments, retained_storage, verify
 
 
@@ -81,6 +81,25 @@ class ComparisonTests(unittest.TestCase):
             3,
             True,
         )
+
+    def test_counter_snapshots_must_share_one_real_time_order(self):
+        a = ((1, 3), (4, 9), (1, 0), 0)
+        b = ((2, 5), (6, 7), (1, 1), 1)
+        check_counter_history([[a], [b]])
+        check_counter_history([[(a[0], a[1], b[2], 1)], [b]])
+        for other in (
+            (b[0], b[1], (0, 1), 1),  # incompatible snapshots
+            (b[0], b[1], b[2], 0),  # writer zero was already visible
+            ((2, 3), b[1], b[2], 1),  # missing completed increment
+        ):
+            with self.subTest(other=other), self.assertRaises(AssertionError):
+                check_counter_history([[a], [other]])
+        with self.assertRaises(AssertionError):
+            check_counter_history([[(a[0], a[1], b[2], 0)], [b]])
+        with self.assertRaises(AssertionError):
+            check_counter_history(
+                [[((1, 2), (5, 6), b[2], 0)], [((3, 4), b[1], b[2], 0)]]
+            )
 
     def test_ambiguous_writes_cannot_replace_missing_acknowledgements(self):
         measured = {

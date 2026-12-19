@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from graphlib import CycleError, TopologicalSorter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import groupby
 from pathlib import Path
 from threading import Barrier, BoundedSemaphore, Event, Lock, Thread
 from urllib.parse import quote, urlsplit
@@ -249,6 +250,44 @@ REQUEST_DISPATCH_UNAVAILABLE = (
 )
 
 
+def check_counter_history(histories):
+    """Find a linearization of alternating increments and strong reads.
+
+    Each read fixes a prefix of every writer. Sort by total count to recover
+    the order of distinct snapshots. Within one prefix, independent operations
+    can run at their earliest possible time. Only the indexed last writer must
+    follow all other newly visible increments.
+    """
+    previous = [0] * len(histories)
+    earliest = 0
+    reads = sorted(
+        (sum(vector), vector, last, read)
+        for history in histories
+        for _, read, vector, last in history
+    )
+    for total, group in groupby(reads, key=lambda row: row[0]):
+        same = list(group)
+        _, current, last, _ = same[0]
+        assert all(row[1:3] == (current, last) for row in same), same
+        pending = {}
+        for writer, (old, new) in enumerate(zip(previous, current, strict=True)):
+            # Each client reads before starting its next increment.
+            assert old <= new <= old + 1, (previous, current)
+            if old < new:
+                pending[writer] = histories[writer][old][0]
+        final = []
+        if last is not None:
+            assert last in pending, (previous, current, last)
+            final.append(pending.pop(last))
+        for phase in (pending.values(), final, [row[3] for row in same]):
+            boundary = earliest
+            for start, finish in phase:
+                assert max(start, boundary) <= finish, (total, boundary, start, finish)
+                earliest = max(earliest, start)
+        previous = current
+    assert list(previous) == [len(history) for history in histories], previous
+
+
 class ContendedCounter:
     """Track every contributor seen by one reader of the shared document."""
 
@@ -256,6 +295,7 @@ class ContendedCounter:
         self.previous = [0] * clients
         self.iterations = iterations
         self.writer = writer
+        self.last = None
 
     def check(self, document, count, indexed):
         current = [document[f"writer_{i}"] for i in range(len(self.previous))]
@@ -275,6 +315,7 @@ class ContendedCounter:
             assert type(last) is int and 0 <= last < len(current), document
             assert not count or current[last] > 0, document
             assert document["label"] == mixed_index_label(current[last]), document
+            self.last = last
         self.previous = current
 
 
@@ -1166,6 +1207,7 @@ def measure_public_mixed_rows(
 
         writes = []
         update_windows = []
+        history = []
         reads = []
         write_retries = Counter()
         read_retries = Counter()
@@ -1196,7 +1238,17 @@ def measure_public_mixed_rows(
                     counter=counter,
                 )
             )
-            reads.append(time.monotonic_ns() - begin)
+            read_end = time.monotonic_ns()
+            reads.append(read_end - begin)
+            if contended:
+                history.append(
+                    (
+                        (finished - writes[-1], finished),
+                        (begin, read_end),
+                        tuple(counter.previous),
+                        counter.last,
+                    )
+                )
             if row_lifecycle:
                 document = {"count": count}
                 if indexed:
@@ -1233,6 +1285,7 @@ def measure_public_mixed_rows(
             "write_retries": write_retries,
             "read_retries": read_retries,
             "update_windows": update_windows,
+            "history": history,
         }
 
     first_index = quepaxa_applied_index(checkpoint) if checkpoint else None
@@ -1274,6 +1327,8 @@ def measure_public_mixed_rows(
         if fault is not None:
             catalog_fault = fault
     elapsed = data_finished - begin
+    if contended:
+        check_counter_history([result["history"] for result in results])
     slots = (
         {"applied_slots": quepaxa_applied_index(checkpoint) - first_index}
         if checkpoint
@@ -1366,6 +1421,7 @@ def measure_public_mixed_rows(
                 "clients": clients,
                 "pairs_per_client": iterations,
                 "writers_per_key": clients if contended else 1,
+                "counter_history_verified": contended,
                 "write_admission_limit_override": write_admission_limit,
                 "read_concurrency_limit": read_concurrency,
                 "read_voters": len(readers),
