@@ -112,6 +112,7 @@ def observe_lifecycle(
     clock=time.monotonic,
     sleep=time.sleep,
     limit=300,
+    digest=None,
 ):
     start = clock()
     first = sample()
@@ -129,6 +130,11 @@ def observe_lifecycle(
     times = {}
     result.update(outcome="pending", windows=[], changed=0)
     while True:
+        # Saving and sleeping can consume the remainder of the budget.
+        # Never start a fresh inventory and query wave after the deadline.
+        if clock() - start >= limit:
+            result["outcome"] = "deadline"
+            break
         before = view()
         footprint = files()
         readings = []
@@ -136,6 +142,8 @@ def observe_lifecycle(
             began = clock()
             rank = query(i)
             readings.append((clock() - began) * 1000)
+            if digest is not None:
+                rank = digest(rank)
             if i == len(ranks):
                 ranks.append(rank)
             elif ranks[i] != rank:
@@ -174,7 +182,7 @@ def observe_lifecycle(
             )
             break
         previous = key
-        sleep(min(5, limit - elapsed))
+        sleep(max(0, min(5, limit - (clock() - start))))
     result["latency_ms"] = {k: summary(v) for k, v in times.items()}
     result["io"] = difference(first, sample())
     save()

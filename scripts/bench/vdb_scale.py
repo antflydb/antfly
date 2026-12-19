@@ -2397,11 +2397,12 @@ def run(a):
             retirement.observe_lifecycle(
                 lambda: replacement_boundary(status("replacement"), a.rows),
                 lambda: retirement.inventory(run_cmd, name),
-                lambda i: ranking_digest(search("replacement", q[i][0])),
+                lambda i: search("replacement", q[i][0]),
                 sample,
                 device_difference,
                 save,
                 lifecycle,
+                digest=ranking_digest,
             )
         validation_start = clock()
         receipt["warm_after"] = warm()
