@@ -16,3 +16,6 @@
 
 !examples/grepstein/admin.js
 !examples/grepstein/review.js
+
+!examples/grepstein/public.html
+!examples/grepstein/public.js

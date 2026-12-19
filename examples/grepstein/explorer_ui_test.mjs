@@ -536,3 +536,43 @@ test("local and admin paging honors submitted search and latest continuation", a
     assert.ok(named(f.results, "Previous"));
   }
 });
+
+test("public evidence preserves native Unicode byte offsets and verifiable agent citations", async () => {
+  const doc = hit("source", [{page_number:2}], {page_start:10});
+  doc._source.version="pinned";
+  doc.hierarchy.matches[0]._source.text="α flight";
+  doc.hierarchy.matches[0]._highlights={text:[{offset:0,text:"α flight",spans:[{start:3,end:9}]}]};
+  let copied;
+  const f=fixture(async()=>reply({hits:[doc]}),{grepsteinPlatform:"https://platform.grepstein.io",TextEncoder,TextDecoder,navigator:{clipboard:{writeText(value){copied=value;}}}});
+  await flush();
+  await f.submit();
+  assert.equal(descendants(f.results).find(x=>x.tagName==="mark").textContent,"flight");
+  await named(f.results,"Copy for agent").onclick();
+  assert.ok(copied.includes('"page": 11'));
+  assert.ok(copied.includes("version=pinned#page=11"));
+});
+
+test("release partitions render a bounded page with navigable checksums", async () => {
+  const main = new Element(), notice = new Element();
+  const document = {querySelector: id => id === "#research" ? main : notice,
+    createElement: tag => Object.assign(new Element(tag), {dataset:{}})};
+  const files = Array.from({length: 101}, (_, i) => ({name:"docs-"+i+".parquet", bytes:i, sha256:"digest"+i}));
+  const id = "2026-12-18.1";
+  const fetch = async url => reply(url.endsWith("/releases.json") ? {latest:id,releases:[id]} :
+    {notes:"Snapshot",coverage:{collections:[]},files});
+  vm.runInNewContext(readFileSync(new URL("./public.js", import.meta.url),"utf8"),
+    {document,location:{pathname:"/datasets"},fetch});
+  await flush();
+  const panel = main.children.find(n => n.tagName === "details");
+  await panel.ontoggle();
+  const rows = () => descendants(panel).filter(n => n.tagName === "li");
+  const [prev,next] = panel.children.filter(n => n.tagName === "button");
+  assert.equal(rows().length,50);
+  next.onclick();
+  next.onclick();
+  assert.equal(rows().length,1);
+  assert.match(text(panel),/digest100/);
+  assert.equal(next.disabled,true);
+  prev.onclick();
+  assert.match(text(rows()[0]),/digest50/);
+});
