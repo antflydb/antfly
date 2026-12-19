@@ -396,6 +396,7 @@ from .document_extraction_config_route_preset import DocumentExtractionConfigRou
 from .document_extraction_native_text_config import DocumentExtractionNativeTextConfig
 from .document_extraction_native_text_config_policy import DocumentExtractionNativeTextConfigPolicy
 from .document_extraction_ocr_config import DocumentExtractionOcrConfig
+from .document_extraction_ocr_config_caption_format import DocumentExtractionOcrConfigCaptionFormat
 from .document_extraction_ocr_config_mode import DocumentExtractionOcrConfigMode
 from .document_extraction_reader_config import DocumentExtractionReaderConfig
 from .document_extraction_reader_config_provider import DocumentExtractionReaderConfigProvider
@@ -3130,6 +3131,7 @@ __all__ = (
     "DocumentExtractionNativeTextConfig",
     "DocumentExtractionNativeTextConfigPolicy",
     "DocumentExtractionOcrConfig",
+    "DocumentExtractionOcrConfigCaptionFormat",
     "DocumentExtractionOcrConfigMode",
     "DocumentExtractionReaderConfig",
     "DocumentExtractionReaderConfigProvider",

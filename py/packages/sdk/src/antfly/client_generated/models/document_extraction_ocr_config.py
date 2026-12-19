@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
+from ..models.document_extraction_ocr_config_caption_format import DocumentExtractionOcrConfigCaptionFormat
 from ..models.document_extraction_ocr_config_mode import DocumentExtractionOcrConfigMode
 from ..types import UNSET, Unset
 
@@ -30,7 +31,14 @@ class DocumentExtractionOcrConfig:
             generator (GeneratorConfig | Unset): A unified configuration for a generative AI provider.
                  Example: {'provider': 'openai', 'model': 'gpt-4.1', 'temperature': 0.7, 'max_tokens': 2048}.
             mode (DocumentExtractionOcrConfigMode | Unset): `auto` reads PDF pages whose native text fails
-                `native_text.quality`, and images. `always` reads every page. Default: DocumentExtractionOcrConfigMode.AUTO.
+                `native_text.quality`, and images. `always` reads every page. `visual_descriptions` produces only generated
+                visual descriptions in a separate PDF-only artifact. Requires explicit_only routing and an image-capable reader
+                or generator. Omit prompt and OCR recovery options. Default: DocumentExtractionOcrConfigMode.AUTO.
+            caption_format (DocumentExtractionOcrConfigCaptionFormat | Unset): Visual descriptions only. Reader-native
+                grounding (reader default), prompted image blocks (generator default), or a prompted whole-page caption without
+                inferred object coordinates.
+            caption_revision (str | Unset): Operator-declared revision of an external vision deployment. Required for
+                external captions. Antfly models use the immutable model reference instead.
             prompt (str | Unset): Overrides the OCR prompt. Omit it to let the reader run its own OCR task. Apple readers
                 reject prompts.
             render (DocumentExtractionRenderConfig | Unset): How PDF pages are rasterized for OCR.
@@ -45,6 +53,8 @@ class DocumentExtractionOcrConfig:
     reader: DocumentExtractionReaderConfig | Unset = UNSET
     generator: GeneratorConfig | Unset = UNSET
     mode: DocumentExtractionOcrConfigMode | Unset = DocumentExtractionOcrConfigMode.AUTO
+    caption_format: DocumentExtractionOcrConfigCaptionFormat | Unset = UNSET
+    caption_revision: str | Unset = UNSET
     prompt: str | Unset = UNSET
     render: DocumentExtractionRenderConfig | Unset = UNSET
     quality: DocumentExtractionTextQualityConfig | Unset = UNSET
@@ -63,6 +73,12 @@ class DocumentExtractionOcrConfig:
         mode: str | Unset = UNSET
         if not isinstance(self.mode, Unset):
             mode = self.mode.value
+
+        caption_format: str | Unset = UNSET
+        if not isinstance(self.caption_format, Unset):
+            caption_format = self.caption_format.value
+
+        caption_revision = self.caption_revision
 
         prompt = self.prompt
 
@@ -85,6 +101,10 @@ class DocumentExtractionOcrConfig:
             field_dict["generator"] = generator
         if mode is not UNSET:
             field_dict["mode"] = mode
+        if caption_format is not UNSET:
+            field_dict["caption_format"] = caption_format
+        if caption_revision is not UNSET:
+            field_dict["caption_revision"] = caption_revision
         if prompt is not UNSET:
             field_dict["prompt"] = prompt
         if render is not UNSET:
@@ -125,6 +145,15 @@ class DocumentExtractionOcrConfig:
         else:
             mode = DocumentExtractionOcrConfigMode(_mode)
 
+        _caption_format = d.pop("caption_format", UNSET)
+        caption_format: DocumentExtractionOcrConfigCaptionFormat | Unset
+        if isinstance(_caption_format, Unset):
+            caption_format = UNSET
+        else:
+            caption_format = DocumentExtractionOcrConfigCaptionFormat(_caption_format)
+
+        caption_revision = d.pop("caption_revision", UNSET)
+
         prompt = d.pop("prompt", UNSET)
 
         _render = d.pop("render", UNSET)
@@ -147,6 +176,8 @@ class DocumentExtractionOcrConfig:
             reader=reader,
             generator=generator,
             mode=mode,
+            caption_format=caption_format,
+            caption_revision=caption_revision,
             prompt=prompt,
             render=render,
             quality=quality,

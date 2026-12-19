@@ -1390,7 +1390,7 @@ migrate_pdf v1 restore --idempotency-key initial-v1
 # In the existing collection list, update only the selected PDF binding.
 export GREPSTEIN_COLLECTIONS="$(jq -ce --arg table "$PDF_TABLE" '
   if any(.[]; .profile == "pdf" and .table == $table)
-  then map(if .table == $table then .text_index = "document_search" else . end)
+  then map(if .profile == "pdf" and .table == $table then .text_index = "document_search" else . end)
   else error("missing PDF binding") end' <<< "$GREPSTEIN_COLLECTIONS")"
 # Deploy this collection list to the compatible explorer and verify both
 # PDF and audio searches before continuing. An export only affects this shell.
@@ -1450,6 +1450,69 @@ migrate_pdf v1 restore --expected-index document_text_v2 --idempotency-key rollb
 
 Use fresh idempotency keys for distinct changes. Reuse a key only for the same
 request. No migration action deletes artifacts or indexes.
+
+### Search generated PDF descriptions
+
+Keep literal search on its existing index. Use the `migrate_pdf` helper above
+to create a second, independently versioned pipeline. Choose one of these
+staging commands per version. The first two resolve the supplied reader pins
+at staging time. The third uses a dedicated vision generator.
+
+```bash
+migrate_pdf captions_primary stage --caption-model primary --reader-config migration-reader.example.json
+migrate_pdf captions_v1 stage --caption-model recovery \
+  --recovery-model lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a
+migrate_pdf captions_gemma stage \
+  --caption-model "google/gemma-4-E4B-it:safetensors@${GEMMA_REVISION:?set the immutable model revision}" \
+  --caption-tokens 1024
+```
+
+Primary and recovery select readers. A named model defaults to a generator.
+Use `--caption-executor reader` for another reader. Select `--caption-format
+grounding` for native reader grounding, `regions` for prompted boxes, or
+`page` for a whole-page description without localized evidence. For example,
+to use a hosted image generator with server-configured credentials, pass
+`--caption-provider openai --caption-model "$MODEL" --caption-revision "$REVISION" --caption-format page`.
+Record the deployment's immutable 40- or 64-digit lowercase hex revision.
+Use the native artifact configuration for providers that require additional
+settings such as a project ID. Keep Antfly routing options off external requests.
+
+For remote Antfly inference, supply the matching `--inference-url` and
+`--inference-secret` at stage time. Include `--source-connection` for
+private sources. Confirm that the endpoint serves the selected pin.
+Grepstein renders at 150 dpi within 1600 pixels on the longer edge and
+2 megapixels, with one image per batch. The separate output allowance
+defaults to 1024 tokens per page and accepts 1–8192.
+
+```bash
+migrate_pdf captions_v1 start --batch-size 1 --to-key "${PILOT_LAST_KEY:?set an inclusive bound}"
+migrate_pdf captions_v1 advance --job "$JOB_ID"
+migrate_pdf captions_v1 status --job "$JOB_ID"
+```
+
+Use the returned job ID and repeat advances as for OCR. Inspect descriptions
+against the original photos and mixed pages. Check blank, redacted and
+table-only controls, unsupported claims, latency and cost. After qualification
+and approval, run a full bounded job without key bounds. On the sealed corpus,
+run `migrate_pdf captions_v1 attach` and then `migrate_pdf captions_v1 validate`.
+Check the captioned, skipped and abstained counts alongside failures.
+
+Add a binding after the existing PDF entry in `GREPSTEIN_COLLECTIONS`, using
+the same table. For example, for a table named `docs` use
+
+```json
+[
+  {"id":"pdf","label":"Documents","table":"docs","profile":"pdf","text_index":"document_search"},
+  {"id":"visual","label":"Generated descriptions","table":"docs","profile":"captions","text_index":"document_text_captions_v1"}
+]
+```
+
+Select `visual` in Explorer. For GrepAF use the separate
+`./grepstein grep` binding with `--pipeline captions_v1`. Treat these matches as
+leads and verify them against the cited page. To change models, qualify
+another caption version and switch only the caption binding. Restore the
+previous binding to roll back. Caption pipelines cannot promote or restore
+the literal alias.
 
 ### Inspect suspect transcriptions
 

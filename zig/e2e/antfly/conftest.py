@@ -1806,6 +1806,11 @@ class PdfOcrE2EServer:
         self._png_page_by_hash: dict[str, int] = {}
         self._png_hashes: set[str] = set()
         self.recovery_model: str | None = None
+        self.truncate_reads = False
+        self.generator_model: str | None = None
+        self.generator_calls = []
+        self.generator_text = "FOOTER"
+        self.generator_finish_reason = "stop"
         self.whole_page_text: str | None = None
         self.recovery_crop_text: str | None = None
         self.truncating_widths: set[int] = set()
@@ -1857,6 +1862,19 @@ class PdfOcrE2EServer:
                             }
                         }
                     }
+                    if outer.generator_model:
+                        reader = next(iter(catalog["readers"].values()))
+                        catalog["generators"] = {
+                            outer.generator_model: {
+                                "inputs": reader["inputs"],
+                                "inference_capabilities": {
+                                    **reader["inference_capabilities"],
+                                    "task": "generate",
+                                    "output": "generated_text",
+                                    "accepted_mime_types": ["text/plain", "image/png"],
+                                },
+                            }
+                        }
                     if outer.recovery_model:
                         readers = catalog["readers"]
                         readers[outer.recovery_model] = next(iter(readers.values()))
@@ -1881,6 +1899,67 @@ class PdfOcrE2EServer:
                 self.wfile.write(pdf)
 
             def do_POST(self) -> None:
+                if self.path == "/v1/chat/completions":
+                    payload = json.loads(
+                        self.rfile.read(int(self.headers["Content-Length"]))
+                    )
+                    outer.generator_calls.append(payload)
+                    body = json.dumps(
+                        {
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": outer.generator_text,
+                                    },
+                                    "finish_reason": outer.generator_finish_reason,
+                                }
+                            ]
+                        }
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == f"{INFERENCE_PUBLIC_API_ROOT}/generate/batch":
+                    payload = json.loads(
+                        self.rfile.read(int(self.headers["Content-Length"]))
+                    )
+                    results = []
+                    for index, item in enumerate(payload["requests"]):
+                        with outer._lock:
+                            text = outer.generator_text
+                            if isinstance(text, list):
+                                text = text[len(outer.generator_calls) % len(text)]
+                            reason = outer.generator_finish_reason
+                            if isinstance(reason, list):
+                                reason = reason[
+                                    len(outer.generator_calls) % len(reason)
+                                ]
+                            outer.generator_calls.append(item["body"])
+                        results.append(
+                            {
+                                "index": index,
+                                "response": {
+                                    "choices": [
+                                        {
+                                            "finish_reason": reason,
+                                            "message": {"content": text},
+                                        }
+                                    ]
+                                },
+                            }
+                        )
+                    reply = json.dumps({"data": results}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(reply)))
+                    self.end_headers()
+                    self.wfile.write(reply)
+                    return
                 if self.path != f"{INFERENCE_PUBLIC_API_ROOT}/read":
                     self.send_error(404)
                     return
@@ -2001,6 +2080,9 @@ class PdfOcrE2EServer:
                             "images": request_images,
                         }
                     )
+                if outer.truncate_reads:
+                    for item in data:
+                        item.update(status="truncated", finish_reason="length")
                 document = {}
                 if outer.composed_reader_envelope:
                     for item in data:

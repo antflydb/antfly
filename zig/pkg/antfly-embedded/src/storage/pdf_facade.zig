@@ -161,6 +161,9 @@ pub const reader = struct {
         pub fn extractPageBox(self: *Reader, page: usize) !PageBox {
             return c.call("box", .{ self.handle, page });
         }
+        pub fn pageMayHaveVisuals(self: *Reader, page: usize) !bool {
+            return c.call("visuals", .{ self.handle, page });
+        }
         pub fn extractPageRotation(self: *Reader, page: usize) !?i32 {
             return c.call("rotation", .{ self.handle, page });
         }
