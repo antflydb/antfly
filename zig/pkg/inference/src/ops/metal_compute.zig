@@ -62596,9 +62596,15 @@ test "plan compute mirrors BERT's Q/K/V linearTriple through resident slots on r
     var q_matrix: [width * width]f32 = @splat(0.1);
     var k_matrix: [width * width]f32 = @splat(0.2);
     var v_matrix: [width * width]f32 = @splat(0.05);
+    var q_bias: [width]f32 = @splat(0.01);
+    var k_bias: [width]f32 = @splat(-0.02);
+    var v_bias: [width]f32 = @splat(0.03);
     try addLegacyGlinerMpsTestWeight(&store, "encoder.layer.0.attention.self.query.weight", &q_matrix, &.{ width, width });
     try addLegacyGlinerMpsTestWeight(&store, "encoder.layer.0.attention.self.key.weight", &k_matrix, &.{ width, width });
     try addLegacyGlinerMpsTestWeight(&store, "encoder.layer.0.attention.self.value.weight", &v_matrix, &.{ width, width });
+    try addLegacyGlinerMpsTestWeight(&store, "encoder.layer.0.attention.self.query.bias", &q_bias, &.{width});
+    try addLegacyGlinerMpsTestWeight(&store, "encoder.layer.0.attention.self.key.bias", &k_bias, &.{width});
+    try addLegacyGlinerMpsTestWeight(&store, "encoder.layer.0.attention.self.value.bias", &v_bias, &.{width});
 
     var provider_slot_counts: [2]usize = undefined;
     var first_values: ?[3][]f32 = null;
@@ -62633,10 +62639,14 @@ test "plan compute mirrors BERT's Q/K/V linearTriple through resident slots on r
         defer cb.free(k_w);
         const v_w = try cb.getWeight("encoder.layer.0.attention.self.value.weight");
         defer cb.free(v_w);
-        const zero = try compute.cachedZeroBiasBuf(width);
-        defer cb.free(zero);
+        const q_b = try cb.getWeight("encoder.layer.0.attention.self.query.bias");
+        defer cb.free(q_b);
+        const k_b = try cb.getWeight("encoder.layer.0.attention.self.key.bias");
+        defer cb.free(k_b);
+        const v_b = try cb.getWeight("encoder.layer.0.attention.self.value.bias");
+        defer cb.free(v_b);
 
-        const triple = try cb.linearTriple(input, q_w, zero, k_w, zero, v_w, zero, rows, width, width);
+        const triple = try cb.linearTriple(input, q_w, q_b, k_w, k_b, v_w, v_b, rows, width, width);
         const q_vals = try cb.toFloat32(triple.first, a);
         const k_vals = try cb.toFloat32(triple.second, a);
         const v_vals = try cb.toFloat32(triple.third, a);
