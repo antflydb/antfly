@@ -31,6 +31,21 @@ import (
 	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
 )
 
+func tenantFixtureClient(t *testing.T, host, user, password string) *AntflyClient {
+	t.Helper()
+	u, err := url.Parse(host)
+	if err != nil || u.Scheme != "http" || !net.ParseIP(u.Hostname()).IsLoopback() || u.Port() == "" || u.User != nil {
+		t.Fatal("expected a loopback test fixture")
+	}
+	h := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	c, err := NewAntflyClientWithOptions(host, oapi.WithHTTPClient(h), oapi.WithRequestEditorFn(WithBasicAuth(user, password)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
 // TestTenantNativeIndex runs inside the native SQL owner's disposable
 // loopback fixture. The two logins exist only for the life of that test.
 func TestTenantNativeIndex(t *testing.T) {
@@ -38,21 +53,8 @@ func TestTenantNativeIndex(t *testing.T) {
 	if len(args) != 4 || args[0] != "tenant-fixture" {
 		t.Skip("requires the mounted SQL owner fixture")
 	}
-	connect := func(host, user, password string) *AntflyClient {
-		u, err := url.Parse(host)
-		if err != nil || u.Scheme != "http" || !net.ParseIP(u.Hostname()).IsLoopback() || u.Port() == "" || u.User != nil {
-			t.Fatal("expected a loopback test fixture")
-		}
-		h := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-		c, err := NewAntflyClientWithOptions(host, oapi.WithHTTPClient(h), oapi.WithRequestEditorFn(WithBasicAuth(user, password)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = c.Close() })
-		return c
-	}
-	admin := connect(args[1], "pk-rewriter", "pk-rewrite-durable-password")
-	reader := connect(args[2], "tenant-reader", "test-only-password")
+	admin := tenantFixtureClient(t, args[1], "pk-rewriter", "pk-rewrite-durable-password")
+	reader := tenantFixtureClient(t, args[2], "tenant-reader", "test-only-password")
 	table, err := strconv.ParseUint(args[3], 10, 64)
 	if err != nil {
 		t.Fatal(err)

@@ -23,6 +23,17 @@ pub const Head = struct {
     sequence: u64 = 0,
     durable_from: ?u64 = null,
     indexed: bool = false,
+    raw_from: ?u64 = null,
+
+    pub fn admitRaw(self: *Head, enabled: bool) !void {
+        if (self.raw_from) |first| {
+            if (first == 0 or first > self.sequence or first < (self.durable_from orelse return error.CursorExpired)) return error.CursorExpired;
+            if (!enabled) return error.Forbidden;
+        } else if (enabled) {
+            if (self.durable_from == null) return error.Forbidden;
+            self.raw_from = std.math.add(u64, self.sequence, 1) catch return error.SqlProgramLimitExceeded;
+        }
+    }
 
     pub fn admit(self: *Head, durable: bool, indexed: bool) !void {
         if (self.durable_from) |first| {
@@ -84,4 +95,20 @@ test "job acknowledgments compare position and incarnation and never skip the pa
     try std.testing.expectError(error.VersionConflict, ack.validate("reader-v1", 11, 42));
     try std.testing.expectError(error.VersionConflict, ack.validate("reader-v2", 11, 43));
     try std.testing.expectError(error.VersionConflict, (Ack{ .from = 0, .through = 33, .scope = "s" }).validate("s", 0, 33));
+}
+
+test "tenant raw capture starts at the durable suffix and cannot silently stop" {
+    var head: Head = .{ .sequence = 51 };
+    try std.testing.expectError(error.Forbidden, head.admitRaw(true));
+    try head.admit(true, false);
+    try head.admitRaw(true);
+    try std.testing.expectEqual(@as(?u64, 52), head.raw_from);
+    head.sequence = 54;
+    try head.admitRaw(true);
+    try std.testing.expectEqual(@as(?u64, 52), head.raw_from);
+    try std.testing.expectError(error.Forbidden, head.admitRaw(false));
+    head.raw_from = 51;
+    try std.testing.expectError(error.CursorExpired, head.admitRaw(true));
+    head.raw_from = 55;
+    try std.testing.expectError(error.CursorExpired, head.admitRaw(true));
 }

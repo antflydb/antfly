@@ -53,10 +53,16 @@ fn add(a: A, doc: *Json, name: S, value: Json) !void {
 pub const Plan = struct { route: docs.Route, body: S };
 pub fn plan(a: A, sql: *const local.sql_compiler.Compiled, params: []const Json) !Plan {
     if (params.len != sql.parameter_count) return error.InvalidSqlParameters;
-    return point(a, sql.*, params) catch |err| switch (err) {
+    var result = point(a, sql.*, params) catch |err| switch (err) {
         error.Forbidden => try general(sql, params),
         else => return err,
     };
+    // A native table must use the SQL plan even for a one-key mutation.
+    if (result.route.program == null) {
+        result.route.point_program = sql;
+        result.route.params = params;
+    }
+    return result;
 }
 
 pub fn general(sql: *const local.sql_compiler.Compiled, params: []const Json) !Plan {

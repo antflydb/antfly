@@ -24,7 +24,8 @@ import (
 )
 
 // TenantJobRequest specifies one durable operation. SQL jobs must declare
-// every joined source in ReadTables. Index jobs use Keys. Replica jobs use
+// every joined source in ReadTables. Index jobs use Keys. A wasm job also
+// takes a core module in Module and transforms up to 16 keys. Replica jobs use
 // Source and run until caught up (sync), canceled or handed off (replicate),
 // or ownership has transferred (cutover).
 type TenantJobRequest struct {
@@ -34,6 +35,7 @@ type TenantJobRequest struct {
 	Parameters []json.RawMessage `json:"parameters,omitempty"`
 	ReadTables []string          `json:"read_tables,omitempty"`
 	Keys       []string          `json:"keys,omitempty"`
+	Module     []byte            `json:"module,omitempty"`
 	Source     string            `json:"source,omitempty"`
 }
 
@@ -85,10 +87,12 @@ func (c *AntflyClient) tenantSQLJob(ctx context.Context, table, command string, 
 		return nil, errors.New("inconsistent tenant job result")
 	}
 	switch job.Task {
-	case "sql", "index":
+	case "sql", "index", "wasm":
 		limit := 4096
 		if job.Task == "index" {
 			limit = 128
+		} else if job.Task == "wasm" {
+			limit = 16
 		}
 		if job.RowsAffected > limit || job.Status != "completed" && job.RowsAffected != 0 {
 			return nil, errors.New("invalid tenant job count")
@@ -112,7 +116,10 @@ func (c *AntflyClient) SubmitTenantJob(ctx context.Context, table string, input 
 	if input.Task != "" && input.Task != "sql" && (input.Statement != "" || len(input.Parameters)+len(input.ReadTables) > 0) {
 		return nil, invalid
 	}
-	if input.Task != "index" && len(input.Keys) > 0 {
+	if input.Task != "wasm" && len(input.Module) > 0 {
+		return nil, invalid
+	}
+	if input.Task != "index" && input.Task != "wasm" && len(input.Keys) > 0 {
 		return nil, invalid
 	}
 	switch input.Task {
@@ -127,6 +134,11 @@ func (c *AntflyClient) SubmitTenantJob(ctx context.Context, table string, input 
 			}
 			seen[source] = true
 		}
+	case "wasm":
+		if len(input.Module) < 8 || len(input.Module) > 32768 || string(input.Module[:8]) != "\x00asm\x01\x00\x00\x00" || len(input.Keys) > 16 {
+			return nil, invalid
+		}
+		fallthrough
 	case "index":
 		if input.Source != "" || validateTenantIndexPage(table, input.Keys) != nil {
 			return nil, invalid

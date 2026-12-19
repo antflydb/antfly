@@ -1066,6 +1066,17 @@ pub const PreparedSql = struct {
         };
         defer a.free(bytes);
         try verifyArtifact(bytes, binding.artifact_digest);
+        return compilePure(a, bytes, binding.entrypoint, binding.export_name, options);
+    }
+
+    /// Tenant jobs can submit only core Wasm bytes, never an artifact path,
+    /// precompiled image, import, custom entrypoint or host capability.
+    pub fn prepareTransform(a: std.mem.Allocator, io: std.Io, bytes: []const u8) !PreparedSql {
+        if (bytes.len > 32768 or !std.mem.startsWith(u8, bytes, &core_magic)) return error.WasmtimeUnsupportedArtifact;
+        return compilePure(a, bytes, "antfly_transform", "transform", .{ .io = io, .fuel = sql_fuel, .max_memory_bytes = sql_memory_bytes });
+    }
+
+    fn compilePure(a: std.mem.Allocator, bytes: []const u8, entrypoint: []const u8, export_name: []const u8, options: InvokeOptions) !PreparedSql {
         var lib = try WasmtimeLib.open();
         errdefer lib.close();
         const config = lib.wasm_config_new() orelse return error.WasmtimeUnavailable;
@@ -1112,7 +1123,7 @@ pub const PreparedSql = struct {
             return error.WasmtimeTrap;
         }
         const allocate = try lib.exportFunc(context, &instance, "antfly_extension_alloc");
-        const call = try lib.exportFunc(context, &instance, binding.entrypoint);
+        const call = try lib.exportFunc(context, &instance, entrypoint);
         const free = try lib.exportFunc(context, &instance, "antfly_extension_free_buffer");
         try requireSignature(&lib, context, allocate, &.{
             0,
@@ -1120,7 +1131,7 @@ pub const PreparedSql = struct {
         try requireSignature(&lib, context, call, &.{ 0, 0, 0, 0 }, &.{1});
         try requireSignature(&lib, context, free, &.{ 0, 0 }, &.{});
         const memory = try lib.exportMemory(context, &instance, "memory");
-        const tool = try a.dupe(u8, binding.export_name);
+        const tool = try a.dupe(u8, export_name);
         return .{ .lib = lib, .engine = engine, .module = module.?, .artifact_bytes = @intCast(bytes.len), .compiled_image_bytes = @intCast(image_bytes), .store = store, .context = context, .memory = memory, .allocate = allocate, .call = call, .free = free, .tool = tool, .allocator = a, .options = options };
     }
     pub fn deinit(self: *PreparedSql) void {
@@ -1161,9 +1172,12 @@ pub const PreparedSql = struct {
         const packed_buffer: u64 = @bitCast(args[0].i64);
         const ptr: usize = @intCast(packed_buffer & 0xffffffff);
         const len: usize = @intCast(packed_buffer >> 32);
-        defer self.lib.callVoid2(self.context, self.free, @intCast(ptr), @intCast(len)) catch {};
+        // Check the guest-supplied range before narrowing either value for
+        // the deallocator. All supported stores have less than 2 GiB.
         if (len > max_json_bytes) return error.SqlProgramLimitExceeded;
-        return self.lib.readGuestBytesAlloc(a, self.context, self.memory, ptr, len);
+        const output = try self.lib.readGuestBytesAlloc(a, self.context, self.memory, ptr, len);
+        self.lib.callVoid2(self.context, self.free, @intCast(ptr), @intCast(len)) catch {};
+        return output;
     }
     fn verifyArtifact(bytes: []const u8, expected: [32]u8) !void {
         var actual: [32]u8 = undefined;

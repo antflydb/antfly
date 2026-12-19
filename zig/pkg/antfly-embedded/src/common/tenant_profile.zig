@@ -110,6 +110,11 @@ pub const Profile = struct {
         sql_writes: bool = false,
         sql_set_writes: bool = false,
         server_jobs: bool = false,
+        /// SQL-only RLS tables with native keys and no document dispatcher.
+        native_sql_writes: bool = false,
+        export_rows: bool = false,
+        raw_changes: bool = false,
+        wasm_jobs: bool = false,
         replica_source: ?u64 = null,
         /// A local credential selected by the operator for this source/destination pair.
         replica_principal: ?[]const u8 = null,
@@ -148,6 +153,10 @@ pub const Profile = struct {
             if (entry.shared_reference and (entry.follow_policy or entry.document_api)) return error.InvalidConfig;
             if (entry.document_api and (!entry.tenant_keys or entry.audience_scoped)) return error.InvalidConfig;
             if (entry.sql_set_writes and !entry.sql_writes) return error.InvalidConfig;
+            if (entry.native_sql_writes and (self.grants_table_id == null or entry.document_api or entry.shared_reference or entry.audience_scoped)) return error.InvalidConfig;
+            if (entry.export_rows and !entry.document_writes) return error.InvalidConfig;
+            if (entry.raw_changes and !entry.durable_changes) return error.InvalidConfig;
+            if (entry.wasm_jobs and !entry.server_jobs) return error.InvalidConfig;
             if (entry.server_jobs and !entry.durable_changes) return error.InvalidConfig;
             if (entry.replica_principal) |principal| {
                 if (entry.replica_source == null or principal.len > 256 or std.mem.indexOfScalar(u8, principal, 0) != null) return error.InvalidConfig;
@@ -414,4 +423,30 @@ test "replica delegation is exact, owned and restricted to managed targets" {
     try profile.validate();
     target.durable_changes = false;
     try std.testing.expectError(error.InvalidConfig, profile.validate());
+}
+
+test "native SQL, snapshot, log and executable job capabilities are independent and opt in" {
+    var tables = [_]Profile.Table{.{ .table_id = 9, .policy_generation = 4, .catalog_epoch = 8 }};
+    var profile: Profile = .{ .tables = &tables };
+    const entry = &tables[0];
+    entry.native_sql_writes = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    profile.grants_table_id = 11;
+    try profile.validate();
+    entry.tenant_keys = true;
+    entry.document_api = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    entry.native_sql_writes = false;
+    entry.export_rows = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    entry.document_writes = true;
+    try profile.validate();
+    entry.raw_changes = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    entry.durable_changes = true;
+    try profile.validate();
+    entry.wasm_jobs = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    entry.server_jobs = true;
+    try profile.validate();
 }

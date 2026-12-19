@@ -34,6 +34,11 @@ type TenantGrant struct {
 	// Replicate authorizes an unfiltered local writer to sync and cut over
 	// configured replicas. Only grant this to a dedicated migration worker.
 	Replicate bool `json:"replicate,omitempty"`
+	// ExportRows permits snapshot pages. RawChanges grants historical images
+	// and tombstones, including deleted keys. WasmJobs permits pure transforms.
+	ExportRows bool `json:"export_rows,omitempty"`
+	RawChanges bool `json:"raw_changes,omitempty"`
+	WasmJobs   bool `json:"wasm_jobs,omitempty"`
 	// Both fields are required for a contribution-scoped publication.
 	AccessDigest  string             `json:"access_digest,omitempty"`
 	AccessExpires int64              `json:"access_expires,omitempty"`

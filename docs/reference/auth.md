@@ -362,8 +362,8 @@ change who may read or write within the tenant.
 The limit counts concurrent requests per active tenant on each API
 server. A saturated tenant receives HTTP 429. Set `cluster_quota` to
 also limit concurrent requests and admission rate across servers.
-HTTP transaction handles, prepared resources, unmanaged writes and unlisted
-public APIs stay closed to tenants. Health and readiness remain available.
+HTTP transaction handles, prepared resources, writes outside the enabled
+table modes and unlisted public APIs stay closed to tenants. Health and readiness remain available.
 Use a separate local account with global admin permission and no tenant for
 operator routes. Operators remain subject to ordinary authorization and
 installed row policies.
@@ -379,6 +379,32 @@ the `default` database, `public` schema and autocommit SELECT statements.
 A prepared SELECT checks the current grant again at execution and before
 resuming a buffered result. COPY, replication, explicit transactions,
 declared cursors and writes are outside this listener's scope.
+
+### SQL writes on existing tables
+
+For a permanent relational or document table, configure `grants_table_id`
+and add a table entry like this to `tenant_isolation.tables`. Use the
+actual table ID, owner column, policy generation and catalog epoch.
+
+```json
+{"table_id":18,"tenant_column":"account","policy_generation":2,"catalog_epoch":9,"tenant_keys":false,"native_sql_writes":true}
+```
+
+Use a local credential with an active private grant, no credential filter,
+native read and write access, and SQL permission for SELECT and the
+requested mutation. Submit one INSERT, UPDATE or DELETE per request to
+`POST /db/v1/sql`. Each mutation checks the tenant policy and conditions
+commit on the grant and affected row versions. The same statement and row
+limits as [document set operations](#tenant-document-access) apply.
+Additional source tables must support managed document writes.
+
+Keep `tenant_keys` enabled if the table already enforces tenant key
+prefixes. Otherwise existing physical keys and unique constraints stay
+global. Conflicts can reveal that a key is occupied. Use tenant-qualified
+keys and constraints when this matters. This mode has no document stream,
+jobs or replica tracking. Do not combine it with `document_api`,
+`shared_reference` or `audience_scoped`. Tables with triggers, incoming
+foreign keys or sequence defaults are ineligible.
 
 ### Tenant document access
 
@@ -550,6 +576,66 @@ earlier state separately. Returning an error leaves the page unacknowledged.
 Make processing idempotent, supervise the worker, and handle invalidations
 by refreshing your local view. Grant replacement starts a new checkpoint.
 
+### Exporting a tenant snapshot
+
+Enable `export_rows` on a managed table with `document_writes` and set
+`"export_rows":true` in the reader's private grant. Send this request to
+`POST /db/v1/sql` with read permission.
+
+```json
+{"statement":"EXPORT TENANT DOCUMENTS $1 ON $2","parameters":[{"limit":64},"documents"]}
+```
+
+Decode the first cell as JSON. It contains `rows` keyed by physical key,
+`scope`, `head` and `next`. Pass the same `scope` and `head` with
+`"after":"<next>"` and a limit from 1 to 128. Stop on an empty page.
+Each page rechecks access. A signed gateway reader can change ingress
+servers when each recognizes the same identity and grant. A local Basic
+account belongs to the server that provisioned it. Another account with
+the same username has a different user instance and cannot take over a
+cursor. In Go, use `ExportTenantPage` for one request
+or `ExportTenantDocuments` for the complete scan. Stage output privately
+until the scan succeeds. Discard partial output on an error. A changed
+head, policy or grant can return HTTP 409. Restart from the beginning
+during a quiet interval. Keep direct writers, TTL expiry, DDL and restores
+off the table throughout the scan.
+
+### Following a tenant's logical log
+
+Upgrade all writers first. Enable `raw_changes` on a managed table with
+`durable_changes`. Once a tenant has a captured commit, keep capture on.
+Writes fail if capture is disabled or a 128-key fragment exceeds 4 MiB.
+Plan storage for the exact after-images and deleted keys retained in the
+private grants table. Earlier images cannot be reconstructed.
+
+Reserve `"raw_changes":true` in the private grant for a local replication
+account. It also needs native table `read` and `replicate` permissions,
+no credential filter, and visibility of the entire tenant under the
+mandatory boundary and a PUBLIC SELECT policy with `USING (true)`.
+The private `replicate` flag used for server-side copies grants no log
+access. Log access includes historical values of deleted documents.
+
+```json
+{"statement":"READ TENANT LOG $1 ON $2","parameters":[{},"documents"]}
+```
+
+An empty parameter object returns `scope`, `available_from`, `cursor` at
+the current `head` and no entry. For an initial copy, grant `export_rows`
+to this same account and export a complete snapshot. Resume from its
+`scope` and numeric `head` using `{"scope":"<scope>","after":42}`.
+Each call returns the next position or a null `entry` at the head.
+Group entries with the same `first` and `last`, including empty maintenance
+positions. Apply all their `inserts` and `deletes` and save the last
+cursor in one destination transaction. After a gap or a scope change,
+bootstrap again. Ordinary change polls continue to redact delete keys.
+
+In Go, pass the cursor from `ExportTenantDocuments` to `ReadTenantLog`
+or `FollowTenantLog`. The latter groups entries by commit for the callback.
+Save the callback's checkpoint together with the changes before returning
+success. Resume from the last saved checkpoint after an interruption.
+Retain access to the original local credential and user instance across
+restarts. If you replace the account, start with a new snapshot.
+
 ### Running a tenant SQL job
 
 Set `server_jobs`, `durable_changes`, `document_writes` and `document_api`
@@ -570,6 +656,7 @@ Use the same command with these arguments for other tasks.
 | Task | First parameter | Target and effect |
 | --- | --- | --- |
 | Index | `{"id":"backfill_7","task":"index","keys":["t/YWxwaGE/YQ"]}` | Reindex 1–128 current documents on a table configured with `search_index`. |
+| WebAssembly | `{"id":"patch_7","task":"wasm","keys":["t/YWxwaGE/YQ"],"module":"<base64>"}` | Transform 1–16 authorized documents under `wasm_jobs`. |
 | Sync | `{"id":"copy_7","task":"sync","source":"documents"}` | Copy and replay to the observed source head on the configured replica. |
 | Replicate | `{"id":"follow_7","task":"replicate","source":"documents"}` | Keep following the source until cancellation or handoff. |
 | Cutover | `{"id":"switch_7","task":"cutover","source":"documents"}` | Catch up and permanently transfer tenant writes to the replica. |
@@ -582,7 +669,7 @@ with `sdk.TenantJobRequest`, `TenantSQLJobStatus` and `CancelTenantSQLJob`.
 
 Threaded servers rediscover pending work after restart. Status can also
 request another attempt, including for jobs created before queue support.
-Upgrade all ingresses before enabling new job types. SQL and index jobs
+Upgrade all ingresses before enabling new job types. SQL, WebAssembly and index jobs
 commit changes and completion together. For replica tasks each step
 persists its checkpoint and cumulative count. Canceling stops future work
 and leaves earlier steps intact. Cancellation can lose to completion.
@@ -590,6 +677,29 @@ Reusing the ID under the same grant returns HTTP 409. A failed job needs
 a new ID. Only the original credential and grant incarnation can check the
 job. Jobs retain their input in the private grants table. Avoid embedding
 secrets. Operators own cleanup after the retry window.
+
+### Writing a WebAssembly transform
+
+Set `ANTFLY_WASMTIME_LIB` to a trusted Wasmtime C library on every worker.
+Enable `wasm_jobs` alongside `server_jobs` on the managed table and set
+`"wasm_jobs":true` in the writer's private grant. Provide a core Wasm
+module up to 32 KiB as standard base64, or set `TenantJobRequest.Module`
+to the raw bytes in Go. The module must have no imports. Each attempt
+uses a fresh store with 5,000,000 fuel and an 8 MiB guest memory limit.
+These limits exclude compiler allocations. No WASI or host calls are
+available.
+
+Export linear `memory`, `antfly_extension_alloc(i32) -> i32`,
+`antfly_extension_free_buffer(i32, i32)` and
+`antfly_transform(i32, i32, i32, i32) -> i64`. The four arguments are
+pointer and byte length pairs for `transform` and UTF-8 JSON. Return the
+output pointer in the low 32 bits and its byte length in the high 32 bits.
+The JSON limit is 1 MiB in each direction. Input `{"documents":[...]}`
+contains current documents in request key order. Return one nonempty
+patch per document in the same order, for example
+`{"patches":[{"label":"green"}]}`. Use only top-level scalar fields.
+The tenant column and names starting with `_` are reserved. A trap or
+invalid patch fails the job without applying any patches.
 
 ### Replicating one tenant
 
@@ -1121,8 +1231,8 @@ Shared index statistics and timing isolation remain unqualified.
 | pgwire | Opt-in one-shot SELECT with grant and policy rechecks. Use a protected listener. |
 | MCP, agents and serverless | No end-to-end tenant qualification. Keep these paths inaccessible to untrusted tenants until the applicable credential, query and mutation cases are tested. |
 | Embedded and Lite | The host owns the files, configuration and signing material. Only trusted application code may access that boundary. |
-| Cursor and change delivery | Document key pagination and ring or durable document changes recheck permission on each request. General CDC and retained server cursors remain closed. |
-| Exports, backup and jobs | Use the SDK consumer or opt-in SQL, index and replica jobs. Keep exports, backups and other jobs operator-only. These paths still require authorization on retries and delivery. |
+| Cursor and change delivery | Document pages, change polls and the private logical log recheck permission per request. General CDC and retained server cursors remain closed. |
+| Exports, backup and jobs | Opt in to tenant snapshots and SQL, index, Wasm or replica jobs. Keep cluster backups, physical replication and host programs operator-only. |
 
 ### Key layout and source knowledge
 
@@ -1346,8 +1456,18 @@ To test failover locally, build `antfly` and run the following from `zig/`.
 
 ```sh
 zig build antfly
-ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly --with "psycopg[binary]>=3.2" pytest -q e2e/antfly/test_tenant_failover.py
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly --with wasmtime --with "psycopg[binary]>=3.2" pytest -q e2e/antfly/test_tenant_failover.py
 ```
+
+Set `ANTFLY_WASMTIME_LIB` before running to include the WebAssembly test.
+It uses Python's `wasmtime` package to assemble test modules. Export
+`ANTFLY_TENANT_SDK_PROBE="$PWD/.zig-cache/tenant-sdk-test"` after
+building the Go probe above to check that the SDK can resume from a
+Python client's checkpoint after an API restart and apply two complete
+129-row transactions. The gateway case resumes on a live peer while the
+original process is offline. The suite
+also exercises existing SQL key layouts, snapshot restarts, logical log
+delivery and private grant replacement.
 
 The fixture starts three metadata and three data processes with separate
 storage. It kills the grants shard leader, checks the surviving quorum,
@@ -1357,9 +1477,10 @@ tenant must receive HTTP 403 without rows, and the quota ledger must show
 a new committed version with no outstanding lease. The test runs on
 loopback and covers process loss on one host. A separate case checks a
 document query and point lookup on a custom `account` column, rejects a
-cursor from another tenant and a gateway mutation, then withdraws a grant
-and resumes the query and change poll at each API server. Another tenant
-retains its authorized results.
+cursor from another tenant and a gateway mutation, then stops the metadata
+and grants shard leaders together. It withdraws a grant while both leaders
+are down and checks reads and change polls before and after they rejoin.
+Another tenant retains its authorized results.
 
 The pgwire case reuses a prepared SELECT before and after revocation. The
 write case uses one API server for SQL mutations, another for job delivery
@@ -1384,6 +1505,7 @@ ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_TENANT_CLUSTER_SCALE=10000 \
   uv run --project e2e/antfly pytest -q -s e2e/antfly/test_tenant_failover.py -k cluster_capacity
 ```
 
+The local driver accepts up to 100,000 tenants.
 Set `ANTFLY_TENANT_CLUSTER_DURATION_SECONDS` for a longer local run.
 The driver always completes both passes in the final round.
 

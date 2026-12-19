@@ -32,7 +32,7 @@ const State = struct {
     adapter: *Adapter,
     native: catalog.Backend,
     route: docs.Route,
-    stream: docs.Stream,
+    stream: ?docs.Stream,
     committed: ?docs.Response = null,
     sources: std.AutoArrayHashMapUnmanaged(u64, docs.Stream) = .empty,
 
@@ -94,8 +94,10 @@ const State = struct {
     fn prepare(ptr: *anyopaque, a: A, table: catalog.Table, input: []const catalog.Mutation) ![]const catalog.Mutation {
         const self = from(ptr);
         if (table.id != self.access.table.id) return error.Forbidden;
-        for (input) |item| try self.access.key(item.key);
-        return self.adapter.prepareTenantDocuments(a, table, input);
+        if (!self.access.entry.native_sql_writes or self.access.entry.tenant_keys) {
+            for (input) |item| try self.access.key(item.key);
+        }
+        return self.adapter.prepareTenantMutations(a, table, input);
     }
     fn publish(ptr: *anyopaque, a: A, _: A, table: catalog.Table, input: []const catalog.Mutation) !catalog.MutationOutcome {
         const self = from(ptr);
@@ -105,11 +107,11 @@ const State = struct {
         var data: docs.Batch = .{};
         var deletes: std.ArrayList(S) = .empty;
         for (input, predicates) |item, *guard| {
-            try x.key(item.key);
+            if (!x.entry.native_sql_writes or x.entry.tenant_keys) try x.key(item.key);
             if (item.predicate_only or item.conflict_guard != null or item.trigger_suppressed) return error.Forbidden;
             if (self.route.op == .insert) {
                 if (!item.unique_absence or item.expected_version != 0 or item.row == null) return error.Forbidden;
-            } else if (item.unique_absence or item.expected_version == 0 or item.expected_content_digest == null or (item.row == null) != (self.route.op == .delete)) return error.Forbidden;
+            } else if (item.unique_absence or item.expected_version == 0 or (x.table.storage_mode == .document and item.expected_content_digest == null) or (item.row == null) != (self.route.op == .delete)) return error.Forbidden;
             guard.* = .{ .key = item.key, .unique_absence = item.unique_absence, .expected_version = item.expected_version, .expected_content_digest = item.expected_content_digest, .expected_mutation_revision = item.expected_mutation_revision, .row_policy_requirement = switch (self.route.op) {
                 .insert => .insert_select,
                 .update => .update_select,
@@ -123,7 +125,10 @@ const State = struct {
         }
         data.deletes = deletes.items;
         self.route.source_streams = self.sources.values();
-        const result = try docs.commitBatch(x, self.cuts, self.adapter, self.route, data, predicates, self.stream, input);
+        const result = if (x.entry.native_sql_writes)
+            try self.publishNative(a, input, data, predicates)
+        else
+            try docs.commitBatch(x, self.cuts, self.adapter, self.route, data, predicates, self.stream.?, input);
         self.committed = result;
         return switch (result.outcome.?) {
             .committed => .committed,
@@ -132,15 +137,70 @@ const State = struct {
             else => unreachable,
         };
     }
+    // Native tables have no managed change stream. Keep the normalized SQL
+    // images and their owner predicates together with the live grant predicate.
+    fn publishNative(self: *State, a: A, input: []const catalog.Mutation, data: docs.Batch, predicates: []const local.storage_db_types.TransactionVersionPredicate) !docs.Response {
+        const x = self.access;
+        const table = x.table;
+        var writes: std.ArrayList(local.storage_db_types.BatchWrite) = .empty;
+        for (input) |item| if (item.row) |row| {
+            if (row != .object) return error.Forbidden;
+            const owner = row.object.get(x.entry.tenant_column) orelse return error.Forbidden;
+            if (owner != .string or !std.mem.eql(u8, x.tenant, owner.string)) return error.Forbidden;
+            try writes.append(a, .{ .key = item.key, .value = try std.json.Stringify.valueAlloc(a, row, .{}), .prepared_domain = item.prepared_domain, .json_null_fields = if (table.storage_mode == .document) &.{} else item.json_null_fields });
+        };
+        const grants = @import("tenant_grant.zig");
+        const control = try grants.controlTable(a, x.server, x.context, x.server.tenantProfile().?.grants_table_id orelse return error.Forbidden);
+        var tx = try docs.Control.init(x);
+        for (self.sources.values()) |source| try tx.pin(a, source);
+        const proof = try x.server.rowPolicyWriteProofForPurpose(a, x.context, table.id, table.physical_name, "default", table.schema_version, .sql_write) orelse return error.Forbidden;
+        try authorizeNative(self.adapter, x, self.route.op);
+        try self.cuts.validate(self.adapter);
+        try x.grant.recheck(try grants.capture(a, x.server, x.caller, x.context));
+        try x.context.ensureActive();
+        const writer = x.server.table_writes orelse return error.ReadUnavailable;
+        const receipt = try writer.commitTransactionWithCancellation(a, &.{
+            .{ .table_name = table.physical_name, .schema_version = table.schema_version, .writes = writes.items, .deletes = data.deletes, .predicates = predicates, .row_policy_principal_proof = proof, .row_policy_database = "default", .row_policy_admitted_at_seconds = @intCast(@divFloor(x.server.internalAuthRealtimeNs(), std.time.ns_per_s)) },
+            .{ .table_name = control, .predicates = tx.guards.items },
+        }, .write, x.context.cancellation) orelse return error.SqlMutationOutcomeUnknown;
+        const commit = switch (receipt) {
+            .conflict => return error.VersionConflict,
+            .committed => |c| c,
+        };
+        const pending = commit.propagation_pending or commit.visibility_pending or commit.visibility_repair_required;
+        return .{ .affected = input.len, .status = if (pending) 202 else 200, .body = "", .outcome = if (commit.visibility_repair_required) .committed_repair_required else if (pending) .committed_pending else .committed };
+    }
     const callbacks: catalog.Backend.VTable = .{ .resolve = resolve, .scan = scan, .open_scan = cursor, .open_statement = statement, .prepare_mutations = prepare, .mutate = publish, .mutate_prepared = publish, .checkpoint = check };
 };
 
+// Resolved SQL privilege information also exists on tables where the
+// caller holds explicit native permissions. Require both the live native
+// grant and the SQL credential's permission for this exact operation.
+fn authorizeNative(adapter: *Adapter, x: docs.Access, op: docs.Operation) !void {
+    const privileges = local.system_catalog_privileges.Access;
+    var table = x.table;
+    table.sql_required_privileges = privileges.bit(.select) | switch (op) {
+        .insert => privileges.bit(.insert),
+        .update => privileges.bit(.update),
+        .delete => privileges.bit(.delete),
+        else => return error.Forbidden,
+    };
+    if ((table.sql_native_rights & table.sql_required_privileges) != table.sql_required_privileges) return error.Forbidden;
+    try @import("authorization_runtime.zig").authorize(adapter, x.a, table);
+}
+
 pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter, req: docs.Route) !docs.Response {
     if (x.table.has_triggers or x.table.has_incoming_foreign_keys or x.table.read_authority != null) return error.Forbidden;
+    if (x.entry.native_sql_writes) {
+        if (req.attempt != null) return error.Forbidden;
+        if (x.table.sql_persistence) |persistence| if (persistence.kind != .permanent) return error.Forbidden;
+        try authorizeNative(adapter, x, req.op);
+        for (x.table.columns) |column| if (column.sequence_default != null) return error.Forbidden;
+    }
     var slot = try x.server.acquireSqlExecution(true);
     defer slot.release();
     defer adapter.releaseExecutionOwners();
-    var state = State{ .access = x, .cuts = cuts, .adapter = adapter, .native = adapter.backend(), .route = req, .stream = try docs.Stream.open(x) };
+    var state = State{ .access = x, .cuts = cuts, .adapter = adapter, .native = adapter.backend(), .route = req, .stream = if (x.entry.native_sql_writes) null else try docs.Stream.open(x) };
     const backend: catalog.Backend = .{ .ptr = &state, .vtable = &State.callbacks, .execution_io = state.native.execution_io, .supports_native_relation_lifetimes = state.native.supports_native_relation_lifetimes };
     var result = try local.sql_runtime.execute(x.a, backend, req.program.?, req.params, .{ .mutation_rows = docs.sql_mutation_limit, .result_rows = docs.sql_mutation_limit, .scan_rows = 65536 });
     defer result.deinit();
@@ -150,11 +210,11 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     if (req.attempt) |attempt| {
         if (state.committed == null) {
             var tx = try docs.Control.init(x);
-            try tx.pin(x.a, state.stream);
+            try tx.pin(x.a, state.stream.?);
             for (state.sources.values()) |src| try tx.pin(x.a, src);
             try attempt.done(state.access, &tx, 0);
             try cuts.validate(adapter);
-            try tx.commit(state.access, state.stream);
+            try tx.commit(state.access, state.stream.?);
         }
         return response;
     }

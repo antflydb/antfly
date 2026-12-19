@@ -27,8 +27,8 @@ const Server = http.ApiHttpServer;
 const Context = local.api_operation.RequestContext;
 const Row = local.api_table_read_source.LookupResponse;
 const Adapter = @import("execution.zig").Adapter;
-const Kind = enum { sql, index, sync, replicate, cutover };
-const Input = struct { id: S, task: Kind = .sql, statement: S = "", parameters: []const std.json.Value = &.{}, read_tables: []const S = &.{}, keys: []const S = &.{}, source: S = "" };
+const Kind = enum { sql, index, wasm, sync, replicate, cutover };
+const Input = struct { id: S, task: Kind = .sql, statement: S = "", parameters: []const std.json.Value = &.{}, read_tables: []const S = &.{}, keys: []const S = &.{}, source: S = "", module: S = "" };
 // Decode only a scheduling hint. Work reloads the record and rederives
 // the entire key from the live credential and grant before committing.
 const Marker = struct {
@@ -122,7 +122,8 @@ pub const Attempt = struct {
 fn authorize(x: *docs.Access, adapter: *Adapter, record: *Record) !void {
     const input = record.input;
     if (input.task != .sql and (input.statement.len != 0 or input.parameters.len != 0 or input.read_tables.len != 0)) return error.InvalidQueryRequest;
-    if (input.task != .index and input.keys.len != 0) return error.InvalidQueryRequest;
+    if (input.task != .index and input.task != .wasm and input.keys.len != 0) return error.InvalidQueryRequest;
+    if (input.task != .wasm and input.module.len != 0) return error.InvalidQueryRequest;
     switch (input.task) {
         .sql => {
             if (!x.entry.sql_set_writes) return error.Forbidden;
@@ -145,6 +146,15 @@ fn authorize(x: *docs.Access, adapter: *Adapter, record: *Record) !void {
             }
             record.sources = ids;
         },
+        .wasm => {
+            if (!x.entry.wasm_jobs or !x.grant.wasm_jobs) return error.Forbidden;
+            if (input.source.len != 0 or input.keys.len == 0 or input.keys.len > 16) return error.InvalidQueryRequest;
+            _ = try transformCode(x.a, input.module);
+            for (input.keys, 0..) |doc, i| {
+                try x.key(doc);
+                for (input.keys[0..i]) |previous| if (std.mem.eql(u8, doc, previous)) return error.InvalidQueryRequest;
+            }
+        },
         .index => {
             if (!x.entry.search_index) return error.Forbidden;
             if (input.source.len != 0 or input.keys.len == 0 or input.keys.len > 128) return error.InvalidQueryRequest;
@@ -156,6 +166,45 @@ fn authorize(x: *docs.Access, adapter: *Adapter, record: *Record) !void {
             _ = try @import("tenant_replica.zig").sourceAccess(x, adapter, table, id);
             record.sources = try x.a.dupe(u64, &.{id});
         },
+    }
+}
+
+fn transformCode(a: A, encoded: S) !S {
+    const codec = std.base64.standard.Decoder;
+    const len = codec.calcSizeForSlice(encoded) catch return error.InvalidQueryRequest;
+    if (len < 8 or len > 32768) return error.InvalidQueryRequest;
+    const bytes = try a.alloc(u8, len);
+    codec.decode(bytes, encoded) catch return error.InvalidQueryRequest;
+    if (!std.mem.startsWith(u8, bytes, "\x00asm\x01\x00\x00\x00")) return error.InvalidQueryRequest;
+    return bytes;
+}
+
+/// One fresh, fuel-limited store per attempt. Only authorized current
+/// images enter the guest. Its response has no control over keys or routes.
+pub fn transform(x: docs.Access, attempt: Attempt, data: *docs.Batch) !void {
+    const input = attempt.record.input;
+    if (input.task != .wasm or !x.grant.wasm_jobs or !x.entry.wasm_jobs or data.inserts.object.count() != input.keys.len or input.keys.len == 0 or input.keys.len > 16) return error.Forbidden;
+    const runtime = @import("../../../extensions/wasmtime_runtime.zig").PreparedSql;
+    const code = try transformCode(x.a, input.module);
+    const payload = try std.json.Stringify.valueAlloc(x.a, .{ .documents = data.inserts.object.values() }, .{});
+    if (payload.len > runtime.max_json_bytes) return error.SqlProgramLimitExceeded;
+    try x.context.ensureActive();
+    var instance = runtime.prepareTransform(x.a, x.server.sharedApiIo() orelse return error.ReadUnavailable, code) catch |err| switch (err) {
+        error.WasmtimeUnavailable => return error.ReadUnavailable,
+        else => return error.InvalidQueryRequest,
+    };
+    defer instance.deinit();
+    const raw = instance.invoke(x.a, payload) catch return error.InvalidQueryRequest;
+    try x.context.ensureActive();
+    const result = std.json.parseFromSliceLeaky(struct { patches: []const std.json.Value }, x.a, raw, .{ .parse_numbers = false }) catch return error.InvalidQueryRequest;
+    if (result.patches.len != input.keys.len) return error.InvalidQueryRequest;
+    for (result.patches, data.inserts.object.values()) |patch, *doc| {
+        if (patch != .object or patch.object.count() == 0) return error.InvalidQueryRequest;
+        for (patch.object.keys(), patch.object.values()) |field, value| {
+            if (field.len == 0 or field[0] == '_' or std.mem.eql(u8, field, x.entry.tenant_column)) return error.Forbidden;
+            if (value == .array or value == .object) return error.InvalidQueryRequest;
+            try doc.object.put(x.a, field, value);
+        }
     }
 }
 
@@ -179,7 +228,7 @@ pub fn command(access: docs.Access, adapter: *Adapter, req: docs.Route, body: S)
         try tx.put(x.a, id, record);
         try tx.commit(x, stream);
     } else {
-        if (input.task != .sql or input.read_tables.len != 0 or input.keys.len != 0 or input.source.len != 0 or input.statement.len != 0 or input.parameters.len != 0) return error.InvalidQueryRequest;
+        if (input.task != .sql or input.module.len != 0 or input.read_tables.len != 0 or input.keys.len != 0 or input.source.len != 0 or input.statement.len != 0 or input.parameters.len != 0) return error.InvalidQueryRequest;
         record = try std.json.parseFromSliceLeaky(Record, x.a, (prior orelse return error.Forbidden).json, .{});
         if (req.op == .cancel_job and record.status == .pending) {
             record.status = .canceled;
@@ -334,10 +383,11 @@ const Work = struct {
             .sync, .replicate => .{ .table = record.table, .op = .sync_replica },
             .cutover => .{ .table = record.table, .op = .cutover },
             .index => .{ .table = record.table, .op = .reindex },
+            .wasm => .{ .table = record.table, .op = .transform },
         };
         route.attempt = .{ .id = self.id, .row = row, .record = record };
         const body = switch (input.task) {
-            .sql => "",
+            .sql, .wasm => "",
             .index => try std.json.Stringify.valueAlloc(a, .{ .keys = input.keys }, .{}),
             else => try std.json.Stringify.valueAlloc(a, .{ .source = input.source }, .{}),
         };

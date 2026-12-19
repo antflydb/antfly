@@ -16,9 +16,14 @@
 package sdk
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"flag"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"slices"
 	"testing"
 	"time"
 )
@@ -115,5 +120,164 @@ func TestTenantWork(t *testing.T) {
 	server.Close()
 	if len(replies) != 0 {
 		t.Fatal("unfinished sequence")
+	}
+}
+
+func TestTenantDelivery(t *testing.T) {
+	responses := []struct{ column, result string }{
+		{"export", `{"scope":"grant1","head":4,"rows":{"b":{"x":2},"a":{"x":1}},"next":"b"}`},
+		{"export", `{"scope":"grant1","head":4,"rows":{},"next":""}`},
+		{"tenant_log", `{"scope":"grant1","head":6,"available_from":1,"cursor":5,"entry":{"sequence":5,"first":5,"last":6,"inserts":{"a":{"x":4}}}}`},
+		{"tenant_log", `{"scope":"grant1","head":6,"available_from":1,"cursor":6,"entry":{"sequence":6,"first":5,"last":6,"inserts":{},"deletes":["b"]}}`},
+		{"tenant_log", `{"scope":"grant2","head":6,"available_from":1,"cursor":6}`},
+		{"export", `{"scope":"grant1","head":5,"rows":{},"next":""}`},
+		{"tenant_log", `{"scope":"grant1","head":6,"available_from":1,"cursor":6,"entry":{"sequence":6,"first":5,"last":6,"inserts":{}}}`},
+		{"tenant_log", `{"scope":"grant1","head":6,"available_from":1,"cursor":5,"entry":{"sequence":5,"first":5,"last":6,"inserts":{"a":{"x":4}}}}`},
+		{"tenant_log", `{"scope":"grant2","head":6,"available_from":1,"cursor":6,"entry":{"sequence":6,"first":5,"last":6,"inserts":{},"deletes":["b"]}}`},
+		{"job", `{"id":"transform","task":"wasm","status":"pending","rows_affected":0}`},
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req SQLRequest
+		if len(responses) == 0 || json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Parameters) != 2 || string(req.Parameters[1]) != `"docs"` {
+			t.Error("unexpected delivery request")
+			w.WriteHeader(400)
+			return
+		}
+		next := responses[0]
+		responses = responses[1:]
+		if req.Statement != map[string]string{"export": "EXPORT TENANT DOCUMENTS", "tenant_log": "READ TENANT LOG", "job": "SUBMIT TENANT JOB"}[next.column]+" $1 ON $2" {
+			t.Error(req.Statement)
+		}
+		if next.column == "job" {
+			var data TenantJobRequest
+			if json.Unmarshal(req.Parameters[0], &data) != nil || string(data.Module) != "\x00asm\x01\x00\x00\x00" {
+				t.Error("module changed")
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"columns": []any{map[string]any{"name": next.column, "type": "string"}}, "rows": [][]string{{next.result}}})
+	}))
+	defer server.Close()
+	c, err := NewAntflyClient(server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx := t.Context()
+	var seen []string
+	pos, err := c.ExportTenantDocuments(ctx, "docs", 2, func(key string, doc json.RawMessage) error { seen = append(seen, key); return nil })
+	if err != nil || !slices.Equal(seen, []string{"a", "b"}) || pos.After != 4 || pos.Scope != "grant1" {
+		t.Fatal(err, seen, pos)
+	}
+	follow, cancel := context.WithCancel(ctx)
+	defer cancel()
+	calls := 0
+	err = c.FollowTenantLog(follow, "docs", pos, time.Millisecond, func(cursor TenantLogCursor, entries []TenantLogEntry) error {
+		calls++
+		if cursor.After != 6 || len(entries) != 2 || string(entries[0].Inserts["a"]) != `{"x":4}` || !slices.Equal(entries[1].Deletes, []string{"b"}) {
+			t.Fatal(cursor, entries)
+		}
+		cancel()
+		return nil
+	})
+	if calls != 1 || !errors.Is(err, context.Canceled) {
+		t.Fatal(err, calls)
+	}
+	if _, err = c.ReadTenantLog(ctx, "docs", &pos); !errors.Is(err, errTenantDelivery) {
+		t.Fatal("accepted changed grant", err)
+	}
+	if _, err = c.ExportTenantPage(ctx, "docs", &TenantExportCursor{Scope: "grant1", Head: 4, After: "b"}, 2); !errors.Is(err, errTenantDelivery) {
+		t.Fatal("accepted changed head", err)
+	}
+	if _, err = c.ReadTenantLog(ctx, "docs", &pos); !errors.Is(err, errTenantDelivery) {
+		t.Fatal("skipped a fragment", err)
+	}
+	// Changing the grant between fragments must discard the entire commit.
+	err = c.FollowTenantLog(ctx, "docs", pos, time.Millisecond, func(TenantLogCursor, []TenantLogEntry) error {
+		t.Fatal("applied a partial or mixed-grant transaction")
+		return nil
+	})
+	if !errors.Is(err, errTenantDelivery) {
+		t.Fatal("accepted a replacement grant mid-commit", err)
+	}
+	job := TenantJobRequest{ID: "transform", Task: "wasm", Keys: []string{"a"}}
+	if _, err = c.SubmitTenantJob(ctx, "docs", job); err == nil {
+		t.Fatal("accepted missing module")
+	}
+	job.Module = []byte("\x00asm\x01\x00\x00\x00")
+	if _, err = c.SubmitTenantJob(ctx, "docs", job); err != nil {
+		t.Fatal(err)
+	}
+	server.Close()
+	if len(responses) != 0 {
+		t.Fatal("incomplete sequence")
+	}
+}
+
+// TestTenantNativeDelivery consumes two multi-fragment commits from the
+// six-process test, using the position recorded by a different client.
+func TestTenantNativeDelivery(t *testing.T) {
+	args := flag.Args()
+	if len(args) != 2 || args[0] != "tenant-delivery" {
+		t.Skip("requires tenant snapshot and log fixture")
+	}
+	var input struct {
+		Password string
+		Cursor   TenantLogCursor
+	}
+	if err := json.NewDecoder(os.Stdin).Decode(&input); err != nil {
+		t.Fatal(err)
+	}
+	c := tenantFixtureClient(t, args[1], "tenant-worker", input.Password)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	const table = "tenant_docs"
+	rows := 0
+	head, err := c.ExportTenantDocuments(ctx, table, 1, func(key string, raw json.RawMessage) error {
+		var record struct{ Account, Label string }
+		if json.Unmarshal(raw, &record) != nil || record.Account != "t0" || record.Label != "t0" {
+			return errors.New("unexpected snapshot row")
+		}
+		rows++
+		return nil
+	})
+	if err != nil || rows != 1 || head.Scope != input.Cursor.Scope || head.After != input.Cursor.After+4 {
+		t.Fatal("snapshot disagrees with write sequence", err, rows)
+	}
+	page, err := c.ReadTenantLog(ctx, table, &head)
+	if err != nil || page.Entry != nil {
+		t.Fatal("snapshot did not reach head", err)
+	}
+	keys := map[string]bool{}
+	commits := 0
+	err = c.FollowTenantLog(ctx, table, input.Cursor, time.Millisecond, func(cursor TenantLogCursor, fragments []TenantLogEntry) error {
+		commits++
+		if len(fragments) != 2 || cursor.After != input.Cursor.After+2*uint64(commits) {
+			return errors.New("unexpected commit boundary")
+		}
+		for _, part := range fragments {
+			for key := range part.Inserts {
+				if commits != 1 || keys[key] {
+					return errors.New("unexpected insert")
+				}
+				keys[key] = true
+			}
+			for _, key := range part.Deletes {
+				if commits != 2 || !keys[key] {
+					return errors.New("unexpected delete")
+				}
+				delete(keys, key)
+			}
+		}
+		if commits == 1 && len(keys) != 129 {
+			return errors.New("incomplete first commit")
+		}
+		if cursor == head {
+			cancel()
+		}
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || commits != 2 || len(keys) != 0 {
+		t.Fatal("replication incomplete", err, commits, len(keys))
 	}
 }

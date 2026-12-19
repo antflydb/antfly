@@ -93,6 +93,33 @@ without distributing a new profile to every server. A column change, table
 replacement, restored catalog or audience reclassification requires fresh
 approval. Never reuse generations for different policy contents.
 
+### Native SQL writes on existing tables
+
+`native_sql_writes` admits one-shot INSERT, UPDATE and DELETE on an
+explicitly classified RLS table with its original keys. This mode is
+exclusive with the document API. It works with existing document and
+relational schemas. The compiler handles point and set writes through the
+same restricted SQL backend. Require native read and write privileges,
+the SQL credential's rights for SELECT and the requested mutation, and
+a current private grant. Only local, unfiltered credentials qualify.
+
+Resolve and verify the physical target and all input relations before
+scanning. The target must have an active mandatory tenant predicate.
+Reject views, external sources, temporary and unlogged relations, triggers,
+sequence defaults and incoming foreign key actions. Preserve normalized
+SQL values, null handling and version predicates. Check the new owner
+column. Commit the row mutations, signed owner requirements, predicates on
+any managed join streams and the grant condition in one transaction.
+Before releasing RETURNING results, validate the active policy generation
+and current grant again. Native tables have no document dispatcher stream.
+Other applications writing directly cannot participate in stream fencing.
+
+The key space and unique constraints of a native table remain shared.
+Use tenant-qualified identifiers and constraints where conflicts must be
+tenant-local. With existing global keys a uniqueness conflict can reveal
+that a candidate value is occupied. Keep this mode off when the application
+requires tenant-private uniqueness and the schema cannot provide it.
+
 ### Document mutations and invalidations
 
 The bounded document API accepts tenant-prefixed keys. It requires local
@@ -172,12 +199,54 @@ SQL changes by operators, background maintenance, permission changes and general
 refresh or invalidation. Never treat a cached result as durable permission.
 The unrestricted changefeed service remains operator-only.
 
+### Snapshot exports and tenant replication logs
+
+`export_rows` and `raw_changes` are independent capabilities on managed
+tables and private grants. Each page goes through admission, quota,
+physical table resolution, owner policy checks, grant capture and final
+validation. The scope binds the grant version and digest, local account
+incarnation, tenant, identity metadata, roles, effective filter, physical
+table and serving policy generation. A cursor never supplies authority.
+A gateway reader can resume through another ingress with the same identity
+and grant. A local reader needs the original account incarnation. Creating
+the same username on another ingress cannot transfer a cursor.
+
+The snapshot path records the stream head, pages keys inside the tenant
+range and reloads each visible primary under the current proof and filter.
+It rejects a changed head before resuming and compares the head version and
+digest again after each page. Only an empty page completes a scan. Define
+the snapshot over managed writers and exclude out-of-band updates, TTL,
+restores and DDL throughout the scan. Stage output privately and discard an
+incomplete export on failure. A hot table may need a quiet interval.
+
+An operator can separately enable a logical log of raw tenant mutations.
+The first capture pins `raw_from` at the next durable sequence. Subsequent
+managed commits write after-images and private delete keys under
+`c1/<table-id>/t/<tenant>/raw/<sequence>` in the same transaction as the
+head, postings and primaries. Each fragment records its transaction's first
+and last position. Index-only maintenance advances an empty position.
+Missing entries, changed publication cuts or disabling capture once active
+fail closed. Earlier changes cannot be reconstructed. Budget for retained
+payloads and keep the control table and backups private.
+
+This log intentionally reveals historical values and tombstones. It requires
+a local credential with native read and replica permission, an explicit
+raw history grant, no credential filter and proof of whole-tenant SELECT
+visibility. Recheck replication permission before releasing each page.
+An ordinary change consumer cannot read raw payloads. On replication
+bootstrap, finish the snapshot under that same unrestricted principal,
+then apply complete commits after its head. Save progress atomically with
+the output. On scope change or a missing fragment bootstrap afresh.
+The log excludes other tenants, internal records, operator changes and
+physical WAL. Physical replication remains a trusted cluster operation.
+
 ### Server-managed SQL, index and replica jobs
 
 With `server_jobs` and `durable_changes` a local unfiltered writer can
-queue SQL, index maintenance, replica sync, continuous replication or
-cutover. Each operation uses the corresponding tenant dispatcher and needs
-the same table capabilities and permissions as a synchronous request.
+queue SQL, index maintenance, a WebAssembly transform, replica sync,
+continuous replication or cutover. Each operation uses the corresponding
+tenant dispatcher and needs the same table capabilities and permissions
+as a synchronous request.
 The private `j1/` record binds a job ID to a table ID, tenant, credential,
 user incarnation and exact grant version and digest. The record retains
 the submitted input including SQL and parameters. Keep storage and backups
@@ -214,6 +283,25 @@ for this same version and preserves any earlier steps. Terminal transitions
 remove the marker in the same transaction. A policy or statement rejection
 can mark the original attempt failed. Status never returns a stored result
 set. Jobs under a replaced grant become inaccessible.
+
+### Executable tenant jobs
+
+The `wasm` task uses the existing pure Wasmtime runtime with a new core
+module and store per attempt. Both the target profile and the current grant
+must enable `wasm_jobs`. The scheduler accepts inline core bytecode only.
+It has no artifact path, import definitions, WASI, network, database calls
+or shared instance state. The guest receives up to 16 current documents
+after per-key authorization. It returns one patch per input in the same
+order. The server chooses the target and keys. It rejects reserved fields,
+tenant-column changes, malformed results and guest traps. Recheck the grant,
+policy and all input versions and digests when publishing the mutations,
+postings, stream records and job completion.
+
+The bytecode cap, fuel, guest memory limit, JSON limits and admission
+quotas bound different resources. The Wasmtime compiler uses native
+transient allocations. Guest memory limits do not bound process RSS.
+Use trusted, maintained runtime libraries and leave this capability off
+where the deployment requires a separate process for each tenant's code.
 
 ### Retrieval and indexes
 
@@ -373,18 +461,16 @@ lookup, scans, foreign cursors, document queries and writes, graph expansion,
 point and set SQL mutations, buffered pgwire delivery, index maintenance and job
 acknowledgments across grant and policy changes. The SDK probe also runs
 migration reconciliation, publication reads and withdrawals. Run the [local six-process sweep](../reference/auth.md#replicated-tenant-capacity)
-and the VOPR replays alongside these tests. The 10,000-tenant sweep measures
-ordinary SQL reads on one host. It compares p99 for the same 9,999 other
+and the VOPR replays alongside these tests. The local capacity sweep measures
+ordinary SQL reads on one host. It compares p99 for the same set of other
 tenants with and without extra reads for one hot tenant. A longer run can
 repeat paired rounds for a minimum duration. Measure write contention, graph cost and
 replicated capacity independently before sizing a deployment.
 
-SQL writes outside the managed document backend, raw replication,
-unrestricted exports and changefeeds, user-supplied executable code, agents
-and MCP stay outside the profile.
-Each would require current grant checks on every resumption and independent
-owner-level qualification.
-Keep administrative operations on private credentials and listeners.
+The tenant profile excludes unrestricted SQL sessions, cluster backups,
+physical WAL, general changefeeds, native host programs, agents and MCP.
+These paths can cross tenant boundaries or retain authority beyond an
+individual request. Keep administrative operations on private credentials and listeners.
 
 ### Local measurements
 

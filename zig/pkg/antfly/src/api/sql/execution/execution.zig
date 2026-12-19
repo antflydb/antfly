@@ -4501,8 +4501,8 @@ pub const Adapter = struct {
     // The document dispatcher has no general SQL transaction or session.
     // Normalize RETURNING images with the pinned schema. The data owner
     // still verifies every statement intent and both row policy images.
-    pub fn prepareTenantDocuments(self: *Adapter, alloc: std.mem.Allocator, table: catalog.Table, input: []const catalog.Mutation) ![]const catalog.Mutation {
-        if (table.storage_mode != .document or table.has_triggers or table.read_authority != null or self.tenant_policies == null) return error.Forbidden;
+    pub fn prepareTenantMutations(self: *Adapter, alloc: std.mem.Allocator, table: catalog.Table, input: []const catalog.Mutation) ![]const catalog.Mutation {
+        if (table.has_triggers or table.read_authority != null or self.tenant_policies == null) return error.Forbidden;
         for (table.columns) |column| if (column.sequence_default != null) return error.Forbidden;
         try self.verify(alloc, table);
         try self.requireUnprotectedMutation(alloc, table);

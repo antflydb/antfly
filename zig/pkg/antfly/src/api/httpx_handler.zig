@@ -1666,6 +1666,8 @@ pub const AntflyApiHandler = struct {
                 .columns = &.{.{ .name = switch (route.op) {
                     .search => "retrieval",
                     .changes => "changes",
+                    .export_page => "export",
+                    .raw_changes => "tenant_log",
                     .sync_replica, .cutover => "replica",
                     else => "job",
                 }, .type = .string }},
@@ -10228,6 +10230,8 @@ pub const AntflyApiHandler = struct {
         const docs = tenant_retrieval.document_search;
         const reindex = std.mem.eql(u8, request.statement orelse "", "INDEX TENANT DOCUMENTS $1 ON $2");
         const work = std.StaticStringMap(tenant_docs.Operation).initComptime(.{
+            .{ "EXPORT TENANT DOCUMENTS $1 ON $2", .export_page },
+            .{ "READ TENANT LOG $1 ON $2", .raw_changes },
             .{ "SUBMIT TENANT JOB $1 ON $2", .submit_job },
             .{ "TENANT JOB STATUS $1 ON $2", .job_status },
             .{ "CANCEL TENANT JOB $1 ON $2", .cancel_job },
