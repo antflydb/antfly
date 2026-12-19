@@ -318,7 +318,7 @@ const ExportAudienceAudit = struct {
         self.missing.deinit(alloc);
     }
 
-    fn observe(self: *@This(), alloc: Allocator, scan: *DocStore.Txn, key: []const u8) !void {
+    fn observe(self: *@This(), alloc: Allocator, scan: *DocStore.Txn, key: []const u8, value: []const u8) !void {
         var previous = self.observed.names.count();
         if (!try self.observed.observe(alloc, key)) {
             self.observed.deinit(alloc);
@@ -326,12 +326,10 @@ const ExportAudienceAudit = struct {
             previous = 0;
             if (!try self.observed.observe(alloc, key)) return error.BackupExpansionLimitExceeded;
         }
-        if (previous == self.observed.names.count()) return;
-        var cursor = try scan.openCursor();
-        defer cursor.close();
-        const fence = try context_dependency.missingAudienceFenceAlloc(alloc, &cursor, self.observed.names.keys()[previous]) orelse return;
+        try self.observed.recordHistory(alloc, value, .original);
+        const fence = try self.observed.observeFenceAlloc(alloc, scan, previous) orelse return;
         errdefer alloc.free(fence);
-        if (self.missing.contains(fence)) {
+        if (self.missing.contains(fence) or try scan.contains(fence)) {
             alloc.free(fence);
             return;
         }
@@ -1457,7 +1455,7 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
                     doc_batch_bytes = 0;
                 }
             } else if (out.audience_audit != null and isContextDependencyRecord(kv.key)) {
-                try out.audience_audit.?.observe(alloc, scan, kv.key);
+                try out.audience_audit.?.observe(alloc, scan, kv.key, kv.value);
             } else if (internal_keys.isChunkArtifactRecordKey(kv.key)) {
                 try appendChunkArtifactEntry(alloc, &chunk_batch, kv.key, kv.value);
                 chunk_batch_bytes += kv.key.len + kv.value.len;
@@ -4212,7 +4210,7 @@ pub fn storedContextProducerNamesAlloc(alloc: Allocator, read: anytype) ![][]con
 }
 
 /// Historical native images can contain state or lineage for producers no
-/// longer in the catalog. Only examine keys, and release the read snapshot
+/// longer in the catalog. Load values only for history and release the snapshot
 /// before installing each page of fences in the separate replay namespace.
 pub fn fenceHistoricalContextAudiences(
     alloc: Allocator,
@@ -4232,6 +4230,8 @@ pub fn fenceHistoricalContextAudiences(
             var cursor = try read.openCursor();
             defer cursor.close();
             cursor.setVerifiedKeys();
+            var history_cursor = try read.openCursor();
+            defer history_cursor.close();
             const upper = [_]u8{internal_keys.user_namespace + 1};
             cursor.setUpperBound(&upper);
             var entry = try cursor.seekAtOrAfter(continuation.items);
@@ -4243,12 +4243,26 @@ pub fn fenceHistoricalContextAudiences(
                     try continuation.appendSlice(alloc, row.key);
                     break :page true;
                 }
+                if (producers.history != null) {
+                    const history = try history_cursor.seekAtOrAfter(row.key) orelse return error.InvalidDependencyState;
+                    if (!std.mem.eql(u8, history.key, row.key)) return error.InvalidDependencyState;
+                    try producers.recordHistory(alloc, history.value, .unbound);
+                }
             }
             break :page false;
         };
-        try fenceMissingRestoredContextAudiences(alloc, store, producers.names.keys(), cancellation);
+        try fenceObservedContextAudiences(alloc, store, &producers, cancellation);
         if (!more) return;
     }
+}
+
+pub fn fenceObservedContextAudiences(alloc: Allocator, store: *DocStore, producers: *context_dependency.RestoredProducers, cancellation: @import("antfly_cancellation").CancellationToken) !void {
+    if (producers.expected.count() != 0) {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        try producers.checkHistory(&read);
+    }
+    try fenceRestoredAudiences(alloc, store, producers.names.keys(), producers, cancellation);
 }
 
 /// Protect cached outputs in a disposable restored generation before any
@@ -4256,6 +4270,10 @@ pub fn fenceHistoricalContextAudiences(
 /// catalog and authenticated repository declarations are both evidence of
 /// which context producers may already have contributed to its indexes.
 pub fn fenceMissingRestoredContextAudiences(alloc: Allocator, store: *DocStore, declared: []const []const u8, cancellation: @import("antfly_cancellation").CancellationToken) !void {
+    return fenceRestoredAudiences(alloc, store, declared, null, cancellation);
+}
+
+fn fenceRestoredAudiences(alloc: Allocator, store: *DocStore, declared: []const []const u8, observed: ?*const context_dependency.RestoredProducers, cancellation: @import("antfly_cancellation").CancellationToken) !void {
     const stored = stored: {
         var read = try store.beginReadTxn();
         defer read.abort();
@@ -4293,7 +4311,8 @@ pub fn fenceMissingRestoredContextAudiences(alloc: Allocator, store: *DocStore, 
             defer cursor.close();
             for (page) |name| {
                 try cancellation.check();
-                const key = try context_dependency.missingAudienceFenceAlloc(a, &cursor, name) orelse continue;
+                const incomplete = if (observed) |page_names| page_names.names.get(name) orelse false else false;
+                const key = if (incomplete) try context_dependency.missingFenceAlloc(a, name) else try context_dependency.missingAudienceFenceAlloc(a, &cursor, name) orelse continue;
                 try writes.append(a, .{ .key = key, .value = "" });
             }
         }
@@ -7424,6 +7443,39 @@ test "direct portable restore fences context outputs with missing archived audie
         defer alloc.free(key);
         try source.put(key, state);
     }
+    // The later publication only needed srv:7. Its recorded membership
+    // cannot authorize the older inherited source or an absent reference.
+    for ([_][]const u8{ "partial", "absent", "recorded" }) |name| {
+        if (!std.mem.eql(u8, name, "recorded")) {
+            const prefix = try context_dependency.publicationAudiencePrefixAlloc(alloc, name);
+            defer alloc.free(prefix);
+            const key = try std.mem.concat(alloc, u8, &.{ prefix, "srv:7" });
+            defer alloc.free(key);
+            try source.put(key, "");
+        }
+        for (1..3) |version| {
+            const history = try context_dependency.historyKeyAlloc(alloc, "doc", name, version);
+            defer alloc.free(history);
+            const manifest = try context_dependency.encodeManifestAlloc(alloc, .{
+                .version = version,
+                .generation = 1,
+                .input_fingerprint = @splat(1),
+                .config_digest = @splat(2),
+                .frontier = "{\"srv:7\":\"cut\"}",
+                .inherited_source_table_ids = if (version == 1 and std.mem.eql(u8, name, "partial")) &.{"srv:70"} else &.{},
+                .absent = if (version == 1 and std.mem.eql(u8, name, "absent")) &.{.{
+                    .source = "related",
+                    .table_id = "srv:8",
+                    .key = "absent",
+                    .revision = @splat(0),
+                }} else &.{},
+            });
+            defer alloc.free(manifest);
+            try source.put(history, manifest);
+        }
+    }
+    const partial = context_dependency.publication_audience_prefix ++ "partial\x00\x00" ++ context_dependency.missing_restored_audience;
+    const absent = context_dependency.publication_audience_prefix ++ "absent\x00\x00" ++ context_dependency.missing_restored_audience;
     const retired = context_dependency.publication_audience_prefix ++ "retired\x00\x00" ++ context_dependency.missing_restored_audience;
     var archive = std.Io.Writer.Allocating.init(alloc);
     defer archive.deinit();
@@ -7455,7 +7507,7 @@ test "direct portable restore fences context outputs with missing archived audie
 
         const old = context_dependency.publication_audience_prefix ++ "old\x00\x00" ++ context_dependency.missing_restored_audience;
         const companion = context_dependency.publication_audience_prefix ++ "companion\x00\x00" ++ context_dependency.missing_restored_audience;
-        for ([_][]const u8{ old, companion, retired }) |key| {
+        for ([_][]const u8{ old, companion, retired, partial, absent }) |key| {
             const value = try destination.get(alloc, key);
             defer alloc.free(value);
             try std.testing.expectEqualStrings("", value);

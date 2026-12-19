@@ -52752,7 +52752,7 @@ pub const DB = struct {
                     producers.deinit(alloc);
                     producers = .{};
                     rescan_producers = true;
-                }
+                } else if (!rescan_producers) try producers.recordHistory(alloc, entry.value, .unbound);
                 if (std.mem.startsWith(u8, entry.key, &context_dependency_store.publication_audience_prefix)) {
                     // Embedded namespace IDs carry constraint ownership, but
                     // the archive has no server metadata admission proof.
@@ -52790,7 +52790,7 @@ pub const DB = struct {
         if (rescan_producers)
             try portable_backup.fenceHistoricalContextAudiences(alloc, store, .none, .{})
         else
-            try portable_backup.fenceMissingRestoredContextAudiences(alloc, store, producers.names.keys(), .none);
+            try portable_backup.fenceObservedContextAudiences(alloc, store, &producers, .none);
         // Embedded images omit the replay journal. A versioned text rebuild
         // uses sequence 1 even at an empty cut, so the first real mutation
         // must start strictly above it. Reserve enough sequences for every
@@ -53718,7 +53718,7 @@ pub const DB = struct {
                 } } } };
             }
             const audience_pass = !projections and std.mem.startsWith(u8, continuation.*, audience_prefix);
-            const archive_scope = if (audience_pass) try @import("../portable_backup.zig").restoredAudienceArchiveScope(owned, source.core.store, scope.digest()) else null;
+            var archive_scope = if (audience_pass) try @import("../portable_backup.zig").restoredAudienceArchiveScope(owned, source.core.store, scope.digest()) else null;
             // Skipped records retain only one continuation and one record's
             // scratch data, never one allocation per scan step in the page.
             var continuation_buffer: std.ArrayList(u8) = .empty;
@@ -53734,6 +53734,7 @@ pub const DB = struct {
             var artifacts: std.ArrayList(staging.Artifact) = .empty;
             var artifact_bytes: usize = 0;
             var examined_artifacts: usize = 0;
+            var checked_archive_scope = audience_pass;
             var observed: audience.RestoredProducers = .{};
             defer observed.deinit(alloc);
             var emitted_fence = false;
@@ -53825,16 +53826,16 @@ pub const DB = struct {
                     // On overflow leave the dependency key for the next page.
                     const before = observed.names.count();
                     if (!try observed.observe(alloc, row.key)) break;
-                    if (observed.names.count() != before) {
-                        var audience_cursor = try read.openCursor();
-                        defer audience_cursor.close();
-                        const name = observed.names.keys()[before];
-                        if (try audience.missingAudienceFenceAlloc(scratch, &audience_cursor, name)) |key| {
-                            if (artifacts.items.len != 0 and artifact_bytes + key.len > staging.snapshot_page_target_bytes) break;
-                            try artifacts.append(owned, .{ .key = try owned.dupe(u8, key), .value = "" });
-                            artifact_bytes += key.len;
-                            emitted_fence = true;
-                        }
+                    if (observed.history != null and !checked_archive_scope) {
+                        archive_scope = try portable_backup.restoredAudienceArchiveScope(owned, source.core.store, scope.digest());
+                        checked_archive_scope = true;
+                    }
+                    try observed.recordHistory(alloc, row.value, if (archive_scope) |digest| .{ .archive = digest } else .original);
+                    if (try observed.observeFenceAlloc(scratch, &read, before)) |key| {
+                        if (artifacts.items.len != 0 and artifact_bytes + key.len > staging.snapshot_page_target_bytes) break;
+                        try artifacts.append(owned, .{ .key = try owned.dupe(u8, key), .value = "" });
+                        artifact_bytes += key.len;
+                        emitted_fence = true;
                     }
                 }
                 continuation_buffer.clearRetainingCapacity();
@@ -162964,6 +162965,18 @@ test "db restore snapshot recreates logical store for durable lsm primary backen
         const state = try audience.encodeStateAlloc(alloc, .{ .published_generation = 1, .published_version = 1 });
         defer alloc.free(state);
         try db.core.store.put(removed, state);
+        const history = try audience.historyKeyAlloc(alloc, "doc:snap", "partial_native", 1);
+        defer alloc.free(history);
+        const manifest = try audience.encodeManifestAlloc(alloc, .{
+            .version = 1,
+            .generation = 1,
+            .input_fingerprint = @splat(1),
+            .config_digest = @splat(2),
+            .frontier = "{\"srv:7\":\"cut\",\"srv:8\":\"cut\"}",
+        });
+        defer alloc.free(manifest);
+        try db.core.store.put(history, manifest);
+        try db.core.store.put(audience.publication_audience_prefix ++ "partial_native\x00\x00srv:7", "");
         const prefix = audience.publication_audience_prefix ++ "recorded_native\x00\x00";
         for (1..12) |table| {
             var raw: [audience.max_server_table_identity_len]u8 = undefined;
@@ -163004,6 +163017,9 @@ test "db restore snapshot recreates logical store for durable lsm primary backen
     const fence = try restored.core.store.get(alloc, key);
     defer alloc.free(fence);
     try std.testing.expectEqualStrings("", fence);
+    const partial = try restored.core.store.get(alloc, audience.publication_audience_prefix ++ "partial_native\x00\x00" ++ audience.missing_restored_audience);
+    defer alloc.free(partial);
+    try std.testing.expectEqualStrings("", partial);
     const retired = audience.publication_audience_prefix ++ "retired_native\x00\x00" ++ audience.missing_restored_audience;
     const retired_fence = try restored.core.store.get(alloc, retired);
     defer alloc.free(retired_fence);
@@ -182504,7 +182520,7 @@ test "db embedded restore unbinds server audiences across encrypted Lite write b
             .generation = 1,
             .input_fingerprint = @splat(0),
             .config_digest = @splat(0),
-            .frontier = "{}",
+            .frontier = "{\"srv:1025\":\"last batch\"}",
             .inputs = &.{},
             .absent = &.{},
         });
@@ -182640,13 +182656,19 @@ test "db restore staged pages preserve publication audiences across bounded page
         try source.core.store.put(archived_key, manifest);
         try source.core.store.put(tampered_key, manifest);
 
-        // Neither catalog mentions these producers. One still has a
-        // recorded audience, the other only has historical evidence.
-        for ([_][]const u8{ "related", "retired" }) |name| {
+        // The owner has complete evidence. The other two producers left
+        // both catalogs with missing or partial membership records.
+        for ([_][]const u8{ "own", "retired", "partial" }) |name| {
             const key = try audience.historyKeyAlloc(a, "doc", name, 2);
             defer a.free(key);
             try source.core.store.put(key, manifest);
         }
+
+        // This membership maps to srv:30 but the manifest also needs
+        // the owner. A later grant for the owner cannot fill the gap.
+        const partial = try audience.rebindPublicationAudienceToArchive(a, audience.publication_audience_prefix ++ "partial\x00\x00srv:7", scope.source_artifact_digest);
+        defer a.free(partial);
+        try source.core.store.put(partial, "");
 
         // Model the sealed decoder's completed checkpoint. Its archive block
         // decoding and verification are exercised by the portable backup suite.
@@ -182765,9 +182787,11 @@ test "db restore staged pages preserve publication audiences across bounded page
     // restored index may still contain contributions from unknown sources.
     try target.core.store.put(audience.publication_audience_prefix ++ "legacy\x00\x00srv:20", "");
     try target.core.store.put(audience.publication_audience_prefix ++ "retired\x00\x00srv:20", "");
+    try target.core.store.put(audience.publication_audience_prefix ++ "partial\x00\x00srv:20", "");
     var snapshot = try target.core.store.beginReadTxn();
     defer snapshot.abort();
     var source_reader: audience.TxnReader(@TypeOf(snapshot)) = .{ .txn = &snapshot };
+    try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"partial"}, &.{ "srv:20", "srv:30" }));
     try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"retired"}, &.{"srv:20"}));
     try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"summary"}, &.{ "srv:20", "srv:7" }));
     try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"own"}, &.{"srv:10"}));

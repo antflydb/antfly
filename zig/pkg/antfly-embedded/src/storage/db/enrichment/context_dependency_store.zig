@@ -2799,21 +2799,29 @@ pub fn docScopedKind(key: []const u8) ?u8 {
 }
 
 /// Restored dependency keys can outlive the producer declaration. Keep only
-/// distinct names, never document keys, versions or archived payloads. A
+/// distinct names and expected membership keys, never document keys, versions or archived payloads. A
 /// missing audience must be checked after the entire image has arrived.
 pub const RestoredProducers = struct {
-    names: std.StringArrayHashMapUnmanaged(void) = .empty,
+    // The flag records a missing membership proven by retained history.
+    names: std.StringArrayHashMapUnmanaged(bool) = .empty,
+    expected: std.StringArrayHashMapUnmanaged(usize) = .empty,
+    checked: usize = 0,
+    history: ?usize = null,
     name_bytes: usize = 0,
     page_bytes: usize = 1024 * 1024,
 
     pub fn deinit(self: *RestoredProducers, alloc: Allocator) void {
         for (self.names.keys()) |name| alloc.free(name);
         self.names.deinit(alloc);
+        for (self.expected.keys()) |key| alloc.free(key);
+        self.expected.deinit(alloc);
     }
 
     /// False leaves the key unconsumed so an unpublished store can resume
     /// from it with a fresh page. Always admit one legal name.
     pub fn observe(self: *RestoredProducers, alloc: Allocator, key: []const u8) !bool {
+        self.history = null;
+        if (self.name_bytes > self.page_bytes) return false;
         const keys = @import("../../internal_keys.zig");
         if (key.len < 4 or key[0] != user_namespace) return true;
         const pos = (keys.findComponentTerminator(key, 1) orelse return true) + 2;
@@ -2834,15 +2842,107 @@ pub const RestoredProducers = struct {
         const escaped = std.mem.indexOfScalar(u8, body, 0) != null;
         const name = if (escaped) (try decodeComponentAlloc(alloc, key, start) orelse return error.InvalidDependencyState).bytes else body;
         defer if (escaped) alloc.free(name);
-        if (self.names.contains(name)) return true;
+        if (self.names.getIndex(name)) |index| {
+            if (suffix != 0) self.history = index;
+            return true;
+        }
         if (self.names.count() != 0 and self.name_bytes + name.len + 64 > self.page_bytes) return false;
         const owned = try alloc.dupe(u8, name);
         errdefer alloc.free(owned);
-        try self.names.putNoClobber(alloc, owned, {});
+        try self.names.putNoClobber(alloc, owned, false);
+        if (suffix != 0) self.history = self.names.count() - 1;
         self.name_bytes += owned.len + 64;
         return true;
     }
+
+    pub const Binding = union(enum) { original, unbound, archive: Digest };
+
+    // A later publication may have added some memberships. Every retained
+    // version contributes its own sources, even after a producer is renamed.
+    pub fn recordHistory(self: *RestoredProducers, alloc: Allocator, raw: []const u8, binding: Binding) !void {
+        const index = self.history orelse return;
+        if (self.names.values()[index]) return;
+        var manifest = try decodeManifestAlloc(alloc, raw);
+        defer manifest.deinit();
+        const fields = manifest.value().object;
+        const prefix = try publicationAudiencePrefixAlloc(alloc, self.names.keys()[index]);
+        defer alloc.free(prefix);
+        if (fields.get("frontier")) |frontier| {
+            if (frontier != .string) return error.InvalidDependencyState;
+            if (frontier.string.len != 0) {
+                var parsed = try std.json.parseFromSlice(std.json.Value, alloc, frontier.string, .{});
+                defer parsed.deinit();
+                if (parsed.value != .object) return error.InvalidDependencyState;
+                for (parsed.value.object.keys()) |id| try self.expectSource(alloc, index, prefix, id, binding);
+            }
+        }
+        for ([_][]const u8{ "inputs", "absent", "queries", "inherited_source_table_ids" }) |field| {
+            const items = fields.get(field) orelse continue;
+            if (items != .array) return error.InvalidDependencyState;
+            for (items.array.items) |item| {
+                const id = if (std.mem.eql(u8, field, "inherited_source_table_ids")) item else switch (item) {
+                    .object => |obj| obj.get("table_id") orelse return error.InvalidDependencyState,
+                    else => return error.InvalidDependencyState,
+                };
+                if (id != .string) return error.InvalidDependencyState;
+                try self.expectSource(alloc, index, prefix, id.string, binding);
+            }
+        }
+    }
+
+    fn expectSource(self: *RestoredProducers, alloc: Allocator, index: usize, prefix: []const u8, id: []const u8, binding: Binding) !void {
+        const raw = try std.mem.concat(alloc, u8, &.{ prefix, id });
+        defer alloc.free(raw);
+        const key = switch (binding) {
+            .original => raw,
+            .unbound => (try unbindRestoredServerAudienceKeyAlloc(alloc, raw, "")) orelse raw,
+            .archive => |digest| try rebindPublicationAudienceToArchive(alloc, raw, digest),
+        };
+        defer if (key.ptr != raw.ptr) alloc.free(key);
+        if (self.expected.contains(key)) return;
+        if (key.len > 1024 * 1024 or self.name_bytes + key.len + 64 > self.page_bytes + 16 * 1024 * 1024)
+            return error.TransactionTooLarge;
+        const owned = try alloc.dupe(u8, key);
+        errdefer alloc.free(owned);
+        try self.expected.putNoClobber(alloc, owned, index);
+        self.name_bytes += key.len + 64;
+    }
+
+    /// Only use a completed immutable source. Embedded images can deliver
+    /// membership keys in a later write batch than their history.
+    pub fn checkHistory(self: *RestoredProducers, read: anytype) !void {
+        if (self.checked == self.expected.count()) return;
+        var cursor = try read.openCursor();
+        defer cursor.close();
+        while (self.checked < self.expected.count()) : (self.checked += 1) {
+            const index = self.expected.values()[self.checked];
+            if (self.names.values()[index]) continue;
+            const key = self.expected.keys()[self.checked];
+            const first = try cursor.seekAtOrAfter(key);
+            if (first == null or !std.mem.eql(u8, first.?.key, key)) {
+                self.names.values()[index] = true;
+            } else if (first.?.value.len != 0) return error.InvalidDependencyState;
+        }
+    }
+
+    pub fn observeFenceAlloc(self: *RestoredProducers, alloc: Allocator, read: anytype, previous: usize) !?[]u8 {
+        try self.checkHistory(read);
+        if (self.history) |index| {
+            if (self.names.values()[index]) return try missingFenceAlloc(alloc, self.names.keys()[index]);
+        }
+        if (previous == self.names.count()) return null;
+        var cursor = try read.openCursor();
+        defer cursor.close();
+        return missingAudienceFenceAlloc(alloc, &cursor, self.names.keys()[previous]);
+    }
 };
+
+pub fn missingFenceAlloc(alloc: Allocator, name: []const u8) ![]u8 {
+    const prefix = try publicationAudiencePrefixAlloc(alloc, name);
+    defer alloc.free(prefix);
+    if (prefix.len + missing_restored_audience.len > 1024 * 1024) return error.TransactionTooLarge;
+    return std.mem.concat(alloc, u8, &.{ prefix, missing_restored_audience });
+}
 
 test "document-scoped kinds follow the escaped document key" {
     const alloc = testing.allocator;

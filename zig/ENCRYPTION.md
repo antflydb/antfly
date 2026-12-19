@@ -6352,9 +6352,9 @@ the normal archive and destination identity checks. The unresolved
 entry survives later publications. Coordinate metadata
 protocol 282, data Raft protocol 104 and standby mutation format 35
 before starting these restores. Rebuilding and qualifying derived data
-from older archives remains open for producers absent from both
-catalogs without retained dependency keys and for partial histories that span the introduction of
-audience recording.
+from older archives remains open when both catalogs and all retained
+dependency records omit a producer, or when source evidence for an
+earlier version was pruned before audience recording began.
 
 Ordered publication promotes the durable dependency intent for a
 top-level asset in the same transaction as the replicated mutation.
@@ -6396,7 +6396,7 @@ case also reached the 90-second setup deadline before backup. The
 default index reported queryable with publication pending. Its focused
 rerun passed in 36 seconds. These cases establish authorization after
 successful publication. The intermittent publication and restore
-validation delays and incomplete historical audiences remain open.
+validation delays and gaps in pruned history remain open.
 
 Before a rolling upgrade, list queued and running jobs with
 `GET /db/v1/restore/jobs`, following the pagination cursor. Use an
@@ -6415,7 +6415,8 @@ and its staging history. [Restore job API](../openapi.yaml)
 
 Portable backups omit document dependency state and history. The exporter
 checks these keys during inventory and carries an unresolved access record
-for each producer without recorded membership, including deleted producers.
+for each producer with missing or incomplete membership, including deleted
+producers.
 AFB2 metadata precedes rows, so finding any such producer adds one inventory
 pass over the same pinned snapshot before output begins. Encrypted scratch
 is recreated for this pass. The export fails if the estimated missing-key
@@ -6432,12 +6433,23 @@ key. Historical native and embedded images can also identify
 removed producers through document dependency state and history keys.
 When those keys survive but audience records are missing, restore marks
 the producer unresolved before repair. A later grant cannot clear that
-marker. This check cannot reconstruct missing names or partial histories.
+marker.
 
-Historical native restore scans verified user keys in pages with a
-1 MiB estimated producer-name budget. Embedded import collects distinct
-names during replay and only needs the extra scan if the budget fills.
-Each page admits at least one valid name to ensure progress.
+For each retained publication version, portable export and historical
+restore check the source frontier, document inputs, absent references,
+queries and inherited table IDs against exact membership keys. The check
+uses original identities at export, archive-qualified identities in a
+sealed portable decoder and unbound server IDs after independent import.
+A membership for another input or a newer version cannot satisfy a
+missing source. This check cannot reconstruct sources absent from all
+retained evidence.
+
+Historical native restore scans verified user keys and fetches history
+values separately. Each page targets 1 MiB of distinct producer names
+and expected membership keys. A history record may cross the target by
+up to 16 MiB before the operation fails. Embedded import collects this
+evidence during replay, checks it only after the last batch and needs
+the extra scan only on overflow.
 
 Historical native and embedded database restores retain recorded
 server table IDs as unresolved when there is no verified mapping to the
