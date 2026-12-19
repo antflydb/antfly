@@ -1700,6 +1700,15 @@ workload are needed before drawing throughput conclusions.
 
 ### Document cursor memory during primary restore
 
+The [Lite cursor](pkg/antfly-embedded/src/storage/lite/docstore.zig)
+takes ownership of the redo overlay's resolved inline value or the
+external page reader's output. It copies the borrowed key. Key-only and
+length-only scans use the external descriptor without loading its body.
+Such scans cannot establish payload integrity. A full read still opens
+the referenced pages and propagates read errors. Focused tests cover an
+encrypted multi-page value in both directions, inline buffer ownership,
+and a missing external page. The measurements below predate this change.
+
 Two local comparisons used stripped macOS arm64 ReleaseFast libraries
 with the baseline CPU target. Each [comparison](../scripts/bench/embedded_archive_restore.py)
 used a fresh encrypted APFS volume, 65,536 rows of 512 random input bytes
@@ -12734,7 +12743,13 @@ also interrupt the CLI after each write and retry from stored envelopes.
 The `rotation_restarts` array binds each voter to its original PVC UID,
 checkpoint digest and three distinct pod UIDs. The verifier checks
 uniqueness across voters and compares every rejoin with the same PVC
-inventory. These checks assume a trusted Kubernetes control plane and
+inventory. After collecting each init container log by pod name, the
+drill checks its UID and termination status again. It checks the PVC pin
+again after reading the final log. The interruption marker must be the
+last line, and predecessor rejection requires exit 1 and a final storage
+CLI diagnostic ending in `(error.Unavailable)`. Offline tests exercise
+pod replacement during each log read and loss of the final PVC pin.
+These checks assume a trusted Kubernetes control plane and
 restricted access to the PVC annotations, pods and Secrets. The drill
 keeps the supervising harness alive. It does not exercise Colony
 controller failover or recovery after loss of the namespace.

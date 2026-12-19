@@ -460,7 +460,8 @@ class Drill:
             or resumed != pod["metadata"]["uid"]
         ):
             raise RuntimeError("unexpected replacement pod")
-        after = run(self.kube + ["logs", name, "-c", "rotate"])
+        after = rotation.checked_logs("rotate", resumed, 0)
+        rotation.check_claim(binding)
         receipts = rotation_evidence(before, after, node, targets)
         self.restarts.append(
             dict(

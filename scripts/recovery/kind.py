@@ -99,7 +99,10 @@ def rotation_scripts(cli, targets, *, require_marker):
         resume.append(shlex.join(["test", "-s", before]))
         rejected = [
             'test "$?" -eq 1',
-            """case "$rejection" in *'(error.Unavailable)'*) ;; *) exit 43 ;; esac""",
+            # Debug builds may print a trace before the CLI diagnostic.
+            # An earlier line cannot establish why the process exited.
+            """case "${rejection##*'\n'}" in """
+            "'antfly storage: '*' (error.Unavailable)') ;; *) exit 43 ;; esac",
         ]
         # Never treat a missing keyring, an I/O error or a damaged
         # envelope as evidence that the operation already finished.

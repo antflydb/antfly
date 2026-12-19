@@ -226,11 +226,16 @@ def test_reject_unbound_replacement():
 @pytest.mark.parametrize(
     "code,message,accepted",
     [
-        (1, "(error.Unavailable)", True),
+        (1, "antfly storage: failed (error.Unavailable)", True),
+        (1, "debug trace\nantfly storage: failed (error.Unavailable)", True),
+        (1, "(error.Unavailable)", False),
+        (1, "antfly cli: failed (error.Unavailable)", False),
+        (1, "antfly storage: failed (error.Unavailable)\nother failure", False),
+        (1, "antfly storage: failed (error.Unavailable) while checking", False),
         (1, "(error.FileNotFound)", False),
         (1, "", False),
-        (0, "(error.Unavailable)", False),
-        (137, "(error.Unavailable)", False),
+        (0, "antfly storage: failed (error.Unavailable)", False),
+        (137, "antfly storage: failed (error.Unavailable)", False),
     ],
 )
 def test_rotation_requires_expected_rejection(tmp_path, code, message, accepted):
@@ -560,7 +565,7 @@ if test "$2" = rewrap-directory-primary; then
     echo "$owner" >> mutations
     if test "$owner" = "$CUT"; then exit 137; fi
 elif test -e "$owner.rotated"; then
-    if test "$5" = old/wal; then echo '(error.Unavailable)' >&2; exit 1; fi
+    if test "$5" = old/wal; then echo 'antfly storage: failed (error.Unavailable)' >&2; exit 1; fi
     test "$5" = current/wal
     cat "$owner.2"
 else
@@ -642,6 +647,11 @@ fi
         "wrong_command",
         "delete_race",
         "missing_interruption",
+        "false_interruption",
+        "prepare_log_race",
+        "interrupt_log_race",
+        "resume_log_race",
+        "resume_claim_race",
         "bad_interruption_exit",
         "tampered_interruption",
         "lost_claim",
@@ -738,9 +748,20 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
             return ""
         if args[0] == "logs":
             events.append(args[-1])
+            if args[-1] == "rotate":
+                if fault == "resume_log_race":
+                    objects["pod"]["metadata"]["uid"] = "substituted"
+                if fault == "resume_claim_race":
+                    del objects["annotations"]
             if args[-1] == "interrupt-rotation":
+                if fault == "interrupt_log_race":
+                    objects["pod"]["metadata"]["uid"] = "substituted"
+                if fault == "false_interruption":
+                    return "missing rotation-interrupted"
                 return "" if fault == "missing_interruption" else "rotation-interrupted"
             if args[-1] == "prepare-rotation":
+                if fault == "prepare_log_race":
+                    objects["pod"]["metadata"]["uid"] = "substituted"
                 row = report(2 if fault == "wrong_predecessor" else 1)
                 row["extra"] = "unexpected-secret"
                 return json.dumps(row) + (
@@ -820,6 +841,10 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
         with pytest.raises((ValueError, RuntimeError)):
             drill.restart_rotation(3, targets)
         assert not drill.restarts
+        if fault == "prepare_log_race":
+            assert "create-configmap" not in events
+        if fault in {"interrupt_log_race", "false_interruption"}:
+            assert events.count("delete") == 1
         if fault in {
             "wrong_exit",
             "wrong_step",

@@ -127,10 +127,19 @@ class Rotation:
                 if observed.get(field) != expected.get(field):
                     raise RuntimeError(f"unexpected {group} {field}")
 
+    def checked_logs(self, step, uid, expected_exit):
+        # kubectl logs addresses a name, not a UID. Re-check after reading
+        # before using the output to pin a checkpoint or advance rotation.
+        output = self.run(self.kube + ["logs", self.name, "-c", step])
+        current = self.get("pod", self.name)
+        if not current or self.check_pod(current, step, expected_exit) != uid:
+            raise RuntimeError(f"rotation pod changed while reading {step} logs")
+        return output
+
     def predecessor(self, pod):
         self.check_manifest(pod, self.preparation)
         uid = self.check_pod(pod, "prepare-rotation", 77)
-        before = self.run(self.kube + ["logs", self.name, "-c", "prepare-rotation"])
+        before = self.checked_logs("prepare-rotation", uid, 77)
         if not before.rstrip().endswith("\ninventory-ready"):
             raise RuntimeError("missing inventory marker")
         rows = rotation_inventory(before, self.voter, self.targets, 1)
@@ -210,10 +219,8 @@ class Rotation:
         if pod and pod["spec"]["initContainers"][0]["name"] == "interrupt-rotation":
             self.check_manifest(pod, self.interruption, binding)
             uid = self.check_pod(pod, "interrupt-rotation", 78)
-            output = self.run(
-                self.kube + ["logs", self.name, "-c", "interrupt-rotation"]
-            )
-            if not output.rstrip().endswith("rotation-interrupted"):
+            output = self.checked_logs("interrupt-rotation", uid, 78)
+            if output.rstrip().splitlines()[-1:] != ["rotation-interrupted"]:
                 raise RuntimeError("missing interruption marker")
             delete_resource(self.run, self.kube, "pods", self.name, uid)
             pod = None

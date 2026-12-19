@@ -10043,7 +10043,7 @@ pub const Cursor = struct {
     load_values: bool = true,
     current_key: ?[]u8 = null,
     upper_bound: ?[]const u8 = null,
-    owned_value: ?[]u8 = null,
+    owned_value: ?[]const u8 = null,
     last_direction: ?Direction = null,
     /// §9.7c (ReadView): the checkpointed-tree-and-redo-overlay merge,
     /// lazily opened on this cursor's first move and cached for its
@@ -10290,14 +10290,27 @@ pub const Cursor = struct {
                 .merged => switch (merged_entry.?) {
                     .overlay => |overlay| {
                         const entry = overlay.entry;
-                        defer self.txn.allocator.free(entry.value);
-                        merged_entry = null;
-                        const resolved_value = if (entry.external_value_root_page != 0)
-                            try file.readValuePagesAtCheckpointAlloc(self.txn.allocator, entry.external_value_root_page, entry.external_value_len, self.txn.checkpoint)
+                        // MergedCursor owns the resolved inline bytes but borrows
+                        // the key. Copy only the key, and keep merged_entry armed
+                        // for cleanup until every fallible operation has succeeded.
+                        const alloc = self.txn.allocator;
+                        const owned_key = try alloc.dupe(u8, overlay.key);
+                        errdefer alloc.free(owned_key);
+                        const external = entry.external_value_root_page != 0;
+                        const value = if (!self.load_values)
+                            try alloc.alloc(u8, 0)
+                        else if (external)
+                            try file.readValuePagesAtCheckpointAlloc(alloc, entry.external_value_root_page, entry.external_value_len, self.txn.checkpoint)
                         else
                             entry.value;
-                        defer if (entry.external_value_root_page != 0) self.txn.allocator.free(resolved_value);
-                        return try self.installPending(overlay.key, resolved_value, null, direction);
+                        if (self.length_only) self.last_value_len = if (external) entry.external_value_len else entry.value.len;
+                        if (!self.load_values or external) alloc.free(entry.value);
+                        merged_entry = null;
+                        self.clearCurrent();
+                        self.current_key = owned_key;
+                        self.owned_value = value;
+                        self.last_direction = direction;
+                        return .{ .key = owned_key[self.txn.prefix.len..], .value = value };
                     },
                     .disk => |indexed| {
                         merged_entry = null;
@@ -10379,7 +10392,7 @@ pub const Cursor = struct {
     ) !backend_adapter.Entry {
         var merged_entry = buffered_merged;
         errdefer if (merged_entry) |*entry| entry.deinit(self.txn.allocator);
-        // Overlay values are already in memory: no page read is needed to
+        // Pending values are already in memory: no page read is needed to
         // know their length, unlike the disk path in `readValue`.
         if (self.length_only) self.last_value_len = value.len;
         const owned_key = try self.txn.allocator.dupe(u8, full_key);
@@ -15146,6 +15159,86 @@ test "lite packed document cursors read each physical bundle once per scan" {
 // a delete all land in the overlay (no checkpoint in between for most of
 // them), straddling a checkpoint boundary partway through, scanned both
 // forward and backward.
+test "lite docstore cursor reads encrypted external redo values and reports their logical lengths" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "cursor-encrypted.aflite");
+    defer a.free(path);
+    const key_path = try testPath(a, tmp, "keyring");
+    defer a.free(key_path);
+    const credentials =
+        \\{"active":"owner","keys":[{"id":"owner","key":"abababababababababababababababababababababababababababababababab"}]}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring", .data = credentials });
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    var store = try Store.createWithOptions(a, path, .{ .use_redo_log = true, .io = io, .file_key_provider = ring.provider(), .reclamation = .{ .enabled = false } });
+    defer store.close();
+    const large = try a.alloc(u8, 256 * 1024 + 31);
+    defer a.free(large);
+    for (large, 0..) |*byte, i| byte.* = @truncate(i);
+    {
+        var write = try store.beginWrite();
+        errdefer write.abort();
+        try write.put("a", "first");
+        try write.put("b", large);
+        try write.commit();
+    }
+    var read = try store.beginRead();
+    defer read.abort();
+    var cursor = try read.openCursor();
+    defer cursor.close();
+    try std.testing.expectEqualSlices(u8, large, (try cursor.last()).value);
+    try std.testing.expectEqualStrings("first", (try cursor.prev()).value);
+    try std.testing.expectEqualSlices(u8, large, (try cursor.next()).value);
+    var lengths = try read.openCursor();
+    defer lengths.close();
+    lengths.setLengthOnly();
+    try std.testing.expectEqualStrings("a", (try lengths.first()).key);
+    try std.testing.expectEqual(@as(usize, 5), lengths.lastValueLen());
+    const row = try lengths.next();
+    try std.testing.expectEqualStrings("b", row.key);
+    try std.testing.expectEqual(@as(usize, 0), row.value.len);
+    try std.testing.expectEqual(large.len, lengths.lastValueLen());
+}
+
+test "lite docstore cursor takes inline redo values and skips external payloads for metadata scans" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "cursor-ownership.aflite");
+    defer a.free(path);
+    var store = try Store.createWithOptions(a, path, .{ .use_redo_log = true, .io = std.testing.io });
+    defer store.close();
+    var read = try store.beginRead();
+    defer read.abort();
+    var cursor = try read.openCursor();
+    defer cursor.close();
+
+    const bytes = try a.dupe(u8, "inline bytes");
+    const inline_row = try cursor.resolveMerged(.{ .overlay = .{ .key = "a", .entry = .{ .previous_page = 0, .key = "a", .value = bytes } } }, null, .forward);
+    try std.testing.expectEqual(bytes.ptr, inline_row.value.ptr);
+    try std.testing.expectEqualStrings("inline bytes", inline_row.value);
+
+    // An absent external page proves neither metadata path reads the body.
+    // Full reads must still propagate the page error and free the candidate.
+    const external = native.CatalogEntry{ .previous_page = 0, .key = "b", .value = "", .external_value_root_page = 999999, .external_value_len = 16 * 1024 * 1024 };
+    const candidate = native.MergedCursor.Entry{ .overlay = .{ .key = "b", .entry = external } };
+    if (cursor.resolveMerged(candidate, null, .forward)) |_| return error.ExpectedMissingPage else |err| {
+        if (err == error.OutOfMemory) return err;
+    }
+    try std.testing.expectEqualStrings("inline bytes", cursor.owned_value.?);
+    cursor.setKeysOnly();
+    const key = try cursor.resolveMerged(candidate, null, .forward);
+    try std.testing.expectEqualStrings("b", key.key);
+    try std.testing.expectEqual(@as(usize, 0), key.value.len);
+    cursor.setLengthOnly();
+    const length = try cursor.resolveMerged(candidate, null, .backward);
+    try std.testing.expectEqual(@as(usize, 0), length.value.len);
+    try std.testing.expectEqual(external.external_value_len, cursor.lastValueLen());
+}
+
 test "lite docstore cursor merges the redo overlay across put, overwrite, delete and a checkpoint boundary" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
