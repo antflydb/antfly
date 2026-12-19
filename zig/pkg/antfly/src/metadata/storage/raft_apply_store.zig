@@ -16247,6 +16247,46 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
             var receiver = try RaftApplyStore.init(a, .{ .root_dir = rollback_root });
             defer receiver.deinit();
             try std.testing.expect(try receiver.snapshotBuilder().installSnapshot(a, group, 9, baseline));
+            // A stale V4 command raises the whole group's decoder floor.
+            // A preexisting V3 cutover must remain restorable for abort.
+            {
+                const old_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/v3-split", .{tmp.sub_path});
+                defer a.free(old_path);
+                var old = try RaftApplyStore.init(a, .{ .root_dir = old_path });
+                defer old.deinit();
+                try std.testing.expect(try old.snapshotBuilder().installSnapshot(a, group, 9, baseline));
+                var previous_phase: ?metadata.TransitionPhase = null;
+                for ([_]metadata.TransitionPhase{ .prepare, .bootstrap_peer, .replay_deltas, .cutover_pending }) |phase| {
+                    var legacy_row = record;
+                    legacy_row.phase = phase;
+                    const frame_v3 = try encodeTransitionCommand(a, .{ .advance_statement_split = .{
+                        .activation = active_digest,
+                        .generation = (try old.getTableTransitionFence(group, 9)).generation,
+                        .previous = previous_phase,
+                        .record = legacy_row,
+                    } });
+                    defer a.free(frame_v3);
+                    frame_v3[transition_magic.len] = @backingInt(TransitionTag.retire_statement_split_v3);
+                    var replay = (try decodeTransitionCommand(a, frame_v3)).?;
+                    defer replay.deinit(a);
+                    try old.applyStandaloneCommand(group, replay);
+                    previous_phase = phase;
+                }
+                try apply_step(a, &old, group, @splat(1), split.fence_generation, .cutover_pending, record, .rolling_back);
+                const upgraded = try old.snapshotBuilder().buildSnapshot(a, group);
+                defer a.free(upgraded);
+                const new_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/v4-split", .{tmp.sub_path});
+                defer a.free(new_path);
+                var migrated = try RaftApplyStore.init(a, .{ .root_dir = new_path });
+                defer migrated.deinit();
+                try std.testing.expect(try migrated.snapshotBuilder().installSnapshot(a, group, 11, upgraded));
+                try migrated.applyStandaloneCommand(group, .{ .decide_statement_split = bytes_decision });
+                try std.testing.expect(try migrated.decidedStatementSplit(a, group, 9, .{}) == null);
+                try apply_step(a, &migrated, group, active_digest, split.fence_generation, .cutover_pending, record, .rolling_back);
+                var aborting = record;
+                aborting.phase = .rolling_back;
+                try std.testing.expect(try migrated.statementSplitMatches(group, try statementSplitRowCheck(a, active_digest, split.fence_generation, aborting), .{}));
+            }
             try std.testing.expect(!statementSplitStep(.prepare, .cutover_pending));
             try std.testing.expect(!statementSplitStep(.cutover_pending, .finalized));
             try std.testing.expect(!statementSplitStep(.replay_deltas, .finalizing));
@@ -66164,22 +66204,10 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: []c
             return self.values.get(key) orelse error.NotFound;
         }
     };
-    if (authority != null and authority.?.statement_split_freeze) {
-        var split_buf: [192]u8 = undefined;
-        const split_rows = try splitTransitionPrefixForGroup(&split_buf, group_id);
-        for (rows) |row| {
-            if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
-            if (!std.mem.startsWith(u8, row.key, split_rows)) continue;
-            const transition = try decodeSplitTransitionRecord(alloc, row.value);
-            defer metadata_table_manager.freeSplitTransitionRecord(alloc, transition);
-            if (transition.phase != .cutover_pending) continue;
-            const table_id = transition.table_contract.table_id;
-            var key: [192]u8 = undefined;
-            if (seen.contains(try statementActivationKey(&key, group_id, table_id)) and
-                !seen.contains(try statementSplitDecisionKey(&key, group_id, table_id)) and
-                !seen.contains(try statementSplitFreezeKey(&key, group_id, table_id))) return error.InvalidMetadataSnapshot;
-        }
-    }
+    // The decoder floor is group-wide. A V3 pending transition on a
+    // different table may predate SSF1. Its unextended fence cannot
+    // authorize a V4 decision. For V4, check the per-table digest in both
+    // directions above, including during rollback.
     var reference_reader: ReferenceReader = .{ .values = &seen };
     var freeze_prefix_buf: [192]u8 = undefined;
     const freeze_prefix = try statementSplitFreezePrefix(&freeze_prefix_buf, group_id);
