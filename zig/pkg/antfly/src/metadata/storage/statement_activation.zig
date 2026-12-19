@@ -304,6 +304,8 @@ pub const Split = struct {
         next: Intent,
         source: u64,
         destination: u64,
+        boundary: []const u8,
+        end: []const u8,
         destination_bounds: [32]u8,
         transition: u64,
         attempt: u64,
@@ -458,10 +460,15 @@ pub const Split = struct {
         proof: Frozen,
         enrolled_key: [32]u8,
         sequence: u64,
+        copy_predecessor: u64,
         position: local.storage_db_apply_receipts.OrderedApplyReceipt,
     ) !Successor {
         const next = try prepared.next.validateMountedRange(mounted);
         const destination = mounted.group == prepared.destination;
+        // A copied child has its own ordered bootstrap log. Never
+        // substitute its parent's Raft index or the host applied cursor.
+        if ((!destination and copy_predecessor != 0) or copy_predecessor >= position.index)
+            return error.InvalidTimelinePosition;
         const parent_group = if (destination) prepared.source else mounted.group;
         const ordinal = for (prepared.prior.ranges, 0..) |range, i| {
             if (range.group == parent_group) break i;
@@ -475,11 +482,18 @@ pub const Split = struct {
             parent.owner = owner;
         }
         return .{
-            .entry = .{ .owner = owner, .term = position.term, .index = position.index, .predecessor = if (destination) 0 else parent.position.index },
+            .entry = .{ .owner = owner, .term = position.term, .index = position.index, .predecessor = if (destination) copy_predecessor else parent.position.index },
             .parent = parent,
             .receiver = if (destination) .{ .split_destination = .{
                 .marker = .{ .transition_id = prepared.transition, .attempt_epoch = prepared.attempt, .source_group_id = parent_group, .destination_group_id = next.group, .bootstrap_complete = true },
                 .sequence = sequence,
+            } } else if (mounted.group == prepared.source) .{ .split_source = .{
+                .key = prepared.boundary,
+                .end = prepared.end,
+                .cut = .{
+                    .marker = .{ .transition_id = prepared.transition, .attempt_epoch = prepared.attempt, .source_group_id = parent_group, .destination_group_id = prepared.destination, .bootstrap_complete = true },
+                    .sequence = sequence,
+                },
             } } else .{ .retained = 0 },
             .bounds = next.bounds,
         };
@@ -506,6 +520,7 @@ pub const Split = struct {
     /// The ordinary baseline signature cannot be reused for this purpose.
     pub const Installed = struct {
         mounted: Range,
+        copy_predecessor: u64 = 0,
         ack: Ack,
 
         fn digest(plan: *const Prepared, range: Range, cut: Successor) ![32]u8 {
@@ -540,13 +555,13 @@ pub const Split = struct {
                 position.term != cut.entry.term or position.index != cut.entry.index or
                 installed.progress.last != floor or installed.progress.closed != floor) return error.InvalidTimelineBaseline;
             const message = try Ack.message(try digest(plan, range, cut), range.group, position.term, position.index);
-            return .{ .mounted = range, .ack = .{ .term = position.term, .index = position.index, .signature = try signer.sign(&message) } };
+            return .{ .mounted = range, .copy_predecessor = if (range.group == plan.destination) cut.entry.predecessor else 0, .ack = .{ .term = position.term, .index = position.index, .signature = try signer.sign(&message) } };
         }
 
         pub fn recover(a: std.mem.Allocator, plan: *const Prepared, range: Range, proof: Frozen, parent_key: [32]u8, sequence: u64, record: anytype, db: anytype, signer: root_signing.State) !Installed {
             if (record.fence.route.group_id != range.group) return error.InvalidTimelineOwner;
             try record.verifySplitSide(a, plan, .next);
-            const cut = try successor(plan, range, proof, parent_key, sequence, record.installed);
+            const cut = try successor(plan, range, proof, parent_key, sequence, record.copy_predecessor, record.installed);
             const checked = try db.verifyOrderedTimelineSuccessor(cut.entry, cut.bounds, &.{cut.parent}, cut.receiver);
             return sign(plan, range, cut, checked, signer);
         }
@@ -555,7 +570,7 @@ pub const Split = struct {
         /// child key from the current serving placement in the same transaction.
         pub fn verify(self: Installed, plan: *const Prepared, ordinal: usize, proof: Frozen, parent_key: [32]u8, sequence: u64, current_key: [32]u8) !void {
             if (ordinal >= plan.next.ranges.len or plan.next.ranges[ordinal].group != self.mounted.group) return error.InvalidTimelineOwner;
-            const cut = try successor(plan, self.mounted, proof, parent_key, sequence, .{ .term = self.ack.term, .index = self.ack.index });
+            const cut = try successor(plan, self.mounted, proof, parent_key, sequence, self.copy_predecessor, .{ .term = self.ack.term, .index = self.ack.index });
             try self.ack.verify(try digest(plan, self.mounted, cut), self.mounted, current_key);
         }
     };
@@ -681,6 +696,8 @@ pub const Split = struct {
             .next = next,
             .source = self.source,
             .destination = self.destination.group,
+            .boundary = self.boundary,
+            .end = self.end,
             .destination_bounds = self.destination.bounds,
             .transition = self.transition,
             .attempt = self.attempt,

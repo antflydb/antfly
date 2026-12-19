@@ -6318,10 +6318,38 @@ pub fn storageOwnerStatementSuccessor(owner: ?*anyopaque, input: *const kernel_o
         point.* = .{ .owner = .{ .lineage = request.lineage, .incarnation = row.domain }, .position = .{ .term = row.term, .index = row.index }, .last = @fromBackingInt(std.mem.readInt(u128, &row.last, .big)), .closed = @fromBackingInt(std.mem.readInt(u128, &row.closed, .big)), .seal = .{ .plan = row.plan, .bounds = row.bounds, .copy = row.copy } };
     }
     for (input.parents[input.count..]) |unused| if (!std.meta.eql(unused, kernel_owner_abi.StatementSuccessorRequest.Parent{})) return .invalid_argument;
-    const receiver: vis.Receiver = if (input.retained != 0) blk: {
-        if (!std.meta.eql(input.copy, kernel_owner_abi.StatementSuccessorRequest.Copy{})) return .invalid_argument;
-        break :blk .{ .retained = input.retained - 1 };
-    } else .{ .split_destination = .{ .marker = .{ .transition_id = input.copy.transition, .attempt_epoch = input.copy.attempt, .source_group_id = input.copy.source, .destination_group_id = request.group_id, .bootstrap_complete = true }, .sequence = input.copy.sequence } };
+    const receiver: vis.Receiver = blk: {
+        const empty_bounds = std.meta.eql(input.split_key, kernel_owner_abi.BorrowedBytes{}) and
+            std.meta.eql(input.original_end, kernel_owner_abi.BorrowedBytes{});
+        if (input.retained != 0) {
+            if (!empty_bounds or !std.meta.eql(input.copy, kernel_owner_abi.StatementSuccessorRequest.Copy{})) return .invalid_argument;
+            break :blk .{ .retained = input.retained - 1 };
+        }
+        const copy = input.copy;
+        if (input.count != 1 or copy.transition == 0 or copy.attempt == 0 or
+            copy.source == 0 or copy.destination == 0 or copy.source == copy.destination) return .invalid_argument;
+        const cut: @FieldType(vis.Receiver, "split_destination") = .{
+            .marker = .{
+                .transition_id = copy.transition,
+                .attempt_epoch = copy.attempt,
+                .source_group_id = copy.source,
+                .destination_group_id = copy.destination,
+                .bootstrap_complete = true,
+            },
+            .sequence = copy.sequence,
+        };
+        if (request.group_id == copy.destination) {
+            if (!empty_bounds) return .invalid_argument;
+            break :blk .{ .split_destination = cut };
+        }
+        if (request.group_id != copy.source or !borrowedBytesValid(input.split_key) or !borrowedBytesValid(input.original_end) or
+            input.split_key.len == 0 or input.split_key.len +| input.original_end.len > 4 * 1024 * 1024 or
+            (input.original_end.len == 0 and input.original_end.ptr != null)) return .invalid_argument;
+        const boundary = input.split_key.slice();
+        const upper = input.original_end.slice();
+        if (upper.len != 0 and !std.mem.lessThan(u8, boundary, upper)) return .invalid_argument;
+        break :blk .{ .split_source = .{ .cut = cut, .key = boundary, .end = upper } };
+    };
     if (request.operation == .check_successor) {
         handle.db.checkOrderedTimelineSuccessor(entry, request.bounds, parents, receiver) catch |err| return storageOwnerStatusFromError(err);
         return .ok;

@@ -26,6 +26,7 @@ const Position = local.storage_db_apply_receipts.OrderedApplyReceipt;
 pub const Record = struct {
     version: u8 = 1,
     installed: Position,
+    copy_predecessor: u64 = 0,
     logical_digest: [32]u8,
     // The prepared logical interval, independent of first-open hints.
     bounds: [32]u8,
@@ -103,7 +104,7 @@ pub const Record = struct {
     }
 
     fn validate(self: *const Record, group: u64) !void {
-        if (self.version != 1 or std.mem.allEqual(u8, &self.logical_digest, 0) or self.installed.term == 0 or self.installed.index == 0 or
+        if (self.version != 1 or self.copy_predecessor >= self.installed.index or std.mem.allEqual(u8, &self.logical_digest, 0) or self.installed.term == 0 or self.installed.index == 0 or
             self.fence.route.group_id != group or self.fence.statement_timeline == null or
             self.fence.topology_epoch == 0 or self.fence.catalog_revision == 0) return error.InvalidTimelineOwner;
         try self.target().validate();
@@ -233,7 +234,9 @@ pub fn encodeInstall(a: std.mem.Allocator, intent: Intent, accepted: [32]u8, tar
 const Activation = @import("../metadata/storage/statement_activation.zig");
 const Split = Activation.Split;
 const SuccessorWire = struct {
+    // The Raft classifier dispatches on this leading discriminator.
     statement_v1: []const u8,
+    copy_predecessor: u64 = 0,
     decoder: u16,
     table: []const u8,
     fence: Fence,
@@ -252,13 +255,13 @@ pub const Replacement = struct {
 /// Only the data leader may propose these bytes after matching SSD1 and
 /// the enrolled parent key under a linearizable metadata read. Replicas
 /// use the committed copy, including arbitrary binary partition keys.
-pub fn encodeSuccessor(a: std.mem.Allocator, committed: []const u8, parent_key: [32]u8, target: Target) ![]u8 {
+pub fn encodeSuccessor(a: std.mem.Allocator, committed: []const u8, parent_key: [32]u8, target: Target, copy_predecessor: u64) ![]u8 {
     try target.validate();
     if (committed.len > 4 * 1024 * 1024) return error.InvalidTimelineRecord;
     const encoder = std.base64.standard.Encoder;
     const encoded = try a.alloc(u8, encoder.calcSize(committed.len));
     defer a.free(encoded);
-    const bytes = try std.json.Stringify.valueAlloc(a, SuccessorWire{ .statement_v1 = "successor", .decoder = 1, .table = target.table, .fence = target.fence.*, .descriptor = target.descriptor, .decision = encoder.encode(encoded, committed), .parent_key = parent_key }, .{});
+    const bytes = try std.json.Stringify.valueAlloc(a, SuccessorWire{ .copy_predecessor = copy_predecessor, .statement_v1 = "successor", .decoder = 1, .table = target.table, .fence = target.fence.*, .descriptor = target.descriptor, .decision = encoder.encode(encoded, committed), .parent_key = parent_key }, .{});
     errdefer a.free(bytes);
     if (bytes.len > max_body or !changesRoute(bytes)) return error.InvalidTimelineRecord;
     return bytes;
@@ -290,9 +293,10 @@ fn decodeSuccessor(a: std.mem.Allocator, group: u64, position: Position, bytes: 
         if (r.group == group) break r;
     } else return error.InvalidTimelineOwner;
     const proof = cut.proofs[ordinal];
-    const successor = try Split.successor(&plan, mounted, proof, raw.parent_key, cut.sequence, position);
+    const successor = try Split.successor(&plan, mounted, proof, raw.parent_key, cut.sequence, raw.copy_predecessor, position);
     const target = Target{ .table = raw.table, .fence = &raw.fence, .descriptor = raw.descriptor };
-    const record = try Record.fromPreparation(a, plan.next, try plan.next.digest(a), target, position);
+    var record = try Record.fromPreparation(a, plan.next, try plan.next.digest(a), target, position);
+    record.copy_predecessor = raw.copy_predecessor;
     if (raw.fence.topology_epoch != plan.next_epoch) return error.InvalidTableTransitionFence;
     return .{ .backing = .{ .successor = parsed }, .intent = plan.next, .record = record, .predecessor = successor.entry.predecessor, .authorization = Split.Publication.identity(body), .replacement = .{ .plan = plan, .proof = proof, .parent_key = raw.parent_key, .sequence = cut.sequence } };
 }
@@ -330,10 +334,21 @@ pub const Installation = struct {
         mounted.placement = historical;
         mounted.primary_root = lease.binding.root;
         _ = try intent.validateMountedRange(mounted);
-        if (try lease.replayHead((try intent.timeline()).lineage, self.record.bounds)) |head| {
+        const lineage = (try intent.timeline()).lineage;
+        const observed = lease.replayHead(lineage, self.record.bounds) catch |err| blk: {
+            // Before first apply the source still owns the entire parent.
+            // Only the exact frozen head may enter the rebase path.
+            const cut = self.replacement orelse return err;
+            if (err != error.InvalidTimelineOwner or lease.group != cut.plan.source) return err;
+            const change = try Split.successor(&cut.plan, mounted, cut.proof, cut.parent_key, cut.sequence, self.record.copy_predecessor, self.record.installed);
+            const old = try lease.replayHead(lineage, change.parent.seal.?.bounds) orelse return err;
+            if (!std.meta.eql(old, change.parent)) return error.InvalidTimelineBaseline;
+            break :blk null;
+        };
+        if (observed) |head| {
             if (head.position.index > self.record.installed.index) {
                 const floor = if (self.replacement) |cut| blk: {
-                    const change = try Split.successor(&cut.plan, selected, cut.proof, cut.parent_key, cut.sequence, self.record.installed);
+                    const change = try Split.successor(&cut.plan, selected, cut.proof, cut.parent_key, cut.sequence, self.record.copy_predecessor, self.record.installed);
                     break :blk try local.storage_db_apply_receipts.visibility.successorFloor(change.entry.owner, &.{change.parent});
                 } else @FieldType(@TypeOf(head), "closed").tick(intent.baseline);
                 if (head.position.term < self.record.installed.term or @backingInt(head.closed) < @backingInt(floor)) return error.InvalidTimelinePosition;
@@ -361,7 +376,7 @@ pub const Installation = struct {
             .placement = member,
         };
         if (self.replacement) |cut| {
-            const change = try Split.successor(&cut.plan, mounted, cut.proof, cut.parent_key, cut.sequence, self.record.installed);
+            const change = try Split.successor(&cut.plan, mounted, cut.proof, cut.parent_key, cut.sequence, self.record.copy_predecessor, self.record.installed);
             return change.apply(lease);
         }
         return self.intent.installReplica(a, mounted, lease, self.record.installed, self.predecessor);

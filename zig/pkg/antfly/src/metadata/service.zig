@@ -5162,7 +5162,7 @@ fn requireStatementDecoder(decoders: *metadata_api.StatementDecoders, command: s
     switch (command) {
         .publish_statement_frontier => decoders.frontier = true,
         .prepare_statement_timeline, .activate_statement_timeline => decoders.timeline = true,
-        .decide_statement_split, .publish_statement_split => {
+        .advance_statement_split, .decide_statement_split, .publish_statement_split => {
             decoders.timeline = true;
             decoders.split = true;
         },

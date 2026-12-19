@@ -693,6 +693,7 @@ const split_state = @import("db/range_state.zig");
 pub const Receiver = union(enum) {
     retained: usize,
     split_destination: split_state.SplitImportProgress,
+    split_source: struct { cut: split_state.SplitImportProgress, key: []const u8, end: []const u8 },
 };
 
 pub const SuccessorRecord = [43 + 2 * 80 + 32]u8;
@@ -705,7 +706,22 @@ pub fn successorRecord(entry: Entry, bounds: [32]u8, parents: []const Progress, 
     switch (receiver) {
         .retained => |slot| {
             if (slot >= parents.len) return error.InvalidTimelineOwner;
+            if (parents.len == 1) {
+                const seal = parents[slot].seal orelse return error.InvalidTimelineOwner;
+                if (!std.mem.allEqual(u8, &seal.copy, 0) or !std.meta.eql(bounds, seal.bounds))
+                    return error.InvalidTimelineOwner;
+            }
             bytes[2] = @intCast(slot + 1);
+        },
+        .split_source => |source| {
+            if (parents.len != 1 or source.key.len == 0 or
+                (source.end.len != 0 and !std.mem.lessThan(u8, source.key, source.end))) return error.InvalidTimelineOwner;
+            const seal = parents[0].seal orelse return error.InvalidTimelineOwner;
+            const right = @import("statement_read_fence.zig").RankedRead.rangeDigest(source.key, source.end);
+            if (!std.meta.eql(seal.copy, try SourceSeal.splitCopy(right, source.cut))) return error.InvalidTimelineBaseline;
+            // The retained slot and its signed copy already bind this
+            // exact range change in the durable successor record.
+            bytes[2] = 1;
         },
         .split_destination => |cut| {
             if (parents.len != 1) return error.InvalidTimelineOwner;

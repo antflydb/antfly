@@ -118,6 +118,7 @@ pub fn stageSuccessor(txn: anytype, entry: visibility.Entry, bounds: [32]u8, par
     const record = try visibility.successorRecord(entry, bounds, parents, receiver);
     const slot = switch (receiver) {
         .split_destination => return stageCommand(txn, entry, .{ .baseline = floor }, &record),
+        .split_source => @as(usize, 0),
         .retained => |ordinal| ordinal,
     };
     const parent = parents[slot];

@@ -1596,8 +1596,29 @@ pub fn stageOrderedStatementRoute(store: *docstore.DocStore, alloc: std.mem.Allo
     try writes.append(alloc, .{ .key = key, .value = value });
 }
 
-/// Validate before taking the generation lock. The returned slice borrows
-/// the snapshot bytes and is only compared under the old group's lease.
+/// Finish the source in the same batch as its route, lineage, head and
+/// Raft watermark. The legacy finalizer must not run as a separate entry:
+/// it consumes the active split and delta evidence needed by the seal.
+/// The caller holds the group writer throughout both projection reads.
+pub fn appendStatementSuccessor(store: *docstore.DocStore, a: std.mem.Allocator, install: *const statement_route.Installation, writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair), deletes: *std.ArrayListUnmanaged([]u8)) !void {
+    const cut = install.replacement orelse return error.InvalidTimelineRecord;
+    const group = install.record.fence.route.group_id;
+    {
+        var tx = try store.beginReadTxn();
+        defer tx.abort();
+        try stageOrderedSuccessor(&tx, a, &cut.plan, cut.proof, cut.parent_key, cut.sequence, &install.record, writes);
+    }
+    if (group != cut.plan.source) return;
+    const state = try currentSplitState(store, a, group) orelse return error.ConflictingSplitTransition;
+    defer freeSplitState(a, state);
+    try appendOperationEffects(store, a, group, &.{.{ .finalize_split = .{
+        .transition_id = cut.plan.transition,
+        .attempt_epoch = cut.plan.attempt,
+        .new_shard_id = cut.plan.destination,
+        .split_key = @constCast(state.split_key),
+    } }}, writes, deletes);
+}
+
 /// The ordered delegate owns the group mutex and supplies a plan rebuilt
 /// from a committed metadata decision. Read all predecessor controls in
 /// one transaction and stage the replacement alongside the Raft watermark.
@@ -1608,7 +1629,7 @@ pub fn stageOrderedSuccessor(txn: *docstore.DocStore.Txn, a: std.mem.Allocator, 
     const selected = for (plan.next.ranges) |r| {
         if (r.group == group) break r;
     } else return error.InvalidTimelineOwner;
-    const change = try @import("../../metadata/storage/statement_activation.zig").Split.successor(plan, selected, proof, parent_key, sequence, next.installed);
+    const change = try @import("../../metadata/storage/statement_activation.zig").Split.successor(plan, selected, proof, parent_key, sequence, next.copy_predecessor, next.installed);
     if (group == plan.destination) {
         // The raw store cannot validate the native bootstrap receipt.
         // Only an empty owner at the declared boundary is eligible. The
@@ -1640,6 +1661,15 @@ pub fn stageOrderedSuccessor(txn: *docstore.DocStore.Txn, a: std.mem.Allocator, 
         const head = try statementHeadTxn(txn, group);
         if (!std.meta.eql(head.position, change.parent.position) or !std.meta.eql(head.seal, change.parent.seal)) return error.InvalidTimelinePosition;
         if (group == plan.source) {
+            // The ordinary finalizer ignores an old attempt. An install
+            // must instead reject it before staging a new route.
+            const terminal_key = try groupSplitTerminalKeyAlloc(a, group);
+            defer a.free(terminal_key);
+            if (txn.get(terminal_key)) |bytes| {
+                const terminal = try decodeSplitTerminalAlloc(a, bytes);
+                defer freeSplitTerminal(a, terminal);
+                if (terminal.attempt_epoch >= plan.attempt) return error.ConflictingSplitTransition;
+            } else |err| if (err != error.NotFound) return err;
             const seal = try prepareSplitSealTxn(txn, a, group, plan.*, head.position, .{
                 .transition_id = plan.transition,
                 .attempt_epoch = plan.attempt,
@@ -1720,15 +1750,18 @@ const RouteLineage = struct {
     }
 
     fn append(txn: *docstore.DocStore.Txn, a: std.mem.Allocator, group: u64, old: []const u8, next: []const u8, position: StatementPosition, writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair)) !void {
+        if (old.len < 32 or next.len < 32) return error.InvalidTimelineOwner;
+        // A subsequent txn.get may reuse the borrowed route buffer.
+        const previous = old[0..32].*;
         const history = try read(txn, group);
-        if (history.len >= limit or old.len < 32 or next.len < 32) return error.InvalidTimelineOwner;
+        if (history.len >= limit) return error.InvalidTimelineOwner;
         const key = try std.fmt.allocPrint(a, lineage_key_format, .{group});
         errdefer a.free(key);
         const data = try a.alloc(u8, history.len + size);
         errdefer a.free(data);
         @memcpy(data[0..history.len], history);
         const edge = data[history.len..];
-        @memcpy(edge[0..32], old[0..32]);
+        edge[0..32].* = previous;
         @memcpy(edge[32..64], next[0..32]);
         edge[64..96].* = try statementDrainTxn(txn, group) orelse return error.InvalidTimelineOwner;
         var scratch: [160]u8 = undefined;
@@ -1750,6 +1783,8 @@ pub const StatementCut = struct {
     seal: ?statement_visibility.SourceSeal = null,
 };
 
+/// Validate before taking the generation lock. The returned slice borrows
+/// the snapshot bytes and is only compared under the old group's lease.
 pub fn snapshotStatementCut(a: std.mem.Allocator, group: u64, snapshot: GroupStateSnapshotStream, applied: u64) !?StatementCut {
     var controls = snapshot.controls();
     var edges: []const u8 = &.{};
@@ -1810,7 +1845,7 @@ pub fn requireRetainedStatementCut(a: std.mem.Allocator, store: *docstore.DocSto
     const extension = cut.edges[history.len..];
     const held = try statementDrainTxn(&txn, group);
     var buf: [160]u8 = undefined;
-    const current = txn.get(try std.fmt.bufPrint(&buf, route_key_format, .{group})) catch |err| switch (err) {
+    const borrowed_route = txn.get(try std.fmt.bufPrint(&buf, route_key_format, .{group})) catch |err| switch (err) {
         error.NotFound => {
             if (history.len != 0) return error.InvalidTimelineOwner;
             // A drained follower may have missed activation and a later
@@ -1823,6 +1858,8 @@ pub fn requireRetainedStatementCut(a: std.mem.Allocator, store: *docstore.DocSto
         },
         else => return err,
     };
+    const current = try a.dupe(u8, borrowed_route);
+    defer a.free(current);
     const head = try statementHeadTxn(&txn, group);
     const old = head.position;
     if (old.index > previous_applied) return error.InvalidTimelinePosition;
@@ -1831,7 +1868,7 @@ pub fn requireRetainedStatementCut(a: std.mem.Allocator, store: *docstore.DocSto
     } else {
         var prior = try statement_route.decode(a, group, current);
         defer prior.deinit();
-        try RouteLineage.validate(history, current, prior.value.installed);
+        try RouteLineage.validate(cut.edges[0..history.len], current, prior.value.installed);
         const edge = extension[0..RouteLineage.size];
         if (!std.mem.eql(u8, current[0..32], edge[0..32]) or
             !std.meta.eql(held orelse return error.InvalidTimelineOwner, edge[64..96].*) or
@@ -2283,16 +2320,16 @@ fn visitGroupControlsTxn(
     }
     var binding_buf: [160]u8 = undefined;
     const binding_key = try std.fmt.bufPrint(&binding_buf, route_key_format, .{group_id});
-    const binding = txn.get(binding_key) catch |err| switch (err) {
-        error.NotFound => return,
-        else => return err,
-    };
-    if (drain == null) return error.InvalidGroupStateSnapshot;
     const history = try RouteLineage.read(txn, group_id);
     if (history.len != 0) {
         var history_buf: [160]u8 = undefined;
         try sink.append(.{ .key = try std.fmt.bufPrint(&history_buf, lineage_key_format, .{group_id}), .value = history });
     }
+    const binding = txn.get(binding_key) catch |err| switch (err) {
+        error.NotFound => return,
+        else => return err,
+    };
+    if (drain == null) return error.InvalidGroupStateSnapshot;
     try sink.append(.{ .key = binding_key, .value = binding });
     var effect_buf: [160]u8 = undefined;
     const effect_key = try std.fmt.bufPrint(&effect_buf, effect_key_format, .{group_id});
@@ -5752,7 +5789,7 @@ test "shard state snapshot recovers the installed statement route after owner re
                 const Frozen = activation.Split.Frozen;
                 const proof = try Frozen.sign(&prepared, 0, intent.ranges[0].placement, point, head, 0, key);
                 const successor = activation.Split.successor;
-                const left = try successor(&prepared, prepared.next.ranges[0], proof, key.public_key, 0, .{ .term = 3, .index = 32 });
+                const left = try successor(&prepared, prepared.next.ranges[0], proof, key.public_key, 0, 0, .{ .term = 3, .index = 32 });
                 try std.testing.expectEqualDeep(point, left.parent);
                 try std.testing.expectEqual(point.position.index, left.entry.predecessor);
                 try std.testing.expectEqualDeep(prepared.next.ranges[0].bounds, left.bounds);
@@ -5778,7 +5815,7 @@ test "shard state snapshot recovers the installed statement route after owner re
                     const binding_command = activation.Split.Decision{ .prior = intent, .split = split, .sequence = 0, .proofs = &.{proof} };
                     const committed_cut = try binding_command.encode(a);
                     defer a.free(committed_cut);
-                    const successor_bytes = try statement_route.encodeSuccessor(a, committed_cut, key.public_key, successor_route.target());
+                    const successor_bytes = try statement_route.encodeSuccessor(a, committed_cut, key.public_key, successor_route.target(), 0);
                     defer a.free(successor_bytes);
                     try @import("raft_apply_store.zig").checkStatementSuccessor(&projection, &successor_route, successor_bytes);
                     const handoff = try statement_route.decodeInstall(a, 91, successor_route.installed, successor_bytes);
@@ -5788,7 +5825,7 @@ test "shard state snapshot recovers the installed statement route after owner re
                     try std.testing.expectEqualDeep(successor_route, handoff.record);
                     try std.testing.expectError(error.InvalidTimelinePosition, statement_route.decodeInstall(a, 91, point.position, successor_bytes));
                     try std.testing.expectError(error.InvalidTimelineRecord, statement_route.decodeInstall(a, 92, successor_route.installed, successor_bytes));
-                    const wrong_parent = try statement_route.encodeSuccessor(a, committed_cut, @splat(2), successor_route.target());
+                    const wrong_parent = try statement_route.encodeSuccessor(a, committed_cut, @splat(2), successor_route.target(), 0);
                     defer a.free(wrong_parent);
                     try std.testing.expectError(error.InvalidTimelineOwner, statement_route.decodeInstall(a, 91, successor_route.installed, wrong_parent));
                     var changes: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
@@ -5808,7 +5845,29 @@ test "shard state snapshot recovers the installed statement route after owner re
                         try std.testing.expectEqual(4, changes.items.len);
                         try std.testing.expectError(error.InvalidTimelinePosition, stageOrderedSuccessor(&prior_tx, a, &prepared, proof, key.public_key, 0, &successor_route, &changes));
                     }
-                    try putOwnedBatch(&projection, a, changes.items, &.{});
+                    var finalized_writes: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
+                    defer freeOwnedWrites(a, &finalized_writes);
+                    var finalized_deletes: std.ArrayListUnmanaged([]u8) = .empty;
+                    defer {
+                        for (finalized_deletes.items) |item| a.free(item);
+                        finalized_deletes.deinit(a);
+                    }
+                    try appendStatementSuccessor(&projection, a, &handoff, &finalized_writes, &finalized_deletes);
+                    // Staging alone leaves a crash-recoverable frozen copy.
+                    {
+                        const rows_before = try groupState(&projection, a, 91);
+                        defer freeGroupStateEntries(a, rows_before);
+                        try std.testing.expectEqual(1, rows_before.len);
+                        try std.testing.expectEqualStrings("doc:z", rows_before[0].key);
+                        try std.testing.expect(try currentSplitTerminal(&projection, a, 91) == null);
+                    }
+                    try putOwnedBatch(&projection, a, finalized_writes.items, finalized_deletes.items);
+                    try std.testing.expect(try currentSplitState(&projection, a, 91) == null);
+                    const terminal = (try currentSplitTerminal(&projection, a, 91)).?;
+                    defer freeSplitTerminal(a, terminal);
+                    try validateSplitTerminalIdentity(terminal, 7001, 1, 92, "doc:m");
+                    try std.testing.expectEqual(SplitTerminalOutcome.finalized, terminal.outcome);
+                    try std.testing.expectEqualDeep(request.ack, (try currentSplitAcknowledgement(&projection, a, 91)).?);
                     var raw_read = try projection.beginReadTxn();
                     defer raw_read.abort();
                     const installed_route = (try statementRouteTxn(&raw_read, a, 91)).?;
@@ -5825,6 +5884,7 @@ test "shard state snapshot recovers the installed statement route after owner re
                     try advanced.writer.writeAll("x");
                     const replacement_stream = try GroupStateSnapshotStream.init(advanced.written());
                     try validateGroupStateSnapshotStream(a, 91, replacement_stream);
+                    try std.testing.expectEqualStrings("doc:m", (try replacement_stream.documentRange(91)).end);
                     const cut = (try snapshotStatementCut(a, 91, replacement_stream, 32)).?;
                     const drain = try snapshotStatementDrain(91, replacement_stream);
                     try requireRetainedStatementCut(a, &source, 91, 31, drain, cut);
@@ -5880,25 +5940,43 @@ test "shard state snapshot recovers the installed statement route after owner re
                 later.progress.position.index += 1;
                 try std.testing.expectError(error.InvalidTimelineBaseline, activation.Split.Installed.sign(&prepared, prepared.next.ranges[0], left, later, key));
                 try std.testing.expectError(error.InvalidTimelineBaseline, installed_left.ack.verify(try prepared.next.digest(a), prepared.next.ranges[0], key.public_key));
-                const right = try successor(&prepared, destination, proof, key.public_key, 0, .{ .term = 1, .index = 2 });
+                try std.testing.expectError(error.InvalidTimelinePosition, successor(&prepared, destination, proof, key.public_key, 0, 2, .{ .term = 1, .index = 2 }));
+                const right = try successor(&prepared, destination, proof, key.public_key, 0, 1, .{ .term = 1, .index = 2 });
                 try std.testing.expectEqualDeep(point, right.parent);
-                try std.testing.expectEqual(0, right.entry.predecessor);
+                try std.testing.expectEqual(1, right.entry.predecessor);
+                {
+                    // A destination checkpoint is a real ordered write. Its
+                    // receipt survives independently of the raw copy.
+                    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/daughter-receipt", .{target_tmp.sub_path}, 0);
+                    defer a.free(path);
+                    var daughter = try docstore.DocStore.open(a, path.ptr, .{});
+                    defer daughter.close();
+                    var marker: [receipts.ordered_apply_receipt_value_len]u8 = undefined;
+                    try daughter.putBatch(&.{receipts.orderedApplyReceiptWrite(.{ .term = 1, .index = 1 }, &marker)}, &.{});
+                    var write = try daughter.beginWriteTxn();
+                    defer write.abort();
+                    var skipped = right.entry;
+                    skipped.predecessor = 0;
+                    try std.testing.expectError(error.InvalidTimelinePosition, receipts.stageSuccessor(&write, skipped, right.bounds, &.{right.parent}, right.receiver));
+                    try std.testing.expectEqual(receipts.OrderedApplyDisposition.apply, try receipts.stageSuccessor(&write, right.entry, right.bounds, &.{right.parent}, right.receiver));
+                    try std.testing.expectEqual(receipts.OrderedApplyDisposition.already_applied, try receipts.stageSuccessor(&write, right.entry, right.bounds, &.{right.parent}, right.receiver));
+                }
                 try std.testing.expectEqual(92, right.receiver.split_destination.marker.destination_group_id);
                 try std.testing.expectEqualDeep(point.owner.lineage, right.entry.owner.lineage);
                 try std.testing.expect(!std.meta.eql(point.owner.incarnation, right.entry.owner.incarnation));
-                try std.testing.expectError(error.InvalidTimelinePosition, successor(&prepared, prepared.next.ranges[0], proof, key.public_key, 0, .{ .term = 1, .index = 2 }));
+                try std.testing.expectError(error.InvalidTimelinePosition, successor(&prepared, prepared.next.ranges[0], proof, key.public_key, 0, 0, .{ .term = 1, .index = 2 }));
                 var follower = prepared.next.ranges[0];
                 follower.placement.replica += 1;
                 follower.placement.node += 1;
                 follower.placement.store += 1;
                 follower.placement.root += 1;
-                try std.testing.expectError(error.InvalidTimelineOwner, successor(&prepared, follower, proof, key.public_key, 0, .{ .term = 3, .index = 32 }));
+                try std.testing.expectError(error.InvalidTimelineOwner, successor(&prepared, follower, proof, key.public_key, 0, 0, .{ .term = 3, .index = 32 }));
                 var cloned_child = destination;
                 cloned_child.placement = follower.placement;
                 cloned_child.primary_root = intent.ranges[0].primary_root;
-                try std.testing.expectError(error.InvalidTimelineOwner, successor(&prepared, cloned_child, proof, key.public_key, 0, .{ .term = 1, .index = 2 }));
+                try std.testing.expectError(error.InvalidTimelineOwner, successor(&prepared, cloned_child, proof, key.public_key, 0, 0, .{ .term = 1, .index = 2 }));
                 follower.primary_root += 10;
-                const replica = try successor(&prepared, follower, proof, key.public_key, 0, .{ .term = 3, .index = 32 });
+                const replica = try successor(&prepared, follower, proof, key.public_key, 0, 0, .{ .term = 3, .index = 32 });
                 try std.testing.expectEqualDeep(replica.entry.owner, replica.parent.owner);
                 try std.testing.expect(!std.meta.eql(replica.parent.owner, point.owner));
                 var translated = point;
@@ -5915,8 +5993,7 @@ test "shard state snapshot recovers the installed statement route after owner re
             }
             const rows = try groupState(&projection, a, 91);
             defer freeGroupStateEntries(a, rows);
-            try std.testing.expectEqual(1, rows.len);
-            try std.testing.expectEqualStrings("doc:z", rows[0].key);
+            try std.testing.expectEqual(0, rows.len);
             const routed = try currentRange(&projection, a, 91);
             defer range_state.freeRange(a, routed);
             try std.testing.expectEqualStrings("doc:m", routed.end);

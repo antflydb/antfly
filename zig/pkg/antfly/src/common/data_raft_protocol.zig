@@ -104,9 +104,9 @@ pub fn changesStatementRoute(bytes: []const u8) bool {
 }
 
 pub const statement_install_format: u16 = 5;
-// Profile 7 understands SSD1 successor entries. Profile 6 can replay
-// seals but cannot advance an installed route. Keep format 5 readable.
-pub const statement_v1_profile: u16 = 7;
+// Profile 8 adds a copied checkpoint predecessor and atomic source
+// narrowing. A profile 7 owner cannot apply that successor safely.
+pub const statement_v1_profile: u16 = 8;
 pub const statement_v1_ready = (@import("builtin").is_test and @hasDecl(@import("root"), "qualify_statement_timeline")) or
     (@hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0);
 pub const advertised_statement_v1: u16 = if (statement_v1_ready) statement_v1_profile else 0;

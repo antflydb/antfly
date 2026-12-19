@@ -115,6 +115,26 @@ validation as separate gates.
   seal. Main passed the compiled remount test and eight metadata worker
   checks, including receiver binding, binary keys and unauthenticated
   requests. Run the compiled owner and worker commands above.
+- [x] Main `32dd5c305a` passed 137 storage checks and eight protocol
+  checks. A lagging raw replica validated the route transition, rejected
+  a missing edge and refused a different frozen control. These checks
+  use the data storage and runtime commands above.
+- [x] The compiled owner suite verified native narrowing, unchanged
+  neighbors, dry-run preservation of the frozen parent, exact replay
+  after remount and rejection of a changed copy. Ten serial repeats of
+  both tests passed with no leaks. The first run encountered transient
+  writer contention. Only the fixture waits for that specific condition,
+  up to 1,000 one-millisecond sleeps. Production preflight stays nonblocking.
+- [x] All 137 data storage checks passed after restoring the leading
+  Raft discriminator. The raw store checks cleanup and retention of
+  the final acknowledgment. The daughter test checks its own nonzero
+  ordered checkpoint and rejects a skipped predecessor.
+- [x] Exercise prepare through pending cutover and rollback via encoded
+  metadata commands. Verify stale digest, generation and phase rejection
+  and both outcomes of the decision versus rollback race. The eight
+  metadata and eight worker checks use the frontier commands above.
+- [ ] Recheck the projected verifier and mixed profile 7/8 peer set under
+  the runtime protocol filter. Verify service readback on a real voter.
 - [ ] Exercise local and remote delivery against fresh leaders. Include
   a copied daughter, a shortened source and an unchanged neighbor.
   Verify preflight, replay and lost replies at each real Raft owner.

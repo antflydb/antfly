@@ -91,7 +91,9 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Timeline installation now requires the prepared range digest.
 // Adds nonblocking timeline recovery submission to the owner configuration.
 // Pending participant readback carries its durable creation time.
-pub const abi_version: u32 = 151;
+// Version 152 identifies both split endpoints and carries the source
+// boundary and original upper bound across the synchronous owner call.
+pub const abi_version: u32 = 152;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1450,10 +1452,13 @@ pub const StatementParentResult = extern struct {
 pub const StatementSuccessorRequest = extern struct {
     header: StatementProgressRequest = .{},
     count: u32 = 0,
-    // One-based retained parent slot. Zero denotes a bootstrapped child.
+    // One-based retained parent slot. Zero denotes a split endpoint.
     retained: u32 = 0,
     parents: [2]Parent = @splat(.{}),
     copy: Copy = .{},
+    // Present only for the source. An empty end means an unbounded parent.
+    split_key: BorrowedBytes = .{},
+    original_end: BorrowedBytes = .{},
 
     pub const Parent = extern struct {
         domain: [16]u8 = @splat(0),
@@ -1469,6 +1474,7 @@ pub const StatementSuccessorRequest = extern struct {
         transition: u64 = 0,
         attempt: u64 = 0,
         source: u64 = 0,
+        destination: u64 = 0,
         sequence: u64 = 0,
     };
 };

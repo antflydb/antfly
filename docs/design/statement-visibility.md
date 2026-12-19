@@ -1169,10 +1169,24 @@ seven of the metadata incarnation record carries decoder bits 7, even
 when an admitted command proves stale at apply. This protects a later
 leader from replaying undecodable commands.
 
+Admission and phase changes use a distinct metadata command (121).
+Require the V2 split capability from every voter and persist incarnation
+version eight with bits 15 on first application. Readers still decode
+version seven. A legacy admission or phase update has no authority over
+an installed timeline. Validate the active receipt digest, table fence
+generation and source attempt. Compare the preceding phase too, since
+the fence generation can remain constant through intermediate steps.
+Allow only prepare, peer bootstrap, delta replay and pending cutover in
+order. A rollback first wins an ordered transition to rolling back.
+A committed decision excludes rollback and subsequent phase changes.
+Only catalog publication can finalize the split. The ordinary reconciler
+must stay gated until it can deliver these commands and the ordered
+freeze, copy and release operations end to end.
+
 The stored drain and installation commands retain decoder format 5.
-Negotiated data peer profile 7 adds ordered successor installation to
-profile 6's freeze and release commands. A profile 6 peer cannot replace
-an installed route. Check every applying replica again before any
+Negotiated data peer profile 8 requires atomic narrowing and binds the
+daughter checkpoint position. Profile 7 only knows the original
+successor command. Check every applying replica again before any
 transition. Only the qualification build advertises this capability.
 
 A delivery request names a table, group and decision digest. The data
@@ -1193,6 +1207,33 @@ The raw projection may become durable before the native transaction.
 Recovery signs only after both match at the same term and index. Retry a
 lost reply by reading back that installation. A stale reply cannot
 publish the cover after the decision or receiving enrollment changes.
+
+The receiving group can have an ordered checkpoint before it acquires
+a timeline. Read its native predecessor under the projected descriptor.
+Bind that position to the successor command, raw installation record,
+native receipt and signed acknowledgment. The destination compares its
+own checkpoint on apply. Retained owners must instead use the frozen
+parent position. No-op entries can make the host applied index larger
+than the native checkpoint.
+
+The retained source still has its original native bounds when frozen.
+The raw projection has already moved to the left interval and retains
+the split marker, delta sequence and acknowledged copy. Validate those
+controls before staging raw cleanup together with the new route, ordered
+head and applied watermark. The native transaction compares the original
+bounds, boundary, signed right interval and copy sequence. It commits
+the narrowed range, history cut, index coverage, cardinality and successor
+receipt together. Only after commit may the in-memory range change.
+A separate finalize entry would consume the predecessor needed by the
+successor. On replay, the original range is admissible only with the
+exact frozen parent. An already installed receipt requires the new range.
+
+Raw snapshots carry a bounded chain of route changes for lagging replicas.
+Each 224-byte transition records the two route digests, original drain,
+frozen control and new local position. Check the existing prefix and the
+first unseen transition against the local owner before accepting a newer
+snapshot. This history changes on topology transitions alone. Ordinary
+queries neither append to it nor consult it to choose a read timestamp.
 
 The successor starts at the greatest logical assignment or close of every
 parent. A child receives no history before this instant. A retained parent

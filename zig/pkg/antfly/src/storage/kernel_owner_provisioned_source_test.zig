@@ -4299,6 +4299,20 @@ fn readFixtureParent(owner: @import("kernel_owner_client.zig").Owner.Timeline, l
     return error.ParentAdmissionTimeout;
 }
 
+fn fixtureSuccessor(comptime op: enum { check, verify }, held: @import("kernel_owner_client.zig").Owner.Timeline, install: anytype, bounds: [32]u8, parents: []const @import("antfly_local_sources").storage_db_apply_receipts.visibility.Progress, receiver: @import("antfly_local_sources").storage_db_apply_receipts.visibility.Receiver) !(if (op == .check) void else @import("antfly_local_sources").storage_db_apply_receipts.visibility.InstalledBaseline) {
+    for (0..1000) |_| {
+        const attempt = if (op == .check) held.checkOrderedTimelineSuccessor(install, bounds, parents, receiver) else held.verifyOrderedTimelineSuccessor(install, bounds, parents, receiver);
+        return attempt catch |err| switch (err) {
+            error.RaftApplyWriterUnavailable => {
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+                continue;
+            },
+            else => return err,
+        };
+    }
+    return error.SuccessorAdmissionTimeout;
+}
+
 test "compiled timeline owner metadata adapter distinguishes absent decisions from stale deliveries" {
     const a = std.testing.allocator;
     var directory = std.testing.tmpDir(.{});
@@ -4354,18 +4368,26 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
     defer a.free(route);
     // Isolate the committed successor from the rollback and unresolved
     // PREPARE cases below. Reopen after each transition, including replay.
-    {
+    for ([_]bool{ false, true }) |shrink| {
         const vis = imports.storage_db_apply_receipts.visibility;
         const ordered = @import("../data/statement_entry.zig");
         const bounds = imports.storage_statement_read_fence.RankedRead.rangeDigest("", "");
         const target: ordered.Target = .{ .table = "docs", .fence = &fence, .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } } };
-        const change = ordered.SealCommand{ .action = .freeze, .prior_cut = @splat(8), .predecessor = .{ .term = 1, .index = 1 }, .seal = .{ .plan = @splat(9), .bounds = bounds } };
+        var change = ordered.SealCommand{ .action = .freeze, .prior_cut = @splat(8), .predecessor = .{ .term = 1, .index = 1 }, .seal = .{ .plan = @splat(9), .bounds = bounds } };
+        const cut: @FieldType(vis.Receiver, "split_destination") = .{ .marker = .{ .transition_id = 10, .attempt_epoch = 3, .source_group_id = 21, .destination_group_id = 22, .bootstrap_complete = true }, .sequence = 17 };
+        const digest = imports.storage_statement_read_fence.RankedRead.rangeDigest;
+        const next = if (shrink) digest("", "m") else bounds;
+        const receiver: vis.Receiver = if (shrink) .{ .split_source = .{ .cut = cut, .key = "m", .end = "" } } else .{ .retained = 0 };
+        if (shrink) {
+            change.seal.copy = try vis.SourceSeal.splitCopy(digest("m", ""), cut);
+            change.split = .{ .transition_id = 10, .attempt_epoch = 3, .destination_group_id = 22, .delta_sequence = 17, .destination_bounds = digest("m", "") };
+        }
         const encoded = try change.encode(a, target);
         defer a.free(encoded);
         var decoded = try ordered.decode(a, target, encoded);
         defer decoded.deinit(a);
-        try tmp.dir.createDirPath(std.testing.io, "successor");
-        const other = try std.fs.path.join(a, &.{ root, "successor" });
+        try tmp.dir.createDirPath(std.testing.io, if (shrink) "left" else "successor");
+        const other = try std.fs.path.join(a, &.{ root, if (shrink) "left" else "successor" });
         defer a.free(other);
         const mount: abi.OpenRequest = .{ .path = .fromSlice(other), .table_name = .fromSlice("docs"), .group_id = 21, .has_identity_namespace = 1, .identity_table_id = 7, .identity_shard_id = 21, .identity_range_id = 21, .lsm_root_generation = 1 };
         var parent: vis.Progress = undefined;
@@ -4381,18 +4403,24 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
             }
             if (phase == 1) parent = try readFixtureParent(held, timeline.lineage, bounds);
             const install: vis.Entry = .{ .owner = identity, .term = 3, .index = 3, .predecessor = 2 };
-            try held.checkOrderedTimelineSuccessor(install, bounds, &.{parent}, .{ .retained = 0 });
+            try fixtureSuccessor(.check, held, install, next, &.{parent}, receiver);
+            if (shrink) {
+                try std.testing.expectError(error.InvalidTimelineOwner, fixtureSuccessor(.check, held, install, bounds, &.{parent}, .{ .retained = 0 }));
+                var wrong = receiver;
+                wrong.split_source.cut.sequence += 1;
+                try std.testing.expectError(error.InvalidTimelineBaseline, fixtureSuccessor(.check, held, install, next, &.{parent}, wrong));
+            }
             if (phase == 1) {
                 try std.testing.expectEqualDeep(parent, try readFixtureParent(held, timeline.lineage, bounds));
-                try std.testing.expectError(error.InvalidTimelineBaseline, held.verifyOrderedTimelineSuccessor(install, bounds, &.{parent}, .{ .retained = 0 }));
+                try std.testing.expectError(if (shrink) error.InvalidTimelineOwner else error.InvalidTimelineBaseline, fixtureSuccessor(.verify, held, install, next, &.{parent}, receiver));
             }
-            const result = try held.applyOrderedTimelineSuccessor(install, bounds, &.{parent}, .{ .retained = 0 });
+            const result = try held.applyOrderedTimelineSuccessor(install, next, &.{parent}, receiver);
             try std.testing.expectEqual(T.tick(4), result.progress.closed);
-            try std.testing.expectEqualDeep(result, try held.verifyOrderedTimelineSuccessor(install, bounds, &.{parent}, .{ .retained = 0 }));
+            try std.testing.expectEqualDeep(result, try fixtureSuccessor(.verify, held, install, next, &.{parent}, receiver));
             var stale = parent;
             stale.seal.?.plan[0] ^= 1;
-            try std.testing.expectError(error.InvalidTimelineBaseline, held.applyOrderedTimelineSuccessor(install, bounds, &.{stale}, .{ .retained = 0 }));
-            try std.testing.expectError(error.InvalidTimelineBaseline, held.verifyOrderedTimelineSuccessor(install, bounds, &.{stale}, .{ .retained = 0 }));
+            try std.testing.expectError(error.InvalidTimelineBaseline, held.applyOrderedTimelineSuccessor(install, next, &.{stale}, receiver));
+            try std.testing.expectError(error.InvalidTimelineBaseline, fixtureSuccessor(.verify, held, install, next, &.{stale}, receiver));
         }
     }
     const open: abi.OpenRequest = .{ .path = .fromSlice(path), .table_name = .fromSlice("docs"), .group_id = 21, .has_identity_namespace = 1, .identity_table_id = 7, .identity_shard_id = 21, .identity_range_id = 21, .lsm_root_generation = 1 };

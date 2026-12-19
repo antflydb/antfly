@@ -15267,7 +15267,8 @@ pub const DataServer = struct {
         if (apply.kernel_owner_source != owner) return error.InvalidTimelineOwner;
         const store = apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
         const placement = try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner;
-        const verifier = owner.statementVerifier(group, table, desc, deadline);
+        var verifier = owner.statementVerifier(group, table, desc, deadline);
+        verifier.split_io = if (self.write_source.backend_runtime) |runtime| runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable else std.Options.debug_io;
         const binding = try verifier.statementBinding();
         if (!binding.namespace.eql(.{ .table_id = table_id, .shard_id = fence.route.identity_namespace.shard_id, .range_id = fence.route.identity_namespace.range_id })) return error.InvalidTimelineOwner;
         const mounted = ActivationControl.Range{
@@ -15287,8 +15288,9 @@ pub const DataServer = struct {
             if (before.applied_index == std.math.maxInt(u64)) return error.InvalidTimelinePosition;
             const control = @import("statement_route.zig");
             const position: @import("antfly_local_sources").storage_db_apply_receipts.OrderedApplyReceipt = .{ .term = before.term, .index = before.applied_index + 1 };
-            const bytes = try control.encodeSuccessor(a, delivery.decision, delivery.parent_key, target);
-            const change = try ActivationControl.Split.successor(&plan, mounted, frozen, delivery.parent_key, decision.sequence, position);
+            const copy_predecessor = if (child) try verifier.predecessor() else 0;
+            const bytes = try control.encodeSuccessor(a, delivery.decision, delivery.parent_key, target, copy_predecessor);
+            const change = try ActivationControl.Split.successor(&plan, mounted, frozen, delivery.parent_key, decision.sequence, copy_predecessor, position);
             const preflight = try self.preflightStatementInstall(a, group, deadline);
             try store.checkStatementHandoff(group, position.term, position.index, bytes);
             try verifier.checkOrderedTimelineSuccessor(change.entry, change.bounds, &.{change.parent}, change.receiver);
@@ -60112,6 +60114,10 @@ fn consumerTests() type {
             const seals_only = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
             try std.testing.expect(!seals_only.peers_statement_v1);
             try std.testing.expect(!seals_only.admitsStatementInstall(plan.conf_state_fingerprint));
+            fake.decoders[2] = 7;
+            const unbound_copy = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
+            try std.testing.expect(!unbound_copy.peers_statement_v1);
+            try std.testing.expect(!unbound_copy.admitsStatementInstall(plan.conf_state_fingerprint));
             fake.decoders[2] = Fake.profile;
             const ready = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
             try std.testing.expect(ready.peers_statement_v1);

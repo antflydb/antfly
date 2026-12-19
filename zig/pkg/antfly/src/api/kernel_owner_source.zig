@@ -10129,10 +10129,35 @@ pub const ProvisionedKernelOwnerSource = struct {
         table: []const u8,
         descriptor: LoadedDescriptor,
         deadline: u64,
+        split_io: ?std.Io = null,
 
         fn acquireOwner(self: StatementVerifier) !Lease {
             const controls = ReadControls{ .execution_deadline_ns = self.deadline, .recovery = .join };
             try controls.check();
+            // A committed SSD1 describes the successor before it appears
+            // in the public catalog. Never replace that descriptor with
+            // the old source bounds or discover a daughter through reads.
+            if (self.split_io) |io| {
+                const descriptor = self.descriptor.view();
+                std.Io.Dir.cwd().access(io, self.descriptor.path, .{}) catch |err| switch (err) {
+                    error.FileNotFound => return error.ApplicationSnapshotRecoveryRequired,
+                    else => return err,
+                };
+                var lease = try self.source.acquireDescriptorWithMode(self.group, self.table, self.descriptor.path, descriptor, false, .resident, .{
+                    .historical_raft_apply = true,
+                    .execution_deadline_ns = self.deadline,
+                    .recovery = .join,
+                });
+                errdefer lease.deinit();
+                try controls.check();
+                lock(&self.source.mutex.state);
+                defer self.source.mutex.unlock();
+                const current = lease.entry;
+                if (current.retired or current.closing or current.frozen_population_scope != null or
+                    current.group_id != self.group or !std.mem.eql(u8, current.table_name, self.table) or
+                    !descriptorMatches(current, descriptor, false)) return error.InvalidTimelineOwner;
+                return lease;
+            }
             var held = try self.source.acquireWithControls(self.group, self.table, controls);
             errdefer held.deinit();
             lock(&self.source.mutex.state);

@@ -2703,11 +2703,7 @@ pub const RaftApplyStore = struct {
         if (metadata.drain) |digest|
             try shard_state_store.stageOrderedStatementDrain(&group_store.store, self.alloc, group_id, digest, &writes);
         if (metadata.install != null and metadata.install.?.replacement != null) {
-            const install = &metadata.install.?;
-            const cut = install.replacement.?;
-            var tx = try group_store.store.beginReadTxn();
-            defer tx.abort();
-            try shard_state_store.stageOrderedSuccessor(&tx, self.alloc, &cut.plan, cut.proof, cut.parent_key, cut.sequence, &install.record, &writes);
+            try shard_state_store.appendStatementSuccessor(&group_store.store, self.alloc, &metadata.install.?, &writes, &deletes);
         } else {
             if (metadata.install) |*install|
                 try shard_state_store.stageOrderedStatementRoute(&group_store.store, self.alloc, group_id, &install.record, &writes);

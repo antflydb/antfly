@@ -10011,6 +10011,10 @@ pub const DB = struct {
         defer snapshot_mutation.release();
         lockApply(self);
         defer self.core.unlockApply();
+        return self.finalizeRangeLocked(transition, identity, replication_lsn, replication_payload, null);
+    }
+
+    fn finalizeRangeLocked(self: *DB, transition: types.SplitTransitionMutation, identity: ?OrderedApplyReceipt, replication_lsn: ?u64, replication_payload: ?[]const u8, successor: ?*SourceRebase) !void {
         var transaction_manager = try self.core.initTxnManager();
         defer transaction_manager.deinit();
         if (try transaction_manager.hasSchemaLeases()) return error.SchemaInUse;
@@ -10084,7 +10088,9 @@ pub const DB = struct {
         var metadata_writes: std.ArrayList(docstore_mod.KVPair) = .empty;
         defer metadata_writes.deinit(self.alloc);
         try metadata_writes.append(self.alloc, .{ .key = range_state_mod.range_key, .value = range_value });
-        if (identity) |entry| try metadata_writes.append(self.alloc, orderedApplyReceiptWrite(entry, &marker_buf));
+        if (successor == null) {
+            if (identity) |entry| try metadata_writes.append(self.alloc, orderedApplyReceiptWrite(entry, &marker_buf));
+        }
         const history_cut_key = history.SplitCut.key(transition.transition_id, transition.attempt_epoch);
         const history_successor_key = history.SplitCut.successorKey(transition.destination_group_id, history.frame.digest(transition.split_key));
         if (history_cut != null) {
@@ -10123,7 +10129,7 @@ pub const DB = struct {
                 try @import("relational/integrity/topology.zig").requireUnfenced(&read);
             }
         }
-        try rebaseRangeCoverageMetadata(self.alloc, self.core.store, self.core.index_manager, range, metadata_writes.items);
+        try commitRangeCoverage(self.alloc, self.core.store, self.core.index_manager, range, metadata_writes.items, successor);
         self.core.adoptRangeInMemoryOwned(start, end);
     }
 
@@ -10360,6 +10366,11 @@ pub const DB = struct {
     }
 
     fn installOrderedTimeline(self: *DB, entry: apply_receipts.visibility.Entry, bounds: [32]u8, install: TimelineInstall) !apply_receipts.visibility.InstalledBaseline {
+        if (install == .successor and install.successor.receiver == .split_source) {
+            const cut = install.successor;
+            var change = SourceRebase{ .entry = entry, .bounds = bounds, .parents = cut.parents, .receiver = cut.receiver };
+            return change.install(self, cut.probe);
+        }
         const checking = install == .successor and install.successor.probe;
         if (checking) {
             if (!self.core.tryLockApplyExclusive()) return error.RaftApplyWriterUnavailable;
@@ -10392,6 +10403,7 @@ pub const DB = struct {
                     if (copied.sequence != expected.sequence) return error.StaleSplitBootstrap;
                 },
                 .retained => {},
+                .split_source => unreachable,
             }
         }
         const progress = try apply_receipts.visibility.Progress.load(&txn, entry.owner);
@@ -78367,6 +78379,76 @@ fn rebaseRangeCoverageMetadata(
     byte_range: types.ByteRange,
     extra_writes: []const docstore_mod.KVPair,
 ) !void {
+    return commitRangeCoverage(alloc, store, index_manager, byte_range, extra_writes, null);
+}
+
+// The source uses the same history, graph ownership and index coverage
+// transition as ordinary range finalization. Its ordered receipt is the
+// successor itself. Never insert a second entry between seal and install.
+const SourceRebase = struct {
+    entry: apply_receipts.visibility.Entry,
+    bounds: [32]u8,
+    parents: []const apply_receipts.visibility.Progress,
+    receiver: apply_receipts.visibility.Receiver,
+    progress: ?apply_receipts.visibility.Progress = null,
+
+    fn install(self: *@This(), db: *DB, checking: bool) !apply_receipts.visibility.InstalledBaseline {
+        var mutation = if (checking)
+            db.core.snapshot_admission.tryAcquireMutation() orelse return error.RaftApplyWriterUnavailable
+        else
+            db.core.snapshot_admission.acquireMutation();
+        defer mutation.release();
+        if (checking) {
+            if (!db.core.tryLockApplyExclusive()) return error.RaftApplyWriterUnavailable;
+        } else lockApply(db);
+        defer db.core.unlockApply();
+        const binding = db.statementBinding();
+        if (!std.meta.eql(self.entry.owner.incarnation, binding.domain() orelse return error.InvalidTimelineOwner))
+            return error.InvalidTimelineOwner;
+        const source = self.receiver.split_source;
+        const active = db.core.byteRange();
+        const digest = @import("../statement_read_fence.zig").RankedRead.rangeDigest;
+        if (!std.mem.lessThan(u8, active.start, source.key) or
+            !std.meta.eql(self.bounds, digest(active.start, source.key))) return error.InvalidTimelineOwner;
+        {
+            // Validate the exact predecessor before any graph maintenance.
+            // Recheck in the transaction that publishes the new range.
+            var probe = try db.core.store.beginWriteTxn();
+            defer probe.abort();
+            const disposition = try apply_receipts.stageSuccessor(&probe, self.entry, self.bounds, self.parents, self.receiver);
+            if (disposition == .already_applied) {
+                if (!std.mem.eql(u8, active.end, source.key)) return error.InvalidTimelineOwner;
+            } else {
+                if (!std.mem.eql(u8, active.end, source.end) or
+                    !std.meta.eql(self.parents[0].seal.?.bounds, digest(active.start, active.end))) return error.InvalidTimelineOwner;
+            }
+            if (checking or disposition == .already_applied)
+                return .{ .binding = binding, .progress = try apply_receipts.visibility.Progress.load(&probe, self.entry.owner) };
+        }
+        const marker = source.cut.marker;
+        try db.finalizeRangeLocked(.{ .kind = .finalize, .transition_id = marker.transition_id, .attempt_epoch = marker.attempt_epoch, .destination_group_id = marker.destination_group_id, .split_key = source.key }, .{ .term = self.entry.term, .index = self.entry.index }, null, null, self);
+        return .{ .binding = binding, .progress = self.progress.? };
+    }
+
+    fn commit(self: *@This(), store: *docstore_mod.DocStore, writes: []const docstore_mod.KVPair) !void {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        if (try apply_receipts.stageSuccessor(&txn, self.entry, self.bounds, self.parents, self.receiver) != .apply)
+            return error.InvalidTimelinePosition;
+        for (writes) |write| try txn.put(write.key, write.value);
+        self.progress = try apply_receipts.visibility.Progress.load(&txn, self.entry.owner);
+        try txn.commit();
+    }
+};
+
+fn commitRangeCoverage(
+    alloc: Allocator,
+    store: *docstore_mod.DocStore,
+    index_manager: *index_manager_mod.IndexManager,
+    byte_range: types.ByteRange,
+    extra_writes: []const docstore_mod.KVPair,
+    successor: ?*SourceRebase,
+) !void {
     try index_manager.validateRangeTransition(byte_range);
     var writes = std.ArrayListUnmanaged(docstore_mod.KVPair).empty;
     defer writes.deinit(alloc);
@@ -78477,6 +78559,7 @@ fn rebaseRangeCoverageMetadata(
     };
     try writes.append(alloc, .{ .key = count_key, .value = count_value });
 
+    if (successor) |source| return source.commit(store, writes.items);
     try store.putBatch(writes.items, &.{});
 }
 

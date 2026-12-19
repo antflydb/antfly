@@ -861,9 +861,33 @@ pub const Owner = struct {
             }, .count = @intCast(parents.len) };
             switch (receiver) {
                 .retained => |slot| input.retained = @intCast(slot + 1),
-                .split_destination => |cut| {
-                    if (cut.marker.destination_group_id != self.group) return error.InvalidTimelineOwner;
-                    input.copy = .{ .transition = cut.marker.transition_id, .attempt = cut.marker.attempt_epoch, .source = cut.marker.source_group_id, .sequence = cut.sequence };
+                .split_source, .split_destination => {
+                    const cut = switch (receiver) {
+                        .split_source => |source| blk: {
+                            if (source.cut.marker.source_group_id != self.group or source.key.len == 0 or
+                                source.key.len +| source.end.len > 4 * 1024 * 1024 or
+                                (source.end.len != 0 and !std.mem.lessThan(u8, source.key, source.end))) return error.InvalidTimelineOwner;
+                            input.split_key = .fromSlice(source.key);
+                            input.original_end = .fromSlice(source.end);
+                            break :blk source.cut;
+                        },
+                        .split_destination => |destination| blk: {
+                            if (destination.marker.destination_group_id != self.group) return error.InvalidTimelineOwner;
+                            break :blk destination;
+                        },
+                        .retained => unreachable,
+                    };
+                    const marker = cut.marker;
+                    if (parents.len != 1 or !marker.bootstrap_complete or marker.transition_id == 0 or marker.attempt_epoch == 0 or
+                        marker.source_group_id == 0 or marker.destination_group_id == 0 or marker.source_group_id == marker.destination_group_id)
+                        return error.InvalidTimelineOwner;
+                    input.copy = .{
+                        .transition = marker.transition_id,
+                        .attempt = marker.attempt_epoch,
+                        .source = marker.source_group_id,
+                        .destination = marker.destination_group_id,
+                        .sequence = cut.sequence,
+                    };
                 },
             }
             for (parents, 0..) |parent, i| {
