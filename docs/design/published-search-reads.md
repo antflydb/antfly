@@ -77,6 +77,22 @@ validation as separate gates.
   the storage suite also round-tripped a legacy pending split after a
   V4 no-op. Use `zig build antfly-statement-frontier-test antfly-statement-frontier-worker-test antfly-data-runtime-test -Dtest-filter='protocol preflight' -Dstrip=true -j1`.
   For the compiled adapter run `zig build history-resolution-routed-test -Dstorage-owner-source-test-filter='compiled timeline owner' -Dstrip=true -j1`.
+- [x] Integrate upstream HBC (#2149). In the merge at `98b5e6d276`,
+  `zig build statement-admission-test -Dstrip=true -j1` passed 20/20.
+  A pending vote limits the old image to the half-open interval ending
+  at its vote. Only an abort permits the same rows through the later
+  close. Append-only ANN tuning leaves timeline queries on paired readers.
+  During the merge `zig build antfly-checkpoint-layout-test -Dstrip=true -j1`
+  passed 96 with no leaks after fixing the filtered append regression.
+  The Linux-only opt-in directory stream benchmark skipped on macOS.
+- [x] Bind retirement to the actual replacement voter and root. At
+  `dad69d7288` the V4 command above plus `antfly-statement-admission-test`
+  passed 32 checks, including rejection of transplanted acknowledgments
+  and recovery after installing a cold metadata snapshot.
+- [ ] Before copying the source, invalidate pre-transition BEGIN checks
+  on all parents. Test races against PREPARE, COMMIT and retained ACKs.
+  If debt cannot drain, restore write admission through ordered rollback
+  before waiting on cleanup. Verify exact raw projection before narrowing.
 - [ ] Interrupt an online split after one parent seals, elect new metadata
   and data leaders independently, and check exact copy identity, recovery
   from durable state, ordered rollback and eventual write availability.

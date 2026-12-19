@@ -8069,6 +8069,18 @@ pub const DataServer = struct {
         if (req.transaction) |txn| {
             const id = transaction_id.?;
             const held = sample.participant orelse return error.ReadUnavailable;
+            if (txn == .begin) {
+                // Capture the exact data prefix *before* checking transition
+                // admission. A split can leave the route and epoch unchanged.
+                // Its ordered parent barrier invalidates any earlier positive
+                // check through admitMutation's no-suffix requirement. Never
+                // refresh this sample without rechecking metadata.
+                const source = if (self.data_raft_apply) |apply_sm| &apply_sm.write_source else &self.write_source;
+                var budget = source.catalog.budget(null);
+                budget.deadline_ns = budget.nowNs() +| (deadline_ns -| self.dataRaftMonotonicNs());
+                budget.cancellation = route.visibility_cancellation;
+                try antfly.public_api.table_catalog.validateRaftDecision(source.catalog, table_name, fence, budget);
+            }
             if (route.expired_coordinator) |expected| {
                 if (route.allow_remote_forward or route.required_local_term != sample.before.term or
                     txn != .resolve or txn.resolve.status != .aborted or txn.resolve.statement_abort_group != 0)

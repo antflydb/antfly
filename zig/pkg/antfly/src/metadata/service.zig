@@ -23454,11 +23454,16 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
             .activation = prior_cover.logicalDigest(),
             .generation = starting.generation,
             .previous = null,
-            .record = .{ .transition_id = 7, .attempt_epoch = 1, .source_group_id = owner.group, .destination_group_id = 101, .split_key = "m", .table_contract = .{ .table_id = 99, .table_name = "docs", .schema_json = definition.schema_json, .indexes_json = definition.indexes_json, .source_identity = namespace, .target_identity = namespace } },
+            .record = .{ .transition_id = 7, .attempt_epoch = 1, .source_group_id = owner.group, .destination_group_id = 101, .split_key = "m\x00\xff\x80", .table_contract = .{ .table_id = 99, .table_name = "docs", .schema_json = definition.schema_json, .indexes_json = definition.indexes_json, .source_identity = namespace, .target_identity = namespace } },
         };
+        const admission = metadata_api.DecisionAdmissionRequest{ .table_id = 99, .table_name = "docs" };
+        try std.testing.expect((try svc.decisionAdmission(admission, .{})).stable);
         try std.testing.expectError(error.NotLeader, svc.advanceStatementSplit(decision_term + 1, step, request));
         try svc.advanceStatementSplit(decision_term, step, request);
         try svc.advanceStatementSplit(decision_term, step, request);
+        // Even before a topology epoch changes, the decision index
+        // blocks new transaction rosters until durable retirement.
+        try std.testing.expect(!(try svc.decisionAdmission(admission, .{})).stable);
         step.generation += 1;
         step.previous = .prepare;
         step.record.phase = .bootstrap_peer;
@@ -23467,7 +23472,17 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         try std.testing.expectError(error.InvalidTableTransitionFence, svc.advanceStatementSplit(decision_term, step, request));
         step.previous = .bootstrap_peer;
         try svc.advanceStatementSplit(decision_term, step, request);
+        try std.testing.expect(!(try svc.decisionAdmission(admission, .{})).stable);
         const rolling = step.record;
+        // The parent grant uses this projected row to reconstruct the
+        // exact Raft record digest. Exercise NUL and non-UTF-8 keys.
+        const projected = try store.nextActiveSplitTransition(recovery.allocator(), group, rolling.transition_id - 1) orelse return error.MissingSplitTransition;
+        try std.testing.expectEqualDeep(rolling, projected);
+        const rowCheck = metadata_storage.raft_apply_store.statementSplitRowCheck;
+        try std.testing.expectEqualDeep(
+            try rowCheck(a, step.activation, step.generation, rolling),
+            try rowCheck(a, step.activation, step.generation, projected),
+        );
         try std.testing.expectError(error.InvalidTableTransitionFence, svc.statementSealAuthority(a, decision_term, rolling, request));
         try std.testing.expectError(error.InvalidTableTransitionFence, svc.statementParentGrant(a, decision_term, 99, "docs", owner.group, @splat(1), true, request));
         const retirement_digest = try svc.statementRetirementChallenge(decision_term, prior_cover, step.generation, rolling, request);
@@ -23487,6 +23502,7 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         try svc.advanceStatementSplit(decision_term, step, request);
         try std.testing.expectError(error.InvalidTableTransitionFence, svc.statementRetirementChallenge(decision_term, prior_cover, step.generation, rolling, request));
         const released = try store.getTableTransitionFence(group, 99);
+        try std.testing.expect((try svc.decisionAdmission(admission, .{})).stable);
         try std.testing.expectEqual(starting.generation + 2, released.generation);
         try std.testing.expect(!released.active());
         try std.testing.expect(try store.decidedStatementSplit(a, group, 99, .{}) == null);

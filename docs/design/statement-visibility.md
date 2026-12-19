@@ -1184,6 +1184,22 @@ Only catalog publication can finalize the split. The ordinary reconciler
 must stay gated until it can deliver these commands and the ordered
 freeze, copy and release operations end to end.
 
+For a timeline BEGIN, capture the applied data prefix and then check
+the metadata leader's transaction admission index. An active split can
+leave both the route and its epoch unchanged. Even a cached route must
+pass the transition check. Repeat the check whenever the prefix changes.
+The data leader consumes the next empty slot under its Raft mutex.
+
+Before copying, the controller must advance every prior owner's ordered
+position after admission closes. This invalidates outstanding BEGIN
+authorizations. A previously admitted BEGIN can already have installed
+debt. Check the full roster after the barriers and roll back on debt.
+Resolution itself may require stable topology. Never wait with admission
+closed for a retained decision to age out. A raw PREPARE contains intents
+and cannot supply the committed row image. Require reconciliation against
+the full native range before installing the source delta stream. Keep
+the online path gated until these steps and their rollback are verified.
+
 Entering pending cutover stores a canonical SSF1 request and its digest
 on the table fence atomically. It records the exact prior placement,
 destination, epochs, binary bounds and acknowledged copy sequence. It
