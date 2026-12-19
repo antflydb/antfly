@@ -129,6 +129,96 @@ pub const Resolution = struct {
 };
 
 pub fn resolve(a: A, scratch: A, rows: []const []const Json, fuzzy: bool, ctx: anytype) !Resolution {
+    return resolveWithin(a, scratch, rows, @intFromBool(fuzzy), ctx);
+}
+
+// For larger distances, walk a trie of elected spellings with a banded
+// Levenshtein row per depth. A subtree can be pruned as soon as no prefix
+// can match within the radius. Never enumerate all possible misspellings.
+const Trie = struct {
+    const Node = struct {
+        child: u32 = 0,
+        next: u32 = 0,
+        winner: u32 = std.math.maxInt(u32),
+        letter: u8 = 0,
+    };
+    roots: std.StringHashMapUnmanaged(u32) = .empty,
+    nodes: std.ArrayList(Node) = .empty,
+    visited: usize = 0,
+
+    fn append(t: *Trie, a: A, node: Node) !u32 {
+        try t.nodes.append(a, node);
+        return @intCast(t.nodes.items.len - 1);
+    }
+
+    fn insert(t: *Trie, a: A, root: u32, name: S, i: usize) !void {
+        var parent = root;
+        for (name) |c| {
+            const head = t.nodes.items[parent].child;
+            var child = head;
+            while (child != 0 and t.nodes.items[child].letter != c) child = t.nodes.items[child].next;
+            if (child == 0) {
+                child = try t.append(a, .{ .letter = c, .next = head });
+                t.nodes.items[parent].child = child;
+            }
+            parent = child;
+        }
+        t.nodes.items[parent].winner = @intCast(i);
+    }
+
+    const Matrix = [65][65]u8;
+    fn visit(t: *Trie, id: u32, query: S, d: u8, depth: usize, cost: *Matrix, best: *usize, ctx: anytype) anyerror!void {
+        var child = t.nodes.items[id].child;
+        const prev = &cost[depth - 1];
+        const lo = @max(1, depth -| d);
+        const hi = @min(query.len, depth + d);
+        if (lo > hi or child == 0) return;
+        const row = &cost[depth];
+        row[lo - 1] = if (lo == 1) @intCast(depth) else d + 1;
+        if (hi < query.len) row[hi + 1] = d + 1;
+        while (child != 0 and best.* != 0) {
+            t.visited += 1;
+            if (t.visited % 4096 == 0) {
+                try ctx.ensureActive();
+                if (t.visited > 32 * 1024 * 1024) return error.SqlProgramLimitExceeded;
+            }
+            const node = t.nodes.items[child];
+            var minimum: u8 = d + 1;
+            for (lo..hi + 1) |j| {
+                row[j] = @min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + @as(u8, @intFromBool(query[j - 1] != node.letter)));
+                minimum = @min(minimum, row[j]);
+            }
+            if (minimum <= d) {
+                if (hi == query.len and row[hi] <= d) best.* = @min(best.*, node.winner);
+                if (node.child != 0) try t.visit(child, query, d, depth + 1, cost, best, ctx);
+            }
+            child = node.next;
+        }
+    }
+
+    fn group(t: *Trie, a: A, names: []Name, d: u8, ctx: anytype) !void {
+        defer t.nodes.deinit(a);
+        defer t.roots.deinit(a);
+        var cost: Matrix = undefined;
+        for (&cost[0], 0..) |*cell, j| cell.* = @intCast(j);
+        for (names, 0..) |*n, i| {
+            try ctx.ensureActive();
+            n.canonical = i;
+            const p = stem(n.key);
+            const slug = n.key[p..];
+            if (slug.len < 5 or slug.len > 64) continue;
+            const root = try t.roots.getOrPut(a, n.key[0..p]);
+            if (!root.found_existing) root.value_ptr.* = try t.append(a, .{});
+            var best = i;
+            try t.visit(root.value_ptr.*, slug, d, 1, &cost, &best, ctx);
+            n.canonical = best;
+            if (best == i) try t.insert(a, root.value_ptr.*, slug, i);
+        }
+    }
+};
+
+pub fn resolveWithin(a: A, scratch: A, rows: []const []const Json, edits: u8, ctx: anytype) !Resolution {
+    if (edits > 4) return error.Forbidden;
     const storage = try a.alloc(Name, rows.len);
     var by_key: std.StringHashMapUnmanaged(usize) = .empty;
     for (rows) |row| {
@@ -148,6 +238,11 @@ pub fn resolve(a: A, scratch: A, rows: []const []const Json, fuzzy: bool, ctx: a
     const names = storage[0..by_key.count()];
     std.mem.sort(Name, names, {}, Name.preferred);
     for (names, 0..) |n, i| by_key.getPtr(n.key).?.* = i;
+    if (edits > 1) {
+        var trie: Trie = .{};
+        try trie.group(scratch, names, edits, ctx);
+        return .{ .names = names, .by_key = by_key };
+    }
     // Index full names with one character omitted. At each position a
     // substitution shares the same omission. A deletion matches an exact
     // name. Only an elected representative may attract another name.
@@ -159,7 +254,7 @@ pub fn resolve(a: A, scratch: A, rows: []const []const Json, fuzzy: bool, ctx: a
         const start = stem(k);
         const len = k.len - start;
         n.canonical = i;
-        if (!fuzzy or len < 5 or len > 64) continue;
+        if (edits == 0 or len < 5 or len > 64) continue;
         var best = i;
         consider(names, i, &best, signatures.get(code(k, 0)));
         var buffer: [256]u8 = undefined;
@@ -225,7 +320,7 @@ test "record requires matching local permissions and the same owner revision" {
     try std.testing.expectError(error.Forbidden, RecordAccess.parse(a, a, header ++ ",\"knowledge_permissions\":1}", 42, "s", "reader"));
 }
 
-test "indexed one-edit candidates agree with exhaustive representative selection" {
+test "indexed candidates agree with exhaustive representative selection at each edit distance" {
     const Ctx = struct {
         pub fn ensureActive(_: @This()) !void {}
     };
@@ -244,15 +339,32 @@ test "indexed one-edit candidates agree with exhaustive representative selection
         @memset(cells, .{ .string = key });
         row.* = cells;
     }
-    const result = try resolve(a, std.testing.allocator, rows, true, Ctx{});
-    for (result.names, 0..) |n, i| {
-        var best = i;
-        for (result.names[0..i], 0..) |other, j| {
-            if (other.canonical == j and near(n.key, other.key)) {
-                best = j;
-                break;
+    for (1..5) |distance| {
+        const result = try resolveWithin(a, std.testing.allocator, rows, @intCast(distance), Ctx{});
+        for (result.names, 0..) |n, i| {
+            var best = i;
+            for (result.names[0..i], 0..) |other, j| {
+                if (other.canonical == j and n.key[0] == other.key[0] and editOracle(n.key[2..], other.key[2..]) <= distance) {
+                    best = j;
+                    break;
+                }
             }
+            try std.testing.expectEqual(best, n.canonical.?);
         }
-        try std.testing.expectEqual(best, n.canonical.?);
     }
+}
+
+fn editOracle(l: S, r: S) usize {
+    var cost: [65]usize = undefined;
+    for (0..r.len + 1) |i| cost[i] = i;
+    for (l, 1..) |c, i| {
+        var diag = cost[0];
+        cost[0] = i;
+        for (r, 1..) |other, j| {
+            const previous = cost[j];
+            cost[j] = @min(cost[j - 1] + 1, previous + 1, diag + @as(usize, @intFromBool(c != other)));
+            diag = previous;
+        }
+    }
+    return cost[r.len];
 }

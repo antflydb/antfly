@@ -198,8 +198,12 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
     const root = try fetch(a, server, table, pub1.digest, ctx);
     var bytes: usize = root.len;
     const manifest = std.json.parseFromSliceLeaky(Manifest, a, root, .{}) catch return error.Forbidden;
-    const restricted = manifest.version == 3 or manifest.version == 4;
-    if ((manifest.version == 4) != (manifest.authority != null)) return error.Forbidden;
+    const restricted = manifest.version >= 3 and manifest.version <= 5;
+    if ((manifest.version == 4 or manifest.version == 5) != (manifest.authority != null)) return error.Forbidden;
+    if (manifest.authority) |policy| {
+        if ((manifest.version == 5) != (policy.authority_id != 0 or policy.max_edits != 0)) return error.Forbidden;
+        if (policy.max_edits > 4 or (policy.max_edits != 0 and !policy.fuzzy)) return error.Forbidden;
+    }
     if (restricted != (cut.access_digest.len != 0) or
         manifest.last_ids.len != manifest.page_rows.len or
         (if (restricted) manifest.page_rows.len != manifest.pages.len else manifest.page_rows.len != 0)) return error.Forbidden;
@@ -209,7 +213,10 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
     if (manifest.rows > engine.index_limit or manifest.pages.len > 512) return error.SqlProgramLimitExceeded;
     if (manifest.dimensions != req.vector.len) return error.InvalidSqlParameters;
     const access = if (restricted) try Visibility.read(a, try fetch(a, server, table, cut.access_digest, ctx), cut, manifest.rows) else null;
-    if (manifest.authority) |policy| try fence.init(a, server, ctx, policy, principal);
+    if (manifest.authority) |policy| {
+        try fence.init(a, server, ctx, policy, principal);
+        if (policy.authority_id != 0) fence.external = try @import("tenant_external.zig").Check.init(server, policy.authority_id, tenant, cut.audience_id, principal, pub1.collection, pub1.digest);
+    }
     const rows = try a.alloc([]Json, if (access) |v| v.count else manifest.rows);
     const positions = if (restricted) try a.alloc(u32, rows.len) else null;
     const mask = try a.alloc(engine.Match, rows.len);
@@ -292,6 +299,7 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
                 if (withdrawn.contains(row[0])) continue;
                 const owner = page.owners[i];
                 if (!try fence.allows(a, scratch, server, ctx, owner, row[1])) continue;
+                if (fence.external) |*check| try check.add(a, row[0], owner);
                 if (owner.targets.len > 128) return error.Forbidden;
                 const targets = try a.alloc(S, owner.targets.len);
                 for (owner.targets, targets) |id, *out| out.* = try a.dupe(u8, id);
@@ -313,8 +321,23 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
     var reader = BlockReader{ .positions = positions, .arena = .init(scratch), .blocks = blocks.items, .manifest = &manifest, .table_id = pub1.table_id, .server = server, .table = table, .ctx = ctx, .remaining = (24 << 20) - bytes };
     defer reader.arena.deinit();
     var query = req;
+    // Compact all parallel arrays together. External approval is only a
+    // further restriction of the locally allowed set, never a grant.
+    if (fence.external) |*check| {
+        const approved = try check.capture(a, scratch, server, ctx);
+        if (approved.len != visible) return error.Forbidden;
+        visible = 0;
+        for (approved, 0..) |allow, i| {
+            if (!allow) continue;
+            rows[visible] = rows[i];
+            mask[visible] = mask[i];
+            edges.?[visible] = edges.?[i];
+            positions.?[visible] = positions.?[i];
+            visible += 1;
+        }
+    }
     const active = rows[0..visible];
-    const grouping = if (manifest.authority) |policy| try engine.resolution.resolve(a, scratch, active, policy.fuzzy, ctx) else null;
+    const grouping = if (manifest.authority) |policy| try engine.resolution.resolveWithin(a, scratch, active, @max(policy.max_edits, @as(u8, @intFromBool(policy.fuzzy))), ctx) else null;
     if (grouping) |g| {
         // An edge needs the specific target contribution, even when
         // another visible record independently supports the same name.

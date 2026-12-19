@@ -635,7 +635,7 @@ A missing, expired or mismatched access object fails closed. The plain
 #### Live source authorization
 
 Use the [standalone source projection](../design/source-knowledge.md#contribution-access-on-shared-entities)
-and `StageTenantKnowledge` for version 4. This adds immutable table IDs,
+and `StageTenantKnowledge` for versions 4 and 5. These add immutable table IDs,
 source and record bindings, lease deadlines and local mention IDs to
 the protected publication. Only a trusted operator can select the
 projection. Clients use the same `SearchTenantIndex` call. After upgrading
@@ -648,13 +648,86 @@ releasing results. Missing, expired or superseded evidence cannot
 participate. A failed lookup or a changed version at release can deny
 the entire request. A request with broad access can require two reads
 per distinct record and source. The lookup cache lasts for one request.
-The live check covers changes committed to Antfly. External systems
-must sync their changes or directly withdraw issuer permissions.
+Version 4 covers changes committed to Antfly. For a direct upstream
+check, configure version 5 as described below.
 
-Optional one-edit matching and alias promotion run after these checks.
+Optional fuzzy matching and alias promotion run after these checks.
 Only visible evidence can select a representative name, support a score
 or provide the target of a relationship. The winning entity ID may change
 when its spelling loses support. Use the contribution IDs for withdrawals.
+
+#### Upstream authorization
+
+Use this option when upstream permission withdrawals must take effect
+before the next sync. The provider can only narrow existing access. An
+upstream approval cannot overrule a cleared grant bit, an expired lease,
+a missing primary record or a local denial. An upstream permission that
+returns within a still-valid grant can restore the evidence. Clear its
+grant bit for a permanent withdrawal.
+
+1. Assign a positive 32-bit ID to the authority. Configure the same
+   `external_acl` block inside `tenant_isolation` on every serving node.
+   This example uses ID `17` and an existing private grants table.
+   Retain the protected membership and table pins from your deployment.
+
+   ```json
+   {"external_acl":{"authority_id":17,"port":9187,"timeout_ms":2000}}
+   ```
+
+2. Provide a dedicated random secret of at least 32 bytes through
+   `ANTFLY_TENANT_ACL_SECRET` to Antfly and the local adapter. Use a
+   separate credential in `ANTFLY_TENANT_ACL_TOKEN` for the adapter to
+   authenticate to the upstream service. Keep both out of request data
+   and logs. Run this command from `go/pkg/sdk` on each serving host.
+
+   ```sh
+   GOEXPERIMENT=simd GOWORK=off go run ./cmd/tenant-authorizer \
+     -authority-id 17 -port 9187 -timeout 1500ms \
+     -url https://permissions.example.com/antfly/authorize
+   ```
+
+3. Set `KnowledgeDomain.AuthorityID` to `17` before deriving keys and
+   pinning the source. Stage and grant the new version 5 publication.
+   This setting is part of the immutable manifest. An absent service,
+   unknown ID or older reader blocks these reads. An existing version 4
+   grant continues to use its original policy until rotated.
+
+The adapter listens on IPv4 loopback and verifies HMAC-SHA256 on each
+request. A fresh nonce binds each signed reply to the request. The
+loopback body is plaintext. Restrict local access to a trusted host.
+The adapter posts JSON to the configured HTTPS endpoint with bearer
+authentication and refuses redirects. The request includes `scope` and
+`items`. Each batch contains at most 256 entries and 1 MiB. The following
+example abbreviates the digests and record key.
+
+```json
+{
+  "scope": {
+    "authority_id":17, "tenant_id":"alpha", "audience_id":"red",
+    "principal":"basic:alice", "collection":"people", "digest":"<publication digest>"
+  },
+  "items":[{
+    "evidence_id":"<evidence ID>", "source_id":"11111111-1111-4111-8111-111111111111",
+    "record_key":"source://job/.../records/k1/...", "revision":"r1",
+    "local_id":"a", "acquisition_id":"<acquisition digest>", "publication":"pub1"
+  }]
+}
+```
+
+Return HTTP 200 with `{"revision":42,"allow":["<evidence ID>"]}`.
+Use an empty array to deny every entry. Resolve the complete scope and
+owner binding against current upstream policy. A revision is a positive
+integer shared by all batches for this scope. Change it on every relevant
+mutation, including a restoration of earlier permissions. Never reuse a
+revision. Unknown or duplicate IDs, incomplete responses, service errors
+and timeouts block the result. The server repeats all batches before
+release and requires the same revision and decisions. It caches nothing
+between searches. This is a final validation point, without a distributed
+transaction spanning the upstream store and Antfly.
+
+For an embedded adapter, serve `sdk.NewTenantACLHandler` on loopback
+with a `TenantACLCheck` callback that reads the upstream policy directly.
+Use the same ID, revision and secret rules.
 
 #### Automatic publication
 
@@ -698,9 +771,9 @@ generation, audience or index key parameter.
 The reader verifies the SHA-256 digest and scope of every object it reads.
 Uniform snapshots with up to 256 contributions use the original inline
 format. Larger uniform snapshots use version 2. Restricted snapshots
-use version 3 or version 4. Older readers reject unsupported manifests.
+use version 3, 4 or 5. Older readers reject unsupported manifests.
 
-Versions 3 and 4 skip directory pages with no allowed rows. Within a selected
+Versions 3 through 5 skip directory pages with no allowed rows. Within a selected
 page the reader retains only allowed rows and preserves their original
 vector positions. Directory pages contain evidence, graph edges,
 angular and term postings, and quantized vector directions. After filtering
@@ -866,8 +939,15 @@ replacing a record revision without changing the credential grant.
 ```sh
 (cd go/pkg/sdk && GOEXPERIMENT=simd GOWORK=off go test -c -o ../../../zig/.zig-cache/tenant-sdk-test .)
 cd zig
-ANTFLY_TENANT_SDK_PROBE="$PWD/.zig-cache/tenant-sdk-test" zig build antfly-api-sql-join-read-test -Dstrip=true -j2 -fno-incremental
+ANTFLY_TENANT_SDK_PROBE="$PWD/.zig-cache/tenant-sdk-test" \
+  ANTFLY_TENANT_ACL_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')" \
+  ANTFLY_TENANT_ACL_TEST_PORT=19187 \
+  zig build antfly-api-sql-join-read-test -Dstrip=true -j2 -fno-incremental
 ```
+
+Choose an unused loopback port for `ANTFLY_TENANT_ACL_TEST_PORT`.
+Setting it enables the version 5 SDK probe with two batches, a live
+upstream denial, a policy change during release and a service outage.
 
 Run `zig test pkg/antfly-embedded/src/sql/tenant_resolution.zig` from
 `zig/` for the spelling and permission tests. The `db-index-race-vopr-test`
@@ -887,6 +967,55 @@ stage a signed request must succeed for the granted tenant, the other
 tenant must receive HTTP 403 without rows, and the quota ledger must show
 a new committed version with no outstanding lease. The test runs on
 loopback and covers process loss on one host.
+
+#### Replicated tenant capacity
+
+For a local sweep, run the following from `zig/` with the native binary
+built. The fixture creates a disposable cluster with three metadata and
+three data processes. It seeds the protected rows and grant keys, waits
+for the published policy, then restarts each process with the approved
+table IDs and policy generation.
+
+```sh
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_TENANT_CLUSTER_SCALE=10000 \
+  uv run --project e2e/antfly pytest -q -s e2e/antfly/test_tenant_failover.py -k cluster_capacity
+```
+
+For a multi-host test, prepare an isolated benchmark deployment using
+the same schema and policy as `test_tenant_cluster_capacity`. Give
+`tenant_docs` string columns `tenant_id`, `label` and `embedding`.
+For tenant `t0` through `t9999` insert one row each, using the tenant ID
+as both the owner and label, `"[1,0]"` as the embedding and `a` as the
+local document key under the tenant prefix. Enable RLS and pin the active
+tenant policy with `tenant_keys`. For each tenant provision revision 1
+for `trusted:tenant-e2e:reader` with read-only access to `tenant_docs`
+and an enabled grant for audience `red`. Leave `ungranted` without a grant.
+
+Supply the benchmark issuer's separate signing secret as
+`ANTFLY_TENANT_CAPACITY_SECRET` in the driver's environment. Use only
+trusted nodes in the same benchmark deployment. The read-only driver
+requires distinct HTTPS hostnames, verifies server certificates and
+refuses redirects. Verify physical placement independently. Run from
+`zig/`, substituting the deployed API roots.
+
+```sh
+uv run --project e2e/antfly python e2e/antfly/tenant_capacity.py \
+  --endpoint https://node1.example.com/db/v1 \
+  --endpoint https://node2.example.com/db/v1 \
+  --endpoint https://node3.example.com/db/v1 \
+  --issuer tenant-e2e --clients 6 --tenants 10000 --rounds 3
+```
+
+Every endpoint first has to return the expected row and reject an
+ungranted tenant with HTTP 403. Each round queries every tenant in
+order and then again in reverse order, interleaving one extra hot read
+per tenant on the second pass. Every result must contain exactly its own
+row. The JSON reports list endpoint counts, throughput, p50, p95, p99
+and retry counts. Latency includes retries on HTTP 429 and 503. A local
+run measures process and routing behavior on one machine. Use the
+target deployment's results for provisioning decisions.
+
+#### Checking deployed search endpoints
 
 To check two deployed HTTPS origins, set `ANTFLY_TENANT_PROBE_TOKEN`
 to a test reader's bearer credential. Only supply trusted endpoints of

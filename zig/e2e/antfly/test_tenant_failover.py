@@ -15,8 +15,6 @@
 
 """Kill elected processes in a private loopback Raft cluster with durable roots."""
 
-import base64
-import hmac
 import json
 import os
 import secrets
@@ -30,10 +28,13 @@ from conftest import (
     AUTH_BOOTSTRAP_PASSWORD,
     DEFAULT_ANTFLY_BIN,
     antfly_public_api_url,
+    internal_service_headers,
     resolve_binary_path,
 )
 from e2e_scheduler import e2e_resource
 from helpers import wait_until
+from tenant_capacity import encode as _encode
+from tenant_capacity import measure, signed_headers
 from test_backup_restore import (
     ThreeByThreeBackupCluster,
     _create_cluster_table_when_admitted,
@@ -65,35 +66,13 @@ def tenant_cluster(request, monkeypatch):
         cluster.stop(test_failed=bool(report and report.failed))
 
 
-def _encode(data):
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
-
-
-def _headers(tenant):
-    now = int(time.time())
-    claims = {
-        "iss": "tenant-e2e",
-        "sub": "reader",
-        "principal_kind": "user",
-        "aud": "antfly:tenant",
-        "auth_revision": 1,
-        "iat": now,
-        "exp": now + 120,
-        "metadata": {"tenant_id": tenant, "tenant_ids": [tenant]},
-        "operations": ["read"],
-        "tables": ["tenant_reference"],
-    }
-    payload = (
-        _encode(b'{"alg":"HS256","typ":"JWT"}')
-        + "."
-        + _encode(json.dumps(claims).encode())
-    )
-    signature = hmac.digest(
+def _headers(tenant, table="tenant_reference"):
+    return signed_headers(
+        tenant,
+        table,
+        "tenant-e2e",
         os.environ["ANTFLY_TRUSTED_PRINCIPAL_SECRET"].encode(),
-        payload.encode(),
-        "sha256",
     )
-    return {"X-Antfly-Trusted-Principal": payload + "." + _encode(signature)}
 
 
 def _stop(cluster, metadata, index):
@@ -226,4 +205,135 @@ def test_tenant_quota_process_loss(tenant_cluster):
     verify(next_leader - 1)
     c.restart_crashed_node(metadata=True, index=leader - 1)
     assert c.metadata_stable_leader_id(timeout_s=45)
+    c.assert_processes_alive()
+
+
+def _install_tenant_policy(c, admin, table_id):
+    leader = c.metadata_stable_leader_id(timeout_s=30)
+    assert leader
+    base = c.metadata_admin_urls[leader - 1]
+
+    def ddl(statement, *params):
+        response = admin.post(
+            base + ANTFLY_PUBLIC_API_ROOT + "/sql",
+            json={"statement": statement, "parameters": list(params)},
+            timeout=30,
+        )
+        assert response.status_code in (200, 202), (
+            response.status_code,
+            response.text[:500],
+        )
+
+    ddl(
+        "CREATE POLICY app_access ON tenant_docs AS PERMISSIVE FOR ALL TO PUBLIC USING (true) WITH CHECK (true)"
+    )
+    test = {"term": {"tenant_id": {"$auth": "metadata.tenant_id"}}}
+    ddl(
+        "CREATE TENANT POLICY $1 ON $2",
+        {
+            "name": "tenant_boundary",
+            "mode": "restrictive",
+            "operations": ["select", "insert", "update", "delete"],
+            "using": test,
+            "with_check": test,
+        },
+        "tenant_docs",
+    )
+    ddl("ALTER TABLE tenant_docs ENABLE ROW LEVEL SECURITY")
+
+    def serving():
+        response = requests.post(
+            base + "/internal/v1/system-catalog",
+            json={"policy_publication_status": table_id},
+            headers={
+                **internal_service_headers(),
+                "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            },
+            timeout=6,
+        )
+        assert response.ok, (response.status_code, response.text[:200])
+        stamp = response.json()
+        if stamp and stamp["phase"] == "active" and int(stamp["table_id"]) == table_id:
+            return {
+                "table_id": table_id,
+                "tenant_keys": True,
+                "policy_generation": int(stamp["generation"]),
+                "catalog_epoch": int(stamp["catalog_epoch"]),
+            }
+
+    pin = wait_until(serving, timeout_s=60)
+    assert pin
+    return pin
+
+
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_TENANT_CLUSTER_SCALE"),
+    reason="opt-in replicated tenant capacity run",
+)
+def test_tenant_cluster_capacity(tenant_cluster):
+
+    c = tenant_cluster
+    n = int(os.environ["ANTFLY_TENANT_CLUSTER_SCALE"])
+    assert 3 <= n <= 10000
+    schema = {
+        "storage_mode": "document",
+        "default_type": "row",
+        "document_schemas": {
+            "row": {
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        k: {"type": "string"}
+                        for k in ("tenant_id", "label", "embedding")
+                    },
+                }
+            }
+        },
+    }
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(
+            c, admin, "tenant_grants", {"num_shards": 1}
+        )
+        _create_cluster_table_when_admitted(
+            c, admin, "tenant_docs", {"num_shards": 1, "schema": schema}
+        )
+        for offset in range(0, n, 250):
+            grants = {}
+            docs = {}
+            for i in range(offset, min(n, offset + 250)):
+                tenant = f"t{i}"
+                encoded = _encode(tenant.encode())
+                docs[f"t/{encoded}/YQ"] = {
+                    "tenant_id": tenant,
+                    "label": tenant,
+                    "embedding": "[1,0]",
+                }
+                grants[f"v1/{encoded}/" + _encode(b"trusted:tenant-e2e:reader")] = {
+                    "enabled": True,
+                    "revision": 1,
+                    "audience_id": "red",
+                }
+            for table, data in (("tenant_docs", docs), ("tenant_grants", grants)):
+                _seed_cluster_docs_when_writable(c, admin, table, data, timeout_s=60)
+        pin = _install_tenant_policy(c, admin, c.table_ids["tenant_docs"])
+    config = json.loads(c.config_path.read_text())
+    config["enable_auth"] = True
+    config["tenant_isolation"] = {
+        "tables": [pin],
+        "grants_table_id": c.table_ids["tenant_grants"],
+        "max_concurrent_requests": 8,
+    }
+    c.config_path.write_text(json.dumps(config))
+    for metadata in (False, True):
+        for index in range(3):
+            _stop(c, metadata, index)
+            c.restart_crashed_node(metadata=metadata, index=index)
+            assert c.metadata_stable_leader_id(timeout_s=30)
+            assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+    endpoints = [url + ANTFLY_PUBLIC_API_ROOT for url in c.metadata_admin_urls]
+    report = measure(endpoints, n, 6, lambda tenant: _headers(tenant, "tenant_docs"))
+    assert [run["reads"] for run in report] == [n, 2 * n]
     c.assert_processes_alive()

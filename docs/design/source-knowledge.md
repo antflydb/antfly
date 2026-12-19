@@ -130,11 +130,22 @@ Configure the field on the preset, for example `facts` or `metadata.facts`.
 
 Choose matching and display policy before deriving keys.
 
-- Exact normalized keys are the default. Set `KnowledgeDomain.Fuzzy`
-  on the whole group to allow one insertion, deletion or substitution in
-  the final ASCII slug. Both slugs must contain 5 to 64 bytes and have the
-  same namespace and entity type. This setting selects a distinct table
-  pair and namespace. Changing it requires a new projection.
+- Exact normalized keys are the default. Enable `KnowledgeDomain.Fuzzy`
+  on the whole group for a default distance of one edit. Set `MaxEdits`
+  to 1 through 4 to specify the maximum Levenshtein distance. Each
+  insertion, deletion or substitution costs one. Both normalized ASCII
+  slugs must contain 5 to 64 bytes and share a namespace and entity type.
+  Other lengths use exact keys. A larger radius can merge distinct short
+  names. Validate it against the actual vocabulary before rollout.
+- For distances of two or more, the reader indexes only elected spellings
+  in a trie and stops exploring a prefix when the remaining distance
+  cannot match. The reader rejects the query if it exhausts its memory,
+  deadline or traversal budget of 33,554,432 trie visits.
+- Set `AuthorityID` to a nonzero deployment ID to require
+  [upstream authorization](../reference/auth.md#upstream-authorization)
+  at query time. Only a matching configured service can authorize these
+  publications. A change to any of these settings selects a new table
+  pair and namespace. Rebuild the projection and review its grants.
 - To return canonical names and aliases, set `KnowledgePreset.Resolver`
   to `map[string]any{"promote": true}`. The private native resolver still
   assigns exact keys to each mention. The tenant reader derives the name
@@ -212,8 +223,9 @@ _, err = admin.RevokeTenantContributions(ctx, "alpha", "basic:alice", published.
 if err != nil { return err }
 ```
 
-`StageTenantKnowledge` produces a version 4 publication. Upgrade every
-reader and the issuer first, then stage a new generation and switch each
+`StageTenantKnowledge` produces version 5 when `MaxEdits` or `AuthorityID`
+is nonzero. With both unset it continues to produce version 4. Upgrade
+every reader and the issuer first, then stage a new generation and switch each
 credential grant. An existing version 3 publication lacks source bindings
 and continues to require explicit withdrawals. Use the same Antfly
 deployment for the source publisher and SDK administrator. The issuer
@@ -240,9 +252,10 @@ It cannot restore a cleared bit. On a catalog error it attempts to clear
 visibility and reports the error. Monitor errors and retry against the
 current publication.
 
-Upstream changes become enforceable when committed in Antfly. Deliver
-an external revocation to the affected credential grants immediately if
-the source has yet to sync. Wait for the write to commit before confirming
+With `AuthorityID` configured, an upstream denial takes effect on the
+next live check, including the check before releasing a pending result.
+Without it, deliver an external revocation to the affected grants if the
+source has yet to sync. Wait for the write to commit before confirming
 withdrawal. Issuer-only reader lists still require explicit grant changes.
 Use a full index write barrier before relying on the issuer's batch
 queries. The server checks committed primary rows even if the issuer

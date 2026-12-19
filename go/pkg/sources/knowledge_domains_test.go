@@ -172,6 +172,10 @@ func sharedFixtureResolution(t *testing.T, endpoint string, acl, resolve bool) (
 	for i := range domains {
 		domains[i].ContributionACL = acl
 		domains[i].Fuzzy = resolve
+		if resolve {
+			domains[i].MaxEdits = 2
+			domains[i].AuthorityID = 17
+		}
 		d := domains[i]
 		input, _, err := d.Tables()
 		require.NoError(t, err)

@@ -35,6 +35,8 @@ pub const Policy = struct {
     namespace: S,
     promote: bool,
     fuzzy: bool,
+    max_edits: u8 = 0,
+    authority_id: u32 = 0,
 };
 
 pub const Owner = struct {
@@ -99,6 +101,7 @@ const Catalog = struct {
 const SourceCheck = struct { version: u64 = 0, expires: i64 = 0, publication: S = "", acquisition: S = "" };
 pub const Fence = struct {
     policy: ?Policy = null,
+    external: ?@import("tenant_external.zig").Check = null,
     tables: Tables = undefined,
     principal: S = "",
     sources: std.StringHashMapUnmanaged(SourceCheck) = .empty,
@@ -152,7 +155,7 @@ pub const Fence = struct {
         return allowed;
     }
 
-    pub fn recheck(self: *const Fence, scratch: A, server: *Server, ctx: Context) !void {
+    pub fn recheck(self: *Fence, scratch: A, server: *Server, ctx: Context) !void {
         const p = self.policy orelse return;
         var region = std.heap.ArenaAllocator.init(scratch);
         defer region.deinit();
@@ -168,6 +171,7 @@ pub const Fence = struct {
                 try resolution.recheckVersion(entry.value_ptr.version, doc.version);
             }
         }
+        if (self.external) |*check| try check.verify(scratch, server, ctx, true);
         try self.checkTime(server);
     }
 

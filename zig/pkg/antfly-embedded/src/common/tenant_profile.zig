@@ -20,6 +20,9 @@ const Allocator = std.mem.Allocator;
 
 pub const Profile = struct {
     max_concurrent_requests: u16 = 8,
+    /// Optional node-local upstream authorization service. Only this
+    /// operator-owned configuration selects where the node may connect.
+    external_acl: ?ExternalACL = null,
     /// Optional per-tenant limits shared by all API servers through the
     /// private grants table. The local admission gate remains in front.
     cluster_quota: ?Quota = null,
@@ -27,6 +30,12 @@ pub const Profile = struct {
     /// pinned independently of classifications and cannot be tenant-readable.
     grants_table_id: ?u64 = null,
     tables: []const Table,
+
+    pub const ExternalACL = struct {
+        authority_id: u32,
+        port: u16,
+        timeout_ms: u32 = 2000,
+    };
 
     pub const Quota = struct {
         concurrent: u16,
@@ -104,6 +113,10 @@ pub const Profile = struct {
 
     pub fn validate(self: Profile) !void {
         if (self.max_concurrent_requests == 0 or self.tables.len > 4096 or self.grants_table_id == 0) return error.InvalidConfig;
+        if (self.external_acl) |acl| {
+            if (self.grants_table_id == null or acl.authority_id == 0 or acl.port == 0 or acl.timeout_ms == 0 or acl.timeout_ms > 30000)
+                return error.InvalidConfig;
+        }
         if (self.cluster_quota) |quota| {
             if (self.grants_table_id == null or quota.concurrent == 0 or quota.concurrent > 256 or quota.lease_ms < 1000 or quota.lease_ms > 300000)
                 return error.InvalidConfig;
@@ -265,4 +278,21 @@ test "cluster quota preserves charges through release and clock rollback, and ex
     const next = try quota.advance(a, released, x, 120000, true);
     try std.testing.expectEqual(1, next.requests);
     try std.testing.expectEqual(2, next.minute);
+}
+
+test "external authority requires both a pinned grant table and a bounded local endpoint" {
+    var p: Profile = .{ .tables = &.{}, .grants_table_id = 45, .external_acl = .{ .authority_id = 7, .port = 9070 } };
+    try p.validate();
+    p.grants_table_id = null;
+    try std.testing.expectError(error.InvalidConfig, p.validate());
+    p.grants_table_id = 45;
+    for ([_]Profile.ExternalACL{
+        .{ .authority_id = 0, .port = 9070 },
+        .{ .authority_id = 7, .port = 0 },
+        .{ .authority_id = 7, .port = 9070, .timeout_ms = 0 },
+        .{ .authority_id = 7, .port = 9070, .timeout_ms = 30001 },
+    }) |bad| {
+        p.external_acl = bad;
+        try std.testing.expectError(error.InvalidConfig, p.validate());
+    }
 }

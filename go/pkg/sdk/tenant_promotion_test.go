@@ -36,6 +36,8 @@ const liveNamespace = "knowledge/v1/facts/" + liveDomain + "/"
 const liveKey = "source://job/" + liveSource + "/records/k1/" + liveDomain + "/" + liveDomain
 
 type projectionFixture struct {
+	authorityID        uint32
+	maxEdits           uint8
 	keys               map[string]string
 	inputID, catalogID uint64
 	events             []TenantContribution
@@ -45,7 +47,7 @@ type projectionFixture struct {
 }
 
 func (p *projectionFixture) TenantAuthority(context.Context, string, string, string) ([]byte, error) {
-	a := tenantAuthority{Policy: tenantLivePolicy{SourceTable: liveTable, CatalogTable: liveCatalog, SourceTableID: p.inputID, CatalogTableID: p.catalogID, Namespace: liveNamespace, Promote: true, Fuzzy: true}, Owners: map[string]tenantLiveOwner{}}
+	a := tenantAuthority{Policy: tenantLivePolicy{AuthorityID: p.authorityID, MaxEdits: p.maxEdits, SourceTable: liveTable, CatalogTable: liveCatalog, SourceTableID: p.inputID, CatalogTableID: p.catalogID, Namespace: liveNamespace, Promote: true, Fuzzy: true}, Owners: map[string]tenantLiveOwner{}}
 	for _, ev := range p.events {
 		id := ev.Evidence.ID
 		owner := tenantLiveOwner{RecordKey: liveKey, SourceID: liveSource, Revision: "v1", LocalID: id, Explicit: true, AcquisitionID: liveDomain, Publication: "approved", Expires: p.deadline}

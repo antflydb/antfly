@@ -707,6 +707,11 @@ const ManagedReadinessFixture = struct {
             .external_root_incarnation = 1,
             .index_repair_checkpoint_storage = self.repair_storage.storage(),
             .start_index_workers = true,
+            // Like a leased DataServer, this campaign drives repair and
+            // publication itself. An independent projection checkpoint can
+            // otherwise block the sole scheduler thread on the writer held
+            // by a suspended VoprIo task.
+            .start_independent_maintenance = false,
             .start_optional_runtime_workers = false,
             .ttl_cleanup = .{ .enabled = false },
             .enrichment = .{
@@ -1459,15 +1464,15 @@ const MentionRevocation = struct {
         const raw = if (primary == 2) header ++ "{\"readers\":[\"other\"]}}}" else header ++ "{\"readers\":[\"reader\"]}}}";
         const acl = try resolver.RecordAccess.parse(a, a, raw, primary, "s", "reader");
         const rows = try std.json.parseFromSliceLeaky([]const []const std.json.Value, a,
-            \\[["t","red","a","person/alice","Alice"],["t","red","b","person/alyce","Alyce"]]
+            \\[["t","red","a","person/alice","Alice"],["t","red","b","person/alyxe","Alyxe"]]
         , .{});
         if (!acl.allows("r", "b", true)) return error.LostIndependentContribution;
         const start: usize = @intFromBool(!acl.allows("r", "a", true));
         const context = struct {
             pub fn ensureActive(_: @This()) !void {}
         };
-        const group = try resolver.resolve(a, a, rows[start..], true, context{});
-        return std.mem.eql(u8, group.label(group.key("person/alyce")), "Alice");
+        const group = try resolver.resolveWithin(a, a, rows[start..], 2, context{});
+        return std.mem.eql(u8, group.label(group.key("person/alyxe")), "Alice");
     }
     pub fn execute(w: *World, t: vopr.transition.Transition, events: *vopr.event.Sink, a: std.mem.Allocator) !vopr.outcome.TransitionOutcome {
         var arena = std.heap.ArenaAllocator.init(a);
@@ -1520,7 +1525,7 @@ test "DB index request races VOPR exact replays live mention revocation and rest
         .{ S.revoke, S.restore, S.capture, S.release },
     }) |order| {
         var script = vopr.choice.Scripted{ .selections = &order };
-        var artifact = try vopr.runner.run(S, a, script.source(), .{ .system = "antfly", .transition_budget = 4, .source_revision = "knowledge-acl-v4", .target = "native", .optimize = @tagName(builtin.mode) });
+        var artifact = try vopr.runner.run(S, a, script.source(), .{ .system = "antfly", .transition_budget = 4, .source_revision = "knowledge-acl-v5", .target = "native", .optimize = @tagName(builtin.mode) });
         defer artifact.deinit();
         try std.testing.expectEqual(@as(u64, 0), artifact.summary.?.property_failures);
         var replay = try vopr.replay.exact(S, a, &artifact);

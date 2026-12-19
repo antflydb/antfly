@@ -37,9 +37,12 @@ const (
 // KnowledgeDomain is operator policy, never a source or request attribute.
 // A shared group uses one physical pair and recipe with distinct key ranges.
 // ContributionACL isolates restricted recipes from uniform audiences.
-// Fuzzy enables one-edit resolution over each reader's live evidence.
+// Fuzzy defaults to one edit. MaxEdits can raise the bound to four.
+// AuthorityID requires a matching node-local live ACL provider.
 type KnowledgeDomain struct {
 	ContributionACL bool   `json:"contribution_acl,omitempty"`
+	MaxEdits        uint8  `json:"max_edits,omitempty"`
+	AuthorityID     uint32 `json:"authority_id,omitempty"`
 	Fuzzy           bool   `json:"fuzzy,omitempty"`
 	SharedGroup     string `json:"shared_group,omitempty"`
 	SourceID        string `json:"source_id"`
@@ -50,7 +53,10 @@ type KnowledgeDomain struct {
 }
 
 func (d KnowledgeDomain) identity() (string, error) {
-	if d.Fuzzy && !d.ContributionACL || d.ContributionACL && d.SharedGroup == "" || !canonicalID(d.SourceID) || !validBindingName(d.TenantID) || !validBindingName(d.AudienceID) || len(d.TenantID) > 256 || len(d.AudienceID) > 256 {
+	if (d.Fuzzy || d.AuthorityID != 0) && !d.ContributionACL || d.MaxEdits > 4 || (d.MaxEdits != 0 && !d.Fuzzy) {
+		return "", errors.New("invalid knowledge contribution authority or edit distance")
+	}
+	if d.ContributionACL && d.SharedGroup == "" || !canonicalID(d.SourceID) || !validBindingName(d.TenantID) || !validBindingName(d.AudienceID) || len(d.TenantID) > 256 || len(d.AudienceID) > 256 {
 		return "", errors.New("invalid knowledge domain")
 	}
 	if d.SharedGroup != "" {
@@ -64,6 +70,12 @@ func (d KnowledgeDomain) identity() (string, error) {
 			if d.Fuzzy {
 				name = "fuzzy\x00" + name
 				tag = "antfly-contribution-fuzzy-domain-v1"
+			}
+			// A change of authority or matching radius must not reuse old
+			// primary or entity namespaces, even with an unchanged group.
+			if d.MaxEdits != 0 || d.AuthorityID != 0 {
+				scope := fmt.Sprintf("v2/%d/%d/", d.MaxEdits, d.AuthorityID)
+				name, tag = scope+name, scope+tag
 			}
 		}
 		group := sha256.Sum256([]byte(name))

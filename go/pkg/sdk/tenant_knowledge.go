@@ -29,6 +29,8 @@ import (
 // Source-backed projections provide a second, independently checked
 // authority. The job stream cannot choose privileged lookup targets.
 type tenantLivePolicy struct {
+	AuthorityID    uint32 `json:"authority_id,omitempty"`
+	MaxEdits       uint8  `json:"max_edits,omitempty"`
 	SourceTable    string `json:"source_table"`
 	SourceTableID  uint64 `json:"source_table_id"`
 	CatalogTable   string `json:"catalog_table"`
@@ -58,9 +60,16 @@ var (
 	liveSourcePattern    = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 )
 
+func (p tenantLivePolicy) version() int {
+	if p.MaxEdits != 0 || p.AuthorityID != 0 {
+		return 5
+	}
+	return 4
+}
+
 func (a *tenantAuthority) validate(rows []TenantEvidence) error {
 	p := a.Policy
-	if len(a.Owners) != len(rows) || p.CatalogTableID == 0 || p.SourceTableID == 0 || p.CatalogTableID == p.SourceTableID ||
+	if p.MaxEdits > 4 || (p.MaxEdits != 0 && !p.Fuzzy) || len(a.Owners) != len(rows) || p.CatalogTableID == 0 || p.SourceTableID == 0 || p.CatalogTableID == p.SourceTableID ||
 		!strings.HasPrefix(p.SourceTable, "knowledge_src_") || !tenantIdentifier.MatchString(p.CatalogTable) || !tenantIdentifier.MatchString(p.SourceTable) ||
 		!liveNamespacePattern.MatchString(p.Namespace) {
 		return errors.New("invalid source authority")

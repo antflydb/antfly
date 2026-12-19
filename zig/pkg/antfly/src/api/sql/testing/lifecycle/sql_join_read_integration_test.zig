@@ -545,7 +545,9 @@ const GrantCampaign = struct {
         var approval = self.base.approved.?;
         approval.audience_scoped = true;
         const a = std.testing.allocator;
-        const input = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .grants_table_id = self.grants_id, .cluster_quota = .{ .concurrent = 1, .requests_per_minute = 100 }, .tables = .{approval} } }, .{});
+        const port = @import("antfly_platform").env.getenv("ANTFLY_TENANT_ACL_TEST_PORT");
+        const external: ?local.common_config.TenantProfile.ExternalACL = if (port) |value| .{ .authority_id = 17, .port = try std.fmt.parseInt(u16, value, 10) } else null;
+        const input = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .external_acl = external, .grants_table_id = self.grants_id, .cluster_quota = .{ .concurrent = 1, .requests_per_minute = 500 }, .tables = .{approval} } }, .{});
         defer a.free(input);
         const config = try local.common_config.Config.parseFromSlice(a, input);
         self.config.deinit();
@@ -937,10 +939,21 @@ const GrantCampaign = struct {
         // loopback endpoints, including real page readback and grant writes.
         if (@import("antfly_platform").env.getenv("ANTFLY_TENANT_SDK_PROBE")) |exe| {
             const id = try std.fmt.allocPrint(a, "{d}", .{self.base.approved.?.table_id});
+            const env = @import("antfly_platform").env;
+            const port = env.getenv("ANTFLY_TENANT_ACL_TEST_PORT");
+            var probe_env = std.process.Environ.Map.init(a);
+            defer probe_env.deinit();
+            if (port) |value| {
+                try probe_env.put("ANTFLY_TENANT_ACL_TEST_PORT", value);
+                try probe_env.put("ANTFLY_TENANT_ACL_SECRET", env.getenv("ANTFLY_TENANT_ACL_SECRET") orelse return error.MissingTenantACLTestKey);
+            }
             const run = try std.process.run(a, ctx.io, .{
+                .environ_map = &probe_env,
                 .argv = &.{ exe, "-test.run=^TestTenantNativeIndex$", "-test.v", "--", "tenant-fixture", ctx.base, ctx.metadata_uri, id },
             });
             std.debug.print("{s}{s}", .{ run.stdout, run.stderr });
+            if (port != null and std.mem.indexOf(u8, run.stdout, "tenant_external_acl batches=2") == null)
+                return error.TenantExternalACLProbeFailed;
             if (run.term != .exited or run.term.exited != 0 or std.mem.indexOf(u8, run.stdout, "tenant_index rows=10000") == null or std.mem.indexOf(u8, run.stdout, "tenant_acl rows=10000") == null or std.mem.indexOf(u8, run.stdout, "tenant_live_scale rows=10000") == null)
                 return error.TenantIndexProbeFailed;
         }

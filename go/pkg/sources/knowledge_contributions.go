@@ -115,6 +115,8 @@ type KnowledgeProjection struct {
 	tenant, audience, collection string
 	input, namespace             string
 	promote, fuzzy               bool
+	maxEdits                     uint8
+	authorityID                  uint32
 	owners                       map[string]projectionSource
 	events                       []knowledgeEvent
 	seen                         map[string]bool
@@ -201,6 +203,8 @@ func (index *KnowledgeProjector) Open(ctx context.Context, group, tenant, audien
 	q.input = first.source.Table
 	q.namespace = first.source.Knowledge.Entities[0].Namespace
 	q.fuzzy = first.domain.Fuzzy
+	q.maxEdits = first.domain.MaxEdits
+	q.authorityID = first.domain.AuthorityID
 	resolver := first.source.Processing.Indexes[0].Config["resolvers"].([]any)[0].(map[string]any)
 	q.promote = resolver["promote"] == true
 	ids := make([]string, len(sources))
@@ -443,6 +447,12 @@ func (q *KnowledgeProjection) TenantAuthority(ctx context.Context, tenant, audie
 		owners[ev.Evidence.ID] = witness
 	}
 	policy := map[string]any{"source_table": q.input, "source_table_id": inputID, "catalog_table": catalog, "catalog_table_id": catalogID, "namespace": q.namespace, "promote": q.promote, "fuzzy": q.fuzzy}
+	if q.maxEdits != 0 {
+		policy["max_edits"] = q.maxEdits
+	}
+	if q.authorityID != 0 {
+		policy["authority_id"] = q.authorityID
+	}
 	return json.Marshal(map[string]any{"policy": policy, "owners": owners})
 }
 

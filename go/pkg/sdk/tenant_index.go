@@ -370,7 +370,7 @@ func (job *TenantIndexJob) stageWithOrdinals(ctx context.Context, write tenantPa
 			if err := live.validate(rows); err != nil {
 				return nil, err
 			}
-			manifest.Version = 4
+			manifest.Version = live.Policy.version()
 			manifest.Authority = &live.Policy
 		}
 		manifest.MembershipTableID = s.TableID

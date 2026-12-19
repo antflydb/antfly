@@ -73,6 +73,7 @@ func TestTenantNativeIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	testNativeExternalACL(t, ctx, admin, reader, job.Scope, key)
 	grant := TenantGrant{Enabled: true, Revision: 1, AudienceID: "red", Withdrawn: []string{"e00000", "e09999"}}
 	if _, err := admin.Batch(ctx, "tenant_grants", BatchRequest{Inserts: map[string]any{key: grant}, SyncLevel: SyncLevelWrite}); err != nil {
 		t.Fatal("provisioning", err)

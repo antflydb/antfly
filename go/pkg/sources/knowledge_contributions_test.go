@@ -103,6 +103,8 @@ func TestNativeSourceKnowledgeContributionACL(t *testing.T) {
 	require.Contains(t, string(authority), fmt.Sprintf(`"expires":%d`, until))
 	require.Contains(t, string(authority), `"promote":true`)
 	require.Contains(t, string(authority), `"fuzzy":true`)
+	require.Contains(t, string(authority), `"max_edits":2`)
+	require.Contains(t, string(authority), `"authority_id":17`)
 	_, err = q.TenantAuthority(ctx, "one", "blue", "people")
 	require.Error(t, err)
 	raw, err := q.TenantEvents("one", "red", "people")
@@ -169,6 +171,37 @@ func TestContributionRecordRequiresLiveOwner(t *testing.T) {
 		require.Equal(t, tc.want && tc.acl != "", record.permits(withMap, "basic:r"))
 		record.Source.Revision = "new"
 		require.False(t, record.permits(owner, "basic:r"))
+	}
+}
+
+func TestTenantAuthorityPin(t *testing.T) {
+	p, pins := sharedFixtureResolution(t, "http://127.0.0.1:8080", true, true)
+	d := pins[0]
+	initial, err := d.RecordNamespace()
+	require.NoError(t, err)
+	for _, kind := range []string{"authority", "distance", "missing", "excess", "mixed"} {
+		changed := d
+		switch kind {
+		case "authority":
+			changed.AuthorityID++
+		case "distance":
+			changed.MaxEdits = 4
+		case "missing":
+			changed.Fuzzy = false
+		case "excess":
+			changed.MaxEdits = 5
+		case "mixed":
+			changed.ContributionACL = false
+		}
+		value, err := changed.RecordNamespace()
+		if kind == "authority" || kind == "distance" {
+			require.NoError(t, err)
+			require.NotEqual(t, initial, value)
+		} else {
+			require.Error(t, err)
+		}
+		_, err = changed.Pin(p)
+		require.Error(t, err)
 	}
 }
 
