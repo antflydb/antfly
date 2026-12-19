@@ -654,6 +654,7 @@ const StandaloneHealthSource = struct {
     fn checkReady(ptr: *anyopaque) bool {
         const self: *StandaloneHealthSource = @ptrCast(@alignCast(ptr));
         if (self.supervisor.currentState() != .ready) return false;
+        if (self.data_server.hasInvalidManifest()) return false;
         switch (self.data_server.hot_standby_public_gate_state.currentRole()) {
             .transitioning, .fenced_primary => return false,
             .disabled, .standby, .primary => {},
@@ -2084,6 +2085,7 @@ const LocalStandaloneMetadata = struct {
             .metadata_incarnation = self.metadata_incarnation,
             .metadata_raft_role = "disabled",
             .projected_tables = self.manager.tables.count(),
+            .local_manifest_unreadable = if (self.data_server) |server| server.hasInvalidManifest() else false,
             .projected_extension_packages = self.extension_catalog.packages.items.len,
             .projected_installed_extensions = self.extension_catalog.installed.items.len,
             .projected_extension_members = self.extension_catalog.members.items.len,

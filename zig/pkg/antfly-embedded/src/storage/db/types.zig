@@ -3119,6 +3119,18 @@ pub fn canonicalGroupedMatchSelectionRequest(req: SearchRequest) SearchRequest {
     return selection;
 }
 
+pub fn projectsPassageText(req: SearchRequest) bool {
+    const options = req.highlight orelse return false;
+    if (!req.hierarchy_grouped_matches) return false;
+    if (options.fields.len > 0 and !hasPassageField(options.fields)) return false;
+    if (req.hierarchy_match_include_all_fields) return !req.defer_stored_projection or req.include_all_fields or hasPassageField(req.fields);
+    return hasPassageField(req.hierarchy_match_fields);
+}
+fn hasPassageField(fields: []const []const u8) bool {
+    for (fields) |field| if (std.mem.eql(u8, field, "text")) return true;
+    return false;
+}
+
 /// Build a bounded grouped-match request. `parent_filter` may contain one
 /// source for local expansion or the complete globally selected page for a
 /// distributed batch expansion.
@@ -3149,6 +3161,8 @@ pub fn canonicalGroupedMatchDescendantRequest(
     parent_filter: []const []const u8,
 ) SearchRequest {
     var match_req = canonicalGroupedMatchExpansionRequest(req, parent_filter);
+    // Compute positional evidence once, on the final projected passages.
+    match_req.highlight = null;
     match_req.return_mode = .chunk;
     match_req.max_chunks_per_parent = 0;
     match_req.hierarchy_grouped_matches = false;
@@ -3911,6 +3925,7 @@ pub fn freeIndexScores(alloc: Allocator, scores: []fusion_mod.IndexScore) void {
 }
 
 pub const ChunkHit = struct {
+    highlights: []HighlightedField = &.{},
     id: []u8,
     score: ?f32 = null,
     distance: ?f32 = null,
@@ -3922,6 +3937,7 @@ pub const ChunkHit = struct {
     pub fn clone(self: ChunkHit, alloc: Allocator) !ChunkHit {
         var cloned: ChunkHit = .{ .id = try alloc.dupe(u8, self.id) };
         errdefer cloned.deinit(alloc);
+        cloned.highlights = try cloneHighlights(alloc, self.highlights);
         cloned.score = self.score;
         cloned.distance = self.distance;
         cloned.stored_data = if (self.stored_data) |data| try alloc.dupe(u8, data) else null;
@@ -3932,6 +3948,7 @@ pub const ChunkHit = struct {
     }
 
     pub fn deinit(self: *ChunkHit, alloc: Allocator) void {
+        freeHighlights(alloc, self.highlights);
         alloc.free(self.id);
         if (self.stored_data) |data| alloc.free(data);
         if (self.ancestor_source_data) |data| alloc.free(data);

@@ -5886,3 +5886,23 @@ const QuePaxaWorkHandoff = struct {
         return error.RaftReturnApplyDidNotFinish;
     }
 };
+
+test "OCR recovery catalog requires every replica to decode duf11" {
+    const mounted = @import("data/quepaxa_table.zig");
+    const protocol = @import("common/data_raft_protocol.zig");
+    // A released OCR reader cannot certify five-voter graph transfers.
+    try std.testing.expectEqual(@as(u16, 83), protocol.batch_ocr_recovery_protocol_version);
+    try std.testing.expect(protocol.quepaxa_five_voter_merge_decoder_version > protocol.batch_ocr_recovery_protocol_version);
+    try std.testing.expect(mounted.five_voter_successor_decoder_version > protocol.quepaxa_five_voter_merge_decoder_version);
+    try std.testing.expect(mounted.decoder_version >= protocol.batch_online_merge_history_protocol_version);
+    const sources = @import("antfly_local_sources");
+    const inventory = sources.storage_db_artifact_inventory;
+    var request: sources.storage_db_selected_root.db.types.BatchRequest = .{ .artifact_catalog = .{
+        .namespace = @splat(1),
+        .catalogs = .{},
+        .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = inventory.document_reader_provenance_protocol },
+    } };
+    try std.testing.expect((try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request)) < protocol.batch_ocr_recovery_protocol_version);
+    request.artifact_catalog.?.binding.effect_protocol = inventory.ocr_recovery_protocol;
+    try std.testing.expectEqual(protocol.batch_ocr_recovery_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+}

@@ -1268,7 +1268,23 @@ pub const PageReview = struct {
     }
 };
 
+/// Request provenance, separate from the attribution of the selected text.
+/// One recovery pass uses the same pinned recipe for all of its crops.
+pub const Recovery = struct {
+    configured_model_sha256: [64]u8,
+    calls: u8,
+    outcome: enum { recovered, partial, rejected, failed, review },
+    route: enum { regions, photo, contact_sheet, quality_retry },
+
+    pub fn init(model: []const u8, calls: u8, route: @FieldType(Recovery, "route"), outcome: @FieldType(Recovery, "outcome")) Recovery {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(model, &digest, .{});
+        return .{ .configured_model_sha256 = std.fmt.bytesToHex(digest, .lower), .calls = calls, .route = route, .outcome = outcome };
+    }
+};
+
 pub const Unit = struct {
+    ocr_recovery: ?Recovery = null,
     page_review: ?PageReview = null,
     /// Canonical JSON for the native grid. Owned like the other unit payloads.
     tables_json: ?[]u8 = null,
@@ -1470,6 +1486,123 @@ pub fn beforeRetry(warning: []const u8) []const u8 {
     return warning;
 }
 
+// OCR sometimes replaces every cell of a contact sheet with a Markdown
+// image. Never count the generated image filenames as visible labels.
+pub fn missingContactLabels(text: []const u8) bool {
+    if (std.mem.indexOf(u8, text, "![") == null) return false;
+    const counts = contactCounts(text);
+    return counts.images >= 4 and counts.labels < (counts.images + 1) / 2;
+}
+fn numberedLabel(word: []const u8) bool {
+    const dot = std.mem.lastIndexOfScalar(u8, word, '.') orelse return false;
+    if (dot == 0 or !std.ascii.isDigit(word[dot - 1])) return false;
+    for ([_][]const u8{ "jpg", "jpeg", "png", "tif", "tiff", "gif", "bmp", "heic", "webp" }) |ext| {
+        if (std.ascii.eqlIgnoreCase(word[dot + 1 ..], ext)) return true;
+    }
+    return false;
+}
+
+// Compare the grid in order. Only allow extra numbered labels between
+// existing markup tokens. Never drop an existing cell, caption or identifier.
+pub fn contactLabelsAdded(before: []const u8, after: []const u8) bool {
+    var original = before;
+    var candidate = after;
+    var added = false;
+    var pending_image = false;
+    while (nextContactToken(&candidate)) |token| {
+        var rest = original;
+        if (nextContactToken(&rest)) |expected| {
+            if (std.mem.eql(u8, expected, token)) {
+                original = rest;
+                if (std.mem.startsWith(u8, token, "![")) {
+                    if (pending_image) return false;
+                    pending_image = true;
+                } else if (numberedLabel(token)) {
+                    pending_image = false;
+                } else if (std.ascii.eqlIgnoreCase(token, "</td>") and pending_image) return false;
+                continue;
+            }
+        }
+        if (!pending_image or !numberedLabel(token)) return false;
+        for (token) |c| if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '_' and c != '-') return false;
+        pending_image = false;
+        added = true;
+    }
+    return added and !pending_image and nextContactToken(&original) == null;
+}
+
+// Treat markup as opaque, including spaces in alt text and link targets.
+// Ignore separators around a new label, but never split an existing word.
+fn nextContactToken(input: *[]const u8) ?[]const u8 {
+    const s = std.mem.trimStart(u8, input.*, &std.ascii.whitespace);
+    if (s.len == 0) return null;
+    var end: usize = 1;
+    if (s[0] == '<') {
+        var quote: ?u8 = null;
+        while (end < s.len) {
+            const c = s[end];
+            end += 1;
+            if (quote) |q| {
+                if (c == q) quote = null;
+            } else if (c == '"' or c == '\'') {
+                quote = c;
+            } else if (c == '>') break;
+        }
+    } else if (std.mem.startsWith(u8, s, "![")) {
+        end = if (std.mem.indexOf(u8, s, "](")) |at| at + 2 else s.len;
+        var depth: usize = 1;
+        while (end < s.len and depth != 0) : (end += 1) {
+            if (s[end] == '(') depth += 1;
+            if (s[end] == ')') depth -= 1;
+        }
+    } else {
+        while (end < s.len and !std.ascii.isWhitespace(s[end]) and s[end] != '<' and !std.mem.startsWith(u8, s[end..], "![")) end += 1;
+    }
+    input.* = s[end..];
+    return s[0..end];
+}
+
+fn contactCounts(text: []const u8) struct { images: usize, labels: usize } {
+    var rest = text;
+    var images: usize = 0;
+    var labels: usize = 0;
+    while (nextContactToken(&rest)) |token| {
+        if (token[0] == '<') continue;
+        if (std.mem.startsWith(u8, token, "![")) {
+            if (std.mem.indexOf(u8, token, "](") != null and token[token.len - 1] == ')') images += 1;
+            continue;
+        }
+        var words = std.mem.tokenizeAny(u8, token, "|,;()[]\"");
+        while (words.next()) |word| {
+            if (numberedLabel(word)) labels += 1;
+        }
+    }
+    return .{ .images = images, .labels = labels };
+}
+
+test "OCR resume contact sheet placeholders are not labels" {
+    const image = "![image](image_1.png)";
+    const sheet = "<table>" ++ ("<td>" ++ image ++ "</td>") ++ ("<td>" ++ image ++ "</td>") ++ ("<td>" ++ image ++ "</td>") ++ ("<td>" ++ image ++ "</td>") ++ "</table> ID12345678";
+    var u = Unit{ .text = @constCast(sheet), .method = @constCast("ocr_text"), .unit_type = @constCast("page"), .unit_id = &.{}, .page_number = 1, .ocr_used = true, .ocr_attempted = true, .ocr_output_quality = @constCast("{}"), .extraction_status = @constCast("completed") };
+    // Reopening a legacy unit must not change the manifest retry counts.
+    try std.testing.expect(pageQuality(u).retryReason(u) != .uncovered_text_regions);
+    const diagnostic = try pdfOutputQualityAlloc(std.testing.allocator, .{}, sheet);
+    defer std.testing.allocator.free(diagnostic);
+    u.ocr_output_quality = diagnostic;
+    try std.testing.expect(!contactLabelsAdded(image ++ " ABCD", image ++ " AB 01.jpg CD"));
+    try std.testing.expect(!contactLabelsAdded(image ++ image, image ++ " 01.jpg 02.jpg " ++ image));
+    try std.testing.expect(contactLabelsAdded("<td>" ++ image ++ "</td>", "<td>" ++ image ++ " 01.jpg</td>"));
+    try std.testing.expect(pageQuality(u).retryReason(u) == .uncovered_text_regions);
+    u.tables_json = @constCast("[]");
+    try std.testing.expect(pageQuality(u).retryReason(u) == null);
+    const hidden = "<td title=\"photo > 01.jpg\">![alt 02.jpg](folder(1)/03.jpg)</td>";
+    try std.testing.expect(missingContactLabels(hidden ++ hidden ++ hidden ++ hidden));
+    try std.testing.expect(!contactLabelsAdded(image, "![image](image_1.png 01.jpg)"));
+    try std.testing.expect(!missingContactLabels(image ++ image ++ image));
+    try std.testing.expect(!missingContactLabels(sheet ++ " 01.JPG 02.jpg 03.TIF 04.png"));
+    try std.testing.expect(!missingContactLabels("ordinary table 001 002 003"));
+}
+
 pub fn pageQuality(u: Unit) PageQuality {
     const status = u.extraction_status orelse "";
     if (@hasField(Unit, "page_review")) {
@@ -1491,6 +1624,7 @@ pub fn pageQuality(u: Unit) PageQuality {
     const prior = beforeRetry(warning);
     if (std.mem.endsWith(u8, prior, ";barcode_disagreement")) return .{ .status = .needs_review, .reasons = &.{"identifier_disagreement"} };
     if (std.mem.eql(u8, u.method, "ocr_photo_candidate")) return .{ .status = .needs_review, .reasons = &.{"uncovered_text_regions"} };
+    if (hasMissingContactLabels(u)) return .{ .status = .needs_review, .reasons = &.{ "uncovered_text_regions", "missing_contact_labels" } };
     const visual = if (u.native_text_diagnostics) |d| d.has_nontext_visual else std.mem.eql(u8, u.unit_type, "image");
     if (visual and u.tables_json == null and footerIdentifier(u.text)) return .{ .status = .needs_review, .reasons = &.{"footer_only"} };
     if (uncertainIdentifier(u.text)) return .{ .status = .needs_review, .reasons = &.{"identifier_unverified"} };
@@ -2383,6 +2517,22 @@ fn normalizedNumericToken(raw: []const u8) ?[]const u8 {
     if (token.len == 0 or token.len > 64) return null;
     for (token) |byte| if (std.ascii.isDigit(byte)) return token;
     return null;
+}
+
+// Bind the classification to the fingerprinted output diagnostic. Applying
+// new heuristics to old units would invalidate selective retry inventories.
+pub fn pdfOutputQualityAlloc(alloc: Allocator, quality: TextQuality, text: []const u8) ![]u8 {
+    const json = try ocrQualityJsonAlloc(alloc, quality);
+    if (!missingContactLabels(text)) return json;
+    defer alloc.free(json);
+    // Keep TextQuality's reflected native payload schema unchanged. The
+    // extra key belongs only to the opaque JSON for selected OCR output.
+    std.debug.assert(json[json.len - 1] == '}');
+    return std.mem.concat(alloc, u8, &.{ json[0 .. json.len - 1], ",\"missing_contact_labels\":true}" });
+}
+
+pub fn hasMissingContactLabels(u: Unit) bool {
+    return u.ocr_used and u.page_number != null and std.mem.indexOf(u8, u.ocr_output_quality orelse return false, "\"missing_contact_labels\":true") != null;
 }
 
 pub fn ocrQualityJsonAlloc(alloc: Allocator, quality: TextQuality) ![]u8 {

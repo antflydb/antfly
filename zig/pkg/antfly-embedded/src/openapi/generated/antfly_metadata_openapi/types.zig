@@ -7285,6 +7285,8 @@ pub const HierarchyMatchHit = struct {
     /// Raw vector distance when this hit came directly from a dense-vector search; lower values are better.
     _distance: ?f32 = null,
     _source: ?std.json.ArrayHashMap(std.json.Value) = null,
+    /// Passage highlights for projected text. Offsets are UTF-8 bytes relative to the passage and spans relative to the fragment.
+    _highlights: ?std.json.ArrayHashMap([]const HighlightFragment) = null,
     hierarchy: ?HierarchyMatchContext = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -7293,6 +7295,7 @@ pub const HierarchyMatchHit = struct {
         .{ "_score", "_score", false },
         .{ "_distance", "_distance", true },
         .{ "_source", "_source", true },
+        .{ "_highlights", "_highlights", true },
         .{ "hierarchy", "hierarchy", true },
     };
 
@@ -7316,6 +7319,10 @@ pub const HierarchyMatchHit = struct {
         }
         if (self._source) |value| {
             try jw.objectField("_source");
+            try jw.write(value);
+        }
+        if (self._highlights) |value| {
+            try jw.objectField("_highlights");
             try jw.write(value);
         }
         if (self.hierarchy) |value| {

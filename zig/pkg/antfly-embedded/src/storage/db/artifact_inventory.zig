@@ -56,7 +56,10 @@ pub const dense_artifact_flags_protocol: u16 = 19;
 pub const scalar_window_retirement_protocol: u16 = 20;
 pub const artifact_seed_protocol: u16 = 21;
 pub const document_reader_provenance_protocol: u16 = 22;
-pub const max_effect_protocol: u16 = document_reader_provenance_protocol;
+/// Reserve the same number across release lines. Floors 21 and 22 were
+/// assigned to seeds and reader proofs on main.
+pub const ocr_recovery_protocol: u16 = 23;
+pub const max_effect_protocol: u16 = ocr_recovery_protocol;
 
 pub const Binding = struct {
     epoch: u64,
@@ -148,7 +151,7 @@ pub const Catalogs = struct {
         // Ordinary readiness polling must not deserialize all index/producer
         // definitions once that floor is installed. Catalog validation remains
         // owned by admission, semantic binding and materialization.
-        if (floor == max_effect_protocol) return floor;
+        if (floor >= document_reader_provenance_protocol and floor <= max_effect_protocol) return floor;
         return @max(try self.requiredEffectProtocol(alloc), floor);
     }
 
@@ -590,7 +593,7 @@ pub const SemanticDigestCache = struct {
     /// add catalog parsing to every ordinary readiness poll.
     pub fn effectProtocolFor(self: *SemanticDigestCache, alloc: std.mem.Allocator, value: Catalogs, previous: ?Binding, minimum: u16) !u16 {
         const floor = @max(minimum, if (previous) |binding| binding.effect_protocol else 14);
-        if (floor == max_effect_protocol) return floor;
+        if (floor >= document_reader_provenance_protocol and floor <= max_effect_protocol) return floor;
         const identity = value.digest();
         {
             while (!self.mutex.tryLock()) std.atomic.spinLoopHint();

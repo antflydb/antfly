@@ -43,6 +43,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const history_apply_tests = @import("linked_tests.zig").add(b, .{ .name = "ordered-history-apply-tests", .root_module = data_runtime_test_mod, .filters = &.{ "data raft ordered history", "source scope", "source producer closure", "source legacy terminal", "source legacy inventory", "source producer control" }, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
     b.step("history-control-apply-test", "Verify native retention completion precedes shared Raft applied publication").dependOn(&history_apply_tests.run(b).step);
     const lib_data_runtime_default_filters = [_][]const u8{
+        "OCR recovery catalog requires every replica to decode duf11",
         "SQL drop retirement control retains ordered timestamps and requires every applying decoder",
         "document retirement binds source definition and requires every data applying decoder",
         "raft DAG",

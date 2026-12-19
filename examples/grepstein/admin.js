@@ -30,7 +30,7 @@
   };
   const pipeline = label("Generation", ["v1", "v2"]);
   const id = label("Document ID");
-  const selection = label("Retry", ["incomplete","needs_review"]);
+  const selection = globalThis.grepsteinExactKey ? label("Retry", ["incomplete","needs_review"]) : null;
   const sections = node(root, "div");
   const result = node(root, "section");
   result.setAttribute("aria-live", "polite");
@@ -69,7 +69,7 @@
           node(result,"small",data.cursor?"Run again for the next batch.":"End of inventory. Run again to restart.");
         }
         if (action==="discover") {
-          const pages = Object.entries(data.counts).reduce((n,[key,count])=>key==="missing"?n:n+count,0);
+          const pages = Object.entries(data.counts).reduce((n,[key,count])=>["missing","publication_failed","partial_inventory"].includes(key)?n:n+count,0);
           const recovered = pages ? ((data.counts.recovered||0)*100/pages).toFixed(1)+"% recovered" : "No page data";
           node(result,"p",data.records+" records in this batch · "+pages+" pages · "+recovered);
           node(result,"p",Object.entries(data.counts).map(([k,n])=>n+" "+k).join(" · "));
@@ -78,7 +78,12 @@
             node(card,"strong",entry.id);
             const open = node(card,"button","Select for comparison");
             open.onclick=()=>{id.value=entry.id;pipeline.value=cmd.pipeline;};
-            if (!entry.page) { node(card,"p","No units available"); continue; }
+            if (!entry.page) { node(card,"p",entry.status==="partial_inventory"?"Only the first 100 pages were checked. Run full qualification before promotion.":entry.status==="publication_failed"?"Publication failed. Check repair issues before retrying.":"No units available"); continue; }
+            if (entry.reader_model) node(card,"p","Retained reader · "+entry.reader_model);
+            if (entry.recovery) {
+              const r = entry.recovery;
+              node(card,"p",r.route+" · "+r.calls+" calls · "+r.outcome+" · configured model SHA-256 "+r.configured_model_sha256);
+            }
             const original = "/original?"+new URLSearchParams({id:entry.id,collection:data.collection});
             pageReview(card,{...entry,pipeline:cmd.pipeline,reasons:entry.reasons||[],reviewsEnabled:true},original,0,"Inspect the source before publishing",entry.version);
           }
@@ -92,6 +97,7 @@
               const value = data[generation];
               const card = node(result,"article");
               node(card,"strong",generation+" · "+(value.merge_status||"unavailable"));
+              if (value.publication) node(card,"p",value.publication==="failed"?"Publication failed. The manifest may describe an older generation.":"Published pages · "+value.publication);
               if (value.generation) node(card,"p","Generation "+value.generation+" · retry "+(value.reprocess?.status||"none"));
               if (value.unit_count!==undefined) node(card,"p",value.unit_count+" units · "+(value.ocr_failed_count??"unknown")+" OCR failures");
               if (value.quality_counts) node(card,"p",Object.entries(value.quality_counts).filter(([k])=>k!=="version").map(([k,n])=>n+" "+k).join(" · "));
@@ -122,7 +128,8 @@
   button(corpus,"Index coverage","overview");
   button(corpus,"Compare document","compare");
   button(corpus,"Find flagged pages","discover");
-  button(corpus,"Retry selected document","retry",true);
+  if (selection) button(corpus,"Retry selected document","retry",true);
+  else node(corpus,"p","Single-document retry is disabled until the server supports exact document selection.");
   button(corpus,"Import progress","imports");
   const backfill=group("Bounded backfill");
   node(backfill,"p","Incomplete documents only. Each advance scans up to 20 documents per shard.");

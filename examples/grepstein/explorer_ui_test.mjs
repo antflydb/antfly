@@ -23,6 +23,7 @@ class Element {
   style = {};
   attributes = {};
   textContent = "";
+  className = "";
   value = "";
   readyState = 1;
   playCount = 0;
@@ -31,11 +32,16 @@ class Element {
   replaceChildren(...nodes) { this.children = nodes; }
   setAttribute(key, value) { this.attributes[key] = value; }
   set innerHTML(_) { throw Error("Record content must never become HTML"); }
+  contains(node) { return descendants(this).includes(node); }
+  pause() { this.paused = true; }
   play() { this.playCount++; return Promise.resolve(); }
   load() { this.readyState = 1; this.onloadedmetadata?.(); }
 }
 const flush = () => new Promise(resolve => setImmediate(resolve));
-const descendants = node => [node, ...node.children.flatMap(descendants)];
+const descendants = node => typeof node === "string" ? [] : [node, ...node.children.flatMap(descendants)];
+// Like the DOM, a node's text is its own text followed by its children's.
+const text = node => typeof node === "string" ? node : node.textContent + node.children.map(text).join("");
+const named = (root, label) => descendants(root).find(x => x.textContent === label);
 const reply = body => ({ ok: true, json: async () => body });
 const collections = [
   { id: "pdf", label: "PDF records", profile: "pdf" },
@@ -52,7 +58,7 @@ function hit(title, provenance, metadata = {}) {
   };
 }
 function fixture(search, globals = {}) {
-  const ids = new Map(["status", "results", "collection", "search", "query", "mode", "page"].map(id => ["#" + id, new Element()]));
+  const ids = new Map(["status", "results", "collection", "search", "query", "mode", "viewer", "syntax"].map(id => ["#" + id, new Element()]));
   ids.get("#collection").value = "all";
   ids.get("#mode").value = "text";
   ids.get("#query").value = "records";
@@ -64,33 +70,47 @@ function fixture(search, globals = {}) {
   } });
   vm.runInContext(readFileSync(new URL("./explorer.js", import.meta.url), "utf8"), context);
   if (!globals.grepsteinPlatform) vm.runInContext(readFileSync(new URL("./review.js", import.meta.url), "utf8"), context);
-  return { ids, calls, submit: () => ids.get("#search").onsubmit({ preventDefault() {} }) };
+  const results = ids.get("#results"), viewer = ids.get("#viewer");
+  // Select the nth passage of a result, as a reader would.
+  const select = (card = results.children.find(x => x.tagName === "article"), n = 0) => {
+    const row = descendants(card).filter(x => x.tagName === "button" && x.className.startsWith("hit"))[n];
+    row.onclick();
+    return row;
+  };
+  return { ids, calls, results, viewer, select, context, submit: () => ids.get("#search").onsubmit({ preventDefault() {} }) };
 }
 test("PDF and audio retain collection identity, safe text, page and temporal citations", async () => {
   const f = fixture(async () => reply({ responses: [
-    { collection: collections[0], hits: { hits: [hit("PDF fixture", [{ page_number: 2 }], { page_start: 10 })] } },
+    { collection: collections[0], hits: { hits: [hit("PDF fixture", [{ page_number: 2 }], { page_start: 10, page_end: 20, original_pages: 40 })] } },
     { collection: collections[1], hits: { hits: [hit("<script>Audio fixture", [{ start_ms: 0, end_ms: 1000 }, { start_ms: 2000, end_ms: 5000 }])] } },
   ] }));
   await flush();
   assert.deepEqual(f.ids.get("#collection").children.map(x => x.textContent), ["PDF records", "Audio recordings"]);
   await f.submit();
   assert.equal(new URL(f.calls[0].url, "https://explorer.test").searchParams.get("collection"), "all");
-  const [pdf, audio] = f.ids.get("#results").children;
+  const [pdf, audio] = f.results.children;
   const pdfLink = descendants(pdf).find(x => x.tagName === "a");
   assert.match(pdfLink.href, /collection=pdf#page=11$/);
+  assert.equal(pdfLink.attributes["aria-label"], "Open original PDF, PDF fixture");
+  assert.equal(descendants(pdf).find(x => x.tagName === "small").textContent, "pages 10–20 of 40");
+  assert.equal(descendants(audio).find(x => x.tagName === "small").textContent, "Audio recordings");
+  assert.equal(text(descendants(pdf).find(x => x.className === "where")), "View p. 11");
   const audioLink = descendants(audio).find(x => x.tagName === "a");
   assert.match(audioLink.href, /collection=audio#t=0$/);
   const player = descendants(audio).find(x => x.tagName === "audio");
   assert.equal(player.preload, "none");
   assert.equal(player.controls, true);
   assert.match(player.src, /^\/original\?/);
-  const buttons = descendants(audio).filter(x => x.tagName === "button");
-  assert.equal(buttons[1].textContent, "Play 0:02–0:05");
-  buttons[1].onclick();
+  const later = f.select(audio, 1);
+  assert.equal(text(later.children[0]), "Play 0:02–0:05");
   assert.equal(player.currentTime, 2);
   assert.equal(player.playCount, 1);
-  assert.equal(descendants(audio).find(x => x.tagName === "h3").textContent, "<script>Audio fixture");
-  assert.ok(descendants(audio).find(x => x.tagName === "p").textContent.includes("<script>"));
+  later.onclick();
+  assert.equal(player.playCount, 2);
+  assert.equal(descendants(audio).find(x => x.tagName === "h3").children[0].textContent, "<script>Audio fixture");
+  assert.ok(text(later).includes("<script>"));
+  assert.ok(descendants(audio).some(x => x.textContent === "Record details"));
+  assert.ok(!descendants(pdf).some(x => x.tagName === "details"));
 });
 test("a stale response cannot replace a newer collection search", async () => {
   const pending = [];
@@ -104,7 +124,7 @@ test("a stale response cannot replace a newer collection search", async () => {
   const response = title => reply({ responses: [{ collection: collections[1], hits: { hits: [hit(title, [])] } }] });
   pending[1](response("Latest")); await latest;
   pending[0](response("Stale")); await old;
-  assert.equal(descendants(f.ids.get("#results")).find(x => x.tagName === "h3").textContent, "Latest");
+  assert.equal(text(descendants(f.results).find(x => x.tagName === "h3")), "Latest");
 });
 
 test("native hierarchy provenance supplies audio timing when document projection is empty", async () => {
@@ -116,12 +136,10 @@ test("native hierarchy provenance supplies audio timing when document projection
   const f = fixture(async () => reply({ responses: [{ collection: collections[1], hits: { hits: [record] } }] }));
   await flush();
   await f.submit();
-  const card = f.ids.get("#results").children[0];
-  const nodes = descendants(card);
-  assert.match(nodes.find(x => x.tagName === "a").href, /#t=0\.5$/);
-  const player = nodes.find(x => x.tagName === "audio");
-  const seek = nodes.find(x => x.tagName === "button");
-  seek.onclick();
+  const card = f.results.children[0];
+  assert.match(descendants(card).find(x => x.tagName === "a").href, /#t=0\.5$/);
+  const player = descendants(card).find(x => x.tagName === "audio");
+  f.select(card);
   assert.equal(player.currentTime, 0.5);
   assert.equal(player.playCount, 1);
 });
@@ -131,12 +149,18 @@ test("image evidence links retain image semantics without PDF page controls", as
   const f = fixture(async () => reply({ responses: [{ collection: imageCollection, hits: { hits: [hit("Image fixture", [{ page_number: 1 }], { page_number: 2 })] } }] }));
   await flush();
   await f.submit();
-  const nodes = descendants(f.ids.get("#results").children[0]);
+  const card = f.results.children[0], nodes = descendants(card);
   const link = nodes.find(x => x.tagName === "a");
-  assert.equal(link.textContent, "Open original image");
+  assert.equal(link.attributes["aria-label"], "Open original image, Image fixture");
   assert.match(link.href, /collection=images$/);
-  assert.equal(nodes.find(x => x.tagName === "summary").textContent, "Source and image evidence");
+  assert.equal(nodes.find(x => x.tagName === "summary").textContent, "Record details");
   assert.equal(nodes.some(x => x.tagName === "audio"), false);
+  // An image passage only opens and closes; it has no page to show.
+  const row = f.select(card);
+  assert.equal(row.attributes["aria-expanded"], "true");
+  assert.equal(f.viewer.children.length, 0);
+  row.onclick();
+  assert.equal(row.attributes["aria-expanded"], "false");
 });
 
 test("PDF quality is conservative, filters records and opens only the cited page on demand", async () => {
@@ -146,23 +170,41 @@ test("PDF quality is conservative, filters records and opens only the cited page
   ] }));
   await flush();
   await f.submit();
-  const [photo, legacy, filter] = f.ids.get("#results").children;
-  assert.ok(descendants(legacy).some(x => x.textContent === "Quality unknown · Unverified"));
-  assert.ok(descendants(photo).some(x => x.textContent.includes("Needs review · footer_only")));
+  const [filter, photo, legacy] = f.results.children;
+  // Readers see a flag only where it informs. The reader keeps the full line.
+  assert.ok(!descendants(legacy).some(x => x.tagName === "strong"));
+  assert.equal(descendants(photo).find(x => x.tagName === "strong").textContent, "Needs review · footer_only");
+  assert.deepEqual(filter.children.map(x => x.textContent), ["All returned PDF records", "Quality unknown · 1 record", "Needs review · 1 record", "Reason · footer_only · 1 record"]);
   filter.value = "Reason · footer_only";
   filter.onchange();
   assert.equal(legacy.hidden, true);
   assert.equal(photo.hidden, false);
-  assert.ok(!descendants(photo).some(x => x.tagName === "iframe"));
-  const panel = descendants(photo).find(x => x.ontoggle);
-  panel.open = true;
-  panel.ontoggle();
-  assert.match(descendants(panel).find(x => x.tagName === "iframe").src, /#page=5$/);
-  const region = descendants(panel).find(x => x.title?.startsWith("Region 1"));
+  assert.ok(!descendants(f.viewer).some(x => x.tagName === "iframe"));
+  f.select(legacy);
+  assert.ok(named(f.viewer, "Quality unknown · Unverified"));
+  const row = f.select(photo);
+  assert.equal(row.className, "hit current");
+  assert.equal(f.viewer.className, "open");
+  assert.equal(descendants(f.viewer).filter(x => x.tagName === "iframe").length, 1);
+  assert.match(descendants(f.viewer).find(x => x.tagName === "iframe").src, /#page=5&navpanes=0&view=FitH$/);
+  assert.match(named(f.viewer, "Open in a new tab").href, /#page=5$/);
+  const record = fixture(async () => reply({ hits: [Object.assign(hit("Pinned", [{page_number: 1}]), {_source: {title: "Pinned", version: "fixture:1"}})] }));
+  await flush();
+  await record.submit();
+  record.select();
+  const citation = named(record.viewer, "Link to this version of the original");
+  assert.deepEqual([citation.target, citation.rel], ["_blank", "noopener"]);
+  assert.match(citation.href, /version=fixture%3A1$/);
+  assert.ok(named(f.viewer, "Needs review · footer_only · Unverified"));
+  const region = descendants(f.viewer).find(x => x.title?.startsWith("Region 1"));
   assert.equal(region.style.left, "10%");
   assert.equal(region.style.top, "70%");
   region.onclick();
-  assert.ok(descendants(panel).some(x => x.textContent === region.title));
+  assert.ok(descendants(f.viewer).some(x => x.textContent === region.title));
+  named(f.viewer, "Close").onclick();
+  assert.equal(row.className, "hit");
+  assert.equal(f.viewer.className, "");
+  assert.ok(!descendants(f.viewer).some(x => x.tagName === "iframe"));
 });
 
 test("review controls bind a decision to its source and never send a reviewer identity", async () => {
@@ -179,37 +221,58 @@ test("review controls bind a decision to its source and never send a reviewer id
   });
   await flush();
   await f.submit();
-  const panel = descendants(f.ids.get("#results")).find(x => x.ontoggle);
-  panel.open = true;
-  panel.ontoggle();
-  const token = descendants(panel).find(x => x.type === "password");
+  f.select();
+  const token = descendants(f.viewer).find(x => x.type === "password");
   token.value = "secret";
-  await descendants(panel).find(x => x.textContent === "Load review").onclick();
+  await named(f.viewer, "Load review").onclick();
   const fragments = [{text:"serial",bbox:[0,0,1,1]}];
-  descendants(panel).find(x => x.tagName === "textarea").value = JSON.stringify(fragments);
-  await descendants(panel).find(x => x.textContent === "Publish fragments").onclick();
+  descendants(f.viewer).find(x => x.tagName === "textarea").value = JSON.stringify(fragments);
+  await named(f.viewer, "Publish fragments").onclick();
   assert.deepEqual(JSON.parse(f.calls.at(-1).options.body),
     {action:"publish",version:"fixture:1",row_version:"42",previous:"prior",fragments});
   assert.equal(token.value, "");
 });
 
-test("region requests wait for opening, use original pages and abort on close", async () => {
-  const record = hit("Source", [{page_number:2}], {page_start:5});
+test("region requests wait for selection, use original pages and abort when another passage opens", async () => {
+  const record = hit("Source", [{page_number:2}, {page_number:3}], {page_start:5});
   record._source.version = "a".repeat(64) + ":1";
   const f = fixture(async url => url.startsWith("/api/search") ?
     reply({hits:[record]}) : reply({box:[0,0,4,4], regions:[{bbox:[1,1,2,2]}]}));
   await flush();
   await f.submit();
   assert.equal(f.calls.length, 1);
-  const panel = descendants(f.ids.get("#results")).find(x => x.ontoggle);
+  const first = f.select();
+  await flush();
+  assert.match(f.calls[1].url, /^\/api\/page-regions.*page=6&version=/);
+  assert.ok(descendants(f.viewer).some(x => x.title?.startsWith("Region 1")));
+  first.onclick();
+  assert.equal(f.calls.length, 2);
+  f.select(undefined, 1);
+  assert.ok(f.calls[1].options.signal.aborted);
+  assert.equal(first.className, "hit");
+  assert.match(f.calls[2].url, /page=7&version=/);
+  await f.submit();
+  assert.ok(f.calls[2].options.signal.aborted);
+  assert.equal(f.viewer.className, "");
+});
+
+test("review queues still open a page in place and abort on close", async () => {
+  const f = fixture(async () => reply({box:[0,0,4,4], regions:[{bbox:[1,1,2,2]}]}));
+  await flush();
+  const card = new Element("article");
+  vm.runInContext("pageReview", f.context)(card, {status:"needs_review", reasons:[], page:3, reviewsEnabled:true}, "/original?id=a&collection=pdf", 0, "Queued", "a".repeat(64) + ":1");
+  assert.equal(card.children[0].textContent, "Needs review · Unverified");
+  const panel = card.children[1];
+  assert.equal(panel.children[0].textContent, "View page 3");
   panel.open = true;
   panel.ontoggle();
   await flush();
-  assert.match(f.calls[1].url, /^\/api\/page-regions.*page=6&version=/);
-  assert.ok(descendants(panel).some(x => x.title?.startsWith("Region 1")));
+  assert.match(descendants(panel).find(x => x.tagName === "iframe").src, /#page=3&/);
+  assert.ok(named(panel, "Load review"));
   panel.open = false;
   panel.ontoggle();
-  assert.ok(f.calls[1].options.signal.aborted);
+  assert.ok(f.calls[0].options.signal.aborted);
+  assert.equal(panel.children.length, 1);
 });
 
 test("web uses platform for search, citations and published corrections only", async () => {
@@ -223,17 +286,15 @@ test("web uses platform for search, citations and published corrections only", a
     }]});
     return reply(url.includes("/document?") ? {correction:"Published text"} : {});
   }, {grepsteinPlatform:base});
-  f.ids.get("#page").value="3";
-  await f.submit();
-  assert.equal(new URL(f.calls[0].url).searchParams.get("page"), "3");
-  const panel = descendants(f.ids.get("#results")).find(x => x.ontoggle);
-  panel.open = true;
-  panel.ontoggle();
   await flush();
-  assert.ok(descendants(panel).find(x => x.tagName === "iframe").src.startsWith(base + "/v1/original?"));
-  assert.ok(descendants(panel).some(x => x.textContent.includes("Published text")));
+  await f.submit();
+  assert.equal(new URL(f.calls[0].url).searchParams.get("page"), "1");
+  f.select();
+  await flush();
+  assert.ok(descendants(f.viewer).find(x => x.tagName === "iframe").src.startsWith(base + "/v1/original?"));
+  assert.ok(descendants(f.viewer).some(x => x.textContent.includes("Published text")));
   assert.equal(f.calls.length,3);
-  assert.ok(!descendants(panel).some(x => x.type === "password" || x.textContent === "Load review"));
+  assert.ok(!descendants(f.viewer).some(x => x.type === "password" || x.textContent === "Load review"));
 });
 
 test("admin loads full page transcript and uses IAP without a reviewer token", async () => {
@@ -247,13 +308,11 @@ test("admin loads full page transcript and uses IAP without a reviewer token", a
     return reply({version:record._source.version,row_version:"10"});
   },{grepsteinAdmin:true});
   await f.submit();
-  const panel = descendants(f.ids.get("#results")).find(x => x.ontoggle);
-  panel.open = true;
-  panel.ontoggle();
+  f.select();
   await flush();
-  assert.ok(descendants(panel).some(x => x.textContent === "Full transcript"));
-  assert.ok(!descendants(panel).some(x => x.type === "password"));
-  await descendants(panel).find(x => x.textContent === "Load review").onclick();
+  assert.ok(descendants(f.viewer).some(x => x.textContent === "Full transcript"));
+  assert.ok(!descendants(f.viewer).some(x => x.type === "password"));
+  await named(f.viewer, "Load review").onclick();
   assert.equal(f.calls.at(-1).options.headers["X-Grepstein-Action"],"review");
   assert.equal(f.calls.at(-1).options.headers["X-Grepstein-Reviewer"],undefined);
 });
@@ -263,7 +322,7 @@ test("admin reports native readiness and confirms the actual job scope", async (
   const calls = [];
   const context = vm.createContext({
     document: {querySelector: () => root, createElement: tag => new Element(tag)},
-    URLSearchParams, confirm: () => true,
+    grepsteinExactKey: true, URLSearchParams, confirm: () => true,
     fetch: async (url, options) => {
       if (options.body) calls.push(JSON.parse(options.body));
       return reply({alias:"unavailable", document_text:{readiness_state:"ready", milestones:{queryable:{reached:true}},doc_count:8},document_text_v2:null});
@@ -277,4 +336,243 @@ test("admin reports native readiness and confirms the actual job scope", async (
   find("Retry ").children[0].value="needs_review";
   await find("Create paused job").onclick();
   assert.equal(calls[0].selection,"incomplete");
+});
+
+test("admin hides selective retry on older servers", () => {
+  const root = new Element();
+  const context = vm.createContext({
+    document: {querySelector: () => root, createElement: tag => new Element(tag)},
+  });
+  vm.runInContext(readFileSync(new URL("./admin.js",import.meta.url),"utf8"),context);
+  assert.ok(!descendants(root).some(el => el.textContent === "Retry selected document"));
+  assert.ok(descendants(root).some(el => el.textContent?.startsWith("Single-document retry is disabled")));
+});
+
+test("a passage opens in steps and marks matched words without making HTML", async () => {
+  const record = hit("Long", [{page_number:1}, {page_number:2}, {page_number:3}]);
+  const filler = "🦊 Éarlier testimony about schedules and staffing. ".repeat(6);
+  const full = filler + "The pilot kept flight logs <b>daily</b> for years.";
+  record.hierarchy.matches[0]._source.text = full;
+  record.hierarchy.matches[0]._highlights = {text:[{
+    text: full.slice(filler.length), offset: Buffer.byteLength(filler),
+    spans:[{start:4,end:9}]
+  }]};
+  const f = fixture(async () => reply({ hits: [record] }));
+  f.ids.get("#query").value = '"flight log" OR pilot*';
+  await flush();
+  await f.submit();
+  const [card] = f.results.children;
+  const row = descendants(card).find(x => x.className === "hit");
+  const quote = row.children[1].children[0];
+  assert.equal(quote.className, "quote clamp");
+  assert.ok(text(quote).startsWith("… "));
+  assert.deepEqual(descendants(quote).filter(x => x.tagName === "mark").map(x => x.textContent), ["pilot"]);
+  assert.ok(text(quote).includes("<b>daily</b>"));
+  row.onclick();
+  assert.equal(quote.className, "quote");
+  assert.equal(text(quote), full);
+  assert.equal(text(descendants(f.viewer).find(x => x.className === "quote")), full);
+  const rest = descendants(card).find(x => x.hidden === true);
+  assert.equal(descendants(rest).filter(x => x.tagName === "button").length, 2);
+  const more = named(card, "2 more passages");
+  more.onclick();
+  assert.equal(rest.hidden, false);
+  assert.equal(more.textContent, "Fewer passages");
+  assert.equal(more.attributes["aria-expanded"], "true");
+  assert.ok(!f.results.children.some(x => x.tagName === "select"));
+});
+
+test("semantic search leaves passages unmarked", async () => {
+  const f = fixture(async () => reply({ hits: [hit("Plain", [{page_number:1}])] }));
+  f.ids.get("#mode").value = "semantic";
+  f.ids.get("#mode").onchange();
+  assert.equal(f.ids.get("#syntax").hidden, true);
+  f.ids.get("#query").value = "transcript";
+  await flush();
+  await f.submit();
+  assert.ok(!descendants(f.results).some(x => x.tagName === "mark"));
+});
+
+test("the address restores a search and paging keeps it current", async () => {
+  const base = "https://platform.grepstein.io";
+  const pushed = [];
+  const empty = {responses:[{collection:collections[0], hits:{hits:[]}}]};
+  const f = fixture(async url => reply(new URL(url).searchParams.get("page") === "4" ? empty :
+    {responses:[{collection:collections[0], hits:{hits:[hit("Source", [{page_number:1}])]}}]}), {
+    grepsteinPlatform: base,
+    location: {search: "?q=ledger&collection=pdf&page=3"},
+    history: {pushState: (_, __, address) => pushed.push(address)},
+  });
+  await flush(); await flush(); await flush();
+  const sent = new URL(f.calls[0].url).searchParams;
+  assert.deepEqual([sent.get("q"), sent.get("collection"), sent.get("mode"), sent.get("page")], ["ledger", "pdf", "text", "3"]);
+  assert.equal(f.ids.get("#syntax").hidden, false);
+  assert.deepEqual(pushed, []);
+  assert.equal(f.ids.get("#status").textContent, "Page 3 · 1 result.");
+  const nav = f.results.children.at(-1);
+  assert.deepEqual(nav.children.map(x => x.textContent), ["Previous", "Page 3", "Next"]);
+  f.ids.get("#query").value = "unsubmitted";
+  f.ids.get("#mode").value = "semantic";
+  f.ids.get("#collection").value = "audio";
+  await named(nav, "Next").onclick();
+  assert.equal(f.ids.get("#query").value, "ledger");
+  assert.equal(f.ids.get("#collection").value, "pdf");
+  assert.equal(f.ids.get("#mode").value, "text");
+  assert.deepEqual(pushed, ["?q=ledger&collection=pdf&page=4"]);
+  assert.equal(f.ids.get("#status").textContent, "No more results.");
+  assert.deepEqual(f.results.children.at(-1).children.map(x => x.textContent), ["Previous", "Page 4"]);
+  await f.submit();
+  assert.equal(new URL(f.calls.at(-1).url).searchParams.get("page"), "1");
+  assert.equal(pushed.at(-1), "?q=ledger&collection=pdf");
+});
+
+test("a failed search clears stale results and reports a busy service plainly", async () => {
+  let busy = false;
+  const f = fixture(async () => busy ? {ok:false, status:429, text:async () => "Retry shortly"} : reply({ hits: [hit("Source", [])] }));
+  await flush();
+  await f.submit();
+  assert.equal(f.results.children.length, 1);
+  busy = true;
+  await f.submit();
+  assert.equal(f.results.children.length, 0);
+  assert.equal(f.ids.get("#status").textContent, "The service is busy. Try again in a moment.");
+  assert.equal(f.results.attributes["aria-busy"], "false");
+});
+
+test("marks require native evidence and UTF-8 boundaries", async () => {
+  const f = fixture(async () => reply({hits:[]}));
+  const evidence = vm.runInContext("passageEvidence", f.context);
+  assert.equal(evidence("pilot", {}), null);
+  const fragment = {offset:0, text:"🦊pilot", spans:[{start:2,end:9}]};
+  const match = {_highlights:{text:[fragment]}};
+  assert.equal(evidence(fragment.text, match), null);
+  fragment.spans[0].start = 4;
+  assert.equal(evidence(fragment.text, match).spans[0][0], 2);
+});
+
+test("the last page honors the platform continuation even when it has results", async () => {
+  const f = fixture(async () => reply({has_more:false, hits:[hit("last", [])]}),
+    {grepsteinPlatform:"https://platform.grepstein.io"});
+  await flush();
+  await f.submit();
+  assert.equal(named(f.results, "Next"), undefined);
+});
+
+test("returning home invalidates a pending search even if its response ignores abort", async () => {
+  let complete, back;
+  const f = fixture(() => new Promise(resolve => { complete = resolve; }), {
+    location:{search:""}, addEventListener(type, fn) { if (type === "popstate") back = fn; },
+  });
+  await flush();
+  const pending = f.submit();
+  back();
+  assert.ok(f.calls[0].options.signal.aborted);
+  complete(reply({hits:[hit("stale", [])]}));
+  await pending;
+  assert.equal(f.results.children.length, 0);
+  assert.equal(f.results.attributes["aria-busy"], "false");
+  assert.equal(f.ids.get("#status").textContent, "");
+});
+
+test("collection initialization cannot abort an early submission", async () => {
+  const f = fixture(async () => reply({hits:[hit("new", [])]}), {location:{search:"?q=old"}});
+  await f.submit();
+  await flush();
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].options.signal.aborted, false);
+  assert.ok(named(f.results, "new"));
+});
+
+test("collapsing or filtering a selected passage closes the reader", async () => {
+  const f = fixture(async () => reply({hits:[
+    hit("first", [{page_number:1}, {page_number:2}]),
+    hit("other", [{page_number:3,quality:{version:1,status:"accepted"}}]),
+  ]}));
+  await flush();
+  await f.submit();
+  const [picker, card] = f.results.children;
+  const more = named(card, "1 more passage");
+  more.onclick();
+  f.select(card, 1);
+  more.onclick();
+  assert.equal(f.viewer.className, "");
+  f.select(card);
+  picker.value = "Accepted";
+  picker.onchange();
+  assert.ok(card.hidden);
+  assert.equal(f.viewer.className, "");
+});
+
+test("switching passages stops audio and invalidates delayed metadata callbacks", async () => {
+  const f = fixture(async () => reply({responses:[
+    {collection:collections[1],hits:{hits:[hit("audio", [{start_time_ms:500}])]}},
+    {collection:collections[0],hits:{hits:[hit("pdf", [{page_number:1}])]}},
+  ]}));
+  await flush();
+  await f.submit();
+  const [audio, pdf] = f.results.children;
+  const player = descendants(audio).find(x => x.tagName === "audio");
+  player.readyState = 0;
+  player.load = () => {};
+  f.select(audio);
+  const late = player.onloadedmetadata;
+  f.select(pdf);
+  late();
+  assert.equal(player.playCount, 0);
+  assert.equal(player.paused, true);
+});
+
+test("local and admin paging honors submitted search and latest continuation", async () => {
+  for (const grepsteinAdmin of [false, true]) {
+    const f = fixture(async url => reply({has_more: url.includes("page=1"), hits: [hit("doc", [])]}), {grepsteinAdmin});
+    await flush();
+    await f.submit();
+    f.ids.get("#query").value = "draft";
+    await named(f.results, "Next").onclick();
+    const sent = new URL(f.calls.at(-1).url, "https://local.test").searchParams;
+    assert.equal(sent.get("page"), "2");
+    assert.equal(sent.get("q"), "records");
+    assert.equal(named(f.results, "Next"), undefined);
+    assert.ok(named(f.results, "Previous"));
+  }
+});
+
+test("public evidence preserves native Unicode byte offsets and verifiable agent citations", async () => {
+  const doc = hit("source", [{page_number:2}], {page_start:10});
+  doc._source.version="pinned";
+  doc.hierarchy.matches[0]._source.text="α flight";
+  doc.hierarchy.matches[0]._highlights={text:[{offset:0,text:"α flight",spans:[{start:3,end:9}]}]};
+  let copied;
+  const f=fixture(async()=>reply({hits:[doc]}),{grepsteinPlatform:"https://platform.grepstein.io",TextEncoder,TextDecoder,navigator:{clipboard:{writeText(value){copied=value;}}}});
+  await flush();
+  await f.submit();
+  assert.equal(descendants(f.results).find(x=>x.tagName==="mark").textContent,"flight");
+  await named(f.results,"Copy for agent").onclick();
+  assert.ok(copied.includes('"page": 11'));
+  assert.ok(copied.includes("version=pinned#page=11"));
+});
+
+test("release partitions render a bounded page with navigable checksums", async () => {
+  const main = new Element(), notice = new Element();
+  const document = {querySelector: id => id === "#research" ? main : notice,
+    createElement: tag => Object.assign(new Element(tag), {dataset:{}})};
+  const files = Array.from({length: 101}, (_, i) => ({name:"docs-"+i+".parquet", bytes:i, sha256:"digest"+i}));
+  const id = "2026-12-18.1";
+  const fetch = async url => reply(url.endsWith("/releases.json") ? {latest:id,releases:[id]} :
+    {notes:"Snapshot",coverage:{collections:[]},files});
+  vm.runInNewContext(readFileSync(new URL("./public.js", import.meta.url),"utf8"),
+    {document,location:{pathname:"/datasets"},fetch});
+  await flush();
+  const panel = main.children.find(n => n.tagName === "details");
+  await panel.ontoggle();
+  const rows = () => descendants(panel).filter(n => n.tagName === "li");
+  const [prev,next] = panel.children.filter(n => n.tagName === "button");
+  assert.equal(rows().length,50);
+  next.onclick();
+  next.onclick();
+  assert.equal(rows().length,1);
+  assert.match(text(panel),/digest100/);
+  assert.equal(next.disabled,true);
+  prev.onclick();
+  assert.match(text(rows()[0]),/digest50/);
 });

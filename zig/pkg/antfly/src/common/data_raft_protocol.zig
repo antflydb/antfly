@@ -83,27 +83,30 @@ pub const batch_split_finalize_ack_protocol_version: u16 = 80;
 pub const batch_split_cancel_protocol_version: u16 = 81;
 /// Version 82 qualifies the private split destination's typed apply results.
 pub const batch_split_destination_protocol_version: u16 = 82;
+/// Every replica must decode recovery-bearing document units before
+/// installing the corresponding ordered catalog.
+pub const batch_ocr_recovery_protocol_version: u16 = 83;
 /// QuePaxa peers can serve immutable artifacts from a five-voter donor.
-pub const quepaxa_five_voter_merge_decoder_version: u16 = 83;
-/// Version 84 requires native verification of the receiver's adopted witness
+pub const quepaxa_five_voter_merge_decoder_version: u16 = 84;
+/// Version 85 requires native verification of the receiver's adopted witness
 /// set before applying an online merge's certified final page.
-pub const batch_merge_proof_completion_protocol_version: u16 = 84;
-/// Version 85 rebinds graph artifact generations when adopting source proofs.
-pub const batch_merge_graph_proof_protocol_version: u16 = 85;
-/// Version 86 admits active ordinary graph catalogs and retains their afterimages.
-pub const batch_active_graph_merge_protocol_version: u16 = 86;
-pub const batch_dag_merge_enrollment_protocol_version: u16 = 87;
-pub const batch_dag_merge_external_authority_protocol_version: u16 = 88;
-pub const batch_dag_authority_publication_protocol_version: u16 = 89;
-pub const batch_dag_authority_seal_protocol_version: u16 = 90;
-pub const batch_dag_authority_import_protocol_version: u16 = 91;
-pub const batch_dag_producer_fence_protocol_version: u16 = 92;
-pub const batch_dag_manifest_scan_protocol_version: u16 = 93;
-pub const batch_dag_donor_merge_protocol_version: u16 = 94;
-pub const batch_subscription_ordered_image_protocol_version: u16 = 95;
+pub const batch_merge_proof_completion_protocol_version: u16 = 85;
+/// Version 86 rebinds graph artifact generations when adopting source proofs.
+pub const batch_merge_graph_proof_protocol_version: u16 = 86;
+/// Version 87 admits active ordinary graph catalogs and retains their afterimages.
+pub const batch_active_graph_merge_protocol_version: u16 = 87;
+pub const batch_dag_merge_enrollment_protocol_version: u16 = 88;
+pub const batch_dag_merge_external_authority_protocol_version: u16 = 89;
+pub const batch_dag_authority_publication_protocol_version: u16 = 90;
+pub const batch_dag_authority_seal_protocol_version: u16 = 91;
+pub const batch_dag_authority_import_protocol_version: u16 = 92;
+pub const batch_dag_producer_fence_protocol_version: u16 = 93;
+pub const batch_dag_manifest_scan_protocol_version: u16 = 94;
+pub const batch_dag_donor_merge_protocol_version: u16 = 95;
+pub const batch_subscription_ordered_image_protocol_version: u16 = 96;
 /// DAG votes and source resolutions can carry a retained-history owner.
-pub const batch_dag_history_completion_protocol_version: u16 = 96;
-pub const batch_online_merge_history_protocol_version: u16 = 97;
+pub const batch_dag_history_completion_protocol_version: u16 = 97;
+pub const batch_online_merge_history_protocol_version: u16 = 98;
 pub const batch_protocol_version: u16 = batch_online_merge_history_protocol_version;
 
 pub fn dagHistoryCompletion(req: @import("antfly_local_sources").storage_db_types.BatchRequest) bool {

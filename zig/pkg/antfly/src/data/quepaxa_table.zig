@@ -108,7 +108,7 @@ const linked_storage = @import("storage_source_options").control_only;
 pub const row_protocol = protocol.batch_row_producer_protocol_version;
 pub const transaction_protocol = protocol.batch_nonhistory_producer_protocol_version;
 pub const retirement_protocol = protocol.batch_sql_drop_control_protocol_version;
-pub const five_voter_successor_decoder_version: u16 = 84;
+pub const five_voter_successor_decoder_version: u16 = 85;
 pub const decoder_version = protocol.batch_protocol_version;
 // The first hosted release includes schema controls, SQL DROP fencing,
 // distributed transactions, and SQL locks. A decoding quorum can activate them.
@@ -1799,10 +1799,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const encoded = try runtime.DataServer.encodeAdmittedTableBatch(a, binding.table, proposal, required, time, descriptor.view());
             defer a.free(encoded);
             try self.peer.validateProposalSize(encoded.len);
-            const destination_protocol = if (ordered.relational_topology == null)
-                protocol.batch_split_destination_protocol_version
-            else
-                @max(protocol.batch_split_destination_protocol_version, required);
+            const destination_protocol = @max(required, protocol.batch_split_destination_protocol_version);
             if (active < destination_protocol) {
                 try quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, destination_protocol });
                 const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(a, binding.table, destination_protocol);

@@ -1108,7 +1108,8 @@ pub const Status = enum(u32) {
     split_replication_sequence_gap = 1154,
     conflicting_split_transition = 1155,
     lite_retirement_backlog_exceeded = 1156,
-    unsupported_sql_shape = 1157,
+    invalid_manifest = 1157,
+    unsupported_sql_shape = 1158,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.
