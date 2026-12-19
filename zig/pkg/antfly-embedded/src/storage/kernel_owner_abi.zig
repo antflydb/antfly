@@ -1434,6 +1434,47 @@ pub const StatementProgressResult = extern struct {
     closed: [16]u8 = @splat(0),
 };
 
+/// A transition probe may return a sealed head. Keep the ordinary
+/// progress ABI unchanged so a writer cannot mistake it for admission.
+pub const StatementParentResult = extern struct {
+    progress: StatementProgressResult = .{},
+    plan: [32]u8 = @splat(0),
+    bounds: [32]u8 = @splat(0),
+    copy: [32]u8 = @splat(0),
+};
+
+/// Internal Raft apply boundary. The host authenticates the complete
+/// transition cover. The mounted owner validates its own evidence again.
+pub const StatementSuccessorRequest = extern struct {
+    header: StatementProgressRequest = .{},
+    count: u32 = 0,
+    // One-based retained parent slot. Zero denotes a bootstrapped child.
+    retained: u32 = 0,
+    parents: [2]Parent = @splat(.{}),
+    copy: Copy = .{},
+
+    pub const Parent = extern struct {
+        domain: [16]u8 = @splat(0),
+        term: u64 = 0,
+        index: u64 = 0,
+        last: [16]u8 = @splat(0),
+        closed: [16]u8 = @splat(0),
+        plan: [32]u8 = @splat(0),
+        bounds: [32]u8 = @splat(0),
+        copy: [32]u8 = @splat(0),
+    };
+    pub const Copy = extern struct {
+        transition: u64 = 0,
+        attempt: u64 = 0,
+        source: u64 = 0,
+        sequence: u64 = 0,
+    };
+};
+
+pub extern fn antfly_storage_owner_statement_successor(owner: ?*anyopaque, request: *const StatementSuccessorRequest, result: *StatementProgressResult) callconv(.c) Status;
+
+pub extern fn antfly_storage_owner_statement_parent(owner: ?*anyopaque, request: *const StatementProgressRequest, result: *StatementParentResult) callconv(.c) Status;
+
 pub extern fn antfly_storage_owner_statement_progress(owner: ?*anyopaque, request: *const StatementProgressRequest, result: *StatementProgressResult) callconv(.c) Status;
 
 /// Internal ordered apply only. The fence comes from the descriptor

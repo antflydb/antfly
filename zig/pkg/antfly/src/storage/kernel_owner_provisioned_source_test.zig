@@ -4286,6 +4286,19 @@ fn applyTimelineFixtureEntry(owner: *@import("kernel_owner_client.zig").Owner, f
     }
 }
 
+fn readFixtureParent(owner: @import("kernel_owner_client.zig").Owner.Timeline, lineage: [16]u8, bounds: [32]u8) !@import("antfly_local_sources").storage_db_apply_receipts.visibility.Progress {
+    for (0..1000) |_| {
+        return owner.drainedParent(lineage, bounds) catch |err| switch (err) {
+            error.RaftApplyWriterUnavailable => {
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+                continue;
+            },
+            else => return err,
+        };
+    }
+    return error.ParentAdmissionTimeout;
+}
+
 test "compiled timeline owner survives remount and rejects obsolete apply" {
     const a = std.testing.allocator;
     const client = @import("kernel_owner_client.zig");
@@ -4323,6 +4336,44 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
     };
     const route = try std.json.Stringify.valueAlloc(a, fence, .{});
     defer a.free(route);
+    // Isolate the committed successor from the rollback and unresolved
+    // PREPARE cases below. Reopen after each transition, including replay.
+    {
+        const vis = imports.storage_db_apply_receipts.visibility;
+        const ordered = @import("../data/statement_entry.zig");
+        const bounds = imports.storage_statement_read_fence.RankedRead.rangeDigest("", "");
+        const target: ordered.Target = .{ .table = "docs", .fence = &fence, .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } } };
+        const change = ordered.SealCommand{ .action = .freeze, .prior_cut = @splat(8), .predecessor = .{ .term = 1, .index = 1 }, .seal = .{ .plan = @splat(9), .bounds = bounds } };
+        const encoded = try change.encode(a, target);
+        defer a.free(encoded);
+        var decoded = try ordered.decode(a, target, encoded);
+        defer decoded.deinit(a);
+        try tmp.dir.createDirPath(std.testing.io, "successor");
+        const other = try std.fs.path.join(a, &.{ root, "successor" });
+        defer a.free(other);
+        const mount: abi.OpenRequest = .{ .path = .fromSlice(other), .table_name = .fromSlice("docs"), .group_id = 21, .has_identity_namespace = 1, .identity_table_id = 7, .identity_shard_id = 21, .identity_range_id = 21, .lsm_root_generation = 1 };
+        var parent: vis.Progress = undefined;
+        for (0..3) |phase| {
+            var replica = try client.Owner.open(mount);
+            defer replica.deinit();
+            const held = try replica.timelineOwner("docs", 21);
+            const identity: vis.Owner = .{ .lineage = timeline.lineage, .incarnation = held.binding.domain().? };
+            if (phase == 0) {
+                _ = try held.applyOrderedTimelineBaseline(.{ .owner = identity, .term = 1, .index = 1, .predecessor = 0 }, T.tick(4), bounds);
+                try applyTimelineFixtureEntry(&replica, route, decoded.stamp, decoded.seal_body.?, 2, 2);
+                continue;
+            }
+            if (phase == 1) parent = try readFixtureParent(held, timeline.lineage, bounds);
+            const install: vis.Entry = .{ .owner = identity, .term = 3, .index = 3, .predecessor = 2 };
+            const result = try held.applyOrderedTimelineSuccessor(install, bounds, &.{parent}, .{ .retained = 0 });
+            try std.testing.expectEqual(T.tick(4), result.progress.closed);
+            try std.testing.expectEqualDeep(result, try held.verifyOrderedTimelineSuccessor(install, bounds, &.{parent}, .{ .retained = 0 }));
+            var stale = parent;
+            stale.seal.?.plan[0] ^= 1;
+            try std.testing.expectError(error.InvalidTimelineBaseline, held.applyOrderedTimelineSuccessor(install, bounds, &.{stale}, .{ .retained = 0 }));
+            try std.testing.expectError(error.InvalidTimelineBaseline, held.verifyOrderedTimelineSuccessor(install, bounds, &.{stale}, .{ .retained = 0 }));
+        }
+    }
     const open: abi.OpenRequest = .{ .path = .fromSlice(path), .table_name = .fromSlice("docs"), .group_id = 21, .has_identity_namespace = 1, .identity_table_id = 7, .identity_shard_id = 21, .identity_range_id = 21, .lsm_root_generation = 1 };
     const close = try Stamp.encode(&fence, .{ .close = T.tick(11) });
     {
@@ -4332,6 +4383,7 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_owner_statement_progress(null, &.{ .version = abi.abi_version - 1 }, &output));
         try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_owner_statement_at_raft_entry(null, &.{ .entry = .{ .version = abi.abi_version - 1 } }));
         try std.testing.expectError(error.InvalidArgument, native.timelineOwner("docs", 22));
+        try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_owner_statement_successor(null, &.{ .header = .{ .version = abi.abi_version - 1 } }, &output));
         const held = try native.timelineOwner("docs", 21);
         const probe_prior = struct {
             fn run(owner: client.Owner.Timeline) !u64 {
@@ -4513,6 +4565,17 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
             const encoded = try change.encode(a, target);
             defer a.free(encoded);
             for (0..2) |_| try source.applyPreparedStatementAtRaftEntry(a, 21, target, .{ .term = 2, .index = index }, encoded, terminal);
+            // Cold verification after losing the host's catalog and owner cache.
+            source.deinit();
+            source = kernel_owner_source.ProvisionedKernelOwnerSource.init(a, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+            var mounted = try client.Owner.open(open);
+            defer mounted.deinit();
+            const verifier = try mounted.timelineOwner("docs", 21);
+            const point = try readFixtureParent(verifier, timeline.lineage, change.seal.bounds);
+            try std.testing.expectEqual(index, point.position.index);
+            if (index == 4) {
+                try std.testing.expectEqualDeep(change.seal, point.seal orelse return error.MissingTimelineSeal);
+            } else try std.testing.expect(point.seal == null);
             change.action = .release;
             change.predecessor = .{ .term = 2, .index = index };
         }
@@ -4582,6 +4645,7 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
     var reopened = try client.Owner.open(open);
     defer reopened.deinit();
     const recovered = try reopened.timelineOwner("docs", 21);
+    try std.testing.expectError(error.StorageBusy, readFixtureParent(recovered, timeline.lineage, imports.storage_statement_read_fence.RankedRead.rangeDigest("", "")));
     const probe = (try observe(recovered, timeline.lineage)) orelse return error.ExpectedTimeline;
     try std.testing.expectEqual(7, probe.progress.position.index);
     try std.testing.expect((try recovered.participant(timeline.lineage, @splat(82))).phase == .absent);

@@ -89,6 +89,15 @@ pub const Record = struct {
         if (!std.meta.eql(self.bounds, bounds)) return error.InvalidTimelineOwner;
     }
 
+    /// The range's logical namespace survives a split. Require the
+    /// physical topology epoch as well, including unchanged neighbors.
+    pub fn verifySplitSide(self: *const Record, a: std.mem.Allocator, plan: *const @import("../metadata/storage/statement_activation.zig").Split.Prepared, side: enum { prior, next }) !void {
+        const intent = if (side == .prior) plan.prior else plan.next;
+        const epoch = if (side == .prior) plan.prior_epoch else plan.next_epoch;
+        if (self.fence.topology_epoch != epoch) return error.InvalidTableTransitionFence;
+        try self.verifyPreparation(a, intent, try intent.digest(a));
+    }
+
     pub fn target(self: *const Record) Target {
         return .{ .table = self.table, .fence = &self.fence, .descriptor = self.descriptor };
     }
@@ -159,7 +168,7 @@ const max_body = 16 * 1024 * 1024;
 // consults a newer catalog. No leader-supplied Raft position is accepted.
 // The leader must authorize these exact bytes against the frozen cut.
 const Intent = @import("../metadata/storage/statement_activation.zig").Intent;
-const profile = @import("../common/data_raft_protocol.zig").statement_v1_profile;
+const install_format = @import("../common/data_raft_protocol.zig").statement_install_format;
 const Install = struct {
     statement_v1: []const u8,
     table: []const u8,
@@ -175,7 +184,7 @@ const Install = struct {
 /// Durable legacy admission barrier. No primary position is assigned.
 pub const Drain = struct {
     statement_v1: []const u8 = "drain",
-    decoder: u16 = profile,
+    decoder: u16 = install_format,
     group: u64,
     table_id: u64,
     logical: [32]u8,
@@ -191,7 +200,7 @@ pub fn decodeDrain(a: std.mem.Allocator, group: u64, bytes: []const u8) !Drain {
     const parsed = try std.json.parseFromSlice(Drain, a, bytes, .{});
     defer parsed.deinit();
     var result = parsed.value;
-    if (!std.mem.eql(u8, result.statement_v1, "drain") or result.decoder != profile or result.group != group or
+    if (!std.mem.eql(u8, result.statement_v1, "drain") or result.decoder != install_format or result.group != group or
         group == 0 or result.table_id == 0 or std.mem.allEqual(u8, &result.logical, 0) or std.mem.allEqual(u8, &result.preparation, 0))
         return error.InvalidTimelineRecord;
     result.statement_v1 = "drain";
@@ -209,7 +218,7 @@ pub fn encodeInstall(a: std.mem.Allocator, intent: Intent, accepted: [32]u8, tar
         .statement_v1 = "install",
         .table = target.table,
         .batch = null,
-        .decoder = profile,
+        .decoder = install_format,
         .preparation = intent,
         .predecessor = predecessor,
         .digest = accepted,
@@ -286,7 +295,7 @@ pub fn decodeInstall(a: std.mem.Allocator, group: u64, position: Position, bytes
     var wire = try std.json.parseFromSlice(Install, a, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
     errdefer wire.deinit();
     const value = &wire.value;
-    if (value.predecessor >= position.index or value.batch != null or value.decoder != profile or value.fence.route.group_id != group)
+    if (value.predecessor >= position.index or value.batch != null or value.decoder != install_format or value.fence.route.group_id != group)
         return error.InvalidTimelineRecord;
     const record = try Record.fromPreparation(a, value.preparation, value.digest, .{
         .table = value.table,

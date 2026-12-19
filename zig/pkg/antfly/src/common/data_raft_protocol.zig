@@ -90,7 +90,11 @@ pub const batch_split_destination_protocol_version: u16 = 82;
 // transaction prepare, document revisions, resolution and bulk retirement.
 // Freeze the floor with the profile across future batch codec upgrades.
 pub const statement_v1_batch_floor: u16 = batch_split_destination_protocol_version;
-pub const statement_v1_profile: u16 = 5;
+// Drain and install bytes are durable and must survive a process upgrade.
+// The negotiated profile additionally covers ordered freeze, release,
+// retained seal snapshots and decoding the split predecessor term.
+pub const statement_install_format: u16 = 5;
+pub const statement_v1_profile: u16 = 6;
 pub const statement_v1_ready = (@import("builtin").is_test and @hasDecl(@import("root"), "qualify_statement_timeline")) or
     (@hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0);
 pub const advertised_statement_v1: u16 = if (statement_v1_ready) statement_v1_profile else 0;

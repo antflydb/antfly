@@ -59851,6 +59851,13 @@ fn consumerTests() type {
             const lagging = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
             try std.testing.expect(!lagging.admitsStatementInstall(plan.conf_state_fingerprint));
             fake.versions[2] = floor;
+            // A peer which understands the original activation baseline
+            // may still lack the frozen owner and checkpoint formats.
+            fake.decoders[2] = @import("../common/data_raft_protocol.zig").statement_install_format;
+            const legacy = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
+            try std.testing.expect(!legacy.peers_statement_v1);
+            try std.testing.expect(!legacy.admitsStatementInstall(plan.conf_state_fingerprint));
+            fake.decoders[2] = Fake.profile;
             const ready = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
             try std.testing.expect(ready.peers_statement_v1);
             try std.testing.expectEqual(linked_storage and @import("../common/data_raft_protocol.zig").statement_v1_ready, ready.admitsStatementInstall(plan.conf_state_fingerprint));

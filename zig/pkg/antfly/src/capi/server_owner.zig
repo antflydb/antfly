@@ -6274,7 +6274,55 @@ pub fn storageOwnerStatementParticipant(owner: ?*anyopaque, request: *const kern
     return .ok;
 }
 
+pub fn storageOwnerStatementSuccessor(owner: ?*anyopaque, input: *const kernel_owner_abi.StatementSuccessorRequest, out: *kernel_owner_abi.StatementProgressResult) callconv(.c) kernel_owner_abi.Status {
+    out.* = .{};
+    const request = &input.header;
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if ((request.operation != .install and request.operation != .verify_install) or
+        !std.mem.allEqual(u8, &request.baseline, 0) or input.count == 0 or input.count > input.parents.len or
+        input.retained > input.count or request.term == 0 or request.index <= request.predecessor or
+        std.mem.allEqual(u8, &request.bounds, 0)) return .invalid_argument;
+    const handle = asHandle(owner) orelse return .invalid_argument;
+    if (request.group_id == 0 or request.group_id != handle.storage_owner_group_id or !borrowedBytesValid(request.table_name)) return .invalid_argument;
+    _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
+    const binding = handle.db.statementBinding();
+    if (!std.meta.eql(binding.domain() orelse return .invalid_argument, request.domain)) return .invalid_argument;
+    const vis = @import("antfly_local_sources").storage_db_apply_receipts.visibility;
+    const entry: vis.Entry = .{ .owner = .{ .lineage = request.lineage, .incarnation = request.domain }, .term = request.term, .index = request.index, .predecessor = request.predecessor };
+    var points: [2]vis.Progress = undefined;
+    const parents = points[0..input.count];
+    for (input.parents[0..input.count], parents) |row, *point| {
+        point.* = .{ .owner = .{ .lineage = request.lineage, .incarnation = row.domain }, .position = .{ .term = row.term, .index = row.index }, .last = @fromBackingInt(std.mem.readInt(u128, &row.last, .big)), .closed = @fromBackingInt(std.mem.readInt(u128, &row.closed, .big)), .seal = .{ .plan = row.plan, .bounds = row.bounds, .copy = row.copy } };
+    }
+    for (input.parents[input.count..]) |unused| if (!std.meta.eql(unused, kernel_owner_abi.StatementSuccessorRequest.Parent{})) return .invalid_argument;
+    const receiver: vis.Receiver = if (input.retained != 0) blk: {
+        if (!std.meta.eql(input.copy, kernel_owner_abi.StatementSuccessorRequest.Copy{})) return .invalid_argument;
+        break :blk .{ .retained = input.retained - 1 };
+    } else .{ .split_destination = .{ .marker = .{ .transition_id = input.copy.transition, .attempt_epoch = input.copy.attempt, .source_group_id = input.copy.source, .destination_group_id = request.group_id, .bootstrap_complete = true }, .sequence = input.copy.sequence } };
+    const installed = (if (request.operation == .install)
+        handle.db.applyOrderedTimelineSuccessor(entry, request.bounds, parents, receiver)
+    else
+        handle.db.verifyOrderedTimelineSuccessor(entry, request.bounds, parents, receiver)) catch |err| return storageOwnerStatusFromError(err);
+    const point = installed.progress;
+    out.* = .{ .table_id = installed.binding.namespace.table_id, .shard_id = installed.binding.namespace.shard_id, .range_id = installed.binding.namespace.range_id, .term = point.position.term, .index = point.position.index };
+    std.mem.writeInt(u128, &out.root, installed.binding.root, .big);
+    std.mem.writeInt(u128, &out.last, @backingInt(point.last), .big);
+    std.mem.writeInt(u128, &out.closed, @backingInt(point.closed), .big);
+    return .ok;
+}
+
+pub fn storageOwnerStatementParent(owner: ?*anyopaque, request: *const kernel_owner_abi.StatementProgressRequest, out: *kernel_owner_abi.StatementParentResult) callconv(.c) kernel_owner_abi.Status {
+    out.* = .{};
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (request.operation != .probe or std.mem.allEqual(u8, &request.bounds, 0)) return .invalid_argument;
+    return readStatementProgress(owner, request, &out.progress, out);
+}
+
 pub fn storageOwnerStatementProgress(owner: ?*anyopaque, request: *const kernel_owner_abi.StatementProgressRequest, out: *kernel_owner_abi.StatementProgressResult) callconv(.c) kernel_owner_abi.Status {
+    return readStatementProgress(owner, request, out, null);
+}
+
+fn readStatementProgress(owner: ?*anyopaque, request: *const kernel_owner_abi.StatementProgressRequest, out: *kernel_owner_abi.StatementProgressResult, parent: ?*kernel_owner_abi.StatementParentResult) kernel_owner_abi.Status {
     out.* = .{};
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     const handle = asHandle(owner) orelse return .invalid_argument;
@@ -6289,7 +6337,7 @@ pub fn storageOwnerStatementProgress(owner: ?*anyopaque, request: *const kernel_
     };
     std.mem.writeInt(u128, &result.root, binding.root, .big);
     const instant = std.mem.readInt(u128, &request.baseline, .big);
-    if (request.operation != .install and request.operation != .verify_install and ((request.operation != .replay_probe and !std.mem.allEqual(u8, &request.bounds, 0)) or instant != 0 or request.term != 0 or request.index != 0 or request.predecessor != 0)) return .invalid_argument;
+    if (request.operation != .install and request.operation != .verify_install and ((parent == null and request.operation != .replay_probe and !std.mem.allEqual(u8, &request.bounds, 0)) or instant != 0 or request.term != 0 or request.index != 0 or request.predecessor != 0)) return .invalid_argument;
     if (request.operation == .binding) {
         if (!std.mem.allEqual(u8, &request.domain, 0) or !std.mem.allEqual(u8, &request.lineage, 0)) return .invalid_argument;
         out.* = result;
@@ -6309,6 +6357,21 @@ pub fn storageOwnerStatementProgress(owner: ?*anyopaque, request: *const kernel_
     if (!std.meta.eql(domain, request.domain) or std.mem.allEqual(u8, &request.lineage, 0)) return .invalid_argument;
     const progress = switch (request.operation) {
         .probe, .replay_probe => blk: {
+            if (parent) |receipt| {
+                const point = handle.db.captureOrderedTimelineParent(.{ .lineage = request.lineage, .incarnation = domain }, request.bounds) catch |err| switch (err) {
+                    // Distinguish transient apply admission from a durable
+                    // outstanding participant that requires resolution.
+                    error.StorageBusy => return storageOwnerStatusFromError(error.RaftApplyWriterUnavailable),
+                    error.TimelineDrainRequired => return storageOwnerStatusFromError(error.StorageBusy),
+                    else => return storageOwnerStatusFromError(err),
+                };
+                if (point.seal) |seal| {
+                    receipt.plan = seal.plan;
+                    receipt.bounds = seal.bounds;
+                    receipt.copy = seal.copy;
+                }
+                break :blk point;
+            }
             const sample = handle.db.probeMountedTimeline(request.lineage, if (request.operation == .replay_probe) request.bounds else null) catch |err| return storageOwnerStatusFromError(err);
             const observed = sample orelse return storageOwnerStatusFromError(error.StorageBusy);
             if (!std.meta.eql(observed.binding, binding)) return .invalid_argument;
@@ -8925,6 +8988,7 @@ fn prepareStorageSnapshotWithOrigin(request: *const kernel_owner_abi.SnapshotPre
     const max_chunk_entries = 512;
     const max_chunk_payload_bytes = 4 * 1024 * 1024;
     var writes_buffer: [max_chunk_entries]db_mod.types.BatchWrite = undefined;
+    const documents = try state.documentRange(request.group_id);
     var entries = state.entries();
     var exhausted = false;
     while (!exhausted) {
@@ -8946,9 +9010,9 @@ fn prepareStorageSnapshotWithOrigin(request: *const kernel_owner_abi.SnapshotPre
         if (chunk_len == 0) break;
         const writes = writes_buffer[0..chunk_len];
         if (parsed_schema) |schema| try tables_api.validateWritesAgainstTableSchema(alloc, schema, writes);
-        try db.appendStagedSnapshotDocuments(&staged, state.byte_range, writes);
+        try db.appendStagedSnapshotDocuments(&staged, documents, writes);
     }
-    try db.finishStagedSnapshotRange(&staged, state.byte_range);
+    try db.finishStagedSnapshotRange(&staged, documents);
     try db.sync(true);
     try db.syncIndexes(true);
     db.close();
@@ -9029,7 +9093,8 @@ fn prepareNativeStorageSnapshotWithOrigin(request: *const kernel_owner_abi.Snaps
         defer if (installed) |*record| record.deinit();
         try statement_route.verifyPrimary(if (installed) |*record| &record.value else null, request.group_id, expected.through_index, &db);
         const native_range = db.getRange();
-        if (!std.mem.eql(u8, native_range.start, raw_state.byte_range.start) or !std.mem.eql(u8, native_range.end, raw_state.byte_range.end)) return error.InvalidSnapshot;
+        const documents = try raw_state.documentRange(request.group_id);
+        if (!std.mem.eql(u8, native_range.start, documents.start) or !std.mem.eql(u8, native_range.end, documents.end)) return error.InvalidSnapshot;
         if (origin) |approved| {
             try persistNativeImportOrigin(alloc, io, &db, approved);
             try projection.store.installNativeRaftImport(alloc, request.group_id, expected.through_index, request.encoded_snapshot.slice(), db.core.store, approved);

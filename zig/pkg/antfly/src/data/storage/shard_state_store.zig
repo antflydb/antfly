@@ -837,6 +837,27 @@ pub const GroupStateSnapshotView = struct {
     }
 };
 
+// Routing moves to the left interval at START. The native primary and
+// copy projection retain both intervals until the handoff is finalized.
+fn snapshotDocumentRange(group: u64, routed: AppliedDataRange, state: ?AppliedSplitState) !AppliedDataRange {
+    const active = state orelse return routed;
+    if (active.new_shard_id == 0 or active.new_shard_id == group or
+        !std.mem.lessThan(u8, routed.start, active.split_key) or
+        (active.original_range_end.len != 0 and !std.mem.lessThan(u8, active.split_key, active.original_range_end)))
+        return error.InvalidGroupStateSnapshot;
+    switch (active.phase) {
+        .splitting, .finalizing => {
+            if (!std.mem.eql(u8, routed.end, active.split_key)) return error.InvalidGroupStateSnapshot;
+            return .{ .start = routed.start, .end = active.original_range_end };
+        },
+        .prepare, .rolling_back => {
+            if (!std.mem.eql(u8, routed.end, active.original_range_end)) return error.InvalidGroupStateSnapshot;
+            return routed;
+        },
+        .none => return error.InvalidGroupStateSnapshot,
+    }
+}
+
 pub const GroupStateSnapshotStream = struct {
     encoded: []const u8,
     byte_range: AppliedDataRange,
@@ -845,6 +866,17 @@ pub const GroupStateSnapshotStream = struct {
     first_entry_key: ?[]const u8,
     last_entry_key: ?[]const u8,
     native_primary: ?[]const u8 = null,
+
+    /// Borrows the same buffer as byte_range. Callers still validate
+    /// controls and verify the checkpoint owner before publication.
+    pub fn documentRange(self: @This(), group: u64) !AppliedDataRange {
+        var cursor = self.controls();
+        while (try cursor.next()) |control| {
+            if ((groupControlKind(group, control.key) orelse return error.InvalidGroupStateSnapshot) == .split_state)
+                return snapshotDocumentRange(group, self.byte_range, try decodeSplitStateBorrowed(control.value));
+        }
+        return self.byte_range;
+    }
 
     pub const Iterator = struct {
         encoded: []const u8,
@@ -1045,7 +1077,7 @@ pub fn installNativeSnapshotStreamIntoEmptyStore(
         if (!std.meta.eql(progress.seal, cut.seal)) return error.InvalidTimelineOwner;
     }
     try installSnapshotProjectionIntoEmptyStore(store, alloc, group_id, snapshot, &.{});
-    try reconcileAuthoritativeGroupDocumentsPaged(store, native_source, alloc, group_id, snapshot.byte_range, external_metadata_writes, 512, 4 * 1024 * 1024);
+    try reconcileAuthoritativeGroupDocumentsPaged(store, native_source, alloc, group_id, try snapshot.documentRange(group_id), external_metadata_writes, 512, 4 * 1024 * 1024);
 }
 
 fn installSnapshotProjectionIntoEmptyStore(
@@ -1350,16 +1382,7 @@ fn validateGroupStateSnapshotEntryBounds(
         .start = byte_range.start,
         .end = byte_range.end,
     };
-    const document_range = if (state) |active|
-        AppliedDataRange{
-            .start = snapshot_range.start,
-            .end = if (active.phase == .splitting or active.phase == .finalizing)
-                active.original_range_end
-            else
-                snapshot_range.end,
-        }
-    else
-        snapshot_range;
+    const document_range = try snapshotDocumentRange(group_id, snapshot_range, state);
     if (document_range.start.len > 0 and document_range.end.len > 0 and
         std.mem.order(u8, document_range.start, document_range.end) != .lt)
     {
@@ -1682,7 +1705,10 @@ pub fn prepareSplitSealTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator
     if (group != prepared.source or prepared.destination != ack.destination_group_id or
         prepared.transition != ack.transition_id or prepared.attempt != ack.attempt_epoch)
         return error.ConflictingSplitTransition;
-    return splitSealTxn(txn, alloc, group, .{
+    var raw = try statementRouteTxn(txn, alloc, group) orelse return error.MissingTimelineBaseline;
+    defer raw.deinit();
+    try raw.value.verifySplitSide(alloc, &prepared, .prior);
+    return splitSealForRouteTxn(txn, alloc, group, &raw.value, .{
         .plan = prepared.plan,
         .prior_cut = prepared.prior_cut,
         .predecessor = predecessor,
@@ -1709,12 +1735,16 @@ fn splitCopyAtCut(group: u64, state: AppliedSplitState, start: []const u8, end: 
 /// caller checks projection-root continuity before proposing the cut and
 /// must compare the native predecessor again inside ordered apply.
 pub fn splitSealTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group: u64, request: SplitSealRequest) !statement_visibility.SourceSeal {
+    var route = try statementRouteTxn(txn, alloc, group) orelse return error.MissingTimelineBaseline;
+    defer route.deinit();
+    return splitSealForRouteTxn(txn, alloc, group, &route.value, request);
+}
+
+fn splitSealForRouteTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group: u64, record: *const statement_route.Record, request: SplitSealRequest) !statement_visibility.SourceSeal {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var route = try statementRouteTxn(txn, a, group) orelse return error.MissingTimelineBaseline;
-    defer route.deinit();
-    if (!std.meta.eql(request.prior_cut, route.value.logical_digest) or
+    if (!std.meta.eql(request.prior_cut, record.logical_digest) or
         !std.meta.eql(request.prior_cut, try statementDrainTxn(txn, group) orelse return error.MissingTimelineBaseline))
         return error.InvalidTimelineOwner;
     if (!std.meta.eql(request.predecessor, try statementEffectTxn(txn, group))) return error.InvalidTimelinePosition;
@@ -1733,8 +1763,8 @@ pub fn splitSealTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group
     if (!std.meta.eql(request.destination_bounds, digest(state.split_key, state.original_range_end))) return error.InvalidTimelineOwner;
     const seal = statement_visibility.SourceSeal{
         .plan = request.plan,
-        .bounds = route.value.bounds,
-        .copy = try splitCopyAtCut(group, state, left.start, left.end, route.value.bounds, durable, std.mem.readInt(u64, sequence[0..8], .little)),
+        .bounds = record.bounds,
+        .copy = try splitCopyAtCut(group, state, left.start, left.end, record.bounds, durable, std.mem.readInt(u64, sequence[0..8], .little)),
     };
     try seal.validate();
     return seal;
@@ -4531,7 +4561,7 @@ fn encodeSplitStateAlloc(alloc: std.mem.Allocator, state: AppliedSplitState) ![]
     return buf[0..pos];
 }
 
-fn decodeSplitStateAlloc(alloc: std.mem.Allocator, encoded: []const u8) !AppliedSplitState {
+fn decodeSplitStateBorrowed(encoded: []const u8) !AppliedSplitState {
     if (encoded.len < 1 + 8 + 8 + 8 + 4 + 4) return error.InvalidSplitState;
     var pos: usize = 0;
     const phase = std.enums.fromInt(SplitPhase, encoded[pos]) orelse return error.InvalidSplitState;
@@ -4546,13 +4576,12 @@ fn decodeSplitStateAlloc(alloc: std.mem.Allocator, encoded: []const u8) !Applied
     pos += 4;
     if (split_key_len > encoded.len - pos or encoded.len - pos - split_key_len < 4)
         return error.InvalidSplitState;
-    const split_key = try alloc.dupe(u8, encoded[pos .. pos + split_key_len]);
+    const split_key = encoded[pos .. pos + split_key_len];
     pos += split_key_len;
-    errdefer alloc.free(split_key);
     const original_range_end_len: usize = std.mem.readInt(u32, encoded[pos..][0..4], .little);
     pos += 4;
     if (original_range_end_len != encoded.len - pos) return error.InvalidSplitState;
-    const original_range_end = try alloc.dupe(u8, encoded[pos .. pos + original_range_end_len]);
+    const original_range_end = encoded[pos .. pos + original_range_end_len];
     return .{
         .phase = phase,
         .transition_id = transition_id,
@@ -4561,6 +4590,14 @@ fn decodeSplitStateAlloc(alloc: std.mem.Allocator, encoded: []const u8) !Applied
         .new_shard_id = new_shard_id,
         .original_range_end = original_range_end,
     };
+}
+
+fn decodeSplitStateAlloc(alloc: std.mem.Allocator, encoded: []const u8) !AppliedSplitState {
+    var state = try decodeSplitStateBorrowed(encoded);
+    state.split_key = try alloc.dupe(u8, state.split_key);
+    errdefer alloc.free(state.split_key);
+    state.original_range_end = try alloc.dupe(u8, state.original_range_end);
+    return state;
 }
 
 const split_terminal_format_version: u8 = 2;
@@ -5341,11 +5378,9 @@ test "shard state snapshot recovers the installed statement route after owner re
         const activation = @import("../../metadata/storage/statement_activation.zig");
         var destination = intent.ranges[0];
         destination.group = 92;
-        destination.shard = 22;
-        destination.range = 22;
         destination.primary_root = 10;
         destination.bounds = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest("doc:m", "");
-        const split = activation.Split{ .source = 91, .transition = 7001, .attempt = 1, .destination = destination, .start = "", .boundary = "doc:m", .end = "" };
+        const split = activation.Split{ .fence_generation = intent.generation + 3, .prior_epoch = route.fence.topology_epoch, .next_epoch = 11, .source = 91, .transition = 7001, .attempt = 1, .destination = destination, .start = "", .boundary = "doc:m", .end = "" };
         const active = activation.Receipt.from(intent);
         const prepared = try split.prepare(a, active, intent);
         defer a.free(prepared.next.ranges);
@@ -5353,6 +5388,9 @@ test "shard state snapshot recovers the installed statement route after owner re
         try std.testing.expect(!std.meta.eql(active.digest, prepared.next.logicalDigest()));
         try std.testing.expectError(error.InvalidTableTransitionFence, split.prepare(a, activation.Receipt.from(prepared.next), intent));
         var altered = split;
+        altered.destination.shard += 1;
+        try std.testing.expectError(error.InvalidTableTransitionFence, altered.prepare(a, active, intent));
+        altered = split;
         altered.start = "doc:a";
         try std.testing.expectError(error.InvalidTableTransitionFence, altered.prepare(a, active, intent));
         altered = split;
@@ -5403,6 +5441,11 @@ test "shard state snapshot recovers the installed statement route after owner re
             var txn = try source.beginWriteTxn();
             defer txn.abort();
             try std.testing.expectError(error.ConflictingSplitTransition, prepareSplitSealTxn(&txn, a, 91, retry, request.predecessor, request.ack));
+            var stale_epoch = split;
+            stale_epoch.prior_epoch += 1;
+            const other_route = try stale_epoch.prepare(a, active, intent);
+            defer a.free(other_route.next.ranges);
+            try std.testing.expectError(error.InvalidTableTransitionFence, prepareSplitSealTxn(&txn, a, 91, other_route, request.predecessor, request.ack));
             const seal = try prepareSplitSealTxn(&txn, a, 91, prepared, request.predecessor, request.ack);
             try std.testing.expectEqualDeep(bounds, seal.bounds);
             var stale = request;
@@ -5433,11 +5476,115 @@ test "shard state snapshot recovers the installed statement route after owner re
                 try writeNativeSnapshotPrefixTxn(txn, allocator, 91, &data.writer, 1, null);
                 try data.writer.writeAll("x");
                 const checkpoint = try GroupStateSnapshotStream.init(data.written());
+                try std.testing.expectEqualStrings("doc:m", checkpoint.byte_range.end);
+                try std.testing.expectEqualStrings("", (try checkpoint.documentRange(91)).end);
                 try validateGroupStateSnapshotStream(allocator, 91, checkpoint);
             }
         }.check;
         var frozen = try source.beginWriteTxn();
         defer frozen.abort();
+        {
+            // Keep the raw routing boundary on the left while restoring
+            // documents needed for the in-flight right-hand copy.
+            const checkpoint_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/split-checkpoint", .{target_tmp.sub_path}, 0);
+            defer a.free(checkpoint_path);
+            var checkpoint = try docstore.DocStore.open(a, checkpoint_path.ptr, .{});
+            defer checkpoint.close();
+            const projection_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/split-projection", .{target_tmp.sub_path}, 0);
+            defer a.free(projection_path);
+            var projection = try docstore.DocStore.open(a, projection_path.ptr, .{});
+            defer projection.close();
+            const receipts = @import("antfly_local_sources").storage_db_apply_receipts;
+            const mounted = receipts.visibility.Binding{
+                .root = intent.ranges[0].primary_root,
+                .namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 },
+            };
+            const owner = receipts.visibility.Owner{ .lineage = timeline.lineage, .incarnation = mounted.domain().? };
+            {
+                var txn = try checkpoint.beginWriteTxn();
+                errdefer txn.abort();
+                const key = try internal_keys.documentKeyAlloc(a, "doc:z");
+                defer a.free(key);
+                try txn.put(key, "retained");
+                _ = try receipts.stageVisibility(&txn, .{
+                    .owner = owner,
+                    .term = 1,
+                    .index = 30,
+                    .predecessor = 0,
+                }, .{ .baseline = @fromBackingInt(1 << 89) });
+                try txn.commit();
+            }
+            var data: std.Io.Writer.Allocating = .init(a);
+            defer data.deinit();
+            try writeNativeSnapshotPrefixTxn(&frozen, a, 91, &data.writer, 1, null);
+            try data.writer.writeAll("x");
+            const incoming_split = try GroupStateSnapshotStream.init(data.written());
+            const head = try statementHeadTxn(&frozen, 91);
+            {
+                var txn = try checkpoint.beginWriteTxn();
+                errdefer txn.abort();
+                _ = try receipts.stageSeal(&txn, .{ .owner = owner, .term = head.position.term, .index = head.position.index, .predecessor = 30 }, 1, .freeze, head.seal.?);
+                try txn.commit();
+            }
+            {
+                var read = try checkpoint.beginReadTxn();
+                defer read.abort();
+                const point = try receipts.visibility.Progress.load(&read, owner);
+                const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(9));
+                const key: @import("antfly_local_sources").storage_db_root_signing_identity.State = .{
+                    .seed = @splat(9),
+                    .root_incarnation = 1,
+                    .public_key = pair.public_key.toBytes(),
+                };
+                const Frozen = activation.Split.Frozen;
+                const proof = try Frozen.sign(&prepared, 0, intent.ranges[0].placement, point, head, 0, key);
+                const successor = activation.Split.successor;
+                const left = try successor(&prepared, prepared.next.ranges[0], proof, key.public_key, 0, .{ .term = 3, .index = 32 });
+                try std.testing.expectEqualDeep(point, left.parent);
+                try std.testing.expectEqual(point.position.index, left.entry.predecessor);
+                try std.testing.expectEqualDeep(prepared.next.ranges[0].bounds, left.bounds);
+                const right = try successor(&prepared, destination, proof, key.public_key, 0, .{ .term = 1, .index = 2 });
+                try std.testing.expectEqualDeep(point, right.parent);
+                try std.testing.expectEqual(0, right.entry.predecessor);
+                try std.testing.expectEqual(92, right.receiver.split_destination.marker.destination_group_id);
+                try std.testing.expectEqualDeep(point.owner.lineage, right.entry.owner.lineage);
+                try std.testing.expect(!std.meta.eql(point.owner.incarnation, right.entry.owner.incarnation));
+                try std.testing.expectError(error.InvalidTimelinePosition, successor(&prepared, prepared.next.ranges[0], proof, key.public_key, 0, .{ .term = 1, .index = 2 }));
+                var follower = prepared.next.ranges[0];
+                follower.placement.replica += 1;
+                follower.placement.node += 1;
+                follower.placement.store += 1;
+                follower.placement.root += 1;
+                try std.testing.expectError(error.InvalidTimelineOwner, successor(&prepared, follower, proof, key.public_key, 0, .{ .term = 3, .index = 32 }));
+                var cloned_child = destination;
+                cloned_child.placement = follower.placement;
+                cloned_child.primary_root = intent.ranges[0].primary_root;
+                try std.testing.expectError(error.InvalidTimelineOwner, successor(&prepared, cloned_child, proof, key.public_key, 0, .{ .term = 1, .index = 2 }));
+                follower.primary_root += 10;
+                const replica = try successor(&prepared, follower, proof, key.public_key, 0, .{ .term = 3, .index = 32 });
+                try std.testing.expectEqualDeep(replica.entry.owner, replica.parent.owner);
+                try std.testing.expect(!std.meta.eql(replica.parent.owner, point.owner));
+                var translated = point;
+                translated.owner = replica.entry.owner;
+                try std.testing.expectEqualDeep(translated, replica.parent);
+                try Frozen.verifyCover(&prepared, 0, &.{proof}, &.{key.public_key});
+                try std.testing.expectError(error.InvalidTableTransitionFence, Frozen.verifyCover(&prepared, 0, &.{}, &.{}));
+                try std.testing.expectError(error.InvalidTableTransitionFence, Frozen.verifyCover(&retry, 0, &.{proof}, &.{key.public_key}));
+                try std.testing.expectError(error.InvalidTableTransitionFence, Frozen.verifyCover(&prepared, 1, &.{proof}, &.{key.public_key}));
+                var changed = proof;
+                changed.progress.position.index += 1;
+                try std.testing.expectError(error.InvalidTimelineOwner, Frozen.verifyCover(&prepared, 0, &.{changed}, &.{key.public_key}));
+                try std.testing.expectError(error.InvalidTimelineOwner, Frozen.sign(&prepared, 0, intent.ranges[0].placement, changed.progress, head, 0, key));
+            }
+            try installNativeSnapshotStreamIntoEmptyStore(&projection, a, 91, incoming_split, &checkpoint, &.{});
+            const rows = try groupState(&projection, a, 91);
+            defer freeGroupStateEntries(a, rows);
+            try std.testing.expectEqual(1, rows.len);
+            try std.testing.expectEqualStrings("doc:z", rows[0].key);
+            const routed = try currentRange(&projection, a, 91);
+            defer range_state.freeRange(a, routed);
+            try std.testing.expectEqualStrings("doc:m", routed.end);
+        }
         try inspect(&frozen, a);
         const seq = try groupSplitDeltaSeqKeyAlloc(a, 91);
         defer a.free(seq);
@@ -5455,6 +5602,21 @@ test "shard state snapshot recovers the installed statement route after owner re
 }
 
 test "shard state snapshot round trips split control state" {
+    {
+        var active = AppliedSplitState{ .phase = .splitting, .transition_id = 1, .attempt_epoch = 2, .split_key = "m", .new_shard_id = 92, .original_range_end = "z" };
+        const left = AppliedDataRange{ .start = "a", .end = "m" };
+        const full = AppliedDataRange{ .start = "a", .end = "z" };
+        try std.testing.expectEqualDeep(full, try snapshotDocumentRange(91, left, active));
+        try std.testing.expectError(error.InvalidGroupStateSnapshot, snapshotDocumentRange(92, left, active));
+        try std.testing.expectError(error.InvalidGroupStateSnapshot, snapshotDocumentRange(91, full, active));
+        active.split_key = "q";
+        try std.testing.expectError(error.InvalidGroupStateSnapshot, snapshotDocumentRange(91, left, active));
+        active.phase = .prepare;
+        try std.testing.expectEqualDeep(full, try snapshotDocumentRange(91, full, active));
+        try std.testing.expectError(error.InvalidGroupStateSnapshot, snapshotDocumentRange(91, left, active));
+        active.split_key = "z";
+        try std.testing.expectError(error.InvalidGroupStateSnapshot, snapshotDocumentRange(91, full, active));
+    }
     var source_tmp = std.testing.tmpDir(.{});
     defer source_tmp.cleanup();
     const source_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/snapshot-source", .{source_tmp.sub_path});

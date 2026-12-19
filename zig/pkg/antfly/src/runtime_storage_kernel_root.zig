@@ -187,6 +187,8 @@ comptime {
     exportInternal(&storage_kernel_exports.storageOwnerBatchBorrowedDocuments, "antfly_storage_owner_batch_borrowed_documents");
     exportInternal(&storage_kernel_exports.storageOwnerReplicatedBatchJson, "antfly_storage_owner_replicated_batch_json");
     exportInternal(&storage_kernel_exports.storageOwnerTimestampedBatchAtRaftEntry, "antfly_storage_owner_timestamped_batch_at_raft_entry");
+    exportInternal(&storage_kernel_exports.storageOwnerStatementSuccessor, "antfly_storage_owner_statement_successor");
+    exportInternal(&storage_kernel_exports.storageOwnerStatementParent, "antfly_storage_owner_statement_parent");
     exportInternal(&storage_kernel_exports.storageOwnerStatementProgress, "antfly_storage_owner_statement_progress");
     exportInternal(&storage_kernel_exports.storageOwnerStatementParticipant, "antfly_storage_owner_statement_participant");
     exportInternal(&storage_kernel_exports.storageOwnerStatementAtRaftEntry, "antfly_storage_owner_statement_at_raft_entry");

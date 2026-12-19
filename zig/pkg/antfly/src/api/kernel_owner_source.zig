@@ -10155,6 +10155,22 @@ pub const ProvisionedKernelOwnerSource = struct {
             return timeline.verifyOrderedTimelineBaseline(entry, instant, bounds);
         }
 
+        pub fn verifyOrderedTimelineSuccessor(self: StatementVerifier, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: visibility.Receiver) !visibility.InstalledBaseline {
+            var held = try self.acquireOwner();
+            defer held.deinit();
+            const timeline = try held.owner().timelineOwner(self.table, self.group);
+            return timeline.verifyOrderedTimelineSuccessor(entry, bounds, parents, receiver);
+        }
+
+        pub fn drainedParent(self: StatementVerifier, lineage: [16]u8, bounds: [32]u8) !visibility.Progress {
+            var held = try self.acquireOwner();
+            defer held.deinit();
+            const timeline = try held.owner().timelineOwner(self.table, self.group);
+            const parent = try timeline.drainedParent(lineage, bounds);
+            try (ReadControls{ .execution_deadline_ns = self.deadline }).check();
+            return parent;
+        }
+
         pub fn predecessor(self: StatementVerifier) !u64 {
             var held = try self.acquireOwner();
             defer held.deinit();
