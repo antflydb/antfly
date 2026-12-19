@@ -1348,10 +1348,22 @@ restores the decode kernel). The 3000-token prompt now prefills in 5.1 s
 (6.4 s through the F32 tiles), with the same token ids. The continuation
 matches llama.cpp's ("The history of Paris spans over two thousand
 years, from a Celtic settlement on an island in the Seine to a Roman
-town"). llama.cpp prefills the same 3614 tokens in 0.2 s; attention is
-still 4.7 s of ours, so the next step is a CUDA dialect of the
-`prefill_attention` description. The SM121 paired F16 layout keeps its
-own prefill (A4B, 5.1 s; through the MMA tiles it was 6.1 s).
+town"). The SM121 paired F16 layout keeps its own prefill (A4B, 5.1 s;
+through the MMA tiles it was 6.1 s).
+
+The stage timers attribute a stream's queued work to whichever stage
+synchronizes next, so they charged 4.7 s of that 5.1 s to attention. With
+`CUDA_LAUNCH_BLOCKING=1` the split was FFN 4.3 s, attention 0.6 s, QKV
+0.27 s and the output projection 0.13 s. A prompt-sized Q4_K gate/up pair
+ran the fused per-value pair kernel. It now runs as two `quant_matmul`
+projections, and the prompt prefills in 1.6 s with the same ids: attention
+0.59 s, FFN 0.40 s, QKV 0.27 s, output projection 0.13 s. llama.cpp
+prefills the same 3614 tokens in 0.2 s.
+
+`quant_matmul` also has plane entries that dequantize a Q4_K or Q6_K matrix
+to F16 for a cuBLASLt GEMM
+(`ANTFLY_INFERENCE_CUDA_KQUANT_PLANE_MIN_ROWS=<rows>`, off by default). On
+this prompt it takes the FFN to 0.33 s and QKV to 0.33 s, level overall.
 
 On CUDA, A4B's qualified 16 GiB envelope held the resident weights (15.4
 GB, dense included) and a 1 GiB KV cache, about 2200 tokens, so a
@@ -1418,6 +1430,11 @@ the pipeline lane uses) and debug timing remain.
   takes 2.3 s, and the long-prefill lane (now automatic where it qualifies) 3.4 s.
   Image TTFT fell from 1.92 s to 1.52 s (llama.cpp 0.76 s). Of that, the
   27-layer vision tower takes about 1.0 s warm.
+- E2B requests with media take the prepared whole-model runtime, as E4B's
+  and A4B's do. Decode after an image or audio clip is 138 tok/s against
+  140 for text (it had been 111 to 128), with the same ids. E2B audio
+  prefill is still 98 ms against llama.cpp's 50 ms: a 40-row prompt whose
+  cost is mostly per-frame overhead.
 
 Measured gaps that remain (M4 Max and GB10, warm):
 
@@ -1425,7 +1442,7 @@ Measured gaps that remain (M4 Max and GB10, warm):
 |---|---|---|
 | Qwen3 0.6B Q4_K_M, Metal prefill 3k / 12k | 2.2 s / 11.3 s | 0.41 s / 3.1 s |
 | Qwen3 0.6B Q4_K_M, CUDA decode | 82 tok/s | 350 tok/s |
-| Qwen3 0.6B Q4_K_M, CUDA prefill 3.6k | 5.1 s | 0.2 s |
+| Qwen3 0.6B Q4_K_M, CUDA prefill 3.6k | 1.6 s | 0.2 s |
 | A4B, Metal prefill 3k | 6.4 s | 2.3 s |
 | A4B, Metal image TTFT | 1.52 s | 0.76 s |
 | Qwen4, Metal decode | 46 tok/s | 68 tok/s |
