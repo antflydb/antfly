@@ -4005,7 +4005,9 @@ def test_restore_binds_artifact_source(
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("skip_source", [False, True], ids=["complete", "skipped"])
 @pytest.mark.parametrize("backup_format", ["portable", "native"])
+@pytest.mark.parametrize("shards", [1, NUM_SHARDS], ids=["single", "multi"])
 def test_replicated_restore_binds_artifact_source(
+    shards,
     backup_format,
     skip_source,
     echo_generator,  # noqa: F811 - imported pytest fixture
@@ -4027,14 +4029,14 @@ def test_replicated_restore_binds_artifact_source(
         repository.mkdir()
         api = AuthApi(cluster.data_api_urls[0], cluster)
         _exercise_restore_binding(
-            api, echo_generator, repository, backup_format, skip_source, cluster
+            api, echo_generator, repository, backup_format, skip_source, cluster, shards
         )
     finally:
         cluster.stop()
 
 
 def _exercise_restore_binding(
-    api, generator, repository, backup_format, skip_source, cluster=None
+    api, generator, repository, backup_format, skip_source, cluster=None, shards=1
 ):
     from conftest import (
         E2E_BACKUP_CONNECTION,
@@ -4054,22 +4056,23 @@ def _exercise_restore_binding(
                 response.json(), until="complete", require_query_fresh=True
             )
 
-        assert _wait_until(complete, timeout=90, interval=0.5), (
-            status_path,
-            api.get(status_path)["status"].get("milestones"),
-        )
+        if not _wait_until(complete, timeout=90, interval=0.5):
+            info = api.get(status_path)
+            pytest.fail(
+                f"{status_path} publication did not complete: {json.dumps(info, sort_keys=True)}"
+            )
 
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     source, output = "restore_source", "restore_output"
     for table in (source, output):
         if cluster is None:
-            api.create_table(table, {"num_shards": 1})
+            api.create_table(table, {"num_shards": shards})
         else:
             from test_backup_restore import _create_full_roster_table
 
-            _create_full_roster_table(cluster, api.s, table, {"num_shards": 1})
+            _create_full_roster_table(cluster, api.s, table, {"num_shards": shards})
             assert _wait_until(
-                lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                lambda: cluster.fully_replicated_topology(table, shard_count=shards),
                 timeout=90,
             ), cluster.debug_logs()
             # Finish the initial catalog backfill before changing the producer
@@ -4092,27 +4095,44 @@ def _exercise_restore_binding(
             },
         ),
     )
-    marker = "Archived private source"
-    api.batch_write(
-        source,
-        {
-            "inserts": {"item": {"org": "one", "title": marker}},
-            "sync_level": "full_text",
-        },
-    )
-    path = f"/tables/{output}/documents/out?fields=body,_artifacts"
+    # Rotate the source ranges so each output depends on another shard.
+    prefixes = ("0", "8", "z") if shards == NUM_SHARDS else ("0",)
+    sources = {}
+    outputs = {}
+    expected = {}
+    for index, prefix in enumerate(prefixes):
+        source_key = f"{prefixes[(index + 1) % shards]}:item"
+        output_key = f"{prefix}:out"
+        marker = f"Archived private source {prefix}"
+        sources[source_key] = {"org": prefix, "title": marker}
+        outputs[output_key] = {"org": prefix, "body": "public"}
+        expected[
+            f"/tables/{output}/documents/{quote(output_key, safe='')}?fields=body,_artifacts"
+        ] = marker
 
+    def seed(table, rows, sync_level):
+        if cluster is None:
+            api.batch_write(table, {"inserts": rows, "sync_level": sync_level})
+        else:
+            from test_backup_restore import _seed_cluster_docs_when_writable
+
+            # A cross-shard commit can lose the response during enrichment.
+            # Reconcile every row before proceeding, without replaying it.
+            _seed_cluster_docs_when_writable(
+                cluster, api.s, table, rows, sync_level=sync_level, timeout_s=60
+            )
+
+    seed(source, sources, "full_text")
     api.post(
         f"/tables/{output}/indexes/brief_search",
         {"type": "full_text", "sources": [{"artifact": "brief", "field": "statement"}]},
     )
-    api.batch_write(
-        output,
-        {
-            "inserts": {"out": {"org": "one", "body": "public"}},
-            "sync_level": "enrichments",
-        },
-    )
+    if cluster is not None:
+        # Let the new producer and its consumer finish initial publication
+        # before the cross-shard transaction advances their input revisions.
+        wait_for_index(output, "brief_search")
+        wait_for_index(output, "full_text_index_v0")
+    seed(output, outputs, "full_index" if cluster else "enrichments")
     query = {
         "full_text_index": "brief_search",
         "full_text_search": {"field": "statement", "match": "archived"},
@@ -4127,20 +4147,21 @@ def _exercise_restore_binding(
         if response.status_code == 503:
             return False
         assert response.status_code == 403, response.text
-        assert marker not in response.text
-        visible = api.get(path)
-        assert visible["body"] == "public", visible
-        assert "brief" not in visible.get("_artifacts", {}), visible
+        assert "Archived private source" not in response.text
+        for path in expected:
+            visible = api.get(path)
+            assert visible["body"] == "public", visible
+            assert "brief" not in visible.get("_artifacts", {}), visible
         return True
 
-    def indexed(api):
+    def indexed(api, request):
         response = api.request_raw(
-            "POST", f"/tables/{output}/query", json=query, timeout=10
+            "POST", f"/tables/{output}/query", json=request, timeout=10
         )
         if response.status_code == 503:
             return False
         assert response.status_code == 200, response.text
-        return response.json()["responses"][0]["hits"]["total"]["value"] == 1
+        return response.json()["responses"][0]["hits"]["total"]["value"] == shards
 
     gateways = [api]
     if cluster is not None:
@@ -4149,13 +4170,30 @@ def _exercise_restore_binding(
             _as(gateway, "admin", AUTH_BOOTSTRAP_PASSWORD)
             gateways.append(gateway)
 
+    public_query = {
+        **query,
+        "full_text_index": "full_text_index_v0",
+        "full_text_search": {"field": "body", "match": "public"},
+    }
+
     def check_visible(gateway):
-        assert _wait_until(lambda: indexed(gateway)), gateway.get(path)
-        assert _wait_until(lambda: marker in str(gateway.get(path))), (
-            gateway.url,
-            gateway.get(path),
-            gateway.get(path + "&read_consistency=read_index"),
-        )
+        assert _wait_until(lambda: indexed(gateway, query)), gateway.url
+        assert _wait_until(lambda: indexed(gateway, public_query)), gateway.url
+        for path, marker in expected.items():
+
+            def projected():
+                brief = gateway.get(path).get("_artifacts", {}).get("brief")
+                if not brief:
+                    return False
+                assert marker in str(brief), brief
+                assert all(
+                    other not in str(brief)
+                    for other in expected.values()
+                    if other != marker
+                ), brief
+                return True
+
+            assert _wait_until(projected), (gateway.url, gateway.get(path))
 
     for gateway in gateways:
         check_visible(gateway)
@@ -4177,6 +4215,28 @@ def _exercise_restore_binding(
     backup = coordinator.post("/backup", {**archive, "format": backup_format})
     assert backup["status"] == "completed", backup
     assert {t["name"] for t in backup["tables"]} == {source, output}
+    if cluster is not None:
+        from test_backup_restore import _backup_entry_public_name
+
+        aggregate = json.loads(
+            (repository / "artifact-restore-cluster-metadata.json").read_bytes()
+        )
+        for entry in aggregate["tables"]:
+            docs = {source: sources, output: outputs}[_backup_entry_public_name(entry)]
+            manifest = json.loads(
+                (repository / f"{entry['table_backup_id']}-metadata.json").read_bytes()
+            )
+            assert len(manifest["shards"]) == shards
+            groups = set()
+            for key in docs:
+                (owner,) = [
+                    shard
+                    for shard in manifest["shards"]
+                    if shard["start_key"] <= key
+                    and (shard.get("end_key") is None or key < shard["end_key"])
+                ]
+                groups.add(owner["group_id"])
+            assert len(groups) == shards
     for table in [output] if skip_source else [output, source]:
         api.delete(f"/tables/{table}")
         assert _wait_until(
@@ -4187,8 +4247,32 @@ def _exercise_restore_binding(
     accepted = coordinator.post(
         "/restore", {**archive, "restore_mode": "skip_if_exists"}
     )
+
+    def restore_diagnostics():
+        if cluster is None:
+            return api._server.debug_logs()
+        from conftest import _read_log_tail
+        from test_backup_restore import _restore_wait_diagnostics
+
+        observations = _restore_wait_diagnostics(
+            coordinator.s, cluster, accepted["job_id"]
+        )
+        # Keep the coordinator and owner observations together even when the
+        # generic timeout helper truncates the start of a large cluster log.
+        progress = []
+        for log in [*cluster.metadata_log_paths, *cluster.data_log_paths]:
+            lines = [
+                line
+                for line in _read_log_tail(log, limit=65536).splitlines()
+                if "restore work slice" in line
+                or "restore staging retry" in line
+                or "index repair pass" in line
+            ]
+            progress.append((log.name, lines[-3:]))
+        return f"restore progress={progress!r} metadata={observations!r}"
+
     restored = _wait_for_restore_job(
-        coordinator.get, accepted, debug_logs=api._server.debug_logs
+        coordinator.get, accepted, debug_logs=restore_diagnostics
     )
     assert restored["committed_table_count"] == 2 - int(skip_source), restored
     assert restored["skipped_table_count"] == int(skip_source), restored
@@ -4199,6 +4283,7 @@ def _exercise_restore_binding(
         if skip_source:
             # Even the administrator cannot resolve the skipped source by name.
             assert _wait_until(lambda: check_denied(gateway))
+            assert _wait_until(lambda: indexed(gateway, public_query)), gateway.url
         else:
             check_visible(gateway)
 
@@ -4209,7 +4294,7 @@ def _exercise_restore_binding(
         for table in (source, output):
             cluster.table_ids[table] = int(api.get(f"/tables/{table}")["table_id"])
             assert _wait_until(
-                lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                lambda: cluster.fully_replicated_topology(table, shard_count=shards),
                 timeout=90,
             ), cluster.debug_logs()
     for gateway in gateways:
@@ -4231,3 +4316,4 @@ def _exercise_restore_binding(
         assert revoked.status_code == 204, revoked.text
         _as(gateway, reader, reader)
         assert _wait_until(lambda: check_denied(gateway))
+        assert _wait_until(lambda: indexed(gateway, public_query)), gateway.url

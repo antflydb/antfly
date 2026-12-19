@@ -6375,8 +6375,23 @@ on each gateway. They do not establish propagation from a remote issuer.
 The cluster cases passed for both native restores and the complete
 portable restore. The skipped-source portable job remained in
 `RestoreValidationPending` for 120 seconds with index repair pending.
-A focused rerun passed in 32 seconds. The intermittent validation delay,
-multi-shard restores and incomplete historical audiences remain open.
+A focused rerun passed in 32 seconds.
+
+On the same CLI, four three-shard Raft cases passed with both formats
+and both source selections. Each backup manifest mapped the three test
+keys to distinct shard groups. Each artifact used a source in a different
+key range. Every gateway returned exactly the expected source marker for
+each authorized document. When access was denied, public document reads
+and the public full-text count still worked. The cluster tests wait for
+full indexing before backup and reconcile uncertain batch outcomes by
+reading the expected rows. Earlier setup runs with enrichment-only waits
+reported unknown transaction outcomes or a pending publication on the
+default index. With full indexing requested, the single-shard native
+case also reached the 90-second setup deadline before backup. The
+default index reported queryable with publication pending. Its focused
+rerun passed in 36 seconds. These cases establish authorization after
+successful publication. The intermittent publication and restore
+validation delays and incomplete historical audiences remain open.
 
 Before a rolling upgrade, list queued and running jobs with
 `GET /db/v1/restore/jobs`, following the pagination cursor. Use an
