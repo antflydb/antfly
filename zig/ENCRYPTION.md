@@ -3009,6 +3009,17 @@ evidence and rejection of classical signatures. Optional rejection and
 chain flags must be booleans. A hop that negotiated X25519MLKEM768
 cannot also claim to have rejected it.
 
+For a rolling upgrade, pin `client_build_sha256` and
+`server_build_sha256` on each hop where the binary identity is known.
+Use lowercase SHA-256 hex of the executable in the approved release.
+The collector must independently identify the running build for that
+connection. For a TLS proxy, pin the proxy as the server on its ingress
+and the client on its upstream connection. Give concurrent versions
+separate hop IDs. A missing, different or unplanned digest fails the
+check. A side omitted from both inputs has no build attestation in the
+receipt. The offline verifier compares observations and cannot identify
+a running executable by itself.
+
 For the strict relay, set `cipher_suite` to `TLS_AES_256_GCM_SHA384`
 on each plan hop and supply the corresponding observation on that hop.
 The final two relay log fields record the frontend and backend ciphers,

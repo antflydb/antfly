@@ -188,6 +188,8 @@ def test_cli_fingerprints_and_duplicate_fields(inputs, tmp_path, monkeypatch, ca
     plan, data = inputs
     for hop in data["hops"]:
         hop["observed_at"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for doc in inputs:
+        doc["hops"][0]["server_build_sha256"] = "e" * 64
     pins = tmp_path / "plan.json"
     observed = tmp_path / "observation.json"
     pins.write_text(json.dumps(plan))
@@ -196,6 +198,13 @@ def test_cli_fingerprints_and_duplicate_fields(inputs, tmp_path, monkeypatch, ca
     assert main() == 0
     receipt = json.loads(capsys.readouterr().out)
     assert len(receipt["evidence_sha256"]) == len(receipt["plan_sha256"]) == 64
+    assert receipt["verified_hops"][0]["server_build_sha256"] == "e" * 64
+    data["hops"][0]["server_build_sha256"] = "d" * 64
+    observed.write_text(json.dumps(data))
+    assert main() == 1
+    failure = capsys.readouterr()
+    assert "server_build_sha256" in failure.err and not failure.out
+    data["hops"][0]["server_build_sha256"] = "e" * 64
     observed.write_text('{"version":2,' + json.dumps(data)[1:])
     assert main() == 1
     assert not capsys.readouterr().out
@@ -393,4 +402,38 @@ def test_cipher_must_be_pinned_and_observed(inputs, side, invalid):
         verify(*inputs, NOW)
     del hop["cipher_suite"]
     with pytest.raises(ValueError, match="cipher_suite"):
+        verify(*inputs, NOW)
+
+
+def test_transport_pins_each_side_of_a_rolling_proxy(inputs):
+    plan, data = inputs
+    for doc in inputs:
+        incoming, upstream = doc["hops"]
+        incoming["client_build_sha256"] = "a" * 64
+        incoming["server_build_sha256"] = "b" * 64
+        upstream["client_build_sha256"] = "b" * 64
+    ingress, backend = verify(plan, data, NOW)["verified_hops"]
+    assert ingress["client_build_sha256"] == "a" * 64
+    assert ingress["server_build_sha256"] == backend["client_build_sha256"] == "b" * 64
+    assert "server_build_sha256" not in backend
+    data["hops"][1]["client_build_sha256"] = "c" * 64
+    with pytest.raises(ValueError, match="client_build_sha256"):
+        verify(plan, data, NOW)
+
+
+@pytest.mark.parametrize("field", ["client_build_sha256", "server_build_sha256"])
+@pytest.mark.parametrize("side", [0, 1])
+def test_transport_build_pins_require_both_inputs(inputs, field, side):
+    for doc in inputs:
+        doc["hops"][1][field] = "a" * 64
+    del inputs[side]["hops"][1][field]
+    with pytest.raises(ValueError, match=field):
+        verify(*inputs, NOW)
+
+
+@pytest.mark.parametrize("bad", [None, [], False, "A" * 64, "g" * 64, "a" * 63])
+def test_transport_rejects_even_matching_invalid_build_pins(inputs, bad):
+    for doc in inputs:
+        doc["hops"][1]["server_build_sha256"] = bad
+    with pytest.raises(ValueError, match="server_build_sha256"):
         verify(*inputs, NOW)

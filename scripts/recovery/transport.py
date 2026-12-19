@@ -46,20 +46,24 @@ _GROUPS = {
     "require_mlkem1024_mldsa87": {"SecP384r1MLKEM1024"},
 }
 _IDENTITY = {"id", "channel", "client", "server", "endpoint"}
-_OBSERVATION = _IDENTITY | {
-    "issuer_rotation",
-    "connection_id",
-    "observed_at",
-    "key_exchange",
-    "tls_version",
-    "cipher_suite",
-    "peer_verified",
-    "classical_kex_rejected",
-    "mlkem768_rejected",
-    "server_signature",
-    "chain_mldsa87",
-    "classical_signature_rejected",
-}
+_BUILDS = ("client_build_sha256", "server_build_sha256")
+_OPTIONAL_PINS = {"issuer_rotation", "cipher_suite", *_BUILDS}
+_OBSERVATION = (
+    _IDENTITY
+    | _OPTIONAL_PINS
+    | {
+        "connection_id",
+        "observed_at",
+        "key_exchange",
+        "tls_version",
+        "peer_verified",
+        "classical_kex_rejected",
+        "mlkem768_rejected",
+        "server_signature",
+        "chain_mldsa87",
+        "classical_signature_rejected",
+    }
+)
 _SCOPE = {"version", "deployment", "run_id", "hops"}
 
 
@@ -106,13 +110,30 @@ def _hops(data, plan=False):
         if not plan and hop.keys() - _OBSERVATION:
             raise ValueError("unexpected transport observation fields")
         if plan and (
-            hop.keys() - {"issuer_rotation", "cipher_suite"} != _IDENTITY | {"policy"}
+            hop.keys() - _OPTIONAL_PINS != _IDENTITY | {"policy"}
             or not isinstance(hop["policy"], str)
             or hop["policy"] not in _GROUPS
         ):
             raise ValueError("invalid hop policy")
         result[hop["id"]] = hop
     return result
+
+
+def _verified_builds(hop, row):
+    """Do not credit a probe of a different binary at the same endpoint."""
+    builds = {}
+    for field in _BUILDS:
+        if field not in hop and field not in row:
+            continue
+        digest = hop.get(field)
+        if (
+            not isinstance(digest, str)
+            or not re.fullmatch("[0-9a-f]{64}", digest)
+            or row.get(field) != digest
+        ):
+            raise ValueError(f"unverified {field} for {hop['id']}")
+        builds[field] = digest
+    return builds
 
 
 def _issuer_rotation(hop, row, observed):
@@ -265,6 +286,7 @@ def verify(plan, evidence, now=None):
                 "observed_at": row["observed_at"],
                 "key_exchange": group,
                 **cipher,
+                **_verified_builds(hop, row),
                 **_issuer_rotation(hop, row, observed),
             }
         )
