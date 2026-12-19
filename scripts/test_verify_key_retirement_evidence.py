@@ -9413,6 +9413,7 @@ def test_native_gcs_indexes_repository_blobs_by_content_and_not_manifest():
         "signature",
         "shard",
         "extra",
+        "control",
         "missing",
         "legacy",
     ],
@@ -9528,6 +9529,8 @@ def test_complete_signed_native_generation_on_gcs(
         members[name]["sha256"] = "ff" * 32
         if fault in ("manifest", "shard"):
             staged["generation_sha256"] = generation_digest(members)
+    elif fault == "control":
+        members["control/repository.epoch"] = template
     elif fault == "extra":
         members["stale/secret"] = template
         staged["generation_sha256"] = generation_digest(members)
@@ -9570,4 +9573,51 @@ def test_complete_signed_native_generation_on_gcs(
     assert [
         r["native_copy"]["signed_repository"] for r in resources if "native_copy" in r
     ] == [link] * 7
-    assert sum("native_member" in r["resource"] for r in resources) == 4
+    attributed = [r for r in resources if "native_member" in r["resource"]]
+    assert len(attributed) == 4
+    for wrapper in wrappers:
+        copies = [r for r in attributed if r["sha256"] == wrapper["content_sha256"]]
+        assert {r["resource"]["native_container"] for r in copies} == {"object", "zip"}
+        for row in copies:
+            assert row["native_report_sha256"] == link["report_sha256"]
+            assert row["signed_member"] == {
+                "scope_id": "local",
+                "ref": "daily",
+                "manifest_sha256": manifest,
+                "generation_sha256": staged["generation_sha256"],
+                "path": wrapper["path"],
+                "role": wrapper["role"],
+                "stream_id": wrapper["stream_id"],
+            }
+
+    # The same bytes in another record still depend on the same keys, but
+    # the signed publication pin belongs only to the selected record.
+    second = dict(native, record_id="44444444-4444-4444-8444-444444444444")
+    audit["copies"] += [
+        dict(row, name=row["name"].replace(native["record_id"], second["record_id"]))
+        for row in audit["copies"]
+    ]
+    inventory_path = tmp_path / "unbound.json"
+    inventory_path.write_text(json.dumps(second))
+    inventory_digest = hashlib.sha256(inventory_path.read_bytes()).hexdigest()
+    receipt = tmp_path / "unbound-receipt.json"
+    receipt.write_text(json.dumps(dict(check, inventory_sha256=inventory_digest)))
+    unbound = hashlib.sha256(receipt.read_bytes()).hexdigest()
+    entry["native_copy_checks"].append(
+        dict(
+            inventory=inventory_path.name,
+            inventory_sha256=inventory_digest,
+            report=receipt.name,
+            report_sha256=unbound,
+        )
+    )
+    result = evidence.reconcile(prepare(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.DEPENDENCY, result["scopes"]
+    resources = next(
+        s for s in result["dependency_manifest"]["scopes"] if s["id"] == "gcs"
+    )["resources"]
+    other = [r for r in resources if r.get("native_report_sha256") == unbound]
+    assert len(other) == 4
+    assert all("signed_member" not in row for row in other)
+    assert all(row["authenticated_scopes"] == ["local"] for row in other)
+    assert sum("signed_member" in row for row in resources) == 4

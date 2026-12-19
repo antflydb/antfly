@@ -18,7 +18,9 @@ import hashlib
 import io
 import json
 import zipfile
+from contextlib import redirect_stdout
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from urllib.parse import unquote
 
 import pytest
@@ -33,11 +35,12 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def fixture(fault):
-    rows = {
-        "manifest.json": b"private metadata",
-        "objects/a": b"private content" * 80000,
-    }
+def fixture(fault, rows=None, backup_id="native-4"):
+    if rows is None:
+        rows = {
+            "manifest.json": b"private metadata",
+            "objects/a": b"private content" * 80000,
+        }
     bundle = io.BytesIO()
     with zipfile.ZipFile(bundle, "w") as archive:
         for name, value in rows.items():
@@ -73,7 +76,7 @@ def fixture(fault):
         organization_id="d11419bc-07df-4ef9-aa9b-a6c4ce01ade5",
         instance_id="0d2c6dbf-7916-453b-a854-9f0ad61caa3b",
         record_id="4550a23e-37ab-4ddf-94ba-9c3f9df69fb0",
-        backup_id="native-4",
+        backup_id=backup_id,
         objects={name: pin(i, data) for i, (name, data) in enumerate(rows.items(), 1)},
         zip=pin(3, bundle.getvalue()),
     )
@@ -122,8 +125,13 @@ def fixture(fault):
         "invalid_name",
     ],
 )
-def test_native_copies(tmp_path, monkeypatch, capsys, fault):
-    plan, prefix, download, data, pins = fixture(fault)
+def test_native_copies(tmp_path, monkeypatch, fault):
+    compare_copies(tmp_path, monkeypatch, fault, fixture(fault))
+
+
+def compare_copies(tmp_path, monkeypatch, fault, publication, signed=None):
+    plan, prefix, download, data, pins = publication
+    first, second, *remaining = plan["objects"]
     root = "/storage/v1/b/" + plan["bucket"]
     calls = []
 
@@ -162,15 +170,13 @@ def test_native_copies(tmp_path, monkeypatch, capsys, fault):
         if path == root + "/o":
             assert params["prefix"] == prefix
             if "pageToken" not in params:
-                return dict(
-                    items=[meta(prefix + "manifest.json")], nextPageToken="next"
-                )
+                return dict(items=[meta(prefix + first)], nextPageToken="next")
             assert params["pageToken"] == "next"
-            obj = meta(prefix + "objects/a")
+            obj = meta(prefix + second)
             if fault == "invalid_name":
                 obj["name"] = 42
             if fault == "extra":
-                return {"items": [obj, meta(prefix + "manifest.json")]}
+                return {"items": [obj, meta(prefix + first)]}
             if fault == "missing":
                 return {}
             if fault == "stale":
@@ -178,10 +184,10 @@ def test_native_copies(tmp_path, monkeypatch, capsys, fault):
             if calls and fault == "changed_after":
                 obj["metageneration"] = "42"
             if fault == "rotated":
-                obj["kmsKeyName"] = pins[prefix + "manifest.json"]["kms_key_name"]
+                obj["kmsKeyName"] = pins[prefix + first]["kms_key_name"]
             if fault == "customer":
                 obj["customerEncryption"] = {"encryptionAlgorithm": "AES256"}
-            return {"items": [obj]}
+            return {"items": [obj, *(meta(prefix + name) for name in remaining)]}
         assert unquote(path) == root + "/o/" + download
         location = f"gs://{plan['bucket']}/{prefix}\n{plan['backup_id']}"
         return dict(
@@ -251,12 +257,13 @@ def test_native_copies(tmp_path, monkeypatch, capsys, fault):
     monkeypatch.setattr(native, "gcs_response", media)
     inventory = tmp_path / "plan.json"
     inventory.write_text(json.dumps(plan))
-    status = native.main(
-        ["--inventory", str(inventory), "--scratch-dir", str(tmp_path)]
-    )
+    with redirect_stdout(io.StringIO()) as captured:
+        status = native.main(
+            ["--inventory", str(inventory), "--scratch-dir", str(tmp_path)]
+        )
     if fault in (None, "damaged_scratch"):
         assert scratch.closed
-    out = capsys.readouterr().out
+    out = captured.getvalue()
     assert all(
         v not in out
         for v in ("private", plan["organization_id"], plan["bucket"], "manifest.json")
@@ -270,13 +277,14 @@ def test_native_copies(tmp_path, monkeypatch, capsys, fault):
         assert status == 0 and report["status"] == "verified"
         assert report["inventory_sha256"] == digest(inventory.read_bytes())
         assert report["scratch_cipher"] == "AES-256-GCM"
-        assert report["native_objects"] == 2
-        assert (
-            report["objects_with_kms_key"] == 1
-            and report["objects_without_kms_key"] == 2
-        )
+        assert report["native_objects"] == len(plan["objects"])
+        assert report["objects_with_kms_key"] == 1 and report[
+            "objects_without_kms_key"
+        ] == len(plan["objects"])
         assert calls == list(pins)
-        verify_fleet_receipt(tmp_path, inventory, plan, out, root, pins, get, meta)
+        verify_fleet_receipt(
+            tmp_path, inventory, plan, out, root, pins, get, meta, signed
+        )
 
 
 @pytest.mark.parametrize(
@@ -357,7 +365,7 @@ def test_spool_checks_length_before_open(tmp_path, chunks):
     assert not list(tmp_path.iterdir())
 
 
-def verify_fleet_receipt(tmp_path, inventory, plan, out, root, pins, get, meta):
+def verify_fleet_receipt(tmp_path, inventory, plan, out, root, pins, get, meta, signed):
     """Feed the real byte-check report and provider audit into a fleet decision."""
 
     def listing(path, params):
@@ -384,7 +392,8 @@ def verify_fleet_receipt(tmp_path, inventory, plan, out, root, pins, get, meta):
             for name, item in pins.items()
         ],
     )
-    target = plan["objects"]["manifest.json"]["kms_key_name"]
+    first = next(iter(plan["objects"]))
+    target = plan["objects"][first]["kms_key_name"]
     observed = json.loads(out)["started_at"]
     audit = dict(
         audit=evidence.GCS,
@@ -423,15 +432,75 @@ def verify_fleet_receipt(tmp_path, inventory, plan, out, root, pins, get, meta):
         fleet_retiring_keys=[target],
         scopes=[entry],
     )
+    if signed:
+        staged, local_plan = signed
+        (local,) = local_plan["scopes"]
+        pin["signed_repository"] = dict(
+            scope_id=local["id"],
+            ref=staged["ref"],
+            audit_sha256=local.pop("report_sha256"),
+            stage="stage.json",
+            stage_sha256=save("stage.json", staged),
+        )
+        fleet["scopes"].append(local)
+        fleet["not_before"] = local_plan["not_before"]
+        fleet["fleet_retiring_keys"].extend(local_plan["fleet_retiring_keys"])
     save("fleet.json", fleet)
     result = evidence.reconcile(
         tmp_path / "fleet.json", lambda: now, dependency_manifest=True
     )
     assert result["status"] == evidence.DEPENDENCY, result
-    assert result["scopes"][0]["native_copy_checks"]["native_objects"] == 2
-    assert result["fleet"]["keys"][0]["dependencies"][0]["name"].endswith(
-        "/manifest.json"
+    assert result["scopes"][0]["native_copy_checks"]["native_objects"] == len(
+        plan["objects"]
     )
+    assert result["fleet"]["keys"][0]["dependencies"][0]["name"].endswith("/" + first)
+    if signed:
+        (link,) = result["scopes"][0]["signed_repositories"]
+        assert link["generation_sha256"] == staged["generation_sha256"]
+        shard = next(row for row in result["fleet"]["keys"] if row["key"] == "shards")
+        assert shard["status"] == evidence.DEPENDENCY
+        uses = [use for use in shard["dependencies"] if use["scope_id"] == "managed"]
+        audit = json.loads(Path(local["report"]).read_bytes())
+        copy = next(row for row in audit["copies"] if row["ref"] == staged["ref"])
+        scope = next(
+            row
+            for row in result["dependency_manifest"]["scopes"]
+            if row["id"] == "managed"
+        )
+        assert scope["provider_only"]
+        assert {
+            (
+                component["key_reference"],
+                row["signed_member"]["stream_id"],
+                row["signed_member"]["path"],
+                row["resource"]["native_container"],
+                row["sha256"],
+            )
+            for row in scope["resources"]
+            if "native_member" in row["resource"]
+            for component in row["components"]
+        } == {
+            (
+                wrapper["wrapping_key_id"],
+                wrapper["stream_id"],
+                wrapper["path"],
+                container,
+                wrapper["content_sha256"],
+            )
+            for wrapper in copy["wrappers"]
+            for container in ("object", "zip")
+        }
+        expected = {
+            ("blobs/sha256/" + wrapper["content_sha256"], container)
+            for wrapper in copy["wrappers"]
+            if wrapper["wrapping_key_id"] == "shards"
+            for container in ("object", "zip")
+        }
+        assert bool(expected) == (staged["ref"] == "signed")
+        assert {
+            (use["native_member"], use["native_container"]) for use in uses
+        } == expected
+        return
     fleet["fleet_retiring_archive_ciphers"] = ["aes256-gcm"]
     save("fleet.json", fleet)
     incomplete = evidence.reconcile(
@@ -439,3 +508,27 @@ def verify_fleet_receipt(tmp_path, inventory, plan, out, root, pins, get, meta):
     )
     assert incomplete["status"] == evidence.UNVERIFIED
     assert len(incomplete["fleet"]["archive_ciphers"][0]["unresolved"]) == len(pins)
+
+
+def verify_signed_publication(fleet_path, repository, staged):
+    """Exercise the provider path using the exact files from a cold restore."""
+    parent = fleet_path.parent
+    local_plan = json.loads(fleet_path.read_bytes())
+    (scope,) = local_plan["scopes"]
+    for field in ("inventory", "report"):
+        scope[field] = str(parent / scope[field])
+    rows = {
+        path.relative_to(repository).as_posix(): path.read_bytes()
+        for path in sorted(repository.rglob("*"))
+        if path.is_file()
+    }
+    scratch = parent / ("simulated-gcs-" + staged["ref"])
+    scratch.mkdir()
+    with pytest.MonkeyPatch.context() as patch:
+        compare_copies(
+            scratch,
+            patch,
+            None,
+            fixture(None, rows, staged["backup_id"]),
+            signed=(staged, local_plan),
+        )

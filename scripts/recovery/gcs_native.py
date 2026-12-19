@@ -168,7 +168,9 @@ def match_copies(pins, audit, scan, sources, now):
         scan.envelope_bindings.append(
             (("archive_size", digest), live[name]["size_bytes"])
         )
-        scan.native_members.append((digest, live[name], live[bundle], relative))
+        scan.native_members.append(
+            (digest, live[name], live[bundle], relative, checked[name][1])
+        )
     if scan.resources is not None:
         for row in scan.resources:
             resource = row["resource"]
@@ -218,7 +220,7 @@ def attribute_members(reports):
                 components.setdefault(digest, {}).update(uses)
                 origins.setdefault(digest, set()).add(scope)
     for _, _, scan in reports.values():
-        for digest, obj, bundle, member in scan.native_members:
+        for digest, obj, bundle, member, receipt in scan.native_members:
             if digest not in components:
                 continue
             for copy, kind in ((obj, "object"), (bundle, "zip")):
@@ -230,13 +232,14 @@ def attribute_members(reports):
                     native_container=kind,
                 )
                 scan.native_member(
-                    components[digest], resource, digest, origins[digest]
+                    components[digest], resource, digest, origins[digest], receipt
                 )
 
 
 def link_repositories(scan, reports, results, *, local_audit, unverified):
     """Require a complete, separately audited generation for each selected ZIP."""
     links = {}
+    signed_members = {}
     by_scope = {}
     for pin, inventory, staged, receipt in scan.native_stages:
         scope = pin["scope_id"]
@@ -318,7 +321,28 @@ def link_repositories(scan, reports, results, *, local_audit, unverified):
             "report_sha256": receipt,
             "stage_sha256": pin["stage_sha256"],
         }
+        if scan.resources is not None:
+            # A receipt pins both container generations. The same ciphertext
+            # can appear in more than one independently signed publication.
+            for wrapper in copy["wrappers"]:
+                member = "blobs/sha256/" + wrapper["content_sha256"]
+                signed_members[receipt, member] = {
+                    "scope_id": scope,
+                    "ref": pin["ref"],
+                    "manifest_sha256": digest,
+                    "generation_sha256": fields["generation_sha256"],
+                    "path": wrapper["path"],
+                    "role": wrapper["role"],
+                    "stream_id": wrapper["stream_id"],
+                }
     for resource in scan.resources or ():
+        row = resource["resource"]
+        if "native_member" in row:
+            source = signed_members.get(
+                (resource["native_report_sha256"], row["native_member"])
+            )
+            if source is not None:
+                resource["signed_member"] = source
         native = resource.get("native_copy")
         if native and native["report_sha256"] in links:
             native["signed_repository"] = links[native["report_sha256"]]

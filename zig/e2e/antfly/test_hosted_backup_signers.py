@@ -1191,6 +1191,9 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 archive_keys.write_text(
                     json.dumps({"active": keys[0]["id"], "keys": keys})
                 )
+                # Opening the repository for restore creates local coordinator
+                # and epoch files. Preserve the exact published generation first.
+                shutil.copytree(scratch, tmp_path / f"published-{name}")
                 staged_copies[name] = scratch, staged_report, archive_keys
             failed = False
         finally:
@@ -1411,4 +1414,13 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             assert (
                 link["destination_primary_key_policy_id"]
                 == probes[name]["destination_primary_key_policy_id"]
+            )
+
+        # The local recovery receipt stays separate from the simulated provider
+        # audit. Compare both retained generations, including the rotated keys.
+        from test_verify_gcs_native_copies import verify_signed_publication
+
+        for name, (_, staged, _) in staged_copies.items():
+            verify_signed_publication(
+                fleet_plan, tmp_path / f"published-{name}", staged
             )

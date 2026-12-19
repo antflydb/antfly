@@ -13207,8 +13207,13 @@ and content digest. Reconciliation requires that exact generation in
 the compared GCS objects and ZIP. Staging reuses authenticated blob
 digests to avoid rereading large shards. Local dual-signature data and
 metadata restore tests independently recomputed the digest from staged
-files before restore. The GCS comparisons used simulated responses.
-A cold restore from the provider still requires its own drill.
+files before restore. Stripped CLI `24e714692540` passed both coordinator
+cases. Each test preserved the publication before the restore opened the
+repository and added local control files. Using simulated GCS responses
+and an actual ZIP of those bytes, the verifier attributed the original
+catalog and shard stream IDs to both copies. The metadata case retained
+the old shard key dependency on the historical generation alone after
+rotation. A cold restore from the provider still requires its own drill.
 
 For dedicated portable AFE prefixes, version 3 through 8 fleet plans can
 pin a restore report for every GCS generation. Reconciliation checks

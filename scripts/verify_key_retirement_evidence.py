@@ -601,14 +601,18 @@ class FleetEvidence:
         if self.receipts is not None:
             self.receipts.register(row)
 
-    def native_member(self, components, resource, digest, origins):
+    def native_member(self, components, resource, digest, origins, receipt):
         # Positive evidence only. A byte match never dismisses a pending
         # generation or manufactures an independent recovery receipt.
         suites = {suite for component in components for suite in component.ciphers}
         for suite in sorted(self.retiring_ciphers.intersection(suites)):
             self.cipher_matches.append((suite, resource))
         self._observe(
-            components, resource, sha256=digest, authenticated_scopes=sorted(origins)
+            components,
+            resource,
+            sha256=digest,
+            authenticated_scopes=sorted(origins),
+            native_report_sha256=receipt,
         )
 
     def provider(self, components, **resource):

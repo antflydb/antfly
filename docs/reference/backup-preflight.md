@@ -1444,6 +1444,13 @@ manifest, blob descriptors and complete set of paths and bytes against
 the compared GCS and ZIP contents. A mismatch blocks clearance.
 Successful matches appear in `signed_repositories` on the scope and
 under `native_copy.signed_repository` on matching resources.
+Each attributed member row records the comparison receipt in
+`native_report_sha256`. For each verified blob, the object and ZIP
+member rows also carry
+`signed_member` with the original catalog or shard path, role, stream ID,
+local scope, ref, manifest digest and generation digest. Use those fields
+to trace an application key back to the signed repository when several
+retained copies share the same ciphertext.
 
 The scope result counts selected backups, native objects and ZIPs.
 With `--dependency-manifest`, each matching live resource has a
