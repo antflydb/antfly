@@ -528,3 +528,28 @@ func TestPageAndProbeRejectPartialResults(t *testing.T) {
 		}
 	}
 }
+
+func TestGeneratedGeometryBinding(t *testing.T) {
+	version := strings.Repeat("b", 64) + ":1"
+	for _, artifact := range []string{"document_units_captions_v1", "document_units_v1"} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "GET" {
+				w.Header().Set("X-Antfly-Version", "1")
+				fmt.Fprintf(w, `{"version":%q,"metadata":{"page_start":1,"page_end":1,"original_pages":1},"mime_type":"application/pdf"}`, version)
+				return
+			}
+			fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"hierarchy":{"artifact":{"name":%q}},"_source":{"provenance":{"method":"visual_page_description","page_number":1,"page_bbox":[0,0,5,5],"text_regions":[{"bbox":[0,0,5,5]}]}}}]}}]}`, artifact)
+		}))
+		c := explorerCollection{Profile: "captions", tableURL: server.URL, TextIndex: "document_text_captions_v1"}
+		w := httptest.NewRecorder()
+		c.pageRegions(server.Client())(w, httptest.NewRequest("GET", "/?id=x&page=1&version="+version, nil))
+		server.Close()
+		if artifact == corpusUnits {
+			if w.Code != 409 {
+				t.Fatal(w.Code, w.Body.String())
+			}
+		} else if w.Code != 200 || !strings.Contains(w.Body.String(), "visual_page_description") || !strings.Contains(w.Body.String(), `"generated":true`) {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
+}

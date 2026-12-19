@@ -3507,6 +3507,9 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
         },
     )
     unit = response["responses"][0]["hits"]["hits"][0]["_source"]
+    if not failed:
+        assert unit["provenance"]["ocr_attempted"] is (case != "text")
+        assert unit["provenance"]["ocr_used"] is success
     if case == "malformed":
         assert len(server.stats()["requests"]) == 1
     if not success:

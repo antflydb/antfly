@@ -827,7 +827,13 @@ func TestGeneratedCaptionIsolation(t *testing.T) {
 
 func TestCaptionTraversalLocation(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"responses":[{"status":200,"remote_snapshot":"s","hits":{"hits":[{"_id":"m","_source":{"text":"Car","provenance":{"method":"visual_description","text_regions":[{"bbox":[0,1,5,6],"span":[0,3],"private":"hide"}]}},"hierarchy":{"artifact":{"name":"document_units_captions_v1"},"parent_doc_key":"doc"}}]}}]}`)
+		body := `{"responses":[{"status":200,"remote_snapshot":"s","hits":{"hits":[{"_id":"m","_source":{"text":"Car","provenance":{"method":"visual_description","text_regions":[{"bbox":[0,1,5,6],"span":[0,3],"private":"hide"}]}},"hierarchy":{"artifact":{"name":"document_units_captions_v1"},"parent_doc_key":"doc"}}]}}]}`
+		var req grepRequest
+		json.NewDecoder(r.Body).Decode(&req)
+		if req.Limit == 2 {
+			body = strings.Replace(body, `"Car"`, `""`, 1)
+		}
+		fmt.Fprint(w, body)
 	}))
 	defer ts.Close()
 	cs, err := parseExplorerCollections(ts.URL, "", `[{"id":"pdf","profile":"pdf","table":"docs"},{"id":"visual","table":"docs","profile":"captions","text_index":"document_text_captions_v1"}]`)
@@ -838,8 +844,13 @@ func TestCaptionTraversalLocation(t *testing.T) {
 	if err := registerGrep(h, ts.Client(), cs, ""); err != nil {
 		t.Fatal(err)
 	}
-	w := callSurface(h, "POST", "/v1/tables/visual/query", `{"limit":1,"order_by":[{"field":"_hierarchy.position"}],"remote_snapshot":"s","hierarchy":{"children":{"parent":{"level":"source","ids":["doc"]},"level":"member","artifact":"document_units_captions_v1"}}}`)
+	request := `{"limit":1,"order_by":[{"field":"_hierarchy.position"}],"remote_snapshot":"s","hierarchy":{"children":{"parent":{"level":"source","ids":["doc"]},"level":"member","artifact":"document_units_captions_v1"}}}`
+	w := callSurface(h, "POST", "/v1/tables/visual/query", request)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"span":[0,3]`) || strings.Contains(w.Body.String(), "private") {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	w = callSurface(h, "POST", "/v1/tables/visual/query", strings.Replace(request, `"limit":1`, `"limit":2`, 1))
+	if w.Code != 200 || strings.Contains(w.Body.String(), "text_regions") {
 		t.Fatal(w.Code, w.Body.String())
 	}
 }

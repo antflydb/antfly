@@ -135,12 +135,13 @@ class TestRelease(unittest.TestCase):
             generated=True,
             caption_method="visual_page_description",
             correction="",
-            regions=[{"bbox": [1, 2, 3, 4]}],
+            regions=[{"bbox": [1, 2, 3, 4], "span": [0, 5]}],
         )
         path.write_text(json.dumps(row) + "\n")
         receipt = spool / (key + ".json")
         rec = json.loads(receipt.read_text())
         rec["digest"] = sha(path)
+        rec["qualification"]["captioned_pages"] = 1
         write(receipt, rec)
         build(self.config, self.root)
         files = self.root / self.config["release"] / "files"

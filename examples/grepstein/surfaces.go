@@ -274,7 +274,7 @@ func publicDocument(c explorerCollection, client *http.Client, w http.ResponseWr
 				Page    int    `json:"original_page"`
 			}
 		}
-		if json.Unmarshal(doc.Reviews[key][member], &correction) == nil && correction.Location.Version == doc.Version && correction.Location.Page == page {
+		if c.Profile != "captions" && json.Unmarshal(doc.Reviews[key][member], &correction) == nil && correction.Location.Version == doc.Version && correction.Location.Page == page {
 			out["correction"] = correction.Text
 		}
 	}

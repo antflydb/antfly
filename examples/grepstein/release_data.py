@@ -208,6 +208,7 @@ def package_locked(root, item, originals, release, name, src):
             )
             digest = hashlib.sha256()
             number = 0
+            outcomes = Counter()
             with (src / (key + ".jsonl")).open("rb") as source:
                 for number, raw in enumerate(source, 1):
                     digest.update(raw)
@@ -233,6 +234,12 @@ def package_locked(root, item, originals, release, name, src):
                             and not row["correction"],
                             "invalid generated evidence",
                         )
+                        method = row["caption_method"]
+                        outcome = {
+                            "visual_skipped": "skipped_pages",
+                            "visual_abstained": "abstained_pages",
+                        }.get(method, "captioned_pages")
+                        outcomes[outcome] += 1
                         row["regions_json"] = json.dumps(row.get("regions", []))
                     units.add(
                         dict(row, generated=visual or meta["profile"] == "images")
@@ -247,6 +254,13 @@ def package_locked(root, item, originals, release, name, src):
                                 "text": row["correction"],
                             }
                         )
+            if visual:
+                for field in ("captioned_pages", "abstained_pages", "skipped_pages"):
+                    require(
+                        outcomes[field] == q.get(field, 0),
+                        "inconsistent caption coverage",
+                    )
+                    counts[field] += outcomes[field]
             require(
                 number == q["units"] and digest.hexdigest() == rec["digest"],
                 "incomplete unit file",

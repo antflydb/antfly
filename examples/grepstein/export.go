@@ -41,7 +41,7 @@ import (
 type datasetUnit struct {
 	CaptionMethod string          `json:"caption_method,omitempty"`
 	Generated     bool            `json:"generated,omitempty"`
-	Regions       json.RawMessage `json:"regions,omitempty"`
+	Regions       []captionRegion `json:"regions,omitempty"`
 	ID            string          `json:"id"`
 	Ordinal       int             `json:"ordinal"`
 	Generation    uint64          `json:"generation"`
@@ -57,6 +57,8 @@ type datasetUnit struct {
 	Correction    string          `json:"correction"`
 }
 type recordExport struct {
+	cached      uint64
+	reused      bool
 	enc         *json.Encoder
 	generation  uint64
 	first       int
@@ -247,6 +249,7 @@ func exportRecord(ctx context.Context, client *http.Client, tableURL string, pro
 		return errors.New("original version differs from pinned locator")
 	}
 	var receipt exportReceipt
+	var cached uint64
 	if err = readCorpusJSON(path+".json", &receipt); err == nil {
 		if receipt.ID != record.ID || receipt.Version != version || receipt.Original != original {
 			return errors.New("stale spool record")
@@ -265,13 +268,18 @@ func exportRecord(ctx context.Context, client *http.Client, tableURL string, pro
 				return closeErr
 			}
 			if fmt.Sprintf("%x", hash.Sum(nil)) == receipt.Digest && receipt.Generation > 0 && receipt.Qualification.Records == 1 {
-				return nil
+				if !p.visual() {
+					return nil
+				}
+				cached = receipt.Generation
 			}
 		} else if !errors.Is(openErr, os.ErrNotExist) {
 			return openErr
 		}
-		if err = os.Remove(path + ".json"); err != nil {
-			return err
+		if cached == 0 {
+			if err = os.Remove(path + ".json"); err != nil {
+				return err
+			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -284,10 +292,13 @@ func exportRecord(ctx context.Context, client *http.Client, tableURL string, pro
 	defer file.Close()
 	digest := sha256.New()
 	writer := bufio.NewWriter(io.MultiWriter(file, digest))
-	out := recordExport{enc: json.NewEncoder(writer), corrections: map[int]string{}}
+	out := recordExport{cached: cached, enc: json.NewEncoder(writer), corrections: map[int]string{}}
 	q, err := qualifyRecordExport(ctx, client, tableURL, record, profile, p.units, &out)
 	if err != nil {
 		return err
+	}
+	if out.reused {
+		return nil
 	}
 	if err = writer.Flush(); err != nil {
 		return err

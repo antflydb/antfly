@@ -168,7 +168,7 @@ function pageView(info, url, offset, transcript, version, evidenceMarks) {
           text.textContent = data.text;
           text.className = "quote lines";
         }
-        const overlay = !map && regionMap({...data, generated:info.generated});
+        const overlay = !map && regionMap({...data, generated:info.generated, method:data.method ?? info.method});
         if (!signal.aborted && overlay) more.append(overlay);
       }).catch(error => {
         if (error.name !== "AbortError") more.append(element("small", "Region map unavailable. Search again to retry."));
@@ -419,7 +419,7 @@ function record(hit, collection, pdfRows, labelled) {
         const p = pageEvidence(m);
         return {text:m._source?.text, page:profile==="pdf" && p.page ? p.page+offset : undefined,
           start_seconds:timestamp(unitEvidence(m),"start_ms"), end_seconds:timestamp(unitEvidence(m),"end_ms"),
-          quality:p.status, reasons:p.reasons};
+          ...(captions ? {method:p.method, model:p.model, revision:p.revision, artifact:p.artifact} : {}), quality:p.status, reasons:p.reasons};
       })}, null, 2));
     if (profile==="images") actions.append(element("small","AI-generated description and machine-read text · verify the original"));
     card.append(actions);

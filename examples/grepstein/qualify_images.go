@@ -40,7 +40,7 @@ func validateGroundedImage(text string) (int, error) {
 				return 0, fmt.Errorf("empty grounding block")
 			}
 			match := groundingHeader.FindStringSubmatch(line)
-			if len(match) != 7 || strings.HasPrefix(strings.TrimSpace(match[6]), "![") {
+			if len(match) != 7 || strings.Contains(match[6], "![") {
 				return 0, fmt.Errorf("invalid grounding header")
 			}
 			switch strings.TrimSuffix(match[1], "+") {
@@ -62,6 +62,9 @@ func validateGroundedImage(text string) (int, error) {
 			blocks++
 			content = strings.TrimSpace(match[6]) != ""
 		} else {
+			if strings.Contains(line, "![") {
+				return 0, fmt.Errorf("embedded grounding header")
+			}
 			if blocks == 0 {
 				return 0, fmt.Errorf("text precedes grounding header")
 			}

@@ -123,7 +123,7 @@ func configureCaptions(units map[string]any, model, recovery, inference, secret,
 		if executor == "reader" {
 			valid = oapi.DocumentExtractionReaderConfigProvider(providerName).Valid()
 		}
-		if !valid || providerName == "apple" {
+		if !valid || providerName == "apple" || providerName == "chatgpt" {
 			return fmt.Errorf("unsupported caption %s provider %q", executor, providerName)
 		}
 	}

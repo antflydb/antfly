@@ -354,6 +354,9 @@ func registerTraversal(m *http.ServeMux, client *http.Client, name string, c exp
 		if kind == p.units || kind == p.chunks {
 			projection := []string{"text"}
 			for _, f := range fields {
+				if f == "text_regions" && kind != p.units {
+					continue
+				}
 				projection = append(projection, "provenance."+f)
 			}
 			body["fields"] = projection
@@ -436,10 +439,11 @@ func registerTraversal(m *http.ServeMux, client *http.Client, name string, c exp
 					}
 					provenance := object(s["provenance"])
 					location := publicFields(provenance, fields...)
+					delete(location, "text_regions")
 					if p.visual() && kind == p.units && text != "" {
 						rawRegions, err := json.Marshal(provenance["text_regions"])
 						regions, ok := captionRegions(rawRegions, text)
-						if err != nil || !ok || !captionMethod(provenance["method"]) {
+						if err != nil || !ok || !captionMethod(provenance["method"]) || (provenance["method"] == "visual_page_description" && len(regions) != 1) {
 							http.Error(w, "Invalid generated location", 502)
 							return
 						}

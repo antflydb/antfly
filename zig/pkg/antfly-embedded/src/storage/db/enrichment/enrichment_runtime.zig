@@ -3043,6 +3043,7 @@ fn enrichmentErrorDisposition(err: anyerror) EnrichmentErrorDisposition {
         error.InferenceEndpointAccessDenied,
         error.ReadRequestFailed,
         error.ReadOutputTruncated,
+        error.UnsupportedInferenceFeature,
         error.InferenceOutputIncomplete,
         error.RenderedPageOutputTooLarge,
         error.EncodedAttachmentTooLarge,
@@ -16899,7 +16900,7 @@ const DocumentPreparationPipeline = struct {
             document_extraction_mod.extractPreparedPdfStreaming(a, &coordinator.session, "application/pdf", self.config.native_text, self.config.ocr_mode, .{ .ptr = self, .on_begin = begin, .on_unit = collect, .on_end = end }) catch |err| if (err != error.PrefetchWindowFull) return err;
             // Avoid model discovery/activation entirely for born-digital pages.
             if (self.units.items.len == 0) return;
-            const prototype = asset_producer_mod.Request{ .producer_type = document_extraction_mod.ocrProducerType(self.config), .config_json = document_extraction_mod.effectiveOcrConfigJson(self.config), .source_text = "", .content_type = "image/png", .inline_media_trusted = true, .media = &.{.{ .bytes = "", .mime_type = "image/png" }} };
+            const prototype = asset_producer_mod.Request{ .producer_type = document_extraction_mod.ocrProducerType(self.config), .require_complete_generation = self.config.ocr_mode == .visual_descriptions and self.config.ocr_executor == .generator, .config_json = document_extraction_mod.effectiveOcrConfigJson(self.config), .source_text = "", .content_type = "image/png", .inline_media_trusted = true, .media = &.{.{ .bytes = "", .mime_type = "image/png" }} };
             try self.checkDiscovery(producer, &.{prototype});
             self.raster = producer.borrowedRasterBatchAvailable(a, &.{prototype}) catch |err| return assetProviderFailure(&self.context, producer, err);
             if (try assetProviderCapabilities(&self.context, producer, a, &.{prototype})) |cap| {
@@ -17157,7 +17158,7 @@ const DocumentPreparationPipeline = struct {
             try checkAssetInvocationOwner(self.runtime, self.runtime.active_provider_guard, scoped.invocation_context);
             Job.checkCancellation(job) catch continue;
             job.producer.invocation_context.check() catch continue;
-            const prototype = asset_producer_mod.Request{ .producer_type = document_extraction_mod.ocrProducerType(config), .config_json = document_extraction_mod.effectiveOcrConfigJson(config), .source_text = "", .content_type = "image/png", .inline_media_trusted = true };
+            const prototype = asset_producer_mod.Request{ .producer_type = document_extraction_mod.ocrProducerType(config), .require_complete_generation = config.ocr_mode == .visual_descriptions and config.ocr_executor == .generator, .config_json = document_extraction_mod.effectiveOcrConfigJson(config), .source_text = "", .content_type = "image/png", .inline_media_trusted = true };
             const current = try assetProviderCapabilities(self.runtime, scoped, alloc, &.{prototype}) orelse continue;
             if (job.capabilities == null or !std.meta.eql(job.capabilities.?, current)) continue;
             // Allocate before replacing the owner's unit. No partial metadata
@@ -26890,6 +26891,7 @@ pub fn documentExtractionPdfOutputReservationBytes(
     };
     const representative_request = asset_producer_mod.Request{
         .producer_type = producer_type,
+        .require_complete_generation = config.ocr_mode == .visual_descriptions and producer_type == .generator,
         .config_json = config_json,
         .source_text = "",
         .source_parts_json = parts_json,
@@ -27936,6 +27938,7 @@ fn renderRuntimePdfWindow(
             prototype_media[i] = .{ .bytes = &dummy_png, .mime_type = pdfPlanningMime(batch_policy.pdf_codecs) };
             prototype_requests[i] = .{
                 .producer_type = producer_type,
+                .require_complete_generation = config.ocr_mode == .visual_descriptions and producer_type == .generator,
                 .config_json = producer_config_json,
                 .source_text = "",
                 .source_parts_json = prototype_parts[i],
@@ -28374,6 +28377,7 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
         if (kind != .ocr or !std.mem.eql(u8, route_type, "pdf")) break :blk false;
         const prototype = asset_producer_mod.Request{
             .producer_type = producer_type,
+            .require_complete_generation = config.ocr_mode == .visual_descriptions and producer_type == .generator,
             .config_json = config_json,
             .source_text = "",
             .content_type = runtimeGeneratedTextContentType(kind, producer_type),
@@ -28392,6 +28396,7 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
     if (kind == .ocr) {
         const prototype = asset_producer_mod.Request{
             .producer_type = producer_type,
+            .require_complete_generation = config.ocr_mode == .visual_descriptions and producer_type == .generator,
             .config_json = config_json,
             .source_text = "",
             .content_type = reader_mime,
