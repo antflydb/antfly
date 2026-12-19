@@ -363,7 +363,7 @@ pub const Split = struct {
 
     pub const ParentDescriptor = union(enum) {
         frozen: Freeze,
-        aborting: struct { header: EarlyAbort, boundary: []const u8 },
+        aborting: struct { header: EarlyAbort, start: []const u8, boundary: []const u8, end: []const u8 },
 
         pub fn cover(self: @This()) Intent {
             return switch (self) {
@@ -384,25 +384,38 @@ pub const Split = struct {
             const value = self.aborting;
             const json = try std.json.Stringify.valueAlloc(a, value.header, .{});
             defer a.free(json);
-            if (value.boundary.len == 0 or 8 + json.len + value.boundary.len > Decision.limit) return error.InvalidTableTransitionFence;
-            const bytes = try a.alloc(u8, 8 + json.len + value.boundary.len);
-            @memcpy(bytes[0..4], "SAR1");
-            std.mem.writeInt(u32, bytes[4..8], @intCast(json.len), .big);
-            @memcpy(bytes[8..][0..json.len], json);
-            @memcpy(bytes[8 + json.len ..], value.boundary);
+            // This transient grant can precede the very first projection
+            // of the source range. Bind the original binary keys as well.
+            const length = 16 + json.len + value.start.len + value.boundary.len + value.end.len;
+            if (value.boundary.len == 0 or length > Decision.limit) return error.InvalidTableTransitionFence;
+            const bytes = try a.alloc(u8, length);
+            @memcpy(bytes[0..4], "SAR2");
+            var pos: usize = 16;
+            for ([_][]const u8{ json, value.start, value.end }, 0..) |part, i| {
+                std.mem.writeInt(u32, bytes[4 + i * 4 ..][0..4], @intCast(part.len), .big);
+                @memcpy(bytes[pos..][0..part.len], part);
+                pos += part.len;
+            }
+            @memcpy(bytes[pos..], value.boundary);
             return bytes;
         }
 
         pub fn read(a: std.mem.Allocator, bytes: []const u8, retire: bool) !@This() {
-            if (!std.mem.startsWith(u8, bytes, "SAR1")) return .{ .frozen = try Freeze.read(a, bytes) };
-            if (!retire or bytes.len <= 8 or bytes.len > Decision.limit) return error.InvalidTableTransitionFence;
-            const n: usize = std.mem.readInt(u32, bytes[4..8], .big);
-            if (n >= bytes.len - 8) return error.InvalidTableTransitionFence;
-            const h = try decode(a, EarlyAbort, bytes[8..][0..n]);
+            if (!std.mem.startsWith(u8, bytes, "SAR2")) return .{ .frozen = try Freeze.read(a, bytes) };
+            if (!retire or bytes.len <= 16 or bytes.len > Decision.limit) return error.InvalidTableTransitionFence;
+            var parts: [3][]const u8 = undefined;
+            var pos: usize = 16;
+            for (&parts, 0..) |*part, i| {
+                const n: usize = std.mem.readInt(u32, bytes[4 + i * 4 ..][0..4], .big);
+                if (n >= bytes.len - pos) return error.InvalidTableTransitionFence;
+                part.* = bytes[pos..][0..n];
+                pos += n;
+            }
+            const h = try decode(a, EarlyAbort, parts[0]);
             if (h.transition == 0 or h.attempt == 0 or h.source == 0 or h.destination == 0 or h.source == h.destination)
                 return error.InvalidTableTransitionFence;
             _ = try h.prior.digest(a);
-            return .{ .aborting = .{ .header = h, .boundary = bytes[8 + n ..] } };
+            return .{ .aborting = .{ .header = h, .start = parts[1], .end = parts[2], .boundary = bytes[pos..] } };
         }
     };
 
@@ -413,7 +426,28 @@ pub const Split = struct {
         sequence: u64,
         owner: OwnerProof,
 
-        pub const Role = enum { advanced, destination };
+        pub const Role = enum { advanced, source, destination };
+
+        // Each side derives this from its own linearizable row. Neither
+        // an old attempt nor the opposite side can answer the challenge.
+        pub fn challengeFor(nonce: [32]u8, row: anytype) ![32]u8 {
+            const contract = row.table_contract;
+            try contract.validateForSplit();
+            if (row.phase != .replay_deltas or row.rollback_reason != null or row.transition_id == 0 or row.attempt_epoch == 0 or
+                row.source_group_id == 0 or row.destination_group_id == 0 or row.source_group_id == row.destination_group_id or
+                std.mem.allEqual(u8, &nonce, 0)) return error.InvalidTableTransitionFence;
+            var hash = std.crypto.hash.Blake3.init(.{});
+            hash.update("antfly/statement-copy-attempt/v1");
+            hash.update(&nonce);
+            for ([_]u64{ row.transition_id, row.attempt_epoch, row.source_group_id, row.destination_group_id, contract.table_id, contract.source_identity.shard_id, contract.source_identity.range_id, contract.target_identity.shard_id, contract.target_identity.range_id, @backingInt(contract.integrity_protocol) }) |n| number(&hash, n);
+            for ([_][]const u8{ contract.table_name, contract.schema_json, contract.read_schema_json, contract.indexes_json, row.split_key orelse return error.InvalidTableTransitionFence, row.source_range_end orelse "" }) |bytes| {
+                number(&hash, bytes.len);
+                hash.update(bytes);
+            }
+            var digest: [32]u8 = undefined;
+            hash.final(&digest);
+            return digest;
+        }
 
         fn message(self: @This(), role: Role, challenge: [32]u8, table: u64, group: u64) ![32]u8 {
             if (self.owner.drained or std.mem.allEqual(u8, &challenge, 0)) return error.InvalidTimelineOwner;
@@ -424,6 +458,7 @@ pub const Split = struct {
             hash.final(&digest);
             return self.owner.domainMessage(digest, table, group, switch (role) {
                 .advanced => "antfly/statement-copy-advanced/v1",
+                .source => "antfly/statement-copy-source/v1",
                 .destination => "antfly/statement-copy-destination/v1",
             });
         }
@@ -981,6 +1016,18 @@ pub const Split = struct {
 
 /// A read-barrier observation permits selecting a different signer for
 /// the same logical cut. It is never evidence of an installed baseline.
+/// Bind pre-copy acknowledgements to the installed cut and a fresh
+/// challenge. An ordinary discovery response cannot certify a barrier.
+pub fn splitBarrierChallenge(nonce: [32]u8, activation: [32]u8) [32]u8 {
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("antfly/statement-pre-copy/v1");
+    hash.update(&nonce);
+    hash.update(&activation);
+    var result: [32]u8 = undefined;
+    hash.final(&result);
+    return result;
+}
+
 pub const OwnerProof = struct {
     drained: bool = false,
     placement: Placement,

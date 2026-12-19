@@ -90,6 +90,9 @@ pub const SourceControl = struct {
     sequence: ?u64 = null,
     allow_unprepared: bool = false,
 
+    original: ?Original = null,
+    pub const Original = struct { start: []const u8, end: []const u8 };
+
     const Envelope = struct { identity: SourceControl, command: []const u8 };
     const Sealed = struct { statement_rollback_release: Envelope };
     const Forward = struct { statement_source_step: Envelope };
@@ -126,6 +129,13 @@ pub const SourceControl = struct {
         } else if ((try Stamp.decode(&owned.stamp, target.fence)) != .close) return error.InvalidTimelineRecord;
         var identity = self;
         identity.boundary = try a.dupe(u8, self.boundary);
+        errdefer a.free(identity.boundary);
+        if (self.original) |range| {
+            if (self.kind != .prepare and !(self.kind == .rollback and self.allow_unprepared and !sealed)) return error.InvalidTimelineRecord;
+            const start = try a.dupe(u8, range.start);
+            errdefer a.free(start);
+            identity.original = .{ .start = start, .end = try a.dupe(u8, range.end) };
+        }
         owned.source = identity;
         return owned;
     }
@@ -661,7 +671,13 @@ pub const Owned = struct {
     rows: ?batch.OwnedBatchRequest,
 
     pub fn deinit(self: *Owned, a: std.mem.Allocator) void {
-        if (self.source) |control| a.free(control.boundary);
+        if (self.source) |control| {
+            a.free(control.boundary);
+            if (control.original) |range| {
+                a.free(range.start);
+                a.free(range.end);
+            }
+        }
         if (self.seal_body) |body| a.free(body);
         if (self.participant_body) |body| a.free(body);
         if (self.rows) |*r| r.deinit(a);

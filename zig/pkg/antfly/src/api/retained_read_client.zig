@@ -462,11 +462,15 @@ pub const Client = struct {
             std.log.warn("retained read rejected operation={s} status={} catalog_ack={} reason={s}", .{ @tagName(request.operation), response.status, std.mem.eql(u8, response.header(metadata.catalog_route_fence_ack_header) orelse "", metadata.catalog_route_fence_ack_value), reason });
             self.poisoned = true;
             const acknowledged = std.mem.eql(u8, response.header(metadata.catalog_route_fence_ack_header) orelse "", metadata.catalog_route_fence_ack_value);
-            // Admit creates no handle. Only a canonical refusal before
-            // capture may return to the coordinator's topology loop. A
-            // busy retry would keep using the same invalid route.
-            if (request.operation == .admit and response.status == 503 and acknowledged and std.mem.eql(u8, response.body, "TopologyChanged"))
-                return error.TopologyChanged;
+            // A stale route invalidates the entire admission attempt. The
+            // caller must unwind every owner and resolve a new topology.
+            // Never restart an evaluation, validation or cursor operation.
+            if (response.status == 503 and acknowledged and std.mem.eql(u8, response.body, "TopologyChanged")) {
+                switch (request.operation) {
+                    .admit, .ranked_prepare, .ranked_fence, .ranked_pin => return error.TopologyChanged,
+                    else => {},
+                }
+            }
             if (unpublishedAdmissionBusy(request.operation, response.status, acknowledged, response.body)) return error.ReadUnavailable;
             return error.RetainedReadRestartRequired;
         }
@@ -958,6 +962,12 @@ fn consumerTests() type {
                 .{ .operation = .admit, .status = 503, .body = "TopologyChanged", .expected = error.TopologyChanged },
                 .{ .operation = .admit, .status = 503, .body = "TopologyChanged", .ack = false },
                 .{ .operation = .admit, .status = 409, .body = "TopologyChanged" },
+                .{ .operation = .ranked_prepare, .status = 503, .body = "TopologyChanged", .expected = error.TopologyChanged },
+                .{ .operation = .ranked_fence, .status = 503, .body = "TopologyChanged", .expected = error.TopologyChanged },
+                .{ .operation = .ranked_pin, .status = 503, .body = "TopologyChanged", .expected = error.TopologyChanged },
+                .{ .operation = .ranked_pin, .status = 503, .body = "TopologyChanged", .ack = false },
+                .{ .operation = .ranked_pin, .status = 409, .body = "TopologyChanged" },
+                .{ .operation = .ranked_validate, .status = 503, .body = "TopologyChanged" },
                 .{ .operation = .ranked_temporal, .status = 503, .body = "TopologyChanged" },
 
                 .{ .operation = .ranked_prepare, .status = 503, .body = "ReadUnavailable", .expected = error.ReadUnavailable },

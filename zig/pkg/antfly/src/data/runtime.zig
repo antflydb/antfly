@@ -542,6 +542,28 @@ fn decodeSplitDeltaDocumentKeyAlloc(alloc: std.mem.Allocator, internal_key: []co
     return try alloc.dupe(u8, logical_key[sep + 1 ..]);
 }
 
+// A journal entry can span both halves. Keep the sequence even when
+// every mutation is left of the split. The caller owns one delta arena.
+fn splitDestinationRows(a: std.mem.Allocator, delta: anytype, start: []const u8, end: []const u8) !struct {
+    writes: []const antfly.db.types.BatchWrite,
+    deletes: []const []const u8,
+} {
+    if (start.len == 0 or (end.len != 0 and std.mem.order(u8, start, end) != .lt)) return error.InvalidSplitKey;
+    var writes: std.ArrayListUnmanaged(antfly.db.types.BatchWrite) = .empty;
+    var deletes: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (delta.writes) |row| {
+        const key = try decodeSplitDeltaDocumentKeyAlloc(a, row.key);
+        if (std.mem.order(u8, key, start) == .lt or (end.len != 0 and std.mem.order(u8, key, end) != .lt)) continue;
+        try writes.append(a, .{ .key = key, .value = row.value });
+    }
+    for (delta.deletes) |raw| {
+        const key = try decodeSplitDeltaDocumentKeyAlloc(a, raw);
+        if (std.mem.order(u8, key, start) == .lt or (end.len != 0 and std.mem.order(u8, key, end) != .lt)) continue;
+        try deletes.append(a, key);
+    }
+    return .{ .writes = writes.items, .deletes = deletes.items };
+}
+
 const SplitSourcePolicy = @import("../replication/split_source.zig").Policy(
     DataRaftSplitState,
     DataRaftSplitTerminal,
@@ -7668,7 +7690,7 @@ pub const DataServer = struct {
             .ptr = self,
             .node = registration.node_id,
             .deliver = receiveStatementParent,
-        }, .{ .ptr = self, .deliver = LocalInstallation.deliver, .inspect_local = LocalInstallation.inspect }) else {};
+        }, .{ .ptr = self, .deliver = LocalInstallation.deliver, .inspect_local = LocalInstallation.inspect, .copy_local = LocalInstallation.inspectCopy, .barrier_local = LocalInstallation.inspectBarrier }) else {};
         const split_result = svc.resumeStatementSplit(&self.statement_split_after, .{ .ptr = self, .deliver = LocalInstallation.deliverSplit });
         try svc.resumePreparedStatement(&self.statement_activation_after, .{ .ptr = self, .deliver = LocalInstallation.deliver, .inspect_local = LocalInstallation.inspect });
         try split_result;
@@ -10152,7 +10174,7 @@ pub const DataServer = struct {
         self.attachHotStandbyExecutors(&api_server_cfg);
         if (comptime linked_storage) if (self.data_raft != null) {
             api_server_cfg.statement_participant = .{ .ptr = self, .read = readStatementParticipant };
-            api_server_cfg.statement_install = .{ .ptr = self, .install = receiveStatementInstall, .inspect = inspectStatementOwner, .successor = receiveStatementSuccessor, .parent = receiveStatementParent };
+            api_server_cfg.statement_install = .{ .ptr = self, .install = receiveStatementInstall, .inspect = inspectStatementOwner, .barrier = inspectStatementBarrier, .copy = inspectStatementCopy, .successor = receiveStatementSuccessor, .parent = receiveStatementParent };
         };
         if (self.backend_runtime) |runtime| {
             const io = runtime.apiIo() orelse return error.HttpRuntimeUnavailable;
@@ -14977,10 +14999,16 @@ pub const DataServer = struct {
     }
 
     fn inspectStatementOwner(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, digest: [32]u8, deadline: u64, drain: bool) anyerror!ActivationControl.OwnerProof {
-        return inspectStatementPhase(ptr, group, table, table_id, digest, deadline, drain, true);
+        return inspectStatementPhase(ptr, group, table, table_id, digest, deadline, drain, true, false);
     }
 
-    fn inspectStatementPhase(ptr: *anyopaque, group: u64, table: []const u8, table_id: u64, digest: [32]u8, deadline: u64, drain: bool, allow_upgrade: bool) anyerror!ActivationControl.OwnerProof {
+    fn inspectStatementBarrier(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, nonce: [32]u8, deadline: u64) anyerror!ActivationControl.OwnerProof {
+        return inspectStatementPhase(ptr, group, table, table_id, nonce, deadline, false, false, true);
+    }
+
+    fn inspectStatementPhase(ptr: *anyopaque, group: u64, table: []const u8, table_id: u64, digest: [32]u8, deadline: u64, drain: bool, allow_upgrade: bool, barrier: bool) anyerror!ActivationControl.OwnerProof {
+        var challenge = digest;
+        var ready = drain;
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (!statementProtocolReady()) return error.UnsupportedRaftBatchProtocolVersion;
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
@@ -14989,7 +15017,7 @@ pub const DataServer = struct {
         const fence = try self.statementGroupFence(a, table, group, deadline);
         // A signed discovery on an activated route is read-only. Never
         // permit a legacy drain or protocol raise through this path.
-        if (fence.table_id != table_id or (drain and fence.statement_timeline != null)) return error.InvalidTimelineOwner;
+        if (fence.table_id != table_id or (barrier and fence.statement_timeline == null) or (drain and fence.statement_timeline != null)) return error.InvalidTimelineOwner;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         const before = try self.captureStatementProof(group, deadline);
         const apply = try self.readTransactionBarrier(group, deadline);
@@ -15027,7 +15055,7 @@ pub const DataServer = struct {
                 try self.raiseStatementFloor(a, group, table, before, preflight, deadline);
                 // The barrier advanced the applied position. Reacquire the
                 // descriptor, owner proof, placement and decoder evidence.
-                return inspectStatementPhase(ptr, group, table, table_id, digest, deadline, true, false);
+                return inspectStatementPhase(ptr, group, table, table_id, digest, deadline, true, false, false);
             }
             const logical = intent.logicalDigest();
             var observed = try store.observeMergeMembership(a, group);
@@ -15059,12 +15087,37 @@ pub const DataServer = struct {
             // Before activation reconstruct the prepared epoch. Afterwards
             // require the exact installed cut and actual mounted primary.
             const prepared = if (fence.statement_timeline) |timeline| installed: {
-                if (!std.meta.eql(record.value.logical_digest, digest)) return error.InvalidTableTransitionFence;
-                _ = try verifier.rollbackHead(timeline.lineage, record.value.bounds, binding);
+                if (!barrier and !std.meta.eql(record.value.logical_digest, digest)) return error.InvalidTableTransitionFence;
+                // Barrier requests check the mounted prefix after the
+                // metadata grant, immediately before exact-slot admission.
+                if (!barrier) _ = try verifier.rollbackHead(timeline.lineage, record.value.bounds, binding);
                 break :installed fence;
             } else try self.projectStatementGroupFence(a, table, group, deadline, record.value.fence.statement_timeline);
             const target = @import("statement_entry.zig").Target{ .table = table, .fence = &prepared, .descriptor = descriptor.view() };
-            if (!std.meta.eql(try record.value.target().admissionDigest(a), try target.admissionDigest(a))) return error.InvalidTimelineOwner;
+            const previous = try record.value.target().admissionDigest(a);
+            if (!std.meta.eql(previous, try target.admissionDigest(a))) return error.InvalidTimelineOwner;
+            if (barrier) {
+                // Reassert the existing close in the exact next slot. A
+                // previously authorized BEGIN either precedes it (and
+                // leaves debt) or has lost its admission prefix forever.
+                const grant = try self.barrierAuthority(a, .{
+                    .table = table_id,
+                    .name = table,
+                    .digest = record.value.logical_digest,
+                    .split_receiver = group,
+                    .barrier_round = digest,
+                }, .{ .deadline_ns = deadline });
+                if (!std.meta.eql(grant.activation, record.value.logical_digest) or grant.receiver != group or
+                    !std.meta.eql(grant.round, digest)) return error.InvalidTableTransitionFence;
+                const timeline = fence.statement_timeline.?;
+                const point = try verifier.rollbackHead(timeline.lineage, record.value.bounds, binding);
+                if (point.seal != null or before.applied_index == std.math.maxInt(u64)) return error.InvalidTableTransitionFence;
+                const close = try @import("statement_entry.zig").encode(a, target, .{ .close = point.closed }, null);
+                const permit = SplitPermit{ .term = before.term, .index = before.applied_index + 1, .bytes = close, .previous = previous, .kind = .close };
+                challenge = ActivationControl.splitBarrierChallenge(digest, record.value.logical_digest);
+                try self.applyStatementBarrier(a, group, before, apply, challenge, permit, deadline);
+                ready = try verifier.splitReady(timeline.lineage, record.value.bounds, binding);
+            }
         } else |err| {
             if (err != error.MissingTimelineBaseline or fence.statement_timeline != null) return err;
             _ = try verifier.predecessor();
@@ -15074,7 +15127,7 @@ pub const DataServer = struct {
         if (!std.meta.eql(placement, try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner))
             return error.InvalidTimelineOwner;
         if (platform_time.monotonicNs() >= deadline) return error.Timeout;
-        return ActivationControl.OwnerProof.signPhase(digest, table_id, group, placement, binding.root, before.term, signer, drain);
+        return ActivationControl.OwnerProof.signPhase(challenge, table_id, group, placement, binding.root, before.term, signer, ready);
     }
 
     fn receiveStatementSuccessor(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, digest: [32]u8, deadline: u64) anyerror!ActivationControl.Split.Installed {
@@ -15146,11 +15199,118 @@ pub const DataServer = struct {
         };
     }
 
+    fn inspectStatementCopy(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, nonce: [32]u8, deadline: u64) anyerror!ActivationControl.Split.CopyProof {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (!statementProtocolReady()) return error.UnsupportedRaftBatchProtocolVersion;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const request = antfly.public_api.operation.RequestContext{ .deadline_ns = deadline };
+        try request.ensureActive();
+        var stage: []const u8 = "capture";
+        errdefer {
+            if (comptime @hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0) {
+                if (!std.mem.eql(u8, stage, "capture"))
+                    std.log.warn("statement copy inspection deferred group={d} stage={s}", .{ group, stage });
+            }
+        }
+
+        const before = try self.captureStatementProof(group, deadline);
+        stage = "barrier";
+        const apply = try self.readTransactionBarrier(group, deadline);
+        const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+        if (apply.kernel_owner_source != owner) return error.InvalidTimelineOwner;
+        stage = "preflight";
+        const preflight = try self.preflightStatementInstall(a, group, deadline);
+        {
+            if (!try statementLock(&self.data_raft_mutex, deadline)) return error.ReadUnavailable;
+            defer self.data_raft_mutex.unlock();
+            _ = try self.statementBarrierLocked(group, before);
+            const status = self.data_raft.?.host.http_host.host.raftStatus(group) orelse return error.NotLeader;
+            if (!preflight.admitsStatementInstall(dataRaftConfStateFingerprint(status.conf_state))) return error.UnsupportedRaftBatchProtocolVersion;
+        }
+        stage = "floor";
+        const store = apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+        if (try store.raftBatchProtocolVersionForRequest(group) < @import("../common/data_raft_protocol.zig").statement_v1_batch_floor)
+            return error.NativeSnapshotRequired;
+        stage = "placement";
+        const placement = try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner;
+        stage = "catalog";
+        var snapshot = (try self.status_source.linearizableSnapshot(request)) orelse return error.MetadataSnapshotUnavailable;
+        defer self.status_source.freeAdminSnapshot(&snapshot);
+        if (snapshot.peer_view or snapshot.planning_view) return error.InvalidTableTransitionFence;
+        const definition = findTableById(snapshot.tables, table_id) orelse return error.InvalidTableTransitionFence;
+        if (definition.statement_timeline == null or definition.storage.engine != .local or !std.mem.eql(u8, definition.name, table))
+            return error.InvalidTableTransitionFence;
+        const row = for (snapshot.split_transitions) |candidate| {
+            if (candidate.table_contract.table_id == table_id and candidate.phase == .replay_deltas and
+                (candidate.source_group_id == group or candidate.destination_group_id == group)) break candidate;
+        } else return error.InvalidTableTransitionFence;
+        const contract = row.table_contract;
+        if (!std.mem.eql(u8, contract.table_name, table)) return error.InvalidTableTransitionFence;
+        const Proof = ActivationControl.Split.CopyProof;
+        const challenge = try Proof.challengeFor(nonce, row);
+        const child = row.destination_group_id == group;
+        stage = "descriptor";
+        var desc = if (child) try owner.loadSplitDestinationDescriptor(a, group, contract, definition.storage) else try owner.loadDescriptorWithDeadline(a, group, table, owner.catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs()));
+        defer desc.deinit(a);
+        var verifier = owner.statementVerifier(group, table, desc, deadline);
+        var primary: u128 = undefined;
+        const sequence = if (child) child_copy: {
+            verifier.split_io = if (self.write_source.backend_runtime) |runtime| runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable else std.Options.debug_io;
+            stage = "import";
+            const imported = try verifier.importedCopy(row);
+            primary = imported.binding.root;
+            break :child_copy imported.sequence;
+        } else source_copy: {
+            stage = "source";
+            const binding = try verifier.statementBinding();
+            if (!binding.namespace.eql(.{ .table_id = table_id, .shard_id = contract.source_identity.shard_id, .range_id = contract.source_identity.range_id }))
+                return error.InvalidTimelineOwner;
+            primary = binding.root;
+            var source = try store.observeSplitControl(a, group);
+            defer source.deinit(a);
+            const state = source.state orelse return error.SplitBootstrapIncomplete;
+            const ack = source.acknowledgement orelse return error.SplitBootstrapIncomplete;
+            try SplitSourcePolicy.validateObservation(state, row.transition_id, row.attempt_epoch, row.destination_group_id);
+            if (state.phase != .splitting or !std.mem.eql(u8, state.split_key, row.split_key.?) or
+                !std.mem.eql(u8, state.original_range_end, row.source_range_end orelse "") or
+                ack.transition_id != row.transition_id or ack.attempt_epoch != row.attempt_epoch or
+                ack.destination_group_id != row.destination_group_id or ack.delta_sequence != source.delta_sequence) return error.SplitBootstrapIncomplete;
+            break :source_copy source.delta_sequence;
+        };
+        const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
+        stage = "signer";
+        const signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        if (!std.meta.eql(placement, try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner))
+            return error.InvalidTimelineOwner;
+        try request.ensureActive();
+        return Proof.sign(if (child) .destination else .source, sequence, challenge, table_id, group, placement, primary, before.term, signer);
+    }
+
     const LocalInstallation = struct {
         fn deliverSplit(ptr: *anyopaque, node: u64, term: u64, table: []const u8, id: u64, group: u64, decision: [32]u8, request: antfly.public_api.operation.RequestContext) anyerror!?ActivationControl.Split.Installed {
             const server: *DataServer = @ptrCast(@alignCast(ptr));
             if (server.store_registration == null or server.store_registration.?.node_id != node) return null;
             return try server.installLocalStatementSplit(term, table, id, group, decision, request);
+        }
+
+        fn inspectBarrier(ptr: *anyopaque, node: u64, group: u64, table: []const u8, table_id: u64, nonce: [32]u8, deadline: u64) !?ActivationControl.OwnerProof {
+            const server: *DataServer = @ptrCast(@alignCast(ptr));
+            if (server.store_registration == null or server.store_registration.?.node_id != node) return null;
+            return inspectStatementBarrier(ptr, server.alloc, group, table, table_id, nonce, deadline) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return null,
+            };
+        }
+
+        fn inspectCopy(ptr: *anyopaque, node: u64, group: u64, table: []const u8, table_id: u64, nonce: [32]u8, deadline: u64) !?ActivationControl.Split.CopyProof {
+            const server: *DataServer = @ptrCast(@alignCast(ptr));
+            if (server.store_registration == null or server.store_registration.?.node_id != node) return null;
+            return inspectStatementCopy(ptr, server.alloc, group, table, table_id, nonce, deadline) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return null,
+            };
         }
 
         fn inspect(ptr: *anyopaque, node: u64, group: u64, table: []const u8, table_id: u64, challenge: [32]u8, deadline: u64, drain: bool) !?ActivationControl.OwnerProof {
@@ -15441,6 +15601,35 @@ pub const DataServer = struct {
         if (try self.readTransactionBarrier(group, deadline) != apply) return error.NotLeader;
     }
 
+    fn barrierAuthority(self: *DataServer, a: std.mem.Allocator, input: antfly.metadata_http_routes.StatementPreparationRequest, request: antfly.public_api.operation.RequestContext) !antfly.metadata_http_routes.StatementBarrierGrant {
+        if (self.metadata_http_service) |svc| {
+            if (svc.statementLeaderTerm(request)) |term| {
+                return svc.statementBarrierGrant(a, term, input, request);
+            } else |err| if (err != error.NotLeader) return err;
+        }
+        const source = self.remote_metadata orelse return error.MissingMetadataApi;
+        const until = try RemoteMetadataSource.requestDeadlineOnClock(request, source.awakeNs(), remote_metadata_linearizable_snapshot_timeout_ns);
+        const budget = antfly.metadata_http_client.RequestBudget{ .deadline_ns = until, .io = source.io };
+        var last_error: anyerror = error.MissingMetadataApi;
+        for (0..source.base_uris.len) |attempt| {
+            try request.ensureActive();
+            const index = source.metadataApiIndexForAttempt(attempt);
+            var client = source.metadataClient(a);
+            const grant = client.fetchStatementBarrier(source.base_uris[index], input, budget) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.InvalidTableTransitionFence => return err,
+                else => {
+                    last_error = err;
+                    continue;
+                },
+            };
+            try source.acceptMetadataIdentityWithBudget(grant.metadata_group, grant.incarnation, budget);
+            try request.ensureActive();
+            source.noteMetadataAuthoritySuccess(index);
+            return grant;
+        }
+        return last_error;
+    }
+
     fn sourceStepAuthority(self: *DataServer, a: std.mem.Allocator, input: antfly.metadata_http_routes.StatementPreparationRequest, request: antfly.public_api.operation.RequestContext) !antfly.metadata_http_routes.StatementSourceGrant {
         if (self.metadata_http_service) |svc| {
             if (svc.statementLeaderTerm(request)) |term| {
@@ -15515,7 +15704,8 @@ pub const DataServer = struct {
         if (observed.applied_index != before.applied_index or !std.meta.eql(head.position, point.position) or point.seal != null or head.seal != null or
             !std.meta.eql(observed.statement_target orelse return error.InvalidTimelineOwner, digest)) return error.ReadUnavailable;
         const close = try entries.encode(a, target, .{ .close = point.closed }, null);
-        const control = entries.SourceControl{ .transition = transition, .attempt = attempt, .destination = destination, .prior = grant.activation, .boundary = boundary, .sequence = sequence, .kind = switch (kind) {
+        const original = if (kind == .prepare) try store.currentRange(a, group) else null;
+        const control = entries.SourceControl{ .original = if (original) |r| .{ .start = r.start, .end = r.end } else null, .transition = transition, .attempt = attempt, .destination = destination, .prior = grant.activation, .boundary = boundary, .sequence = sequence, .kind = switch (kind) {
             .start => .start,
             .prepare => .prepare,
             .acknowledge => .acknowledge,
@@ -15667,6 +15857,7 @@ pub const DataServer = struct {
                 .prior = prior.logicalDigest(),
                 .boundary = if (early) authorization.aborting.boundary else authorization.frozen.split.boundary,
                 .allow_unprepared = early,
+                .original = if (early) .{ .start = authorization.aborting.start, .end = authorization.aborting.end } else null,
             }).encode(a, inner) else inner;
             if (source_abort or point.seal != null or sealing)
                 try store.checkStatementHandoff(group, before.term, before.applied_index + 1, encoded);
@@ -20515,7 +20706,7 @@ pub const DataServer = struct {
             .{ RaftTableApplyStateMachine.read_barrier_context_prefix, apply_sm.read_barriers.incarnation, request_id },
         );
 
-        lockAtomic(&self.data_raft_mutex);
+        if (!try statementLock(&self.data_raft_mutex, deadline_ns)) return error.ReadUnavailable;
         if (!raft.host.http_host.host.isLocalLeader(group_id)) {
             self.data_raft_mutex.unlock();
             return error.LeaderUnavailable;
@@ -21114,6 +21305,13 @@ pub const DataServer = struct {
         if (req.context_dependency != null) return @import("../common/data_raft_protocol.zig").batch_context_dependency_protocol_version;
         if (req.merge_checkpoint) |checkpoint| if (checkpoint.kind == .qualify_cutover)
             return @import("../common/data_raft_protocol.zig").batch_merge_cutover_receipt_protocol_version;
+        // Establish the hidden group's durable floor with the first
+        // replicated destination checkpoint. Copy inspection is read-only
+        // and cannot install a missing floor on behalf of a future owner.
+        if (req.split_checkpoint) |checkpoint| {
+            if (checkpoint.kind == .destination_begin or checkpoint.kind == .destination_complete)
+                return @import("../common/data_raft_protocol.zig").batch_split_destination_protocol_version;
+        }
         if (req.split_checkpoint) |checkpoint| if (checkpoint.history_policy != null)
             return @import("../common/data_raft_protocol.zig").batch_split_history_seed_protocol_version;
         if (req.merge_source_transition) |transition| if (transition.kind == .finalize)
@@ -25893,17 +26091,12 @@ pub const DataServer = struct {
                     var arena = std.heap.ArenaAllocator.init(a);
                     defer arena.deinit();
                     const scratch = arena.allocator();
-                    const writes = try scratch.alloc(antfly.db.types.BatchWrite, delta.writes.len);
-                    for (writes, delta.writes) |*write, row| {
-                        write.* = .{ .key = try decodeSplitDeltaDocumentKeyAlloc(scratch, row.key), .value = row.value };
-                    }
-                    const deletes = try scratch.alloc([]const u8, delta.deletes.len);
-                    for (deletes, delta.deletes) |*key, raw| key.* = try decodeSplitDeltaDocumentKeyAlloc(scratch, raw);
+                    const rows = try splitDestinationRows(scratch, delta, self.record.split_key orelse return error.TopologyChanged, self.record.source_range_end orelse "");
                     var scope = binding;
                     scope.operation = .delta;
                     scope.sequence = delta.sequence;
                     scope.previous_sequence = cursor;
-                    try self.send(.{ .table = self.record.table_contract.table_name, .catalog = self.identity, .replication = scope, .writes = writes, .deletes = deletes });
+                    try self.send(.{ .table = self.record.table_contract.table_name, .catalog = self.identity, .replication = scope, .writes = rows.writes, .deletes = rows.deletes });
                     cursor = delta.sequence;
                 }
                 if (cursor == page.through) {
@@ -26352,12 +26545,20 @@ pub const DataServer = struct {
             destination_group_id,
             handoff.base_delta_sequence,
         });
+        // START creates an empty, attempt-scoped delta log. On a
+        // statement route every later mutation is retained until the
+        // ordered terminal step. Always restart the hidden copy at this
+        // same baseline, even when a new leader has a newer projection.
+        // Only sparse replay may acknowledge a higher cursor. Otherwise
+        // an interrupted page copy could skip a delete or a changed row.
+        const ordered_copy = statementProtocolReady() and (try source_store.observeMergeMembership(work_alloc, source_group_id)).installed();
+        const baseline: u64 = if (ordered_copy) 0 else handoff.base_delta_sequence;
         const replication = try self.splitReplicationContext(
             transition_id,
             attempt_epoch,
             source_group_id,
             destination_group_id,
-            handoff.base_delta_sequence,
+            baseline,
             table_contract,
         );
 
@@ -26365,6 +26566,7 @@ pub const DataServer = struct {
         defer integrity_arena.deinit();
         var integrity_manifest: ?IntegrityHandoff.Manifest = null;
         if (try transitionHasCoordinatedConstraints(work_alloc, table_contract)) {
+            if (ordered_copy) return error.InvalidTableTransitionFence;
             phase = "source integrity fence";
             const source_fence = try self.ensureRelationalSplitFence(source_group_id, destination_group_id, transition_id, attempt_epoch, .split_source, table_contract);
             phase = "destination integrity fence";
@@ -26373,7 +26575,7 @@ pub const DataServer = struct {
             {
                 var source_db = try self.leaseReplicatedTransitionOwner(source_group_id, table_contract, .source, .exact);
                 defer source_db.release();
-                integrity_manifest = try source_db.relationalHandoffManifest(integrity_arena.allocator(), source_fence, destination_fence, handoff.byte_range.start, handoff.byte_range.end, handoff.base_delta_sequence);
+                integrity_manifest = try source_db.relationalHandoffManifest(integrity_arena.allocator(), source_fence, destination_fence, handoff.byte_range.start, handoff.byte_range.end, baseline);
             }
             phase = "destination integrity transfer begin";
             try self.proposeRaftBatchGroup(work_alloc, destination_group_id, table_contract.table_name, .{ .relational_topology = .{ .action = .transfer, .fence = destination_fence, .transfer = .{ .begin = integrity_manifest.? } } }, .{ .discovery = .cached });
@@ -26415,7 +26617,7 @@ pub const DataServer = struct {
             table_contract.table_name,
             replication,
             .{ .start = handoff.byte_range.start, .end = handoff.byte_range.end },
-            handoff.base_delta_sequence,
+            baseline,
             .destination_begin,
             .catalog,
             null,
@@ -26470,7 +26672,7 @@ pub const DataServer = struct {
             table_contract.table_name,
             replication,
             .{ .start = handoff.byte_range.start, .end = handoff.byte_range.end },
-            handoff.base_delta_sequence,
+            baseline,
             .destination_complete,
             .cached,
             history_policy,
@@ -26482,7 +26684,7 @@ pub const DataServer = struct {
             destination_group_id,
             table_contract.table_name,
             replication,
-            handoff.base_delta_sequence,
+            baseline,
         );
     }
 
@@ -26668,26 +26870,9 @@ pub const DataServer = struct {
             if (delta_items.len == 0) return error.SplitReplicationSequenceGap;
             for (delta_items) |delta| {
                 try self.requireReplicatedTransitionActionActive(source_group_id);
-                var writes = std.ArrayListUnmanaged(antfly.db.types.BatchWrite).empty;
-                defer writes.deinit(work_alloc);
-                var deletes = std.ArrayListUnmanaged([]const u8).empty;
-                defer {
-                    for (deletes.items) |key| work_alloc.free(@constCast(key));
-                    deletes.deinit(work_alloc);
-                }
-                var owned_write_keys = std.ArrayListUnmanaged([]u8).empty;
-                defer {
-                    for (owned_write_keys.items) |key| work_alloc.free(key);
-                    owned_write_keys.deinit(work_alloc);
-                }
-                for (delta.writes) |write| {
-                    const key = try decodeSplitDeltaDocumentKeyAlloc(work_alloc, write.key);
-                    try owned_write_keys.append(work_alloc, key);
-                    try writes.append(work_alloc, .{ .key = key, .value = write.value });
-                }
-                for (delta.deletes) |raw_key| {
-                    try deletes.append(work_alloc, try decodeSplitDeltaDocumentKeyAlloc(work_alloc, raw_key));
-                }
+                var arena = std.heap.ArenaAllocator.init(work_alloc);
+                defer arena.deinit();
+                const rows = try splitDestinationRows(arena.allocator(), delta, source_state.split_key, source_state.original_range_end);
                 var delta_replication = replication;
                 delta_replication.operation = .delta;
                 delta_replication.sequence = delta.sequence;
@@ -26696,8 +26881,8 @@ pub const DataServer = struct {
                 // keeps gap detection exact instead of making a missing mutation
                 // indistinguishable from an intentionally empty source delta.
                 try self.replicateSplitDestinationBatch(destination_group_id, table_contract.table_name, delta_replication, .{
-                    .writes = writes.items,
-                    .deletes = deletes.items,
+                    .writes = rows.writes,
+                    .deletes = rows.deletes,
                     .sync_level = .write,
                 }, destination_discovery);
                 destination_discovery = .cached;
@@ -50779,6 +50964,47 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 15), indexRepairFallbackAdvance(1, 16, 15, 0));
             try std.testing.expectEqual(@as(usize, 16), indexRepairFallbackAdvance(0, 16, 16, 0));
             try std.testing.expectEqual(@as(usize, 8), indexRepairFallbackAdvance(2, 16, 3, 8));
+        }
+
+        test "data runtime split replay requires the destination floor before copy verification" {
+            const required = @import("../common/data_raft_protocol.zig").batch_split_destination_protocol_version;
+            for ([_]antfly.db.types.SplitReplicationCheckpoint.Kind{ .destination_begin, .destination_complete }) |kind| {
+                const actual = try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, .{
+                    .split_checkpoint = .{
+                        .kind = kind,
+                        .transition_id = 1,
+                        .attempt_epoch = 1,
+                        .source_group_id = 23,
+                        .destination_group_id = 42,
+                        .range_start = "m",
+                        .delta_sequence = 0,
+                    },
+                });
+                try std.testing.expect(actual >= required);
+            }
+        }
+
+        test "data runtime split replay filters both mutations and preserves empty barriers" {
+            var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer scratch.deinit();
+            const a = scratch.allocator();
+            const left = try antfly.internal_keys.documentKeyAlloc(a, "g:23:a");
+            const boundary = try antfly.internal_keys.documentKeyAlloc(a, "g:23:m");
+            const upper = try antfly.internal_keys.documentKeyAlloc(a, "g:23:z");
+            const writes = [_]struct { key: []const u8, value: []const u8 }{
+                .{ .key = left, .value = "left" },
+                .{ .key = boundary, .value = "right" },
+                .{ .key = upper, .value = "outside" },
+            };
+            const deletes = [_][]const u8{ left, boundary, upper };
+            const delta = .{ .writes = &writes, .deletes = &deletes };
+            const child = try splitDestinationRows(a, delta, "m", "z");
+            try std.testing.expectEqual(1, child.writes.len);
+            try std.testing.expectEqualStrings("m", child.writes[0].key);
+            try std.testing.expectEqual(1, child.deletes.len);
+            try std.testing.expectEqualStrings("m", child.deletes[0]);
+            const empty = try splitDestinationRows(a, delta, "zz", "");
+            try std.testing.expectEqual(0, empty.writes.len + empty.deletes.len);
         }
 
         test "data runtime replicated split policy is identity and phase aware" {

@@ -876,10 +876,23 @@ pub const RaftApplyStore = struct {
         defer freeEntryMetadata(a, decoded);
         if (source_control) {
             const effect = decoded.statement_effect orelse return error.InvalidTimelinePosition;
-            if (effect.index != entry.index or effect.term != entry.term or decoded.statement_seal != null or
-                decoded.operations.len != 1) return error.InvalidTimelineRecord;
-            switch (decoded.operations[0]) {
-                .rollback_split, .prepare_split, .start_split, .acknowledge_split => {},
+            if (effect.index != entry.index or effect.term != entry.term or decoded.statement_seal != null) return error.InvalidTimelineRecord;
+            // The prefix fold can restore a missing raw projection from
+            // the installed route before its first PREPARE or cancellation.
+            // This is still a single source action, with no row mutations.
+            switch (decoded.operations.len) {
+                1 => switch (decoded.operations[0]) {
+                    .rollback_split, .prepare_split, .start_split, .acknowledge_split => {},
+                    else => return error.InvalidTimelineRecord,
+                },
+                2 => {
+                    if (decoded.operations[0] != .set_range) return error.InvalidTimelineRecord;
+                    switch (decoded.operations[1]) {
+                        .prepare_split => {},
+                        .rollback_split => |step| if (!step.statement_cancel or !step.allow_unprepared) return error.InvalidTimelineRecord,
+                        else => return error.InvalidTimelineRecord,
+                    }
+                },
                 else => return error.InvalidTimelineRecord,
             }
             return;
@@ -3159,8 +3172,7 @@ pub const RaftApplyStore = struct {
                         if (stamped.source) |step| {
                             if (!std.meta.eql(step.prior, record.logical_digest)) return error.InvalidTimelineOwner;
                             if (operations.items.len != 0 or invalidate_projection) return error.SplitSourceProjectionNotReady;
-                            try operations.ensureUnusedCapacity(alloc, 1);
-                            operations.appendAssumeCapacity(try shard_state_store.statementSourceOperation(owner.store, alloc, owner.group, step, record.bounds, stamped.seal != null));
+                            try shard_state_store.appendStatementSourceOperations(owner.store, alloc, owner.group, step, record.bounds, stamped.seal != null, &operations);
                         }
                         if (stamped.seal) |cmd| {
                             if (!std.meta.eql(cmd.prior_cut, record.logical_digest) or !std.meta.eql(cmd.seal.bounds, record.bounds))
@@ -4702,6 +4714,19 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
         // Source steps, like seals, must see the exact preceding raw
         // prefix even if Raft delivers the entire suffix together.
         var control = ordered.SourceControl{ .transition = 77, .attempt = 1, .destination = 92, .prior = route.logical_digest, .boundary = "A\x00\xff", .kind = .prepare };
+        // A source can be asked to retire without any projection work.
+        // Preflight the same envelope the followers will replay.
+        var abort_control = control;
+        abort_control.kind = .rollback;
+        abort_control.allow_unprepared = true;
+        abort_control.original = .{ .start = "", .end = "" };
+        const early_cancel = try abort_control.encode(alloc, source_close);
+        defer alloc.free(early_cancel);
+        try reopened.checkStatementHandoff(alloc, 91, 3, 36, early_cancel);
+        abort_control.original = .{ .start = "", .end = "z" };
+        const bad_cancel = try abort_control.encode(alloc, source_close);
+        defer alloc.free(bad_cancel);
+        try std.testing.expectError(error.InvalidTimelineOwner, reopened.checkStatementHandoff(alloc, 91, 3, 36, bad_cancel));
         const begin_copy = try control.encode(alloc, source_close);
         defer alloc.free(begin_copy);
         try reopened.checkStatementHandoff(alloc, 91, 3, 36, begin_copy);

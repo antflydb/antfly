@@ -480,14 +480,29 @@ pub const MetadataHttpClient = struct {
         };
     }
 
-    /// The caller owns decision bytes allocated by self.alloc. Accept
-    /// only the exact committed cut and its matching frozen parent.
+    /// Confirm the exact active drain round after sampling the data prefix.
+    pub fn fetchStatementBarrier(self: *MetadataHttpClient, base_uri: []const u8, input: routes.StatementPreparationRequest, budget: RequestBudget) !routes.StatementBarrierGrant {
+        if (self.internal_service == null) return error.Unauthorized;
+        try ensureRoutingBudget(budget);
+        try input.validate();
+        const round = input.barrier_round orelse return error.InvalidTableTransitionFence;
+        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
+        defer self.alloc.free(body);
+        var reply = try self.fetchCatalogReadAt(routes.StatementBarrierGrant, base_uri, .POST, routes.Routes.internal_statement_preparation, body, budget);
+        defer reply.deinit();
+        const grant = reply.value;
+        if (grant.receiver != input.split_receiver.? or !std.meta.eql(grant.round, round) or
+            !std.meta.eql(grant.activation, input.digest)) return error.InvalidTableTransitionFence;
+        try ensureRoutingBudget(budget);
+        return grant;
+    }
+
     pub fn fetchStatementSource(self: *MetadataHttpClient, base_uri: []const u8, input: routes.StatementPreparationRequest, budget: RequestBudget) !routes.StatementSourceGrant {
         if (self.internal_service == null) return error.Unauthorized;
         try ensureRoutingBudget(budget);
         try input.validate();
         const step = input.source_step orelse return error.InvalidTableTransitionFence;
-        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{});
+        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
         defer self.alloc.free(body);
         var reply = try self.fetchCatalogReadAt(routes.StatementSourceGrant, base_uri, .POST, routes.Routes.internal_statement_preparation, body, budget);
         defer reply.deinit();
@@ -504,7 +519,7 @@ pub const MetadataHttpClient = struct {
         try ensureRoutingBudget(budget);
         const input = routes.StatementPreparationRequest{ .table = table, .name = name, .digest = digest, .split_receiver = group, .parent = if (retire) .retire else .freeze };
         try input.validate();
-        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{});
+        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
         defer self.alloc.free(body);
         var reply = try self.fetchCatalogReadAt(routes.StatementParentReply, base_uri, .POST, routes.Routes.internal_statement_preparation, body, budget);
         defer reply.deinit();
@@ -522,7 +537,7 @@ pub const MetadataHttpClient = struct {
         try ensureRoutingBudget(budget);
         const input = routes.StatementPreparationRequest{ .table = table, .name = name, .digest = digest, .split_receiver = group };
         try input.validate();
-        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{});
+        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
         defer self.alloc.free(body);
         var reply = try self.fetchCatalogReadAt(routes.StatementSplitReply, base_uri, .POST, routes.Routes.internal_statement_preparation, body, budget);
         defer reply.deinit();

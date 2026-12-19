@@ -31,6 +31,14 @@ pub const StatementSourceStep = struct {
     }
 };
 
+pub const StatementBarrierGrant = struct {
+    metadata_group: u64,
+    incarnation: [32]u8,
+    round: [32]u8,
+    receiver: u64,
+    activation: [32]u8,
+};
+
 pub const StatementSourceGrant = struct {
     metadata_group: u64,
     incarnation: [32]u8,
@@ -48,8 +56,13 @@ pub const StatementPreparationRequest = struct {
     split_receiver: ?u64 = null,
     parent: ?enum { freeze, retire } = null,
     source_step: ?StatementSourceStep = null,
+    barrier_round: ?[32]u8 = null,
 
     pub fn validate(self: @This()) !void {
+        if (self.barrier_round) |round| {
+            if (self.parent != null or self.source_step != null or self.split_receiver == null or
+                std.mem.allEqual(u8, &round, 0) or std.mem.allEqual(u8, &self.digest, 0)) return error.InvalidTableTransitionFence;
+        }
         if (self.source_step) |step| {
             if (self.parent != null or self.split_receiver == null or self.split_receiver == step.destination or
                 step.transition == 0 or step.attempt == 0 or step.destination == 0 or std.mem.allEqual(u8, &self.digest, 0))

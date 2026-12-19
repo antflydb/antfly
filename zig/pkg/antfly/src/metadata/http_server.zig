@@ -294,6 +294,7 @@ pub const AdminSource = struct {
         ensure_schema_reader_readiness: ?*const fn (ptr: *anyopaque, request: operation.RequestContext) anyerror!metadata_api.StoreDecoderReadiness = null,
         linearizable_snapshot: ?*const fn (ptr: *anyopaque, request: operation.RequestContext) anyerror!metadata_api.AdminSnapshot = null,
         provisioning_snapshot: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, node_id: u64) anyerror!@import("restore_staging.zig").ProvisioningSnapshot = null,
+        statement_barrier: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementBarrierGrant = null,
         statement_source: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementSourceGrant = null,
         statement_parent: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementParentReply = null,
         statement_split_delivery: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementSplitReply = null,
@@ -830,6 +831,7 @@ pub const AdminSource = struct {
                 .admin_snapshot = metadataHttpServiceAdminSnapshot,
                 .provisioning_snapshot = metadataHttpServiceProvisioningSnapshot,
                 .statement_preparation = metadataHttpServiceStatementPreparation,
+                .statement_barrier = metadataHttpServiceStatementBarrier,
                 .statement_source = metadataHttpServiceStatementSource,
                 .statement_parent = metadataHttpServiceStatementParent,
                 .statement_split_delivery = metadataHttpServiceStatementSplitDelivery,
@@ -1061,6 +1063,10 @@ pub const AdminSource = struct {
         return captureRestoreStagingAuthority(service.MetadataService, svc, alloc, request, input);
     }
 
+    fn metadataHttpServiceStatementBarrier(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementBarrierGrant {
+        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+        return svc.statementBarrierGrant(alloc, try svc.statementLeaderTerm(request), input, request);
+    }
     fn metadataHttpServiceStatementSource(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementSourceGrant {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         return svc.statementSourceGrant(alloc, try svc.statementLeaderTerm(request), input, request);
@@ -2993,6 +2999,16 @@ pub const MetadataHttpServer = struct {
         var scratch = std.heap.ArenaAllocator.init(ctx.allocator);
         defer scratch.deinit();
         const request = requestContext(ctx);
+        if (parsed.value.barrier_round != null) {
+            const lookup = self.source.vtable.statement_barrier orelse return ctx.status(503).text("split barrier unavailable");
+            const reply = lookup(self.source.ptr, scratch.allocator(), request, parsed.value) catch |err| switch (err) {
+                error.InvalidTableTransitionFence, error.InvalidTimelineOwner => return ctx.status(409).text("split barrier changed"),
+                else => return metadataReadError(ctx, err),
+            };
+            try ctx.setHeader("Cache-Control", "no-store");
+            request.ensureActive() catch |err| return metadataReadError(ctx, err);
+            return ctx.json(reply);
+        }
         if (parsed.value.source_step != null) {
             const lookup = self.source.vtable.statement_source orelse return ctx.status(503).text("split source unavailable");
             const reply = lookup(self.source.ptr, scratch.allocator(), request, parsed.value) catch |err| switch (err) {

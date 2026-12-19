@@ -15663,6 +15663,39 @@ test "metadata raft apply store statement frontier decoder floor is strict and i
     try std.testing.expectError(error.InvalidMetadataIncarnation, decodeMetadataIncarnationRecord(&fixture));
 }
 
+test "metadata raft apply store statement frontier retains split capability on delayed numeric activation" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/activation", .{tmp.sub_path});
+    defer a.free(root);
+    const group = group_ids.main_metadata_group_id;
+    const incarnation = "0123456789abcdef0123456789abcdef".*;
+    var store = try RaftApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = incarnation });
+    var activation = topology_protocol.Activation{ .incarnation = incarnation, .version = topology_protocol.current_version, .member_count = 3, .membership_fingerprint = @splat(7), .statement_split_v5 = true };
+    // Save a valid numeric-only cut for the very same voter set.
+    var numeric = activation;
+    numeric.statement_split_v5 = false;
+    const legacy = try std.json.Stringify.valueAlloc(a, numeric, .{});
+    defer a.free(legacy);
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = legacy });
+    const snapshot = try store.snapshotBuilder().buildSnapshot(a, group);
+    defer a.free(snapshot);
+    for (0..3) |i| {
+        activation.statement_split_v5 = i == 0;
+        if (i == 2) activation.membership_fingerprint[0] ^= 1;
+        const encoded = try std.json.Stringify.valueAlloc(a, activation, .{});
+        defer a.free(encoded);
+        try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = encoded });
+        if (i == 1) {
+            try std.testing.expectError(error.InvalidMetadataSnapshot, RaftApplyStore.installSnapshotFromRaft(&store, a, group, 10, snapshot));
+        }
+        try std.testing.expectEqual(i != 2, (try store.topologyActivation(group)).?.statement_split_v5);
+    }
+}
+
 test "metadata raft apply store statement frontier rejects stale proposals and survives cold open" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -15889,6 +15922,9 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
     try std.testing.expectEqual(@as(?u64, 2), observed.checkpoint);
     try std.testing.expectEqualDeep(incarnation, observed.incarnation.?);
     try std.testing.expect(observed.activated);
+    try std.testing.expect(!observed.requires_timeline and !observed.requires_split);
+    var gate = FrontierAdmission{};
+    _ = try gate.bind(&replica, group);
     try std.testing.expect(try replica.getStatementFrontier(a, group, 9) == null);
     try std.testing.expect(try replica.statementBase(group, incarnation, 9, &.{ 301, 302 }, &ranges, .{}) != null);
     var active_table = table;
@@ -15919,6 +15955,14 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
     try replica.applyStandaloneCommand(group, decoded_prepare);
     try replica.applyStandaloneCommand(group, decoded_prepare);
     try std.testing.expect(try replica.statementBase(group, incarnation, 9, &.{ 301, 302 }, &ranges, .{}) == null);
+    const prepared_status = try replica.statementProtocol(group, .{});
+    try std.testing.expect(prepared_status.requires_timeline);
+    if (!@import("../api.zig").timeline_decoder_ready) {
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, gate.bind(&replica, group));
+        var cold_gate = FrontierAdmission{};
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, cold_gate.bind(&replica, group));
+        try std.testing.expectEqual(null, cold_gate.group_id);
+    }
     const prepared = try replica.snapshotBuilder().buildSnapshot(a, group);
     defer a.free(prepared);
     try std.testing.expect(try reopened.snapshotBuilder().installSnapshot(a, group, 7, prepared));
@@ -35676,6 +35720,8 @@ pub const RaftApplyStore = struct {
             .checkpoint = checkpoint,
             .incarnation = if (identity) |id| id.incarnation else null,
             .activated = if (identity) |id| id.statement_frontier else false,
+            .requires_timeline = if (identity) |id| id.statement_timeline else false,
+            .requires_split = if (identity) |id| id.statement_split else false,
         };
         if (identity == null and checkpoint == null) {
             if (requireEmptyProjectionTxn(&txn, group)) |_| {
@@ -40328,6 +40374,16 @@ pub const RaftApplyStore = struct {
         try validateSnapshotForInstall(alloc, group_id, rows, null, &incoming_timelines);
         var floor_buf: [160]u8 = undefined;
         const floor_key = try metadataIncarnationKeyForGroup(&floor_buf, group_id);
+        var capability_buf: [160]u8 = undefined;
+        const capability_key = try topologyActivationKeyForGroup(&capability_buf, group_id);
+        const incoming_activation: ?topology_protocol.Activation = for (rows) |row| {
+            if (std.mem.eql(u8, row.key, capability_key)) {
+                if (row.value.len > topology_protocol.max_activation_bytes) return error.InvalidMetadataSnapshot;
+                var decoded = std.json.parseFromSlice(topology_protocol.Activation, alloc, row.value, .{}) catch return error.InvalidMetadataSnapshot;
+                defer decoded.deinit();
+                break decoded.value;
+            }
+        } else null;
         const incoming_floor = for (rows) |row| {
             if (std.mem.eql(u8, row.key, floor_key))
                 break (decodeMetadataIncarnationRecord(row.value) catch return error.InvalidMetadataSnapshot).decoderFloor();
@@ -40383,6 +40439,16 @@ pub const RaftApplyStore = struct {
             defer read_txn.abort();
             // Preparation ran off-lock. Another install/apply may have won.
             if (try snapshotInstallAlreadyAppliedTxn(&read_txn, group_id, install_cut, history)) return;
+            if (try stagingGet(&read_txn, capability_key)) |raw| {
+                var prior = try std.json.parseFromSlice(topology_protocol.Activation, alloc, raw, .{});
+                defer prior.deinit();
+                if (prior.value.statement_split_v5) {
+                    const current = incoming_activation orelse return error.InvalidMetadataSnapshot;
+                    if (std.meta.eql(current.incarnation, prior.value.incarnation) and current.member_count == prior.value.member_count and
+                        std.meta.eql(current.membership_fingerprint, prior.value.membership_fingerprint) and !current.satisfies(prior.value))
+                        return error.InvalidMetadataSnapshot;
+                }
+            }
             if (try stagingGet(&read_txn, floor_key)) |previous| {
                 if ((try decodeMetadataIncarnationRecord(previous)).decoderFloor() > incoming_floor)
                     return error.InvalidMetadataSnapshot;
@@ -43385,7 +43451,7 @@ pub const RaftApplyStore = struct {
                 if (bytes.len > topology_protocol.max_activation_bytes) return error.InvalidMetadataTransitionEncoding;
                 var parsed = try std.json.parseFromSlice(topology_protocol.Activation, self.alloc, bytes, .{});
                 defer parsed.deinit();
-                const activation = parsed.value;
+                var activation = parsed.value;
                 if (activation.version == 0 or activation.version > topology_protocol.current_version or activation.member_count == 0) return error.InvalidMetadataTransitionEncoding;
                 var key_buf: [160]u8 = undefined;
                 const incarnation_bytes = try txn.get(try metadataIncarnationKeyForGroup(&key_buf, group_id));
@@ -43393,6 +43459,14 @@ pub const RaftApplyStore = struct {
                 if (try stagingGet(txn, try topologyActivationKeyForGroup(&key_buf, group_id))) |current_raw| {
                     var current = try std.json.parseFromSlice(topology_protocol.Activation, self.alloc, current_raw, .{});
                     defer current.deinit();
+                    // A delayed numeric proposal cannot erase named support
+                    // from the same roster. Never transfer it across a change.
+                    if (current.value.statement_split_v5 and activation.satisfies(.{
+                        .version = current.value.version,
+                        .incarnation = current.value.incarnation,
+                        .member_count = current.value.member_count,
+                        .membership_fingerprint = current.value.membership_fingerprint,
+                    })) activation.statement_split_v5 = true;
                     if (std.meta.eql(current.value.incarnation, activation.incarnation) and current.value.version > activation.version) return;
                 }
                 if (try relation_reconciliation.readSourceRevision(txn, group_id) != 0 and activation.version < topology_protocol.relation_reconciliation_version) return;
@@ -43404,7 +43478,11 @@ pub const RaftApplyStore = struct {
                     const state = try relation_reconciliation.State.decode(job_bytes);
                     if (state.coverage == .constraint_names and activation.version < topology_protocol.constraint_occupancy_version) return;
                 }
-                try txn.put(try topologyActivationKeyForGroup(&key_buf, group_id), bytes);
+                if (activation.statement_split_v5 and !parsed.value.statement_split_v5) {
+                    const merged = try std.json.Stringify.valueAlloc(self.alloc, activation, .{});
+                    defer self.alloc.free(merged);
+                    try txn.put(try topologyActivationKeyForGroup(&key_buf, group_id), merged);
+                } else try txn.put(try topologyActivationKeyForGroup(&key_buf, group_id), bytes);
             },
             .apply_relation_reconciliation => |bytes| try self.applyRelationControlTxn(txn, group_id, bytes),
             .update_sql_selinux_authority => |bytes| {
@@ -58868,7 +58946,15 @@ pub const FrontierAdmission = struct {
 
     pub fn bind(self: *@This(), store: anytype, group: u64) !raft_engine.core.ProposalAdmission {
         if (self.group_id != null and self.group_id != group) return error.ConflictingMetadataAdmission;
-        try self.observe(store, group);
+        // Check the executable hosting Raft, including when the
+        // projection itself is served by an independent storage owner.
+        // The legacy frontier bit alone does not require a timeline.
+        const status = try store.statementProtocol(group, .{});
+        const api = @import("../api.zig");
+        if ((status.requires_timeline and !api.timeline_decoder_ready) or
+            (status.requires_split and !api.statement_split_decoder_ready))
+            return error.TableTopologyProtocolUpgradeRequired;
+        self.recordProtocol(status);
         self.group_id = group;
         return .{ .ptr = self, .check = checkStatementFrontierAppend };
     }
@@ -58876,7 +58962,10 @@ pub const FrontierAdmission = struct {
     pub fn observe(self: *@This(), store: anytype, group: u64) !void {
         if (self.activated.load(.acquire)) return;
         if (self.group_id != null and self.group_id != group) return;
-        const status = try store.statementProtocol(group, .{});
+        self.recordProtocol(try store.statementProtocol(group, .{}));
+    }
+
+    fn recordProtocol(self: *@This(), status: apply_contract.StatementProtocolObservation) void {
         if (status.activated) self.activated.store(true, .release);
         _ = self.checkpoint.fetchMax(status.checkpoint orelse 0, .release);
         self.unverified.store(false, .release);

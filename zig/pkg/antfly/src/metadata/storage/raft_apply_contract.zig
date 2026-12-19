@@ -434,6 +434,9 @@ pub const StatementProtocolObservation = struct {
     checkpoint: ?u64,
     incarnation: ?[32]u8,
     activated: bool,
+    // Durable decoder requirements survive retirement of the last table.
+    requires_timeline: bool = false,
+    requires_split: bool = false,
 };
 
 pub const PendingStatementPage = struct { after: u64, table: ?u64 };

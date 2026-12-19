@@ -10268,6 +10268,22 @@ pub const ProvisionedKernelOwnerSource = struct {
             return held;
         }
 
+        /// Hold the hidden mount once for both the namespace and cursor.
+        /// A descriptor swap cannot pair two different database roots.
+        pub fn importedCopy(self: StatementVerifier, row: anytype) !struct { binding: visibility.Binding, sequence: u64 } {
+            if (self.split_io == null or row.destination_group_id != self.group) return error.InvalidTimelineOwner;
+            var lease = TransitionLease{ .lease = try self.acquireOwner() };
+            defer lease.deinit();
+            const binding = (try lease.lease.owner().timelineOwner(self.table, self.group)).binding;
+            const contract = row.table_contract;
+            if (!binding.namespace.eql(.{ .table_id = contract.table_id, .shard_id = contract.target_identity.shard_id, .range_id = contract.target_identity.range_id }))
+                return error.InvalidTimelineOwner;
+            const progress = try lease.splitImportProgress(.{ .start = row.split_key orelse return error.InvalidTableTransitionFence, .end = row.source_range_end orelse "" });
+            if (progress.complete != 1 or progress.transition_id != row.transition_id or progress.attempt_epoch != row.attempt_epoch or
+                progress.source_group_id != row.source_group_id or progress.destination_group_id != self.group) return error.SplitBootstrapIncomplete;
+            return .{ .binding = binding, .sequence = progress.sequence };
+        }
+
         pub fn statementBinding(self: StatementVerifier) !visibility.Binding {
             var held = try self.acquireOwner();
             defer held.deinit();
@@ -10306,6 +10322,21 @@ pub const ProvisionedKernelOwnerSource = struct {
             const head = try timeline.replayHead(lineage, bounds) orelse return error.MissingTimelineBaseline;
             try (ReadControls{ .execution_deadline_ns = self.deadline }).check();
             return head;
+        }
+
+        /// Only the mounted parent probe maps durable drain debt to
+        /// StorageBusy. Owner acquisition and writer contention are transient.
+        pub fn splitReady(self: StatementVerifier, lineage: [16]u8, bounds: [32]u8, expected: visibility.Binding) !bool {
+            var held = try self.acquireOwner();
+            defer held.deinit();
+            const timeline = try held.owner().timelineOwner(self.table, self.group);
+            if (!std.meta.eql(expected, timeline.binding)) return error.InvalidTimelineOwner;
+            const point = timeline.drainedParent(lineage, bounds) catch |err| switch (err) {
+                error.StorageBusy => return false,
+                else => return err,
+            };
+            if (point.seal != null) return error.InvalidTableTransitionFence;
+            return true;
         }
 
         pub fn drainedParent(self: StatementVerifier, lineage: [16]u8, bounds: [32]u8) !visibility.Progress {

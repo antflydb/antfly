@@ -161,6 +161,8 @@ pub const MetadataServer = struct {
     http_observer_lease: ?@import("antfly_local_sources").storage_background_runtime.BackendRuntime.WorkerLease = null,
     owned_http_runtime: ?*httpx.HttpRuntime = null,
     owned_admin_listener: ?*MetadataAdminHttpRuntime = null,
+    statement_parent_after: u64 = 0,
+    statement_split_after: u64 = 0,
     statement_pending_after: u64 = 0,
     statement_pending_busy: std.atomic.Value(bool) = .init(false),
     statement_pending_retry: std.atomic.Value(u64) = .init(0),
@@ -874,7 +876,18 @@ pub const MetadataServer = struct {
     fn runPreparedStatement(ptr: *anyopaque) !void {
         const self: *MetadataServer = @ptrCast(@alignCast(ptr));
         if (self.restore_supervisor_stop.load(.acquire)) return;
-        self.svc.resumePreparedStatement(&self.statement_pending_after, .{ .ptr = self.svc, .deliver = service.MetadataHttpService.deliverRemoteStatement }) catch |err| {
+        // Standalone metadata owners have no local data replica. Use the
+        // same recovery scans as co-located owners with remote delivery.
+        const remote = service.MetadataHttpService.StatementInstaller{ .ptr = self.svc, .deliver = service.MetadataHttpService.deliverRemoteStatement };
+        if (@import("api.zig").statement_split_decoder_ready) {
+            self.svc.resumeStatementParents(&self.statement_parent_after, null, remote) catch |err|
+                std.log.warn("statement parent recovery deferred err={s}", .{@errorName(err)});
+            if (self.restore_supervisor_stop.load(.acquire)) return;
+            self.svc.resumeStatementSplit(&self.statement_split_after, null) catch |err|
+                std.log.warn("statement split delivery deferred err={s}", .{@errorName(err)});
+            if (self.restore_supervisor_stop.load(.acquire)) return;
+        }
+        self.svc.resumePreparedStatement(&self.statement_pending_after, remote) catch |err| {
             if (!self.restore_supervisor_stop.load(.acquire))
                 std.log.warn("statement activation deferred err={s}", .{@errorName(err)});
             return err;

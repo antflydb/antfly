@@ -1981,17 +1981,33 @@ pub fn splitSealTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group
 /// Fold a source transition at the exact raw prefix shared by the
 /// proposing owner and replay. No legacy FINALIZE can enter this path.
 /// The ordered close advances the effect cursor without changing rows.
-pub fn statementSourceOperation(store: *docstore.DocStore, alloc: std.mem.Allocator, group: u64, step: @import("../statement_entry.zig").SourceControl, bounds: [32]u8, sealed: bool) !DataOperation {
+pub fn appendStatementSourceOperations(store: *docstore.DocStore, alloc: std.mem.Allocator, group: u64, step: @import("../statement_entry.zig").SourceControl, bounds: [32]u8, sealed: bool, ops: *std.ArrayListUnmanaged(DataOperation)) !void {
+    try ops.ensureUnusedCapacity(alloc, 2);
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
     var read = try store.beginReadTxn();
     defer read.abort();
     if (step.kind == .rollback) {
-        try checkStatementRollbackTxn(&read, a, group, step, bounds, sealed);
+        const restored = try checkedStatementRollbackRange(&read, a, group, step, bounds, sealed);
+        if (restored) |range| try appendInitialStatementRange(alloc, ops, range);
     } else {
         if (sealed or step.allow_unprepared) return error.InvalidTimelineRecord;
-        const routed = try currentRangeTxn(&read, a, group);
+        // The proposer may have seeded its projection from the native
+        // owner. Followers must derive the same initial bounds from Raft.
+        // Never overwrite an existing, conflicting projection.
+        var routed = try currentRangeTxn(&read, a, group);
+        var seed = false;
+        if (step.original) |range| {
+            if (step.kind != .prepare) return error.InvalidTimelineRecord;
+            if (read.get(try groupRangeKeyAlloc(a, group))) |_| {
+                if (!std.mem.eql(u8, routed.start, range.start) or !std.mem.eql(u8, routed.end, range.end)) return error.InvalidTimelineOwner;
+            } else |err| {
+                if (err != error.NotFound) return err;
+                routed = .{ .start = @constCast(range.start), .end = @constCast(range.end) };
+                seed = true;
+            }
+        }
         const state = if (read.get(try groupSplitStateKeyAlloc(a, group))) |bytes| try decodeSplitStateAlloc(a, bytes) else |err| switch (err) {
             error.NotFound => null,
             else => return err,
@@ -2006,6 +2022,7 @@ pub fn statementSourceOperation(store: *docstore.DocStore, alloc: std.mem.Alloca
         if (step.kind == .prepare) {
             if (state != null) return error.ConflictingSplitTransition;
             try shard_mod.validatePrepareSplit(routed, null, step.boundary);
+            if (seed) try appendInitialStatementRange(alloc, ops, routed);
         } else {
             const active = state orelse return error.ConflictingSplitTransition;
             try validateSplitIdentity(active, step.transition, step.attempt, step.destination, step.boundary);
@@ -2020,22 +2037,42 @@ pub fn statementSourceOperation(store: *docstore.DocStore, alloc: std.mem.Alloca
                     error.NotFound => return error.InvalidSplitDeltaSequence,
                     else => return err,
                 };
-                return .{ .acknowledge_split = .{ .transition_id = step.transition, .attempt_epoch = step.attempt, .destination_group_id = step.destination, .delta_sequence = through } };
+                ops.appendAssumeCapacity(.{ .acknowledge_split = .{ .transition_id = step.transition, .attempt_epoch = step.attempt, .destination_group_id = step.destination, .delta_sequence = through } });
+                return;
             }
             if (active.phase != .prepare) return error.ConflictingSplitTransition;
         }
     }
     const change = SplitTransition{ .transition_id = step.transition, .attempt_epoch = step.attempt, .new_shard_id = step.destination, .allow_unprepared = step.allow_unprepared, .statement_cancel = step.allow_unprepared, .split_key = try alloc.dupe(u8, step.boundary) };
-    return switch (step.kind) {
+    ops.appendAssumeCapacity(switch (step.kind) {
         .prepare => .{ .prepare_split = change },
         .start => .{ .start_split = change },
         .rollback => .{ .rollback_split = change },
         .acknowledge => unreachable,
-    };
+    });
 }
 
 fn checkStatementRollbackTxn(tx: *docstore.DocStore.Txn, a: std.mem.Allocator, group: u64, rollback: @import("../statement_entry.zig").SourceControl, bounds: [32]u8, sealed: bool) !void {
-    const routed = try currentRangeTxn(tx, a, group);
+    _ = try checkedStatementRollbackRange(tx, a, group, rollback, bounds, sealed);
+}
+
+fn appendInitialStatementRange(alloc: std.mem.Allocator, ops: *std.ArrayListUnmanaged(DataOperation), range: AppliedDataRange) !void {
+    const lower = try alloc.dupe(u8, range.start);
+    errdefer alloc.free(lower);
+    ops.appendAssumeCapacity(.{ .set_range = .{ .start = lower, .end = try alloc.dupe(u8, range.end) } });
+}
+
+fn checkedStatementRollbackRange(tx: *docstore.DocStore.Txn, a: std.mem.Allocator, group: u64, rollback: @import("../statement_entry.zig").SourceControl, bounds: [32]u8, sealed: bool) !?AppliedDataRange {
+    var routed = try currentRangeTxn(tx, a, group);
+    var seed = false;
+    if (rollback.original) |range| {
+        if (!rollback.allow_unprepared or sealed) return error.InvalidTimelineRecord;
+        if (tx.get(try groupRangeKeyAlloc(a, group))) |_| {} else |err| {
+            if (err != error.NotFound) return err;
+            routed = .{ .start = @constCast(range.start), .end = @constCast(range.end) };
+            seed = true;
+        }
+    }
     const key = try groupSplitStateKeyAlloc(a, group);
     const active = if (tx.get(key)) |bytes| try decodeSplitStateAlloc(a, bytes) else |err| switch (err) {
         error.NotFound => null,
@@ -2061,6 +2098,11 @@ fn checkStatementRollbackTxn(tx: *docstore.DocStore.Txn, a: std.mem.Allocator, g
     const original = try snapshotDocumentRange(group, routed, active);
     const digest = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest;
     if (!std.meta.eql(digest(original.start, original.end), bounds)) return error.InvalidTimelineOwner;
+    if (rollback.original) |range| {
+        if (!std.mem.eql(u8, original.start, range.start) or !std.mem.eql(u8, original.end, range.end) or
+            (seed and (active != null or terminal != null))) return error.InvalidTimelineOwner;
+    }
+    return if (seed) routed else null;
 }
 
 fn splitSealForRouteTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group: u64, record: *const statement_route.Record, request: SplitSealRequest) !statement_visibility.SourceSeal {
@@ -5166,6 +5208,64 @@ test "shard state store persists ranges and document state" {
     const snapshot = try buildSnapshot(&store, std.testing.allocator, 17);
     defer std.testing.allocator.free(snapshot);
     try std.testing.expect(snapshot.len > 0);
+}
+
+test "ordered statement prepare seeds missing follower bounds and rejects mismatches" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/statement-voters", .{tmp.sub_path}, 0);
+    var store = try docstore.DocStore.open(t.allocator, path.ptr, .{});
+    defer store.close();
+    const digest = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest;
+    const bounds = digest("aaaa", "");
+    const Control = @import("../statement_entry.zig").SourceControl;
+    const prepare = Control{ .transition = 41, .attempt = 1, .destination = 42, .prior = @splat(1), .boundary = "doc:m", .kind = .prepare, .original = .{ .start = "aaaa", .end = "" } };
+    var ops: std.ArrayListUnmanaged(DataOperation) = .empty;
+    try t.expectError(error.InvalidTimelineOwner, appendStatementSourceOperations(&store, a, 23, prepare, digest("", ""), false, &ops));
+    try t.expectEqual(0, ops.items.len);
+    for (0..3) |i| {
+        var step = prepare;
+        if (i != 0) {
+            step.original = null;
+            step.kind = if (i == 1) .start else .rollback;
+        }
+        ops.clearRetainingCapacity();
+        try appendStatementSourceOperations(&store, a, 23, step, bounds, false, &ops);
+        try t.expectEqual(@as(usize, if (i == 0) 2 else 1), ops.items.len);
+        var writes: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
+        var deletes: std.ArrayListUnmanaged([]u8) = .empty;
+        try appendOperationEffects(&store, a, 23, ops.items, &writes, &deletes);
+        try putOwnedBatch(&store, a, writes.items, deletes.items);
+        const current = try currentRange(&store, a, 23);
+        try t.expectEqualStrings("aaaa", current.start);
+        try t.expectEqualStrings(if (i == 1) "doc:m" else "", current.end);
+    }
+    // Admission may see unresolved work before PREPARE has ever
+    // populated the raw projection. Cancel on an independent group.
+    var early = prepare;
+    early.kind = .rollback;
+    early.allow_unprepared = true;
+    ops.clearRetainingCapacity();
+    try t.expectError(error.InvalidTimelineOwner, appendStatementSourceOperations(&store, a, 24, early, digest("", ""), false, &ops));
+    try t.expectEqual(0, ops.items.len);
+    try appendStatementSourceOperations(&store, a, 24, early, bounds, false, &ops);
+    try t.expectEqual(2, ops.items.len);
+    var cancelled: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
+    var removed: std.ArrayListUnmanaged([]u8) = .empty;
+    try appendOperationEffects(&store, a, 24, ops.items, &cancelled, &removed);
+    try putOwnedBatch(&store, a, cancelled.items, removed.items);
+    try t.expectEqualStrings("aaaa", (try currentRange(&store, a, 24)).start);
+    ops.clearRetainingCapacity();
+    try t.expectError(error.ConflictingSplitTransition, appendStatementSourceOperations(&store, a, 24, prepare, bounds, false, &ops));
+    try appendStatementSourceOperations(&store, a, 24, early, bounds, false, &ops);
+    try t.expectEqual(1, ops.items.len);
+    var conflicting = prepare;
+    conflicting.original = .{ .start = "bbbb", .end = "" };
+    try t.expectError(error.InvalidTimelineOwner, appendStatementSourceOperations(&store, a, 23, conflicting, digest("bbbb", ""), false, &ops));
 }
 
 test "shard state store persists split lifecycle and ownership" {

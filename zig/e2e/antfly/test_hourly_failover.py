@@ -37,6 +37,14 @@ def activation_errors(cluster):
         with path.open("rb") as stream:
             stream.seek(max(0, path.stat().st_size - 65536))
             for line in stream:
+                rejection = re.search(
+                    rb"retained read rejected operation=(\w+) status=(\d+) catalog_ack=(true|false) reason=(\w+)",
+                    line,
+                )
+                if rejection:
+                    counts[
+                        ("retained", *[x.decode("ascii") for x in rejection.groups()])
+                    ] += 1
                 for stage, marker in (
                     ("activation", b"statement activation deferred"),
                     ("read", b"public table query read failed"),

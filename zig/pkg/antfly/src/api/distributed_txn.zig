@@ -183,6 +183,7 @@ pub const InstallationReply = union(enum) {
     owner: OwnerProof,
     successor: StatementSuccessorAck,
     frozen: FrozenWire,
+    copy: CopyProof,
     advanced: CopyProof,
     moved: OwnerProof,
     retired: SplitRetired,
@@ -197,9 +198,12 @@ pub const InstallationReply = union(enum) {
         };
     }
 };
+
 pub const StatementInstaller = struct {
+    copy: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!CopyProof = null,
     parent: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64, bool) anyerror!ParentReply = null,
     successor: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!StatementSuccessorAck = null,
+    barrier: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!OwnerProof = null,
     inspect: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64, bool) anyerror!OwnerProof = null,
     ptr: *anyopaque,
     install: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!StatementInstallAck,
@@ -210,6 +214,8 @@ pub const StatementInstaller = struct {
 const StatementInstallRequest = struct {
     // Older parents only release a seal. They must reject this request
     // instead of signing before the source restores its raw range.
+    barrier: bool = false,
+    copy: bool = false,
     parent: ?enum { freeze, restore_and_retire } = null,
     successor: bool = false,
     drain: bool = false,
@@ -220,6 +226,8 @@ const StatementInstallRequest = struct {
     digest: [32]u8,
 
     fn validate(self: @This(), group_id: u64, table_name: []const u8) !void {
+        if (self.barrier and (self.copy or self.parent != null or self.successor or self.inspect or self.drain)) return error.InvalidInstallRequest;
+        if (self.copy and (self.parent != null or self.successor or self.inspect or self.drain)) return error.InvalidInstallRequest;
         if (self.parent != null and (self.successor or self.inspect or self.drain)) return error.InvalidInstallRequest;
         if ((self.drain and !self.inspect) or (self.successor and self.inspect)) return error.InvalidInstallRequest;
         if (group_id == 0 or self.group != group_id or self.table_id == 0 or
@@ -236,6 +244,19 @@ pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator,
     defer parsed.deinit();
     try parsed.value.validate(group_id, table_name);
     _ = try remainingDeadlineTimeoutMs(deadline_ns);
+    if (parsed.value.barrier) {
+        const barrier = installer.barrier orelse return error.InvalidInstallRequest;
+        return .{ .owner = try barrier(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns) };
+    }
+    if (parsed.value.copy) {
+        const inspect = installer.copy orelse return error.InvalidInstallRequest;
+        return .{ .copy = inspect(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns) catch |err| {
+            if (comptime @hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0) {
+                if (err != error.NotLeader) std.log.warn("statement copy unavailable group={d} err={s}", .{ group_id, @errorName(err) });
+            }
+            return err;
+        } };
+    }
     if (parsed.value.parent) |action| {
         const handle = installer.parent orelse return error.InvalidInstallRequest;
         const reply = try handle(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns, action == .restore_and_retire);
@@ -266,6 +287,17 @@ pub fn fetchStatementInstall(client: *http_client_mod.ApiHttpClient, base_uri: [
     return if (reply == .installed) reply.installed else error.InvalidInstallRequest;
 }
 
+pub fn fetchStatementCopy(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64) !CopyProof {
+    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, deadline_ns, .copy);
+    if (reply != .copy) return error.InvalidInstallRequest;
+    return reply.copy;
+}
+
+pub fn fetchStatementBarrier(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, nonce: [32]u8, deadline_ns: u64) !OwnerProof {
+    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, nonce, deadline_ns, .barrier);
+    return if (reply == .owner) reply.owner else error.InvalidInstallRequest;
+}
+
 pub fn fetchStatementOwner(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64, drain: bool) !OwnerProof {
     const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, deadline_ns, if (drain) .drain else .inspect);
     return if (reply == .owner) reply.owner else error.InvalidInstallRequest;
@@ -286,13 +318,15 @@ pub fn fetchStatementParent(client: *http_client_mod.ApiHttpClient, base_uri: []
     return reply.parentReply(retire);
 }
 
-fn fetchInstallationReply(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64, mode: enum { installed, inspect, drain, successor, freeze, retire }) !InstallationReply {
+fn fetchInstallationReply(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64, mode: enum { installed, inspect, drain, successor, freeze, retire, copy, barrier }) !InstallationReply {
     const request = StatementInstallRequest{
         .parent = switch (mode) {
             .freeze => .freeze,
             .retire => .restore_and_retire,
             else => null,
         },
+        .barrier = mode == .barrier,
+        .copy = mode == .copy,
         .inspect = mode == .inspect or mode == .drain,
         .drain = mode == .drain,
         .successor = mode == .successor,
@@ -305,6 +339,8 @@ fn fetchInstallationReply(client: *http_client_mod.ApiHttpClient, base_uri: []co
     // Omit the new field on existing calls so an older strict decoder can
     // finish pending installations during a rolling upgrade.
     const body = try std.json.Stringify.valueAlloc(client.alloc, .{
+        .barrier = if (request.barrier) @as(?bool, true) else null,
+        .copy = if (request.copy) @as(?bool, true) else null,
         .inspect = request.inspect,
         .drain = request.drain,
         .successor = if (request.successor) @as(?bool, true) else null,
@@ -6935,6 +6971,22 @@ fn implementationTests() type {
             try std.testing.expectEqual(0, receiver.calls);
             const ack = try installStatement(installer, a, 42, "docs", body, deadline);
             try std.testing.expectEqual(17, ack.installed.index);
+            var copy_request = command;
+            copy_request.copy = true;
+            try copy_request.validate(42, "docs");
+            const copy_body = try std.json.Stringify.valueAlloc(a, copy_request, .{});
+            defer a.free(copy_body);
+            try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "docs", copy_body, deadline));
+            for (0..4) |field| {
+                var bad_copy = copy_request;
+                switch (field) {
+                    0 => bad_copy.parent = .freeze,
+                    1 => bad_copy.successor = true,
+                    2 => bad_copy.inspect = true,
+                    else => bad_copy.drain = true,
+                }
+                try std.testing.expectError(error.InvalidInstallRequest, bad_copy.validate(42, "docs"));
+            }
             var split_request = command;
             split_request.successor = true;
             const split_body = try std.json.Stringify.valueAlloc(a, split_request, .{});

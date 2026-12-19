@@ -1190,15 +1190,55 @@ leave both the route and its epoch unchanged. Even a cached route must
 pass the transition check. Repeat the check whenever the prefix changes.
 The data leader consumes the next empty slot under its Raft mutex.
 
-Before copying, the controller must advance every prior owner's ordered
-position after admission closes. This invalidates outstanding BEGIN
-authorizations. A previously admitted BEGIN can already have installed
-debt. Check the full roster after the barriers and roll back on debt.
-Resolution itself may require stable topology. Never wait with admission
-closed for a retained decision to age out. A raw PREPARE contains intents
-and cannot supply the committed row image. Require reconciliation against
-the full native range before installing the source delta stream. Keep
-the online path gated until these steps and their rollback are verified.
+A reader can encounter the topology change before it has pinned the
+entire cohort. Only an acknowledged 503 with the exact owner response
+`TopologyChanged` during admission, ranked preparation, fencing or
+pinning can restart route acquisition. Poison the failed handle, unwind
+all owners and resolve the whole statement under its original deadline.
+A refusal during evaluation, including temporal reduction or final
+validation, cannot authorize replay. Report loss of the distributed
+read as unavailable. An existing snapshot or paging continuation must
+report loss of its cut and cannot switch to the new cover.
+
+Before copying, the metadata leader reconstructs the old cover from
+the active receipt. It challenges every prior owner on a round bound to
+the leader term, transition record, activation and fence generation.
+The data leader captures its Raft prefix before asking the metadata
+leader for a linearizable grant. That grant requires the exact active
+PREPARE row, current round and prior group. A delayed request cannot
+obtain a new grant once the round ends.
+
+Each owner reasserts its existing close at the exact next Raft position.
+A BEGIN authorized before admission closed has either lost its slot
+or left transaction debt visible to the native parent check. A later
+PREPARE requires a local BEGIN. The signed result binds the round,
+installed activation, mounted root and placement. The leader must verify
+the entire roster. A transient read failure cannot attest to debt.
+An unresolved transaction requires ordered rollback because decision
+delivery can itself need a stable topology. Only a clean round enables
+source PREPARE. The term-scoped result is disposable. A new leader
+repeats the round from the replicated split record.
+
+The V5 split header additionally certifies decoding of a named capability
+in the existing Raft topology activation. Before deciding an exact frozen
+request the leader probes every protected member. It records the named
+capability alongside the numeric floor, cluster incarnation, protected
+member count and membership fingerprint. An ordinary numeric proposal
+cannot create that capability or erase it for an unchanged roster.
+The split decision and owner receipts keep their existing SSD1 identity.
+
+Only publication of an already decided split can use this proof after
+an election without another live probe. Recheck current membership and
+term under the runtime lock at append. A different roster, incarnation,
+legacy activation or mixed decoder requirement needs fresh evidence.
+A numeric version alone never proves split support. Installing a
+snapshot cannot discard the named proof for the same incarnation and
+roster. Before restoring replicas, the executable hosting Raft reads
+the applied metadata incarnation and rejects missing timeline or split
+decoders. This also applies with a separate storage process. The older
+publication frontier bit alone does not imply a timeline. A stale or
+empty local projection cannot establish the cluster's current floor.
+Keep automatic activation disabled pending rejoin qualification.
 
 Entering pending cutover stores a canonical SSF1 request and its digest
 on the table fence atomically. It records the exact prior placement,
@@ -1244,10 +1284,15 @@ cut. A committed SSD1 continues through successor installation instead.
 Rollback can start before any parent received a freeze. In this case
 the leader recovers the logical cut from the activation receipt, ordered
 range cover and current transition fence in one metadata transaction.
-Each serving voter proves its current mount against that cut. SAR1 carries
-the resulting cover, exact rolling-back row digest, attempt and binary
-boundary for a single delivery round. It has no successor or seal
-authority. The leader serves these bytes only in the originating term
+Each serving voter proves its current mount against that cut. SAR2 carries
+the resulting cover, exact rolling-back row digest, attempt, original
+interval and binary boundary for a single delivery round. It has no
+successor or seal authority. If the first PREPARE never ran, the source
+can lack a raw range projection. Validate the interval against the
+installed route digest before writing both the missing projection and
+cancellation tombstone in the same Raft application. An existing range
+must agree after restoring any narrowed suffix. A replay cannot replace
+a conflicting projection or reopen the canceled attempt. The leader serves these bytes only in the originating term
 and rechecks the durable transition under a linearizable read for every
 grant. Losing the bytes or changing a signer requires fresh discovery.
 No read or recovery probe writes publication history.
@@ -1301,6 +1346,20 @@ change or leader transfer requires a new sample. Ordinary BEGIN also
 samples its slot before checking transition admission, and a vote requires
 that participant's BEGIN. No raw FINALIZE command can publish a child.
 
+The retained parent keeps its lineage and incarnation. A complete
+participant journal can survive that cut if the ordinal and durable
+roster match and every participant is resolved. Ordinal zero also needs
+certification. Local follower compaction to a retry receipt must not
+change eligibility. Rebinding to a different incarnation still requires
+ordered removal of both full and compact evidence. Retry retention is
+independent of the split lifetime.
+
+Profile 12 includes the original range in the ordered source PREPARE.
+The installed digest authenticates both bounds. A voter without a raw
+range stages those bounds together with preparation and its watermark.
+An existing conflicting range fails admission. This keeps followers
+independent of projection seeding done only by the proposing leader.
+
 Replay isolates each source action inside a batched Raft delivery. START
 requires the prepared identity. A nonzero acknowledgment must name a
 real delta entry because writes to the retained half leave holes in the
@@ -1313,6 +1372,35 @@ until the last repair page commits. A statement route rejects legacy
 unverified captures even after a failed repair releases its mutex.
 Verified capture requires both the root marker and the current watermark.
 
+Destination checkpoints establish the typed destination protocol before
+copy verification. Inspection must never upgrade an owner. An ordered
+split starts its private copy at delta sequence zero. A new proposer
+can recopy from the first page without changing that reservation.
+While the child is hidden, replay all changes since START. Filter puts
+and deletes to the child interval and deliver empty sequence barriers
+for left-only entries. The final matching acknowledgment is the first
+point at which the copy can be sealed.
+
+Standalone metadata voters use the same recovery scans as co-located
+voters, with remote delivery for every participant. Each scan has its
+own cursor. The ordinary transition driver still observes progress
+and schedules preparation and copying. It rechecks the active attempt
+before dispatch and leaves publication and rollback to the signed
+timeline protocol.
+
+An already committed successor replays against the mounted receipt.
+For a source that still owns the pre-split range, compare the complete
+frozen parent, including the plan, range and copy digests. The replay
+probe uses the parent result layout so these fields survive the storage
+ABI. It retains replay's ordered receipt validation and admission rules.
+The normal progress probe still refuses sealed ranges.
+
+A raw source can be locally finalized before its peers have installed
+the successor. The control loop must not infer a catalog update from
+that observation. Only atomic publication can replace the current
+ranges, install the new activation and mark the transition finalized.
+The same distinction applies to local cancellation and signed retirement.
+
 A catch-up acknowledgment leaves writes enabled. If the source advances
 beyond the selected cursor before the ordered seal, the current voter
 can sign the higher cursor against the exact freeze request. Metadata
@@ -1320,6 +1408,29 @@ checks the source group, mount, signer and strictly increasing sequence
 before ordering rollback. Delayed replies for other cuts and inspection
 signatures have no authority to cancel. A timeout leaves the attempt
 retryable. If a write wins the next log slot, the seal must resample.
+
+In the qualification build, reconciliation resolves the exact public
+binding to its table ID and physical name. It samples the activation
+digest and transition fence together in one storage read. Both the
+sequential and batched planners submit the same conditional command.
+Source preparation, bootstrap and replay advance separately, even if
+the first reported copy is caught up. Observations never finalize a
+split. A full cover of 4,096 ranges has no room for another daughter.
+
+During replay the metadata leader reconstructs the sorted parent cover.
+It requests independent signed positions from the current voters for
+the source and hidden destination. The challenge binds the activation,
+term, fence, row, attempt, namespaces and binary bounds. The destination
+reads its bootstrap marker and cursor through a lease on the exact
+hidden mount. The source needs an explicit acknowledgment at its delta
+head, even at zero. The roles have distinct signing domains. A new
+leader can repeat selection without a history of earlier probes.
+
+These observations guide selection only. The ordered source seal
+checks the cursor again. The apply path independently verifies the
+old and projected routing epochs, membership and frozen parent
+receipts. Each successor checks the native copy before installation.
+Only the final metadata command publishes the routes.
 
 The metadata leader requests `restore_and_retire` so an older owner
 cannot acknowledge by releasing the seal alone. The source pairs the

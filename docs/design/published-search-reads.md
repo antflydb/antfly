@@ -104,6 +104,101 @@ validation as separate gates.
   checks covered combined suffix replay, sparse ACK holes and follower
   repair after START without widening routing. The nine worker tests
   covered stale grants and binary keys. The server built in 86 steps.
+- [x] Main `d3474a6ea8` rejected unverified handoffs on an installed
+  timeline and accepted a repaired, empty right half. The storage,
+  statement admission and frontier worker suites passed 152 checks.
+  Tests rejected stale signatures, edited cursors and wrong proof roles.
+- [x] Main local `antfly-statement-apply-test` reproduced a false
+  `TimelineDrainRequired` after full delivery, before follower compaction.
+  With same-owner retirement checks all eight tests passed. The same
+  transaction before COMPLETE still blocks handoff.
+- [x] Main profile 12 storage, frontier, worker and admission suites
+  passed 161 checks, including unseeded follower prepare and conflicting
+  bounds. Run `antfly-data-storage-test antfly-statement-frontier-test
+  antfly-statement-frontier-worker-test antfly-statement-admission-test`.
+  Two additional `antfly-data-runtime-test -Dtest-filter="data runtime split replay"`
+  cases passed for destination protocol admission and filtering mutations
+  while preserving empty cursor barriers. Use `-Dstrip=true -j1` for both.
+- [x] Verify the signed predecessor on reopened source replay. Main
+  reached replay with the source returning HTTP 200 and the hidden
+  destination returning HTTP 503. After enforcing the destination
+  checkpoint protocol, the split passed copy collection but failed
+  source replay with `InvalidTimelineBaseline`. The ordinary probe
+  omitted the seal. Two compiled-owner tests passed with the parent ABI,
+  including full receipt equality after reopen. All eight transaction
+  tests passed with both full and compact retirement records.
+- [x] Run the two normal split cases of `test_hourly_split.py` with the activated binary and environment
+  above. Require both distributed and individual seeds to preserve all 51
+  rows across the three-to-four group change, then check three overwrites
+  from alternating coordinators. Require exact indexed and compound
+  histograms and no retries. Initial failures were a PREPARE stall with
+  retained decisions and a data process exiting with `InvalidTimelineOwner`
+  in the individual control. On December 19 both passed on the local
+  six-process cluster (12.91 s and 16.83 s excluding setup/teardown).
+  The metadata control loop regression passed for both legacy and active
+  timelines. Keep interrupted publication, rollback and failover separate.
+- [x] Repeat #2164 on main with the signed split driver compiled in.
+  The December 19 run on the profile 12 binary (before the ranked RPC
+  error changes) had seven pre-activation HTTP 503s in 3.402 s. After
+  activation all 259 reads passed, including 16 scans spanning up to
+  11 commits. The 120 batches took 91.352 s with four readers, 2.84
+  reads/s and read/batch p99 of 6473/1443 ms. All 144 decisions retired,
+  none pending. The separate owner replacement run passed in 24.14 s.
+  This does not bound the earlier latency variance or qualify split races.
+- [ ] Repeat the normal split on cold clusters. The combined run failed
+  on the individual seed immediately after publication with HTTP 500
+  (`RetainedReadRestartRequired`). Require the first query to succeed
+  without a client retry. Preserve operation, status and route
+  acknowledgement in failure diagnostics. On the next cold cluster the
+  owner returned an acknowledged HTTP 503 `TopologyChanged` on
+  `ranked_pin`. A separate initial activation probe failed on
+  `ranked_temporal`. Only the first refusal precedes execution.
+  The first corrected binary passed both normal split cases, signed
+  rollback, 108 derived coverage checks and 49 retained-reader checks.
+  Run `zig build antfly-api-derived-coverage-test antfly-api-retained-snapshot-test antfly -Dstatement-qualification-table=hourly_activation -Dstrip=true -j1`.
+  Repeat on the barrier build and check for post-activation refusals.
+- [x] Crash the metadata leader after a committed split decision and
+  before successor delivery. Require redelivery of the identical decision
+  and all four receipts before publication, with exact migrated counts.
+  The first run recovered the decision but timed out at publication.
+  The replacement leader required a live decoder probe of the dead voter
+  (`TableTopologyProtocolUpgradeRequired`). On December 19 the first
+  V5 qualification binary passed this fault in 23.32 s with the voter
+  still unavailable. Two unit tests on that build failed. After fixing
+  the stale request ordering and header expectation both metadata suites
+  passed (9 storage and 10 worker tests). The combined main binary
+  passed in 30.39 s and the paired-operation binary in 26.34 s.
+- [x] Block a participant commit after the coordinator decision. Require
+  signed rollback before copying, retirement of the blocked transaction
+  after healing, exact hourly counts and a new distributed overwrite.
+  The first live fault reached all three barriers but received only two
+  retirement receipts in 60 s. The source had not entered PREPARE.
+  Projecting the missing bounds alone reproduced the timeout. The
+  admission check also had to accept the validated range seed and
+  cancellation together. The main binary then passed in 12.48 s and
+  passed again on a cold cluster. All 138 data storage checks passed,
+  including conflicting bounds and delayed PREPARE rejection.
+- [ ] Resolve the individual-insert split timeout. Four of five cases
+  passed on the paired-operation binary. In the fifth the transition
+  disappeared from all three snapshots without a confirmed four-shard
+  topology in 180 s. A cold rerun passed. Record the range IDs,
+  placements and health reports on each voter before attributing the
+  failure to cutover or convergence.
+- [ ] Reject a downgraded voter on cold open and prevent a same-roster
+  numeric activation or Raft snapshot from erasing named split support.
+  On December 19 the main qualification build passed 129/129 steps
+  and 157 tests across `antfly-data-storage-test`,
+  `antfly-statement-frontier-test` and
+  `antfly-statement-frontier-worker-test` with the activated server.
+  This includes delayed numeric activation, snapshot downgrade rejection,
+  legacy frontier boot and timeline decoder validation. Exercise replacement
+  with a stale local projection separately.
+- [x] Force replacement of the signed copy owner during freeze. Require
+  movement and retirement proofs, no successor delivery, the original
+  three intervals and successful reads before and after a new overwrite.
+  A paused signer caused an election observation timeout. The isolated
+  main crash and restart case passed in 32.58 s including setup and
+  teardown. This covers signed rollback during freeze only.
 - [ ] Verify the source and hidden destination attest the same sequence
   and attempt before freeze. Race a right-side mutation against sealing.
   Require ordered rollback, resumed writes and no partial handoff.

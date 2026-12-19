@@ -104,6 +104,10 @@ pub const TransitionService = struct {
     /// Deliberately uninstalled in production until the whole source snapshot
     /// and authenticated transfer capability bundle is available.
     online_driver: ?@import("../metadata/online_merge.zig").Driver = null,
+    split_driver_guard: ?struct {
+        ptr: *anyopaque,
+        allow: *const fn (*anyopaque, metadata.SplitTransitionRecord, bool) anyerror!bool,
+    } = null,
     ordinary_merge_guard: ?OrdinaryMergeGuard = null,
     alloc: std.mem.Allocator,
     retry_clock: RetryClock,
@@ -570,6 +574,19 @@ pub const TransitionService = struct {
                 .replay_blocked => result.split_replay_blocked += 1,
                 .ready_to_finalize => result.split_ready_to_finalize += 1,
                 else => {},
+            }
+            if (self.split_driver_guard) |guard| {
+                const copying = switch (state.tag) {
+                    .awaiting_source_start, .bootstrapping_destination, .replay_blocked => true,
+                    else => false,
+                };
+                const allowed = guard.allow(guard.ptr, expected, copying) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    try recordRetry(self.alloc, &self.split_retries, record.transition_id, now_ms, self.retry_jitter_salt);
+                    std.log.warn("split driver admission deferred transition_id={d} err={s}", .{ record.transition_id, @errorName(err) });
+                    continue;
+                };
+                if (!allowed or !self.pendingRecordMatches(expected)) continue;
             }
             _ = metadata.TransitionDriver.stepSplitObserved(runtime, record, observation) catch |err| {
                 if (!self.pendingRecordMatches(expected)) continue;

@@ -204,6 +204,12 @@ pub const MetadataControlLoop = struct {
 
     fn applyObservedTransitionOutcomes(self: *MetadataControlLoop, current: *const metadata_state.CapturedCurrentState) !void {
         for (current.current.split_transitions, current.split_observations) |record, observed| {
+            // Local source finalization can precede installation on other
+            // groups. On a timeline table only the metadata publication
+            // transaction may change the cover or release this intent.
+            if (self.state.tableManager().tables.get(record.table_contract.table_id)) |table| {
+                if (table.statement_timeline != null) continue;
+            }
             switch (observed.observation.status.phase) {
                 .finalized => try self.state.tableManager().applyFinalizedSplit(record),
                 .rolled_back => self.state.tableManager().applyRolledBackSplit(record.transition_id),
@@ -708,6 +714,7 @@ test "metadata control loop rewrites desired topology after finalized split" {
             errdefer alloc.free(out);
             for (self.tables, 0..) |record, i| out[i] = .{
                 .table_id = record.table_id,
+                .statement_timeline = record.statement_timeline,
                 .name = try alloc.dupe(u8, record.name),
                 .placement_role = try alloc.dupe(u8, record.placement_role),
                 .desired_replica_count = record.desired_replica_count,
@@ -860,6 +867,27 @@ test "metadata control loop rewrites desired topology after finalized split" {
         .ranges = &projected_ranges,
         .split_records = &split_records,
     };
+
+    // The source can report completion while peers are still installing.
+    // A premature observation must leave both the cover and intent intact.
+    {
+        var ordered = MetadataControlLoop.init(std.testing.allocator);
+        defer ordered.deinit();
+        var active = tables;
+        active[0].statement_timeline = .{ .lineage = @splat(17), .activation_epoch = 1 };
+        var pending = split_records;
+        pending[0].phase = .cutover_pending;
+        var peers = FakeService{ .tables = &active, .ranges = &projected_ranges, .split_records = &pending };
+        try ordered.stateRef().syncProjected(&peers);
+        try ordered.stateRef().seedDesiredFromProjected();
+        var current = try ordered.stateRef().captureCurrent(&peers);
+        defer current.deinit(std.testing.allocator);
+        try ordered.applyObservedTransitionOutcomes(&current);
+        const manager = ordered.stateRef().tableManager();
+        try std.testing.expect(manager.split_intents.contains(8001));
+        try std.testing.expect(!manager.ranges.contains(102));
+        try std.testing.expectEqualStrings("doc:z", manager.ranges.get(101).?.end_key.?);
+    }
 
     const terminal_summary = try loop.reconcileOnce(&fake);
     try std.testing.expectEqual(@as(usize, 0), terminal_summary.range_upserts);

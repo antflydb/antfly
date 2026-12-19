@@ -19419,6 +19419,11 @@ pub const ApiHttpServer = struct {
         return queryWithTransientReadRetryAndDelivery(alloc, retry_io, source, table_name, req, consistency, missing_index_lifecycle, null);
     }
 
+    fn retainedContinuation(req: db_mod.types.SearchRequest) bool {
+        if (req.native_query_cut) |cut| if (!cut.create) return true;
+        return req.remote_snapshot != null or req.search_after.len != 0 or req.search_before.len != 0;
+    }
+
     fn queryWithTransientReadRetryAndDelivery(
         alloc: std.mem.Allocator,
         retry_io: ?std.Io,
@@ -19471,6 +19476,12 @@ pub const ApiHttpServer = struct {
                     try sleepNsCancellable(retry_io, sleep_ns, req.cancellation);
                     continue;
                 },
+                // An ambiguous owner failure is terminal for this statement.
+                // Do not reissue a cursor or silently replace a retained cut.
+                error.RetainedReadRestartRequired => {
+                    if (retainedContinuation(req)) return error.RetainedQuerySnapshotUnavailable;
+                    return error.DistributedQueryUnavailable;
+                },
                 // FileNotFound surfaces when a read-only replica open races
                 // with the writer reclaiming obsolete LSM runs; reopening
                 // picks up a fresh manifest. TableReadChurn: the read cache
@@ -19483,6 +19494,7 @@ pub const ApiHttpServer = struct {
                 error.IdentityReadGenerationChanged,
                 error.TopologyChanged,
                 => {
+                    if (err == error.TopologyChanged and retainedContinuation(req)) return error.RetainedQuerySnapshotUnavailable;
                     if (err == error.IdentityReadGenerationChanged and req.identity_read_generation != null) return err;
                     std.log.warn("public table query read failed table={s} err={} attempt={d}", .{ table_name, err, attempts + 1 });
                     const now_ns = retryMonotonicNs(retry_io);
@@ -51406,6 +51418,7 @@ test "api http server preserves public query availability errors" {
         .{ .query_error = error.MetricNotReady, .status = 503, .body = "", .json = true, .unavailable_code = "metric_not_ready", .unavailable_message = "graph metric has no published generation" },
         .{ .query_error = error.MetricStale, .status = 503, .body = "", .json = true, .unavailable_code = "metric_stale", .unavailable_message = "graph metric is awaiting a fresh generation" },
         .{ .query_error = error.ReadUnavailable, .status = 503, .body = "", .json = true, .unavailable_code = "standby_read_unavailable", .unavailable_message = "standby read unavailable" },
+        .{ .query_error = error.RetainedReadRestartRequired, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
         .{ .query_error = error.DistributedQueryUnavailable, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
         .{ .query_error = error.GroupLeaderUnavailable, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
         .{ .query_error = error.LeaderUnavailable, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
@@ -51436,6 +51449,20 @@ test "api http server preserves public query availability errors" {
         var server = ApiHttpServer.init(alloc, .{}, FakeSource.iface(), reads.source(), null);
         defer server.deinit();
 
+        if (case.query_error == error.RetainedReadRestartRequired) {
+            for ([_]anyerror{ error.RetainedReadRestartRequired, error.TopologyChanged }) |err| {
+                var continuation = FakeReads{ .query_error = err };
+                try std.testing.expectError(error.RetainedQuerySnapshotUnavailable, ApiHttpServer.queryWithTransientReadRetry(
+                    alloc,
+                    std.testing.io,
+                    continuation.source(),
+                    "docs",
+                    .{ .remote_snapshot = "existing" },
+                    .read_index,
+                    .none,
+                ));
+            }
+        }
         if (case.query_error == error.StorageKernelOwnerStaleDescriptor) {
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, ApiHttpServer.executePublicDocumentArtifactManifest(&server, alloc, "docs", "doc:a", "chunks", .{}));
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, ApiHttpServer.executePublicDocumentArtifactManifests(&server, alloc, "docs", "doc:a", .{}));
