@@ -733,7 +733,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     const a4b_flags = @import("util/resident_experts.zig");
     const previous_resident_request = a4b_flags.resident_decode_request;
     const resident_decode = if (comptime build_options.enable_metal)
-        backend_kind == .metal and kv_dtype == .f16 and opts.mode == .eager and
+        backend_kind == .metal and kv_dtype == .f16 and (opts.mode orelse .eager) == .eager and
             a4bResidentRequested(opts) and opts.pipeline_stage == null and
             opts.raw_prompt and opts.image_count == 0 and opts.audio_count == 0 and opts.video_path == null and
             draft_model == null and !config.speculation_requested and isPureGreedyConfig(config) and
@@ -8297,7 +8297,8 @@ fn a4bInferenceRequest(opts: Options) ?ops.A4bInferenceRequest {
 const metal_long_prefill_chunk: usize = 896;
 
 fn qualifiesMetalLongPrefill(opts: Options, prompt_tokens: usize) bool {
-    return opts.mode == .eager and a4bResidentRequested(opts) and
+    // An unset mode runs eagerly; only `--mode compiled` opts out.
+    return (opts.mode orelse .eager) == .eager and a4bResidentRequested(opts) and
         opts.pipeline_stage == null and opts.draft_model == null and opts.raw_prompt and
         opts.image_count == 0 and opts.video_path == null and opts.audio_count == 0 and
         (prompt_tokens == 870 or prompt_tokens >= metal_long_prefill_chunk) and
@@ -8325,6 +8326,17 @@ test "Metal long prefill preserves shorter, streamed and explicit chunk routes" 
     try std.testing.expect(qualifiesMetalLongPrefill(opts, 4096));
     opts.max_tokens = 512;
     opts.pipeline_stage = .{ 0, 1 };
+    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
+}
+
+test "Metal long prefill is the default path: unset --mode qualifies, explicit compiled opts out" {
+    var opts = try parseArgs(&.{ "model", "prompt", "--backend", "metal", "--raw-prompt", "--max-tokens", "32" });
+    try std.testing.expectEqual(@as(?ExecutionMode, null), opts.mode);
+    opts.a4b_residency_mode = .resident;
+    try std.testing.expect(qualifiesMetalLongPrefill(opts, 3750));
+    opts.mode = .eager;
+    try std.testing.expect(qualifiesMetalLongPrefill(opts, 3750));
+    opts.mode = .compiled;
     try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
 }
 
