@@ -759,15 +759,20 @@ test "QuePaxa HTTP read quorum recovers an unannounced write before serving a co
     try std.testing.expectEqual(@as(u64, 0), try reader.readBarrier(&sink, rng.random(), 0, 0));
     const retained = try reader.captureFrozenPrefix(&sink);
     _ = try reader.validateFrozenPrefix(&sink, retained);
+    // Leave the reader with no local hint of either write.
+    cluster.stop(2);
     for ([_][]const u8{ "put:r=one", "put:r=two" }, 1..) |bytes, index| {
         try std.testing.expectEqual(@as(u64, index), try cluster.peers[0].submit(index, bytes, rng.random(), 64));
     }
     cluster.stop(0);
-    cluster.stop(2);
     try cluster.recover(2);
     try std.testing.expectEqual(@as(u64, 0), cluster.logs[2].committed);
-    // Even if this reader cast no vote on the last slot, the other
-    // survivor intersects that write's quorum. Neither learned a decision.
+    // The other survivor intersects the write quorum. Its vote must
+    // invalidate the frozen proof without applying under a storage fence.
+    try std.testing.expectEqualDeep(retained, try reader.captureFrozenPrefix(&sink));
+    try std.testing.expectError(error.ReadUnavailable, reader.validateFrozenPrefix(&sink, retained));
+    try std.testing.expectEqual(@as(u64, 0), cluster.logs[2].committed);
+    try std.testing.expectEqual(@as(u64, 0), try sink.appliedIndex(group_id));
     try std.testing.expectError(error.ReadApplyBudgetExhausted, reader.readBarrier(&sink, rng.random(), 1, 64));
     try std.testing.expectEqual(@as(u64, 1), try sink.appliedIndex(group_id));
     try std.testing.expectEqual(@as(u64, 2), try reader.readBarrier(&sink, rng.random(), 1, 64));
@@ -788,7 +793,10 @@ test "QuePaxa HTTP read quorum recovers an unannounced write before serving a co
     try std.testing.expectError(error.SqlRelationOwnerChanged, reader.validateRetainedPrefix(&sink, wrong_prefix, rng.random(), 0, 0));
     // A later read always requires fresh evidence, including immediately
     // after a successful read with no local writes in between.
+    const current = try reader.captureFrozenPrefix(&sink);
+    _ = try reader.validateFrozenPrefix(&sink, current);
     cluster.stop(1);
+    try std.testing.expectError(error.QuorumUnavailable, reader.validateFrozenPrefix(&sink, current));
     try std.testing.expectError(error.QuorumUnavailable, reader.readBarrier(&sink, rng.random(), 0, 0));
     try std.testing.expectError(error.QuorumUnavailable, reader.validateRetainedPrefix(&sink, retained, rng.random(), 0, 0));
 }
