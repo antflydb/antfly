@@ -18,6 +18,8 @@ package sdk
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -101,7 +103,18 @@ func testNativeExternalACL(t *testing.T, ctx context.Context, admin, reader *Ant
 	const principal = "basic:tenant-reader"
 	var calls, mode atomic.Int32
 	var revoked atomic.Bool
-	handler, err := NewTenantACLHandler(17, []byte(os.Getenv("ANTFLY_TENANT_ACL_SECRET")), func(_ context.Context, s TenantACLScope, items []TenantACLItem) (uint64, map[string]bool, error) {
+	newHandler := NewTenantACLHandler
+	if raw := os.Getenv("ANTFLY_TENANT_ACL_ENCRYPTION_KEY"); raw != "" {
+		k, err := hex.DecodeString(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		newHandler = func(id uint32, secret []byte, check TenantACLCheck) (http.Handler, error) {
+			return NewEncryptedTenantACLHandler(id, secret, k, check)
+		}
+		t.Log("tenant_external_acl encrypted v2")
+	}
+	handler, err := newHandler(17, []byte(os.Getenv("ANTFLY_TENANT_ACL_SECRET")), func(_ context.Context, s TenantACLScope, items []TenantACLItem) (uint64, map[string]bool, error) {
 		if s.TenantID != "alpha" || s.AudienceID != "red" || s.Collection != "handbook" || s.Principal != principal {
 			return 0, nil, errors.New("wrong scope")
 		}
@@ -230,4 +243,68 @@ func testNativeExternalACL(t *testing.T, ctx context.Context, admin, reader *Ant
 		t.Fatal("unexpected grant update", err)
 	}
 	t.Log("tenant_external_acl batches=2 upstream withdrawal, local withdrawal during final reply, release race, inconsistent revision and outage checked")
+}
+
+func TestEncryptedTenantACL(t *testing.T) {
+	key := bytes.Repeat([]byte{'k'}, 32)
+	enc := bytes.Repeat([]byte{'e'}, 32)
+	calls := 0
+	check := func(_ context.Context, s TenantACLScope, items []TenantACLItem) (uint64, map[string]bool, error) {
+		calls++
+		return 3, map[string]bool{"a": true}, nil
+	}
+	if _, err := NewEncryptedTenantACLHandler(17, key, key, check); err == nil {
+		t.Fatal("reused key")
+	}
+	h, err := NewEncryptedTenantACLHandler(17, key, enc, check)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := aes.NewCipher(enc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aead, err := cipher.NewGCMWithRandomNonce(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := json.Marshal(tenantACLRequest{
+		Scope:    TenantACLScope{17, "alpha", "red", "basic:reader", "people", liveDomain},
+		IssuedAt: time.Now().Unix(), Nonce: liveDomain[:32],
+		Items: []TenantACLItem{{"a", liveSource, liveKey, "v1", "a", liveDomain, "published"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := aead.Seal(nil, nil, plain, []byte("antfly/tenant-acl/v2/request"))
+	bad := bytes.Clone(wire)
+	bad[len(bad)-1] ^= 1
+	for _, sample := range []struct {
+		path   string
+		body   []byte
+		status int
+	}{{"/v1/authorize", plain, 403}, {"/v2/authorize", plain, 403}, {"/v2/authorize", bad, 403}, {"/v2/authorize", wire, 200}} {
+		req := httptest.NewRequest("POST", sample.path, bytes.NewReader(sample.body))
+		mac := hmac.New(sha256.New, key)
+		mac.Write(sample.body)
+		tag := mac.Sum(nil)
+		req.Header.Set(tenantACLHeader, hex.EncodeToString(tag))
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, req)
+		if res.Code != sample.status {
+			t.Fatal(res.Code, sample.status)
+		}
+		if res.Code == 200 {
+			mac.Reset()
+			mac.Write(tag)
+			mac.Write(res.Body.Bytes())
+			result, err := aead.Open(nil, nil, res.Body.Bytes(), []byte("antfly/tenant-acl/v2/response"))
+			if err != nil || string(result) != `{"revision":3,"allow":[true]}` || res.Header().Get(tenantACLHeader) != hex.EncodeToString(mac.Sum(nil)) {
+				t.Fatal("wrong decision", err)
+			}
+		}
+	}
+	if calls != 1 {
+		t.Fatal("unexpected authority call count", calls)
+	}
 }

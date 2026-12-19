@@ -1840,3 +1840,90 @@ const RestoreRace = struct {
 test "DB index request races VOPR exact replays tenant restore after a lost acknowledgement" {
     try replayFiveWithRecovery(RestoreRace, "tenant-restore-v1");
 }
+
+const TenantTransactionRace = struct {
+    const Receipt = @import("../api/sql/execution/tenant_receipt.zig").Receipt;
+    pub const name: []const u8 = "db-index-tenant-transaction";
+    pub const version: u32 = 1;
+    const safe = vopr.id.stable("property", name ++ ".atomic");
+    const finished = vopr.id.stable("property", name ++ ".finished");
+    pub const properties = &[_]vopr.property.Declaration{
+        .{ .id = safe, .name = name ++ ".atomic", .kind = .always },
+        .{ .id = finished, .name = name ++ ".finished", .kind = .reachable },
+    };
+    const labels = [_][]const u8{ name ++ ".submit", name ++ ".retry", name ++ ".grant", name ++ ".writer", name ++ ".different_payload", name ++ ".resume" };
+    const ids = blk: {
+        var arr: [labels.len]u64 = undefined;
+        for (labels, 0..) |label, i| arr[i] = vopr.id.stable("transition", label);
+        break :blk arr;
+    };
+    pub const World = struct {
+        seen: [labels.len]bool = @splat(false),
+        steps: u8 = 0,
+        receipt: ?Receipt = null,
+        expected: ?u8 = null,
+        left: u8 = 0,
+        right: u8 = 0,
+        acknowledgments: u8 = 0,
+        wrong_ack: bool = false,
+    };
+    pub fn init(_: std.mem.Allocator) !World {
+        return .{};
+    }
+    pub fn deinit(_: *World, _: std.mem.Allocator) void {}
+    pub fn enumerate(w: *World, list: *vopr.transition.List, a: std.mem.Allocator) !void {
+        for (ids, 0..) |id, i| if (!w.seen[i] and (i != 5 or w.steps == 5)) {
+            try list.append(a, .{ .id = id, .name = labels[i], .kind = if (i < 2) .workload else .maintenance });
+        };
+    }
+    pub fn execute(w: *World, t: vopr.transition.Transition, events: *vopr.event.Sink, a: std.mem.Allocator) !vopr.outcome.TransitionOutcome {
+        const i = std.mem.indexOfScalar(u64, &ids, t.id) orelse return error.UnknownTransition;
+        // Two workers retry the same ID. A third prepared different SQL
+        // against the original two streams. Model publication as one guarded
+        // commit. Recovery resolves the same ID after grant replacement.
+        if (i != 2 and i != 3) attempt: {
+            const payload: u8 = if (i == 4) 2 else 1;
+            const next = Receipt.init(if (payload == 1) "first" else "changed", &.{ "left", if (i == 5) "new grant" else "right" }, 2);
+            if (w.expected == null and !w.seen[2] and !w.seen[3]) w.expected = payload;
+            if (w.receipt) |saved| {
+                const matches = if (saved.validate(next)) true else |_| false;
+                if (matches != (w.expected == payload and i != 5)) w.wrong_ack = true;
+                if (matches and !w.seen[2]) w.acknowledgments += 1;
+                break :attempt;
+            }
+            // Replacing the grant or racing a version on either stream
+            // invalidates the prepared write, including its receipt.
+            if (w.seen[2] or w.seen[3]) break :attempt;
+            w.left += payload;
+            w.right += payload;
+            w.receipt = next;
+            w.acknowledgments += 1;
+        }
+        w.seen[i] = true;
+        w.steps += 1;
+        try events.emitNamed(a, .state_change, t.name, w.steps);
+        return .applied();
+    }
+    pub fn evaluate(w: *World, sink: *vopr.property.Sink, a: std.mem.Allocator) !void {
+        const expected = w.expected orelse 0;
+        try sink.check(a, safe, !w.wrong_ack and w.left == expected and w.right == expected and
+            (w.receipt != null) == (expected != 0) and (w.acknowledgments > 0) == (expected != 0));
+        try sink.check(a, finished, done(w));
+    }
+    pub fn observe(w: *World, b: *vopr.observation.Builder, a: std.mem.Allocator) !void {
+        try b.addNamed(a, name ++ ".left", w.left);
+        try b.addNamed(a, name ++ ".right", w.right);
+        try b.addNamed(a, name ++ ".acks", w.acknowledgments);
+        for (w.seen, labels) |seen, label| try b.addNamed(a, label, @intFromBool(seen));
+    }
+    pub fn healthSnapshot(w: *World) vopr.health.Snapshot {
+        return .{ .progress_expected = true, .progress_units = w.steps, .consistency_valid = w.left == w.right, .cleanup_complete = done(w) };
+    }
+    pub fn done(w: *World) bool {
+        return w.steps == ids.len;
+    }
+};
+
+test "DB index request races VOPR exact replays tenant transactions under conflicting retries" {
+    try replayFiveWithRecovery(TenantTransactionRace, "tenant-transaction-v1");
+}

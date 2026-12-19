@@ -46,6 +46,35 @@ type tenantArchive struct {
 
 var errTenantBackup = errors.New("invalid tenant backup")
 
+func validArchiveKey(part TenantPartition, key string) bool {
+	if len(key) > 1024 || len(key) <= len(part.prefix) || !strings.HasPrefix(key, part.prefix) {
+		return false
+	}
+	for _, ch := range key[len(part.prefix):] {
+		if !(ch >= 'A' && ch <= 'Z' || ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-' || ch == '_') {
+			return false
+		}
+	}
+
+	return true
+}
+
+func validArchiveRows(part TenantPartition, s tenantSnapshot, rows map[string]json.RawMessage) bool {
+	for key, doc := range rows {
+		var fields map[string]json.RawMessage
+		var owner string
+		if !validArchiveKey(part, key) || json.Unmarshal(doc, &fields) != nil || json.Unmarshal(fields[s.TenantColumn], &owner) != nil || owner != s.TenantID {
+			return false
+		}
+		for field := range fields {
+			if field == "" || strings.HasPrefix(field, "_") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (s tenantSnapshot) checksum() (string, error) {
 	if s.Version != 1 || !tenantIdentifier.MatchString(s.Source) || !tenantIdentifier.MatchString(s.TenantColumn) || s.Rows == nil || s.Cursor.Scope == "" {
 		return "", errTenantBackup
@@ -54,22 +83,8 @@ func (s tenantSnapshot) checksum() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	for key, doc := range s.Rows {
-		var fields map[string]json.RawMessage
-		var owner string
-		if len(key) > 1024 || len(key) <= len(part.prefix) || !strings.HasPrefix(key, part.prefix) || json.Unmarshal(doc, &fields) != nil || json.Unmarshal(fields[s.TenantColumn], &owner) != nil || owner != s.TenantID {
-			return "", errTenantBackup
-		}
-		for _, ch := range key[len(part.prefix):] {
-			if !(ch >= 'A' && ch <= 'Z' || ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-' || ch == '_') {
-				return "", errTenantBackup
-			}
-		}
-		for field := range fields {
-			if field == "" || strings.HasPrefix(field, "_") {
-				return "", errTenantBackup
-			}
-		}
+	if !validArchiveRows(part, s, s.Rows) {
+		return "", errTenantBackup
 	}
 	data, err := json.Marshal(s)
 	if err != nil {
@@ -141,50 +156,84 @@ func (c *AntflyClient) AdvanceTenantBackup(ctx context.Context, raw []byte) ([]b
 	if err != nil {
 		return nil, err
 	}
-	s := &a.Snapshot
+	if err := c.streamTenantLog(ctx, a.Snapshot, nil, a.Snapshot.applyEntry); err != nil {
+		return nil, err
+	}
+	return a.Snapshot.encode()
+}
+
+// A segment ends at the first observed head even when the source keeps writing.
+func (c *AntflyClient) streamTenantLog(ctx context.Context, s tenantSnapshot, begin func(uint64) error, emit func(*TenantLogEntry) error) error {
 	var head uint64
 	var first *TenantLogEntry
 	for initial := true; initial || s.Cursor.After < head; initial = false {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		page, err := c.ReadTenantLog(ctx, s.Source, &s.Cursor)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if initial {
 			head = page.Head
+			if begin != nil {
+				if err := begin(head); err != nil {
+					return err
+				}
+			}
 		}
-		entry := page.Entry
-		if entry == nil {
+		if page.Entry == nil {
 			if s.Cursor.After != head {
-				return nil, errTenantDelivery
+				return errTenantDelivery
 			}
 			break
 		}
-		if first == nil {
-			if entry.Sequence != entry.First || entry.Last > head {
-				return nil, errTenantDelivery
-			}
-			first = entry
-		} else if !sameTenantCommit(first, entry) {
-			return nil, errTenantDelivery
+		first, err = checkTenantFragment(first, page.Entry, head)
+		if err != nil {
+			return err
 		}
-		for _, k := range entry.Deletes {
-			delete(s.Rows, k)
-		}
-		for k, v := range entry.Inserts {
-			s.Rows[k] = v
+		if err := emit(page.Entry); err != nil {
+			return err
 		}
 		s.Cursor.After = page.Cursor
-		if entry.Sequence == entry.Last {
-			first = nil
-		}
 	}
 	if first != nil {
+		return errTenantDelivery
+	}
+	return nil
+}
+
+func checkTenantFragment(first, e *TenantLogEntry, head uint64) (*TenantLogEntry, error) {
+	if first == nil {
+		if e.Sequence != e.First || e.Last > head {
+			return nil, errTenantDelivery
+		}
+		first = e
+	} else if !sameTenantCommit(first, e) {
 		return nil, errTenantDelivery
 	}
-	return s.encode()
+	if e.Sequence == e.Last {
+		return nil, nil
+	}
+	return first, nil
+}
+
+func (s *tenantSnapshot) applyEntry(e *TenantLogEntry) error {
+	part, err := NewTenantPartition(s.TenantID)
+	if err != nil || !validArchiveRows(part, *s, e.Inserts) {
+		return errTenantBackup
+	}
+	for _, k := range e.Deletes {
+		if !validArchiveKey(part, k) {
+			return errTenantBackup
+		}
+		delete(s.Rows, k)
+	}
+	for k, v := range e.Inserts {
+		s.Rows[k] = v
+	}
+	s.Cursor.After = e.Sequence
+	return nil
 }
 
 type tenantRestoreRequest struct {

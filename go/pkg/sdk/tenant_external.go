@@ -18,6 +18,8 @@ package sdk
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -68,17 +70,44 @@ const tenantACLHeader = "X-Antfly-ACL-MAC"
 // only on 127.0.0.1, with the same dedicated secret and ID as this node.
 // Do not use the gateway signing key or expose this listener to clients.
 func NewTenantACLHandler(authorityID uint32, secret []byte, check TenantACLCheck) (http.Handler, error) {
+	return newTenantACLHandler(authorityID, secret, nil, check)
+}
+
+// NewEncryptedTenantACLHandler serves only /v2/authorize. encryptionKey is
+// an independent random 32-byte key. The listener must remain node-local.
+func NewEncryptedTenantACLHandler(authorityID uint32, secret, encryptionKey []byte, check TenantACLCheck) (http.Handler, error) {
+	if len(encryptionKey) != 32 || bytes.Equal(encryptionKey, secret) || string(secret) == hex.EncodeToString(encryptionKey) {
+		return nil, errors.New("expected an independent 32-byte ACL encryption key")
+	}
+	block, err := aes.NewCipher(encryptionKey)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCMWithRandomNonce(block)
+	if err != nil {
+		return nil, err
+	}
+	return newTenantACLHandler(authorityID, secret, aead, check)
+}
+
+func newTenantACLHandler(authorityID uint32, secret []byte, aead cipher.AEAD, check TenantACLCheck) (http.Handler, error) {
 	if authorityID == 0 || len(secret) < 32 || check == nil {
 		return nil, errors.New("invalid tenant authority configuration")
+	}
+	path := "/v1/authorize"
+	limit := int64(1 << 20)
+	if aead != nil {
+		path = "/v2/authorize"
+		limit += int64(aead.Overhead())
 	}
 	key := bytes.Clone(secret)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if r.Method != http.MethodPost || r.URL.Path != "/v1/authorize" || r.URL.RawQuery != "" || len(r.Header.Values(tenantACLHeader)) != 1 {
+		if r.Method != http.MethodPost || r.URL.Path != path || r.URL.RawQuery != "" || len(r.Header.Values(tenantACLHeader)) != 1 {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -89,6 +118,13 @@ func NewTenantACLHandler(authorityID uint32, secret []byte, check TenantACLCheck
 		if err != nil || !hmac.Equal(tag, mac.Sum(nil)) {
 			w.WriteHeader(http.StatusForbidden)
 			return
+		}
+		if aead != nil {
+			raw, err = aead.Open(nil, nil, raw, []byte("antfly/tenant-acl/v2/request"))
+			if err != nil {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 		}
 		var query tenantACLRequest
 		now := time.Now().Unix()
@@ -125,11 +161,16 @@ func NewTenantACLHandler(authorityID uint32, secret []byte, check TenantACLCheck
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
+		contentType := "application/json"
+		if aead != nil {
+			reply = aead.Seal(nil, nil, reply, []byte("antfly/tenant-acl/v2/response"))
+			contentType = "application/octet-stream"
+		}
 		mac.Reset()
 		mac.Write(tag)
 		mac.Write(reply)
 		w.Header().Set(tenantACLHeader, hex.EncodeToString(mac.Sum(nil)))
-		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Type", contentType)
 		_, _ = w.Write(reply)
 	}), nil
 }

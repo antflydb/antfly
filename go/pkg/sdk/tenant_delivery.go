@@ -159,6 +159,10 @@ func (c *AntflyClient) ReadTenantLog(ctx context.Context, table string, after *T
 	if err := c.tenantWork(ctx, table, "READ TENANT LOG", "tenant_log", query, &page); err != nil {
 		return nil, err
 	}
+	return validateTenantLog(&page, after)
+}
+
+func validateTenantLog(page *TenantLogPage, after *TenantLogCursor) (*TenantLogPage, error) {
 	if page.Scope == "" || page.AvailableFrom == 0 || page.Cursor > page.Head || page.AvailableFrom-1 > page.Cursor || after != nil && page.Scope != after.Scope {
 		return nil, errTenantDelivery
 	}
@@ -181,7 +185,7 @@ func (c *AntflyClient) ReadTenantLog(ctx context.Context, table string, after *T
 	} else if page.Cursor != page.Head || after != nil && after.After != page.Head {
 		return nil, errTenantDelivery
 	}
-	return &page, nil
+	return page, nil
 }
 
 func sameTenantCommit(first, next *TenantLogEntry) bool {

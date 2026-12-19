@@ -36,7 +36,7 @@ const Table = local.sql_catalog.Table;
 
 pub const sql_mutation_limit = (local.sql_runtime.Limits{}).mutation_rows;
 const event_keys = log.event_keys;
-pub const Operation = enum { lookup, scan, query, batch, search, changes, export_page, restore, native_job, raw_changes, insert, update, delete, reindex, transform, submit_job, job_status, cancel_job, sync_replica, cutover };
+pub const Operation = enum { lookup, scan, query, batch, search, changes, export_page, restore, native_job, transaction, raw_changes, insert, update, delete, reindex, transform, submit_job, job_status, cancel_job, sync_replica, cutover };
 pub const Route = struct {
     op: Operation,
     table: S,
@@ -49,7 +49,7 @@ pub const Route = struct {
     source_streams: []const Stream = &.{},
     pub fn maintenance(self: Route) bool {
         return switch (self.op) {
-            .restore, .native_job, .export_page, .raw_changes, .submit_job, .job_status, .cancel_job, .sync_replica, .cutover => true,
+            .transaction, .restore, .native_job, .export_page, .raw_changes, .submit_job, .job_status, .cancel_job, .sync_replica, .cutover => true,
             else => false,
         };
     }
@@ -189,7 +189,7 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
                 try access.scan(try input.scanBody(a), true);
             break :blk .{ .body = try engine.run(a, rows, input, tenant, bounds.from, entry.tenant_column, name, active) };
         },
-        .batch, .insert, .update, .delete, .reindex, .transform, .restore, .native_job => try mutate(access, &cuts, &adapter, req, body),
+        .batch, .insert, .update, .delete, .reindex, .transform, .restore, .native_job, .transaction => try mutate(access, &cuts, &adapter, req, body),
         .changes => try changes(access, body),
         .export_page, .raw_changes => try delivery.read(access, &cuts, req.op, body),
         .submit_job, .job_status, .cancel_job, .sync_replica, .cutover => try mutate(access, &cuts, &adapter, req, body),
@@ -257,7 +257,7 @@ pub const Stream = struct {
 pub const Predicate = local.storage_db_types.TransactionVersionPredicate;
 pub const Batch = struct { inserts: Json = .{ .object = .empty }, deletes: []const S = &.{}, sync_level: enum { write } = .write };
 
-fn pointMutation(x: Access, req: Route, body: S, guard: *Predicate) !?Batch {
+pub fn pointMutation(x: Access, req: Route, body: S, guard: *Predicate) !?Batch {
     try x.key(req.key);
     var data: Batch = .{};
     var doc: Json = .{ .object = .empty };
@@ -307,6 +307,7 @@ fn mutate(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: *sql.Adapter, r
     if (!x.entry.document_writes or x.filter != null or x.caller.gateway_policy != null or !try http.tablePermissionCurrentlyAllowed(x.caller, name, .write)) return error.Forbidden;
     if (req.attempt) |attempt| try attempt.check(x);
     switch (req.op) {
+        .transaction => return @import("tenant_transaction.zig").execute(x, cuts, adapter, req.table, body),
         .restore => return delivery.restore(x, cuts, adapter, req, body),
         .native_job => return delivery.nativeJob(x, cuts, adapter, req, body),
         .submit_job, .job_status, .cancel_job => return jobs.command(x, adapter, req, body),
@@ -384,6 +385,30 @@ pub fn commitBatch(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: *sql.A
 }
 
 pub fn commitCoordinated(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: *sql.Adapter, req: Route, data: Batch, guards: []const Predicate, stream: Stream, prepared: []const local.sql_catalog.Mutation, tx: *Control) !Response {
+    const target = try prepareParticipant(x, cuts, req, data, guards, stream, prepared, tx);
+    const n = data.inserts.object.count();
+    try cuts.validate(adapter);
+    try x.grant.recheck(try grants.capture(x.a, x.server, x.caller, x.context));
+    try x.context.ensureActive();
+    const writer = x.server.table_writes orelse return error.ReadUnavailable;
+    const result = try writer.commitTransactionWithCancellation(x.a, &.{
+        target,
+        .{ .table_name = stream.name, .writes = tx.writes.items, .deletes = tx.deletes, .predicates = tx.guards.items },
+    }, .write, x.context.cancellation) orelse return error.ReadUnavailable;
+    const commit = switch (result) {
+        .conflict => return error.VersionConflict,
+        .committed => |c| c,
+    };
+    const pending = commit.propagation_pending or commit.visibility_pending or commit.visibility_repair_required;
+    const outcome: @import("antfly_metadata_openapi").types.SQLMutationOutcome = if (commit.visibility_repair_required) .committed_repair_required else if (pending) .committed_pending else .committed;
+    if (req.sqlWrite() or req.op == .reindex) return .{ .affected = n + data.deletes.len, .outcome = outcome, .status = if (pending) 202 else 200, .body = "" };
+    const status = @tagName(outcome);
+    return .{ .affected = n + data.deletes.len, .status = if (pending) 202 else 201, .body = try std.json.Stringify.valueAlloc(x.a, .{ .status = status, .inserted = n, .deleted = data.deletes.len, .transformed = 0 }, .{}) };
+}
+
+// The caller owns publication. Build one guarded data participant and
+// append the corresponding private stream, log and posting mutations.
+pub fn prepareParticipant(x: Access, cuts: *sql.Adapter.TenantPolicies, req: Route, data: Batch, guards: []const Predicate, stream: Stream, prepared: []const local.sql_catalog.Mutation, tx: *Control) !local.api_distributed_txn_contract.TableCommitRequest {
     if (data.inserts != .object) return error.InvalidQueryRequest;
     const n = data.inserts.object.count();
     const limit: usize = if (req.program != null) sql_mutation_limit else event_keys;
@@ -433,24 +458,8 @@ pub fn commitCoordinated(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: 
     head.indexed = x.entry.search_index;
     try tx.writes.append(x.a, .{ .key = stream.head, .value = try std.json.Stringify.valueAlloc(x.a, head, .{ .emit_null_optional_fields = false }) });
     if (x.entry.search_index) try postings.prepare(x, stream, &tx.writes, data.inserts, data.deletes);
-    const proof = try x.server.rowPolicyWriteProofForPurpose(x.a, x.context, x.table.id, x.table.physical_name, "default", x.table.schema_version, if (req.program != null) .sql_write else .ordinary) orelse return error.Forbidden;
-    try cuts.validate(adapter);
-    try x.grant.recheck(try grants.capture(x.a, x.server, x.caller, x.context));
-    try x.context.ensureActive();
-    const writer = x.server.table_writes orelse return error.ReadUnavailable;
-    const result = try writer.commitTransactionWithCancellation(x.a, &.{
-        .{ .table_name = x.table.physical_name, .schema_version = x.table.schema_version, .writes = if (req.op == .reindex) &.{} else writes, .deletes = data.deletes, .predicates = guards, .row_policy_principal_proof = proof, .row_policy_database = "default", .row_policy_admitted_at_seconds = @intCast(@divFloor(x.server.internalAuthRealtimeNs(), std.time.ns_per_s)) },
-        .{ .table_name = stream.name, .writes = tx.writes.items, .deletes = tx.deletes, .predicates = tx.guards.items },
-    }, .write, x.context.cancellation) orelse return error.ReadUnavailable;
-    const commit = switch (result) {
-        .conflict => return error.VersionConflict,
-        .committed => |c| c,
-    };
-    const pending = commit.propagation_pending or commit.visibility_pending or commit.visibility_repair_required;
-    const outcome: @import("antfly_metadata_openapi").types.SQLMutationOutcome = if (commit.visibility_repair_required) .committed_repair_required else if (pending) .committed_pending else .committed;
-    if (req.sqlWrite() or req.op == .reindex) return .{ .affected = n + data.deletes.len, .outcome = outcome, .status = if (pending) 202 else 200, .body = "" };
-    const status = @tagName(outcome);
-    return .{ .affected = n + data.deletes.len, .status = if (pending) 202 else 201, .body = try std.json.Stringify.valueAlloc(x.a, .{ .status = status, .inserted = n, .deleted = data.deletes.len, .transformed = 0 }, .{}) };
+    const proof = try x.server.rowPolicyWriteProofForPurpose(x.a, x.context, x.table.id, x.table.physical_name, "default", x.table.schema_version, if (req.program != null or req.op == .transaction) .sql_write else .ordinary) orelse return error.Forbidden;
+    return .{ .table_name = x.table.physical_name, .schema_version = x.table.schema_version, .writes = if (req.op == .reindex) &.{} else writes, .deletes = data.deletes, .predicates = guards, .row_policy_principal_proof = proof, .row_policy_database = "default", .row_policy_admitted_at_seconds = @intCast(@divFloor(x.server.internalAuthRealtimeNs(), std.time.ns_per_s)) };
 }
 
 const Poll = struct {

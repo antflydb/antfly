@@ -30,6 +30,8 @@ const Grant = struct {
     raw_changes: bool = false,
     wasm_jobs: bool = false,
     native_jobs: bool = false,
+    transforms: []const []const u8 = &.{},
+    sql_transactions: bool = false,
     restore_rows: bool = false,
     access_digest: []const u8 = "",
     access_expires: i64 = 0,
@@ -48,6 +50,8 @@ pub const Cut = struct {
     raw_changes: bool = false,
     wasm_jobs: bool = false,
     native_jobs: bool = false,
+    transforms: []const []const u8 = &.{},
+    sql_transactions: bool = false,
     restore_rows: bool = false,
     access_digest: []const u8 = "",
     access_expires: i64 = 0,
@@ -60,7 +64,7 @@ pub const Cut = struct {
         // Also detect disable + re-enable and revoke + restore at the
         // same application revision while a statement was in flight.
         if (!std.meta.eql(self.grant_digest, next.grant_digest)) return error.Forbidden;
-        if (self.restore_rows != next.restore_rows or self.native_jobs != next.native_jobs or self.export_rows != next.export_rows or self.raw_changes != next.raw_changes or self.wasm_jobs != next.wasm_jobs or self.replicate != next.replicate or self.version != next.version or self.revision != next.revision or
+        if (self.sql_transactions != next.sql_transactions or self.restore_rows != next.restore_rows or self.native_jobs != next.native_jobs or self.export_rows != next.export_rows or self.raw_changes != next.raw_changes or self.wasm_jobs != next.wasm_jobs or self.replicate != next.replicate or self.version != next.version or self.revision != next.revision or
             !std.mem.eql(u8, self.audience_id, next.audience_id) or
             self.access_expires != next.access_expires or
             !std.mem.eql(u8, self.access_digest, next.access_digest) or
@@ -128,6 +132,12 @@ fn readGrant(a: Allocator, server: *http.ApiHttpServer, identity: http.Authentic
     if (!grant.enabled or grant.revision != revision or grant.audience_id.len == 0 or grant.audience_id.len > 256 or
         std.mem.indexOfScalar(u8, grant.audience_id, 0) != null) return error.Forbidden;
     try request.ensureActive();
+    if (grant.transforms.len > 16 or (grant.transforms.len != 0 and !grant.native_jobs)) return error.Forbidden;
+    for (grant.transforms, 0..) |name, i| {
+        if (name.len == 0 or name.len > 64) return error.Forbidden;
+        for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return error.Forbidden;
+        for (grant.transforms[0..i]) |prior| if (std.mem.eql(u8, prior, name)) return error.Forbidden;
+    }
     if (grant.withdrawn.len > 128) return error.Forbidden;
     for (grant.withdrawn) |key_id| if (key_id.len == 0 or key_id.len > 256 or std.mem.indexOfScalar(u8, key_id, 0) != null) return error.Forbidden;
     if (grant.publication) |publication| publication.validate() catch return error.Forbidden;
@@ -136,7 +146,7 @@ fn readGrant(a: Allocator, server: *http.ApiHttpServer, identity: http.Authentic
             grant.access_expires <= @divFloor(server.internalAuthRealtimeNs(), std.time.ns_per_s)) return error.Forbidden;
         for (grant.access_digest) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.Forbidden;
     } else if (grant.access_expires != 0) return error.Forbidden;
-    return .{ .restore_rows = grant.restore_rows, .native_jobs = grant.native_jobs, .export_rows = grant.export_rows, .raw_changes = grant.raw_changes, .wasm_jobs = grant.wasm_jobs, .replicate = grant.replicate, .grant_key = key, .grant_digest = found.expected_content_digest, .access_digest = grant.access_digest, .access_expires = grant.access_expires, .publication = grant.publication, .withdrawn = grant.withdrawn, .version = found.version, .audience_id = grant.audience_id, .revision = revision };
+    return .{ .sql_transactions = grant.sql_transactions, .restore_rows = grant.restore_rows, .native_jobs = grant.native_jobs, .transforms = grant.transforms, .export_rows = grant.export_rows, .raw_changes = grant.raw_changes, .wasm_jobs = grant.wasm_jobs, .replicate = grant.replicate, .grant_key = key, .grant_digest = found.expected_content_digest, .access_digest = grant.access_digest, .access_expires = grant.access_expires, .publication = grant.publication, .withdrawn = grant.withdrawn, .version = found.version, .audience_id = grant.audience_id, .revision = revision };
 }
 
 pub fn controlTable(a: Allocator, server: *http.ApiHttpServer, request: local.api_operation.RequestContext, id: u64) ![]const u8 {

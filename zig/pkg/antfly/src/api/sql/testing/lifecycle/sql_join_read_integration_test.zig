@@ -565,7 +565,7 @@ const GrantCampaign = struct {
         approval.audience_scoped = true;
         const a = std.testing.allocator;
         const port = @import("antfly_platform").env.getenv("ANTFLY_TENANT_ACL_TEST_PORT");
-        const external: ?local.common_config.TenantProfile.ExternalACL = if (port) |value| .{ .authority_id = 17, .port = try std.fmt.parseInt(u16, value, 10) } else null;
+        const external: ?local.common_config.TenantProfile.ExternalACL = if (port) |value| .{ .authority_id = 17, .port = try std.fmt.parseInt(u16, value, 10), .encrypted = @import("antfly_platform").env.getenv("ANTFLY_TENANT_ACL_ENCRYPTION_KEY") != null } else null;
         const input = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .external_acl = external, .grants_table_id = self.grants_id, .cluster_quota = .{ .concurrent = 1, .requests_per_minute = 500 }, .tables = .{approval} } }, .{});
         defer a.free(input);
         const config = try local.common_config.Config.parseFromSlice(a, input);
@@ -964,6 +964,7 @@ const GrantCampaign = struct {
             defer probe_env.deinit();
             if (port) |value| {
                 try probe_env.put("ANTFLY_TENANT_ACL_TEST_PORT", value);
+                if (env.getenv("ANTFLY_TENANT_ACL_ENCRYPTION_KEY")) |encryption_key| try probe_env.put("ANTFLY_TENANT_ACL_ENCRYPTION_KEY", encryption_key);
                 try probe_env.put("ANTFLY_TENANT_ACL_SECRET", env.getenv("ANTFLY_TENANT_ACL_SECRET") orelse return error.MissingTenantACLTestKey);
             }
             const run = try std.process.run(a, ctx.io, .{

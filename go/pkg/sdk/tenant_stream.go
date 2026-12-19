@@ -1,0 +1,231 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sdk
+
+import (
+	"bytes"
+	"context"
+	"crypto/cipher"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+)
+
+const streamDomain = "antfly/tenant/stream/1/"
+const maxStreamFrame = 2 << 20
+
+type tenantStreamInfo struct {
+	tenant, column string
+	cursor         TenantLogCursor
+	rows           int
+	archive        string
+	header         []byte
+}
+
+func (s *tenantStreamInfo) check(page *TenantExportPage, after string) error {
+	if !page.WholeTenant || page.Scope == "" || page.Rows == nil || len(page.Rows) > 128 || !tenantIdentifier.MatchString(page.TenantColumn) {
+		return errTenantBackup
+	}
+	cursor := TenantLogCursor{Scope: page.Scope, After: page.Head}
+	if after == "" {
+		s.column = page.TenantColumn
+		s.cursor = cursor
+	}
+	if page.TenantID != s.tenant || page.TenantColumn != s.column || s.cursor != cursor {
+		return errTenantBackup
+	}
+	part, err := NewTenantPartition(s.tenant)
+	if err != nil || !validArchiveRows(part, tenantSnapshot{TenantID: s.tenant, TenantColumn: s.column}, page.Rows) {
+		return errTenantBackup
+	}
+	last := ""
+	for k := range page.Rows {
+		if k <= after {
+			return errTenantBackup
+		}
+		last = max(last, k)
+	}
+	if page.Next != last {
+		return errTenantBackup
+	}
+	data, err := json.Marshal(page.Rows)
+	if err != nil || len(data) > 1<<20 {
+		return errors.New("tenant snapshot page exceeds 1 MiB, reduce page size")
+	}
+	s.rows += len(page.Rows)
+	return nil
+}
+
+// WriteTenantSnapshot writes a bounded-memory encrypted snapshot, including
+// the authenticated empty terminal page. Discard partial output on any error.
+// Keep the returned cursor only after durable publication of the entire file.
+func (c *AntflyClient) WriteTenantSnapshot(ctx context.Context, w io.Writer, table string, limit int, key []byte) (TenantLogCursor, error) {
+	aead, err := tenantBackupCipher(key)
+	if err != nil {
+		return TenantLogCursor{}, err
+	}
+	if w == nil || !tenantIdentifier.MatchString(table) {
+		return TenantLogCursor{}, errTenantBackup
+	}
+	writer := tenantSegmentWriter{w: w, aead: aead, header: aead.Seal(nil, nil, nil, []byte(streamDomain+table))}
+	if err := writer.write(writer.header); err != nil {
+		return TenantLogCursor{}, err
+	}
+	var pos *TenantExportCursor
+	var s tenantStreamInfo
+	var last string
+	for ordinal := uint64(0); ; ordinal++ {
+		if err := ctx.Err(); err != nil {
+			return TenantLogCursor{}, err
+		}
+		page, err := c.ExportTenantPage(ctx, table, pos, limit)
+		if err != nil {
+			return TenantLogCursor{}, err
+		}
+		if pos == nil {
+			s.tenant = page.TenantID
+		}
+		if err := s.check(page, last); err != nil {
+			return TenantLogCursor{}, err
+		}
+		if err := writer.frame(page, ordinal); err != nil {
+			return TenantLogCursor{}, err
+		}
+		if page.Next == "" {
+			return s.cursor, nil
+		}
+		last = page.Next
+		pos = &TenantExportCursor{Scope: page.Scope, Head: page.Head, After: last}
+	}
+}
+
+// The second pass must have the same random header. Each page is then
+// authenticated under that header and ordinal before it can be published.
+func readTenantSnapshot(ctx context.Context, r io.Reader, aead cipher.AEAD, tenant, source string, expected []byte, emit func(int, *TenantExportPage) error) (*tenantStreamInfo, error) {
+	s := &tenantStreamInfo{tenant: tenant, header: make([]byte, aead.Overhead())}
+	digest := sha256.New()
+	in := io.TeeReader(r, digest)
+	if _, err := io.ReadFull(in, s.header); err != nil {
+		return nil, err
+	}
+	if expected != nil && !bytes.Equal(expected, s.header) {
+		return nil, errTenantBackup
+	}
+	if _, err := aead.Open(nil, nil, s.header, []byte(streamDomain+source)); err != nil {
+		return nil, errTenantBackup
+	}
+	last := ""
+	for ordinal := uint64(0); ; ordinal++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var page TenantExportPage
+		if err := readTenantFrame(in, aead, s.header, ordinal, maxStreamFrame, &page); err != nil {
+			return nil, err
+		}
+		if err := s.check(&page, last); err != nil {
+			return nil, err
+		}
+		if page.Next == "" {
+			break
+		}
+		if emit != nil {
+			if err := emit(s.rows, &page); err != nil {
+				return nil, err
+			}
+		}
+		last = page.Next
+	}
+	var extra [1]byte
+	if _, err := io.ReadFull(in, extra[:]); err != io.EOF {
+		return nil, errTenantBackup
+	}
+	s.archive = hex.EncodeToString(digest.Sum(nil))
+	return s, nil
+}
+
+// RestoreTenantSnapshot verifies a complete immutable encrypted file before
+// the first destination request. Resume with the identical file. Keep the
+// destination private until the caller verifies the returned row count.
+func (c *AntflyClient) RestoreTenantSnapshot(ctx context.Context, r io.ReadSeeker, tenant, source, table string, key []byte) (int, error) {
+	if r == nil || !tenantIdentifier.MatchString(source) || !tenantIdentifier.MatchString(table) {
+		return 0, errTenantBackup
+	}
+	aead, err := tenantBackupCipher(key)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return 0, err
+	}
+	s, err := readTenantSnapshot(ctx, r, aead, tenant, source, nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return 0, err
+	}
+	req := tenantRestoreRequest{TenantID: tenant, TenantColumn: s.column, Total: s.rows, Archive: s.archive}
+	var progress tenantRestoreProgress
+	send := func() error {
+		var next tenantRestoreProgress
+		if err := c.tenantWork(ctx, table, "RESTORE TENANT DOCUMENTS", "restore", req, &next); err != nil {
+			return err
+		}
+		if next.Archive != s.archive || next.Scope == "" || next.Total != s.rows || next.Rows < 0 || next.Rows > s.rows ||
+			next.Rows == 0 && (next.Last != "" || next.Head != 0) || next.Rows > 0 && (next.Last == "" || next.Head == 0) ||
+			req.After != nil && (next.Scope != progress.Scope || next.Rows != progress.Rows+len(req.Inserts) || next.Head != progress.Head+1) {
+			return errTenantDelivery
+		}
+		progress = next
+		return nil
+	}
+	if err := send(); err != nil {
+		return 0, err
+	}
+	var last string
+	restored, err := readTenantSnapshot(ctx, r, aead, tenant, source, s.header, func(end int, page *TenantExportPage) error {
+		defer func() { last = page.Next }()
+		if end <= progress.Rows {
+			if end == progress.Rows && page.Next != progress.Last {
+				return errTenantDelivery
+			}
+			return nil
+		}
+		if end-len(page.Rows) != progress.Rows || last != progress.Last {
+			return errTenantDelivery
+		}
+		req.Scope = progress.Scope
+		req.After = &progress.Rows
+		req.Inserts = page.Rows
+		if err := send(); err != nil {
+			return err
+		}
+		if progress.Last != page.Next {
+			return errTenantDelivery
+		}
+		return nil
+	})
+	if err != nil {
+		return progress.Rows, err
+	}
+	if restored.archive != s.archive || progress.Rows != s.rows {
+		return progress.Rows, errTenantDelivery
+	}
+	return progress.Rows, nil
+}

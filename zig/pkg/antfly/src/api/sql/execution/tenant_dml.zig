@@ -82,7 +82,7 @@ pub fn general(sql: *const local.sql_compiler.Compiled, params: []const Json) !P
     return .{ .route = .{ .table = name.table, .op = op, .program = sql, .params = params }, .body = "" };
 }
 
-fn point(a: A, sql: local.sql_compiler.Compiled, params: []const Json) !Plan {
+pub fn point(a: A, sql: local.sql_compiler.Compiled, params: []const Json) !Plan {
     if (params.len != sql.parameter_count) return error.InvalidSqlParameters;
     var doc: Json = .{ .object = .empty };
     var id: ?S = null;

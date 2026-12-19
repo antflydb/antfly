@@ -23,6 +23,35 @@ const Client = @import("../../../common/http/io_http_executor.zig").IoHttpExecut
 const Context = local.api_operation.RequestContext;
 const Config = local.common_config.TenantProfile.ExternalACL;
 const Mac = std.crypto.auth.hmac.sha2.HmacSha256;
+const Gcm = std.crypto.aead.aes_gcm.Aes256Gcm;
+const overhead = Gcm.nonce_length + Gcm.tag_length;
+
+fn encryptionKey(secret: S) ![32]u8 {
+    const raw = platform.env.getenv("ANTFLY_TENANT_ACL_ENCRYPTION_KEY") orelse return error.Forbidden;
+    if (raw.len != 64 or std.mem.eql(u8, raw, secret)) return error.Forbidden;
+    var key: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&key, raw) catch return error.Forbidden;
+    if (std.mem.eql(u8, &key, secret)) return error.Forbidden;
+    return key;
+}
+
+// Go's NewGCMWithRandomNonce encodes nonce || ciphertext || tag.
+// Authenticate the wire bytes with the existing request-bound MAC too.
+fn seal(a: A, io: std.Io, key: [32]u8, body: S) !S {
+    const out = try a.alloc(u8, body.len + overhead);
+    const nonce = out[0..Gcm.nonce_length];
+    try io.randomSecure(nonce);
+    const end = Gcm.nonce_length + body.len;
+    Gcm.encrypt(out[Gcm.nonce_length..end], out[end..][0..Gcm.tag_length], body, "antfly/tenant-acl/v2/request", nonce.*, key);
+    return out;
+}
+fn open(a: A, key: [32]u8, body: S) !S {
+    if (body.len < overhead) return error.Forbidden;
+    const out = try a.alloc(u8, body.len - overhead);
+    const end = body.len - Gcm.tag_length;
+    Gcm.decrypt(out, body[Gcm.nonce_length..end], body[end..][0..Gcm.tag_length].*, "antfly/tenant-acl/v2/response", body[0..Gcm.nonce_length].*, key) catch return error.Forbidden;
+    return out;
+}
 const A = std.mem.Allocator;
 const S = []const u8;
 
@@ -78,6 +107,7 @@ pub const Check = struct {
     pub fn verify(self: *Check, scratch: A, server: *Server, ctx: Context, release: bool) !void {
         const secret = platform.env.getenv("ANTFLY_TENANT_ACL_SECRET") orelse return error.Forbidden;
         if (secret.len < 32) return error.Forbidden;
+        const key = if (self.config.encrypted) try encryptionKey(secret) else null;
         const io = server.sharedApiIo() orelse return error.Forbidden;
         const ms = self.config.timeout_ms;
         var transport = Client.init(scratch, io, .{
@@ -106,15 +136,16 @@ pub const Check = struct {
             }, .{});
             if (body.len > 1 << 20) return error.SqlProgramLimitExceeded;
             var sig: [32]u8 = undefined;
-            Mac.create(&sig, body, secret);
+            const wire = if (key) |k| try seal(tmp, io, k, body) else body;
+            Mac.create(&sig, wire, secret);
             const header = std.fmt.bytesToHex(sig, .lower);
             const cancel = local.common_http_http_common.RequestCancellation.fromToken(ctx.cancellation);
             var response = client.execute(tmp, .{
                 .method = .POST,
-                .uri = try std.fmt.allocPrint(tmp, "http://127.0.0.1:{d}/v1/authorize", .{self.config.port}),
+                .uri = try std.fmt.allocPrint(tmp, "http://127.0.0.1:{d}/{s}/authorize", .{ self.config.port, if (key != null) "v2" else "v1" }),
                 .headers = &.{.{ .name = "X-Antfly-ACL-MAC", .value = &header }},
-                .content_type = "application/json",
-                .body = body,
+                .content_type = if (key != null) "application/octet-stream" else "application/json",
+                .body = wire,
                 .cancellation = &cancel,
                 .timeout_ms = @min(try ctx.remainingTimeoutMs() orelse ms, ms),
                 .max_response_bytes = 8192,
@@ -135,7 +166,8 @@ pub const Check = struct {
             var expected: [32]u8 = undefined;
             mac.final(&expected);
             if (!std.crypto.timing_safe.eql([32]u8, actual, expected)) return error.Forbidden;
-            const decision = std.json.parseFromSliceLeaky(struct { revision: u64, allow: []const bool }, tmp, response.body, .{}) catch return error.Forbidden;
+            const plaintext = if (key) |k| try open(tmp, k, response.body) else response.body;
+            const decision = std.json.parseFromSliceLeaky(struct { revision: u64, allow: []const bool }, tmp, plaintext, .{}) catch return error.Forbidden;
             if (decision.revision == 0 or decision.allow.len != end - pos) return error.Forbidden;
             if (self.revision == 0 and !release) self.revision = decision.revision;
             if (decision.revision != self.revision) return error.Forbidden;

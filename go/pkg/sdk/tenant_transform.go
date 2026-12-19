@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -41,15 +42,59 @@ type TenantTransformResult struct {
 // only if the grant, schema, policy, stream and input versions still agree.
 // Errors after submission can follow a commit. Check the destination before retrying.
 func (c *AntflyClient) TransformTenantDocuments(ctx context.Context, table string, keys []string, run TenantTransform) (*TenantTransformResult, error) {
+	return c.transformTenantDocuments(ctx, table, keys, "", run)
+}
+
+// TenantTransformRegistry binds operator-selected functions to one client,
+// tenant and table. The server checks the grant at prepare and publish time.
+// An allowed name does not attest to which code ran on the worker.
+type TenantTransformRegistry struct {
+	client    *AntflyClient
+	partition TenantPartition
+	table     string
+	functions map[string]TenantTransform
+}
+
+func (c *AntflyClient) NewTenantTransformRegistry(tenant, table string, functions map[string]TenantTransform) (*TenantTransformRegistry, error) {
+	part, err := NewTenantPartition(tenant)
+	if c == nil || err != nil || !tenantIdentifier.MatchString(table) || len(functions) == 0 {
+		return nil, errors.New("invalid tenant transform registry")
+	}
+	for name, run := range functions {
+		if !tenantJobID.MatchString(name) || run == nil {
+			return nil, errors.New("invalid tenant transform registration")
+		}
+	}
+	return &TenantTransformRegistry{client: c, partition: part, table: table, functions: maps.Clone(functions)}, nil
+}
+
+// Run resolves a registered name and converts local document IDs to scoped keys.
+func (r *TenantTransformRegistry) Run(ctx context.Context, name string, localIDs []string) (*TenantTransformResult, error) {
+	if r == nil || r.functions[name] == nil || len(localIDs) == 0 || len(localIDs) > 16 {
+		return nil, errors.New("unknown tenant transform or invalid input")
+	}
+	keys := make([]string, len(localIDs))
+	for i, id := range localIDs {
+		key, err := r.partition.Key(id)
+		if err != nil {
+			return nil, err
+		}
+		keys[i] = key
+	}
+	return r.client.transformTenantDocuments(ctx, r.table, keys, name, r.functions[name])
+}
+
+func (c *AntflyClient) transformTenantDocuments(ctx context.Context, table string, keys []string, name string, run TenantTransform) (*TenantTransformResult, error) {
 	if run == nil || len(keys) > 16 || validateTenantIndexPage(table, keys) != nil {
 		return nil, errors.New("invalid tenant transform")
 	}
 	const command = "TRANSFORM TENANT DOCUMENTS"
 	input := struct {
+		Transform   string            `json:"transform,omitempty"`
 		Keys        []string          `json:"keys"`
 		Observation string            `json:"observation,omitempty"`
 		Patches     []json.RawMessage `json:"patches,omitempty"`
-	}{Keys: slices.Clone(keys)}
+	}{Keys: slices.Clone(keys), Transform: name}
 	var prepared struct {
 		Observation string            `json:"observation"`
 		Documents   []json.RawMessage `json:"documents"`

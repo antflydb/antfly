@@ -37,6 +37,7 @@ pub const Profile = struct {
     pub const ExternalACL = struct {
         authority_id: u32,
         port: u16,
+        encrypted: bool = false,
         timeout_ms: u32 = 2000,
     };
 
@@ -110,6 +111,7 @@ pub const Profile = struct {
         document_api: bool = false,
         document_writes: bool = false,
         sql_writes: bool = false,
+        sql_transactions: bool = false,
         sql_set_writes: bool = false,
         server_jobs: bool = false,
         /// SQL-only RLS tables with native keys and no document dispatcher.
@@ -160,6 +162,7 @@ pub const Profile = struct {
             for (entry.tenant_column, 0..) |c, j| if (c != '_' and !std.ascii.isLower(c) and !(j > 0 and std.ascii.isDigit(c))) return error.InvalidConfig;
             if (entry.shared_reference and (entry.follow_policy or entry.document_api)) return error.InvalidConfig;
             if (entry.document_api and (!entry.tenant_keys or entry.audience_scoped)) return error.InvalidConfig;
+            if (entry.sql_transactions and (!entry.sql_writes or !entry.durable_changes or entry.replica_source != null)) return error.InvalidConfig;
             if (entry.sql_set_writes and !entry.sql_writes) return error.InvalidConfig;
             if (entry.native_sql_writes and (self.grants_table_id == null or entry.document_api or entry.shared_reference or entry.audience_scoped)) return error.InvalidConfig;
             if (entry.allow_global_conflicts and (!entry.native_sql_writes or entry.tenant_keys)) return error.InvalidConfig;
@@ -467,9 +470,15 @@ test "native SQL, snapshot, log and executable job capabilities are independent 
     entry.restore_rows = true;
     try std.testing.expectError(error.InvalidConfig, profile.validate());
     entry.restore_rows = false;
+    entry.sql_transactions = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    entry.sql_writes = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    entry.sql_transactions = false;
     entry.raw_changes = true;
     try std.testing.expectError(error.InvalidConfig, profile.validate());
     entry.durable_changes = true;
+    entry.sql_transactions = true;
     entry.restore_rows = true;
     try profile.validate();
     entry.wasm_jobs = true;

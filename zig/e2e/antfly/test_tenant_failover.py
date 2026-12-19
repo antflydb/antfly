@@ -34,15 +34,18 @@ from conftest import (
 )
 from e2e_scheduler import e2e_resource
 from helpers import wait_until
-from tenant_capacity import encode as _encode
 from tenant_capacity import (
+    correlate_host_events,
     measure,
     observe_outage,
+    outage_placement,
     placement_report,
     probe_outage_endpoint,
     qualify,
+    row_label,
     signed_headers,
 )
+from tenant_capacity import encode as _encode
 from test_backup_restore import (
     PgwireBackupCluster,
     ThreeByThreeBackupCluster,
@@ -62,6 +65,15 @@ class TenantCluster(ThreeByThreeBackupCluster):
 @e2e_resource("antfly_process")
 def tenant_cluster(request, monkeypatch):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    if getattr(request, "param", None) == "rolling":
+        previous = os.getenv("ANTFLY_TENANT_PREVIOUS_BIN")
+        if not previous:
+            pytest.skip(
+                "supply the preceding Antfly binary for rolling upgrade coverage"
+            )
+        before = resolve_binary_path(previous)
+        assert Path(before).is_file() and not Path(before).samefile(binary)
+        binary = before
     if not Path(binary).is_file():
         pytest.skip("build antfly for the six-process tenant test")
     monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
@@ -297,6 +309,7 @@ def _install_document_cluster(
     delivery=False,
     recovery=False,
     native=False,
+    rows_per_tenant=1,
 ):
     column = "account" if documents else "tenant_id"
     schema = {
@@ -325,17 +338,20 @@ def _install_document_cluster(
             _create_cluster_table_when_admitted(
                 c, admin, "tenant_copy", {"num_shards": 1, "schema": schema}
             )
-        for offset in range(0, n, 250):
+        page = 250 // rows_per_tenant
+        for offset in range(0, n, page):
             grants = {}
             docs = {}
-            for i in range(offset, min(n, offset + 250)):
+            for i in range(offset, min(n, offset + page)):
                 tenant = f"t{i}"
                 encoded = _encode(tenant.encode())
-                docs[f"t/{encoded}/YQ"] = {
-                    column: tenant,
-                    "label": tenant,
-                    "embedding": "[1,0]",
-                }
+                for number in range(rows_per_tenant):
+                    key = "a" if number == 0 else f"a{number}"
+                    docs[_native_key(tenant, key)] = {
+                        column: tenant,
+                        "label": row_label(tenant, number),
+                        "embedding": "[1,0]",
+                    }
                 grants[f"v1/{encoded}/" + _encode(b"trusted:tenant-e2e:reader")] = {
                     "enabled": True,
                     "revision": 1,
@@ -368,7 +384,7 @@ def _install_document_cluster(
                 sql_set_writes=True,
             )
         if recovery:
-            pin["native_jobs"] = True
+            pin.update(native_jobs=True, sql_transactions=True)
             _create_cluster_table_when_admitted(
                 c, admin, "tenant_restore", {"num_shards": 1, "schema": schema}
             )
@@ -942,7 +958,8 @@ def _tenant_worker(c, base, tables, *, replication=False, password=None):
             [
                 line
                 for line in c.debug_logs().splitlines()
-                if "tenant document" in line or "tenant job" in line
+                if "tenant document request unavailable" in line
+                or "tenant job request" in line
             ][-4:],
         )
         return response.json()
@@ -1012,6 +1029,174 @@ def test_tenant_native_sql_writes(tenant_cluster):
     c.assert_processes_alive()
 
 
+@pytest.mark.parametrize("tenant_cluster", ["rolling"], indirect=True)
+def test_tenant_rolling_upgrade(tenant_cluster):
+    """Keep both generations on the shared profile until all peers upgrade."""
+    c = tenant_cluster
+    endpoints = _install_document_cluster(c, 4, documents=True, delivery=True)
+    grant, sql, command = _tenant_worker(
+        c, endpoints[0], ["tenant_docs"], replication=True
+    )
+    grant(raw_changes=True)
+    log = "READ TENANT LOG"
+    key = _native_key("t0", "a")
+    assert (
+        sql("UPDATE tenant_docs SET label='before' WHERE _id=$1", [key])[
+            "rows_affected"
+        ]
+        == 1
+    )
+    start = command(log, {})
+    assert start["head"] == 1
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    for metadata in (False, True):
+        if metadata:
+            c.metadata_command_prefix = (binary, "metadata")
+        else:
+            c.data_command_prefix = (binary, "data")
+        for i in range(3):
+            _stop(c, metadata, i)
+            c.restart_crashed_node(metadata=metadata, index=i)
+            assert c.metadata_stable_leader_id(timeout_s=45)
+            assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+            for j, endpoint in enumerate(endpoints):
+
+                def serving(url=endpoint, slot=j):
+                    return (
+                        probe_outage_endpoint(
+                            url,
+                            slot,
+                            lambda tenant: _headers(tenant, "tenant_docs"),
+                            tenant_id="t1",
+                            owner="account",
+                        )
+                        == "ok"
+                    )
+
+                assert wait_until(serving, timeout_s=45)
+            c.assert_processes_alive()
+    assert sql("SELECT label FROM tenant_docs")["rows"] == [["before"]]
+    assert (
+        sql("UPDATE tenant_docs SET label='after' WHERE _id=$1", [key])["rows_affected"]
+        == 1
+    )
+    resumed = command(log, {"scope": start["scope"], "after": start["head"]})
+    assert resumed["head"] == 2
+    assert resumed["entry"]["inserts"][key]["label"] == "after"
+    grant(enabled=False)
+    command(log, {}, 403)
+
+
+def test_tenant_transaction(tenant_cluster):
+    c = tenant_cluster
+    base = _install_document_cluster(
+        c, 3, documents=True, delivery=True, recovery=True
+    )[0]
+    password = secrets.token_urlsafe(24)
+    tables = ("tenant_docs", "tenant_restore")
+    grant, sql, command = _tenant_worker(
+        c, base, tables, replication=True, password=password
+    )
+    commit = "COMMIT TENANT TRANSACTION"
+    log = "READ TENANT LOG"
+    key = _native_key("t0", "a")
+    one = {
+        "statement": "UPDATE tenant_docs SET label=$1 WHERE _id=$2",
+        "parameters": ["first", key],
+    }
+    two = {
+        "statement": "INSERT INTO tenant_restore (_id,account,label,embedding) VALUES ($1,$2,'copied','[1,0]')",
+        "parameters": [key, "t0"],
+    }
+    payload = {"id": "transfer-1", "statements": [one, two]}
+    grant()
+    command(commit, payload, 403)
+    caps = {"sql_transactions": True, "raw_changes": True}
+    grant(**caps)
+    for item, expected in (
+        (one, 400),
+        ({**two, "parameters": [key, "t1"]}, 403),
+        ({**two, "parameters": [_native_key("t1", "a"), "t0"]}, 403),
+        (
+            {
+                "statement": "DELETE FROM tenant_docs WHERE _id=$1",
+                "parameters": [_native_key("t0", "missing")],
+            },
+            409,
+        ),
+        (
+            {
+                "statement": "DELETE FROM tenant_grants WHERE _id=$1",
+                "parameters": [key],
+            },
+            403,
+        ),
+        ({"statement": "DELETE FROM tenant_restore"}, 403),
+    ):
+        command(commit, {**payload, "statements": [one, item]}, expected)
+    assert sql("SELECT label FROM tenant_docs")["rows"] == [["t0"]]
+    assert sql("SELECT label FROM tenant_restore")["rows"] == []
+    assert command(commit, payload) == {
+        "id": "transfer-1",
+        "rows_affected": 2,
+        "status": "committed",
+    }
+    assert command(commit, payload)["status"] == "recorded"
+    changed = [{**one, "parameters": ["wrong", key]}, two]
+    command(commit, {**payload, "statements": changed}, 409)
+    # A guarded INSERT against an occupied ID fails the owner's insert
+    # policy at prepare. The first table must roll back with the second.
+    command(commit, {"id": "collision", "statements": changed}, 403)
+    assert sql("SELECT label FROM tenant_docs")["rows"] == [["first"]]
+    assert sql("SELECT label FROM tenant_restore")["rows"] == [["copied"]]
+    # Lose the leader that stored both the receipt and the two stream heads.
+    leader = c.metadata_stable_leader_id(timeout_s=30)
+    assert leader
+    group = next(
+        int(r["group_id"])
+        for r in c.metadata_snapshot(leader - 1)["ranges"]
+        if int(r["table_id"]) == c.table_ids["tenant_grants"]
+    )
+    owner = int(c.wait_for_group_leader(group)["leader_store_id"]) - 4
+    _stop(c, False, owner)
+
+    def successor():
+        return any(
+            int(s["group_id"]) == group
+            and s["leader_known"]
+            and int(s["leader_store_id"]) not in (0, owner + 4)
+            for s in c.metadata_snapshot(leader - 1)["merged_group_statuses"]
+        )
+
+    assert wait_until(successor, timeout_s=60)
+    assert command(commit, payload)["status"] == "recorded"
+    for name in tables:
+        assert command(log, {}, table=name)["head"] == 1
+    c.restart_crashed_node(metadata=False, index=owner)
+    assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+    grant(enabled=False)
+    command(commit, payload, 403)
+    grant(**caps)
+    command(commit, payload, 409)
+    if probe := os.getenv("ANTFLY_TENANT_SDK_PROBE"):
+        subprocess.run(
+            [
+                probe,
+                "-test.run=^TestTenantNativeTransaction$",
+                "--",
+                "tenant-transaction",
+                base,
+            ],
+            input=password,
+            text=True,
+            check=True,
+            timeout=60,
+        )
+        assert sql("SELECT label FROM tenant_docs")["rows"] == [["second"]]
+        assert sql("SELECT label FROM tenant_restore")["rows"] == []
+    c.assert_processes_alive()
+
+
 def test_tenant_restore_and_transform(tenant_cluster):
     c = tenant_cluster
     base = _install_document_cluster(
@@ -1052,6 +1237,13 @@ def test_tenant_restore_and_transform(tenant_cluster):
     assert (
         command(transform, patch(observed, {"label": "source"}))["rows_affected"] == 1
     )
+    grant(**caps, transforms=["edit", "normalize"])
+    command(transform, keys, 403)
+    command(transform, {**keys, "transform": "unlisted"}, 403)
+    named = command(transform, {**keys, "transform": "edit"})
+    command(
+        transform, {**patch(named, {"label": "wrong"}), "transform": "normalize"}, 409
+    )
     options = {
         "archive": "b" * 64,
         "total": 1,
@@ -1089,6 +1281,38 @@ def test_tenant_restore_and_transform(tenant_cluster):
         page["inserts"] = {_native_key("t0", "a"): observed["documents"][0]}
         assert command(restore, page, table="tenant_restore")["rows"] == 1
         command(restore, page, 409, table="tenant_restore")
+    c.assert_processes_alive()
+
+
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_TENANT_SDK_PROBE"), reason="requires the Go tenant SDK probe"
+)
+def test_tenant_streamed_snapshot(tenant_cluster):
+    c = tenant_cluster
+    base = _install_document_cluster(
+        c, 3, documents=True, delivery=True, recovery=True, rows_per_tenant=9
+    )[0]
+    password = secrets.token_urlsafe(24)
+    grant, sql, _ = _tenant_worker(
+        c, base, ["tenant_docs", "tenant_restore"], password=password
+    )
+    grant(export_rows=True, restore_rows=True)
+    subprocess.run(
+        [
+            os.environ["ANTFLY_TENANT_SDK_PROBE"],
+            "-test.run=^TestTenantNativeStream$",
+            "--",
+            "tenant-stream",
+            base,
+        ],
+        input=password,
+        text=True,
+        check=True,
+        timeout=90,
+    )
+    assert sql("SELECT label FROM tenant_restore ORDER BY label")["rows"] == [
+        [row_label("t0", i)] for i in range(9)
+    ]
     c.assert_processes_alive()
 
 
@@ -1488,6 +1712,43 @@ def test_tenant_outage_observation(tenant_cluster):
     c.assert_processes_alive()
 
 
+def test_tenant_rotating_outages_under_load(tenant_cluster):
+    c = tenant_cluster
+    endpoints = _install_document_cluster(c, 24, rows_per_tenant=4)
+    for index in range(3):
+
+        def lose(slot=index):
+            _stop(c, True, slot)
+            _stop(c, False, slot)
+
+        def rejoin(slot=index):
+            c.restart_crashed_node(metadata=False, index=slot)
+            c.restart_crashed_node(metadata=True, index=slot)
+
+        report = observe_outage(
+            endpoints,
+            index,
+            lambda tenant: _headers(tenant, "tenant_docs"),
+            minimum=5,
+            timeout=110,
+            max_interruption=45,
+            clients=6,
+            tenants=24,
+            rows_per_tenant=4,
+            min_pairs_per_second=0.05,
+            on_ready=lose,
+            on_confirmed=rejoin,
+        )
+        assert report["verified_rows"] == sum(report["verified_pairs"]) * 4
+        assert all(
+            v >= 4 if i != index else v == 0
+            for i, v in enumerate(report["verified_pairs"])
+        )
+        assert c.metadata_stable_leader_id(timeout_s=30)
+        assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+        c.assert_processes_alive()
+
+
 def test_outage_requires_transport_loss_and_exact_authorization(monkeypatch):
     def check(*responses):
         sequence = iter(responses)
@@ -1545,6 +1806,103 @@ def test_capacity_physical_inventory():
             placement_report(endpoints, {**inventory, **bad})
 
 
+def test_outage_inventory_and_event_windows():
+    roots = ["a", "b", "c"]
+    inv = {
+        "ingress": {k: k for k in roots},
+        "replicas": {"docs": roots, "grants": ["A", "b"]},
+    }
+    with pytest.raises(ValueError, match="quorum"):
+        outage_placement(roots, inv, "a")
+    assert outage_placement(roots, inv, "c") == "c"
+    report = {"host": "c", "offline_unix": 12, "confirmed_unix": 19}
+    event = {"event_id": "host-3", "host": "c", "down_unix": 10, "up_unix": 17}
+    for events in (
+        [],
+        [event, event],
+        [{**event, "host": "a"}],
+        [{**event, "up_unix": 16}],
+        [{**event, "down_unix": float("nan")}],
+    ):
+        with pytest.raises(ValueError):
+            correlate_host_events([report], events, 5)
+    correlate_host_events([report], [event], 5)
+    assert report["operator_event_id"] == "host-3"
+
+
+def test_capacity_report_requires_all_objectives(monkeypatch, tmp_path):
+    import sys
+
+    import tenant_capacity
+
+    endpoints = [f"https://{host}.example.com/db/v1" for host in "abc"]
+    hosts = list("abc")
+    inv = tmp_path / "placement.json"
+    events = tmp_path / "events.json"
+    report = tmp_path / "result.json"
+    inv.write_text(
+        json.dumps(
+            {
+                "ingress": dict(zip(endpoints, hosts, strict=True)),
+                "replicas": {"docs": hosts, "grants": hosts},
+            }
+        )
+    )
+    events.write_text(
+        json.dumps(
+            [
+                {"event_id": f"event-{i}", "host": h, "down_unix": 9, "up_unix": 17}
+                for i, h in enumerate(hosts)
+            ]
+        )
+    )
+    argv = [
+        "tenant_capacity",
+        "--tenants",
+        "24",
+        "--rows-per-tenant",
+        "8",
+        "--placement",
+        str(inv),
+        "--host-events",
+        str(events),
+        "--min-qps",
+        "10",
+        "--report",
+        str(report),
+    ]
+    for url in endpoints:
+        argv.extend(["--endpoint", url, "--observe-outage", url])
+    secret = secrets.token_hex(32)
+    monkeypatch.setenv("ANTFLY_TENANT_CAPACITY_SECRET", secret)
+    monkeypatch.setattr(sys, "argv", argv)
+
+    def observed(roots, index, headers, **kwargs):
+        assert (
+            roots == endpoints
+            and kwargs["rows_per_tenant"] == 8
+            and kwargs["tenants"] == 24
+        )
+        return {"endpoint": index, "offline_unix": 10, "confirmed_unix": 16}
+
+    monkeypatch.setattr(tenant_capacity, "observe_outage", observed)
+    run = {"round": 0, "hot": False, "qps": 9}
+    monkeypatch.setattr(tenant_capacity, "measure", lambda *a, **kw: [run])
+    with pytest.raises(RuntimeError, match="reads/s"):
+        tenant_capacity.main()
+    assert not report.exists()
+    run["qps"] = 12
+    tenant_capacity.main()
+    data = json.loads(report.read_text())
+    assert secret not in report.read_text()
+    assert data["objectives"]["min_qps"] == 10
+    assert [sample["operator_event_id"] for sample in data["outages"]] == [
+        "event-0",
+        "event-1",
+        "event-2",
+    ]
+
+
 def test_capacity_objectives_check_each_endpoint_and_pass():
     sample = {
         "round": 0,
@@ -1584,7 +1942,9 @@ def test_tenant_cluster_capacity(tenant_cluster):
     c = tenant_cluster
     n = int(os.environ["ANTFLY_TENANT_CLUSTER_SCALE"])
     assert 3 <= n <= 100000
-    endpoints = _install_document_cluster(c, n)
+    rows = int(os.getenv("ANTFLY_TENANT_CLUSTER_ROWS", "1"))
+    assert 1 <= rows <= 128
+    endpoints = _install_document_cluster(c, n, rows_per_tenant=rows)
     duration = float(os.getenv("ANTFLY_TENANT_CLUSTER_DURATION_SECONDS", "0"))
     report = measure(
         endpoints,
@@ -1592,10 +1952,12 @@ def test_tenant_cluster_capacity(tenant_cluster):
         6,
         lambda tenant: _headers(tenant, "tenant_docs"),
         duration_seconds=duration,
+        rows_per_tenant=rows,
     )
     assert len(report) >= 2 and len(report) % 2 == 0
     assert [run["reads"] for run in report] == [n, 2 * n] * (len(report) // 2)
     for run in report:
+        assert run["verified_rows"] == run["reads"] * rows
         assert run["other_reads"] == n - 1
         assert run["other_p99_ms"] > 0 and run["other_p99_ratio"] > 0
         assert sum(run["per_endpoint"]) == run["reads"]

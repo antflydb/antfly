@@ -1633,7 +1633,7 @@ pub const AntflyApiHandler = struct {
             if (budget.exhausted) return jsonErrorResponse(ctx, 413, "tenant request exceeds memory budget");
             return switch (err) {
                 error.TenantOverloaded => jsonErrorResponse(ctx, 429, "tenant concurrency limit reached"),
-                error.Forbidden, error.RowPolicyDenied, error.RowPolicyAuthenticationRequired, error.RowPolicyUnsupported, error.InvalidTenantClaim, error.InvalidTenantPolicy, error.TableNotFound, error.UndefinedTable => jsonErrorResponse(ctx, 403, "tenant operation unavailable"),
+                error.TransactionPrepareAbortedRowPolicyDenied, error.Forbidden, error.RowPolicyDenied, error.RowPolicyAuthenticationRequired, error.RowPolicyUnsupported, error.InvalidTenantClaim, error.InvalidTenantPolicy, error.TableNotFound, error.UndefinedTable => jsonErrorResponse(ctx, 403, "tenant operation unavailable"),
                 error.CursorExpired, error.VersionConflict, error.UniqueConstraintViolation, error.IntentConflict, error.RowPolicyCatalogChanged, error.CatalogGenerationChanged => jsonErrorResponse(ctx, 409, "tenant state changed"),
                 error.InvalidQueryRequest, error.InvalidSqlParameters, error.SqlTypeMismatch, error.UnsupportedSqlExecution, error.UnsupportedSqlShape, error.UndefinedColumn, error.SqlStatementSnapshotRequired => jsonErrorResponse(ctx, 400, "invalid tenant operation"),
                 error.SqlProgramLimitExceeded => jsonErrorResponse(ctx, 413, "tenant operation exceeds limit"),
@@ -1668,6 +1668,7 @@ pub const AntflyApiHandler = struct {
                     .changes => "changes",
                     .export_page => "export",
                     .native_job => "transform",
+                    .transaction => "transaction",
                     .restore => "restore",
                     .raw_changes => "tenant_log",
                     .sync_replica, .cutover => "replica",
@@ -10234,6 +10235,7 @@ pub const AntflyApiHandler = struct {
         const work = std.StaticStringMap(tenant_docs.Operation).initComptime(.{
             .{ "EXPORT TENANT DOCUMENTS $1 ON $2", .export_page },
             .{ "TRANSFORM TENANT DOCUMENTS $1 ON $2", .native_job },
+            .{ "COMMIT TENANT TRANSACTION $1 ON $2", .transaction },
             .{ "RESTORE TENANT DOCUMENTS $1 ON $2", .restore },
             .{ "READ TENANT LOG $1 ON $2", .raw_changes },
             .{ "SUBMIT TENANT JOB $1 ON $2", .submit_job },
@@ -10243,7 +10245,7 @@ pub const AntflyApiHandler = struct {
             .{ "CUTOVER TENANT REPLICA $1 ON $2", .cutover },
         }).get(request.statement orelse "");
         if (work != null or reindex or std.mem.eql(u8, request.statement orelse "", docs.search_statement) or std.mem.eql(u8, request.statement orelse "", docs.changes_statement)) {
-            const cap: usize = if (work == .restore or work == .native_job) 2 << 20 else 65536;
+            const cap: usize = if (work == .restore or work == .native_job or work == .transaction) 2 << 20 else 65536;
             if (tenant_lease == null or request.database != null or request.namespace != null or request.limit != null or request.read_requirements != null or body.len > cap) return jsonErrorResponse(ctx, 403, "tenant statement requires the default scope");
             const params = request.parameters orelse return jsonErrorResponse(ctx, 400, "missing tenant parameters");
             if (params.len != 2) return jsonErrorResponse(ctx, 400, "invalid tenant parameters");

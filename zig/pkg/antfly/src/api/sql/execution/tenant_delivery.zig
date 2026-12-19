@@ -29,7 +29,7 @@ fn eq(left: S, right: S) bool {
 
 // The scope identifies the exact publication, grant incarnation, caller
 // and table. It is not an authorization token.
-fn scope(x: docs.Access, cuts: *Policies) !S {
+pub fn scope(x: docs.Access, cuts: *Policies) !S {
     const cut = cuts.cuts.get(x.table.id) orelse return error.Forbidden;
     const material = try std.json.Stringify.valueAlloc(x.a, .{
         .table = x.table.id,
@@ -161,15 +161,23 @@ pub fn nativeJob(x: docs.Access, cuts: *Policies, adapter: *Adapter, req: docs.R
     const input = std.json.parseFromSliceLeaky(struct {
         keys: []const S,
         observation: ?S = null,
+        transform: S = "",
         patches: ?[]const Json = null,
     }, x.a, body, .{ .parse_numbers = false }) catch return error.InvalidQueryRequest;
+    // The worker chooses the implementation. Bind both requests to the
+    // same grant and name, including the legacy unnamed callback case.
+    var allowed = x.grant.transforms.len == 0 and input.transform.len == 0;
+    for (x.grant.transforms) |name| {
+        if (eq(input.transform, name)) allowed = true;
+    }
+    if (!allowed) return error.Forbidden;
     if (input.keys.len == 0 or input.keys.len > 16 or (input.observation == null) != (input.patches == null)) return error.InvalidQueryRequest;
     const s = try docs.Stream.open(x);
     const guards = try x.a.alloc(docs.Predicate, input.keys.len);
     var batch = try docs.loadGuarded(x, req.table, input.keys, guards);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update(try scope(x, cuts));
-    hash.update(try std.json.Stringify.valueAlloc(x.a, .{ .head = s.state.sequence, .guards = guards }, .{}));
+    hash.update(try std.json.Stringify.valueAlloc(x.a, .{ .transform = input.transform, .head = s.state.sequence, .guards = guards }, .{}));
     const token = try std.fmt.allocPrint(x.a, "{x}", .{hash.finalResult()});
     if (input.observation) |seen| {
         if (!eq(token, seen)) return error.VersionConflict;

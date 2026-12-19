@@ -20,6 +20,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -108,7 +109,16 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	handler, err := sdk.NewTenantACLHandler(uint32(*id), []byte(secret), check)
+	var handler http.Handler
+	if raw, present := os.LookupEnv("ANTFLY_TENANT_ACL_ENCRYPTION_KEY"); present {
+		enc, decodeErr := hex.DecodeString(raw)
+		if decodeErr != nil || raw == secret || raw == token || string(enc) == token {
+			return errors.New("invalid or reused ACL encryption key")
+		}
+		handler, err = sdk.NewEncryptedTenantACLHandler(uint32(*id), []byte(secret), enc, check)
+	} else {
+		handler, err = sdk.NewTenantACLHandler(uint32(*id), []byte(secret), check)
+	}
 	if err != nil {
 		return err
 	}
