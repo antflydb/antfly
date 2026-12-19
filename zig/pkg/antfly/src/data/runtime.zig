@@ -6363,6 +6363,7 @@ pub const DataServer = struct {
     statement_activation_busy: std.atomic.Value(bool) = .init(false),
     statement_activation_retry_ns: std.atomic.Value(u64) = .init(0),
     statement_activation_after: u64 = 0,
+    statement_parent_after: u64 = 0,
     statement_split_after: u64 = 0,
     statement_sweeping: std.atomic.Value(bool) = .init(false),
     timeline_recovery_slots: std.atomic.Value(u64) = .init(0),
@@ -7662,9 +7663,16 @@ pub const DataServer = struct {
         const svc = self.metadata_http_service orelse return;
         // Keep the cursors independent. An unavailable split participant
         // must not prevent a different table from finishing activation.
+        const parent_result = if (self.store_registration) |registration| svc.resumeStatementParents(&self.statement_parent_after, .{
+            .ptr = self,
+            .node = registration.node_id,
+            .freeze = LocalInstallation.freeze,
+            .release = LocalInstallation.release,
+        }) else {};
         const split_result = svc.resumeStatementSplit(&self.statement_split_after, .{ .ptr = self, .deliver = LocalInstallation.deliverSplit });
         try svc.resumePreparedStatement(&self.statement_activation_after, .{ .ptr = self, .deliver = LocalInstallation.deliver, .inspect_local = LocalInstallation.inspect });
         try split_result;
+        try parent_result;
     }
 
     fn scheduleStatementClose(self: *DataServer) !void {
@@ -15051,6 +15059,16 @@ pub const DataServer = struct {
     }
 
     const LocalInstallation = struct {
+        fn freeze(ptr: *anyopaque, term: u64, group: u64, row: SplitRow, request: antfly.public_api.operation.RequestContext) anyerror!ActivationControl.Split.Frozen {
+            const server: *DataServer = @ptrCast(@alignCast(ptr));
+            return server.freezeLocalStatementSplit(term, group, row, request);
+        }
+
+        fn release(ptr: *anyopaque, term: u64, group: u64, row: SplitRow, descriptor: ActivationControl.Split.Freeze, request: antfly.public_api.operation.RequestContext) anyerror!ActivationControl.Ack {
+            const server: *DataServer = @ptrCast(@alignCast(ptr));
+            return server.retireLocalStatementSplit(term, group, &.{ .prior = descriptor.prior, .generation = descriptor.split.fence_generation, .rolling = row }, request);
+        }
+
         fn deliverSplit(ptr: *anyopaque, node: u64, term: u64, table: []const u8, id: u64, group: u64, decision: [32]u8, request: antfly.public_api.operation.RequestContext) anyerror!?ActivationControl.Split.Installed {
             const server: *DataServer = @ptrCast(@alignCast(ptr));
             if (server.store_registration == null or server.store_registration.?.node_id != node) return null;
@@ -15203,11 +15221,11 @@ pub const DataServer = struct {
         index: u64,
         bytes: []const u8,
         previous: ?[32]u8,
-        kind: enum { successor, release, close } = .successor,
+        kind: enum { successor, freeze, release, close } = .successor,
 
         fn matchesRetirement(self: @This(), observed: @import("merge_membership_admission.zig").Observation, native: anytype) !bool {
             const raw = observed.statement_head orelse return error.InvalidTimelineOwner;
-            if (self.kind == .successor or self.previous == null or !std.meta.eql(observed.statement_target, self.previous) or
+            if ((self.kind != .release and self.kind != .close) or self.previous == null or !std.meta.eql(observed.statement_target, self.previous) or
                 raw.seal != null or native.seal != null) return error.InvalidTimelineOwner;
             if (raw.position.index < self.index or raw.position.index > observed.applied_index or
                 raw.position.term != self.term or native.position.term != self.term) return error.InvalidTimelinePosition;
@@ -15333,13 +15351,22 @@ pub const DataServer = struct {
         prior: ActivationControl.Intent,
         generation: u64,
         rolling: @import("../metadata/transition_state.zig").SplitTransitionRecord,
-        // Only a sealed owner needs the exact copy and split descriptor.
-        frozen: ?struct { split: ActivationControl.Split, sequence: u64 } = null,
     };
 
     /// Run only on the data leader. A fresh metadata check must fall
     /// strictly between capturing the prefix and consuming its next slot.
     pub fn retireLocalStatementSplit(self: *DataServer, term: u64, group: u64, barrier: *const RollbackBarrier, context: antfly.public_api.operation.RequestContext) !ActivationControl.Ack {
+        return self.statementParentBarrier(.retire, term, group, barrier.rolling, barrier, context);
+    }
+
+    const ParentAction = enum { freeze, retire };
+    const SplitRow = @import("../metadata/transition_state.zig").SplitTransitionRecord;
+
+    pub fn freezeLocalStatementSplit(self: *DataServer, term: u64, group: u64, pending: SplitRow, context: antfly.public_api.operation.RequestContext) !ActivationControl.Split.Frozen {
+        return self.statementParentBarrier(.freeze, term, group, pending, null, context);
+    }
+
+    fn statementParentBarrier(self: *DataServer, comptime action: ParentAction, term: u64, group: u64, row: SplitRow, barrier: ?*const RollbackBarrier, context: antfly.public_api.operation.RequestContext) !(if (action == .freeze) ActivationControl.Split.Frozen else ActivationControl.Ack) {
         const svc = self.metadata_http_service orelse return error.MissingMetadataStore;
         const request = try context.platformDeadline();
         const deadline = request.deadline_ns orelse return error.InvalidTableTransitionFence;
@@ -15347,12 +15374,16 @@ pub const DataServer = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const prior = barrier.prior;
+        if (row.phase != (if (action == .freeze) .cutover_pending else .rolling_back)) return error.InvalidTableTransitionFence;
+        // Prefix first. A stale metadata check cannot consume a slot
+        // following a later release, even if the request was delayed.
+        const before = try self.captureStatementProof(group, deadline);
+        const authorization = if (action == .freeze) try svc.statementSealAuthority(a, term, row, request) else {};
+        const prior = if (action == .freeze) authorization.prior else barrier.?.prior;
         const ordinal = for (prior.ranges, 0..) |r, i| {
             if (r.group == group) break i;
         } else return error.InvalidTimelineOwner;
         const route = prior.ranges[ordinal];
-        const before = try self.captureStatementProof(group, deadline);
         if (before.applied_index == std.math.maxInt(u64)) return error.InvalidTimelinePosition;
         const apply = try self.readTransactionBarrier(group, deadline);
         const store = apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
@@ -15365,7 +15396,7 @@ pub const DataServer = struct {
         try record.value.verifyPreparation(a, prior, try prior.digest(a));
         const target = record.value.target();
         const digest = try target.admissionDigest(a);
-        const table = barrier.rolling.table_contract.table_name;
+        const table = row.table_contract.table_name;
         if (!std.mem.eql(u8, table, target.table)) return error.InvalidTimelineOwner;
         const until = owner.catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
         var desc = try owner.loadDescriptorWithDeadline(a, group, table, until);
@@ -15377,42 +15408,60 @@ pub const DataServer = struct {
         const binding = try verifier.statementBinding();
         if (binding.root != route.primary_root or !binding.namespace.eql(.{ .table_id = prior.table, .shard_id = route.shard, .range_id = route.range })) return error.InvalidTimelineOwner;
         const lineage = (try prior.timeline()).lineage;
-        const point = try verifier.rollbackHead(lineage, route.bounds, binding);
+        const point = if (action == .freeze) try verifier.drainedParent(lineage, route.bounds) else try verifier.rollbackHead(lineage, route.bounds, binding);
         const observed = try store.observeMergeMembership(a, group);
         const head = observed.statement_head orelse return error.InvalidTimelineOwner;
         if (observed.applied_index != before.applied_index or !std.meta.eql(head.position, point.position) or
             !std.meta.eql(head.seal, point.seal)) return error.ReadUnavailable;
-        const bytes = if (point.seal != null) blk: {
-            const frozen = barrier.frozen orelse return error.InvalidTableTransitionFence;
-            const split = frozen.split;
-            const row = barrier.rolling;
-            if (split.fence_generation != barrier.generation or split.transition != row.transition_id or
-                split.attempt != row.attempt_epoch or split.source != row.source_group_id or split.destination.group != row.destination_group_id or
-                !std.mem.eql(u8, split.boundary, row.split_key orelse return error.InvalidTableTransitionFence) or
-                !std.mem.eql(u8, split.end, row.source_range_end orelse "")) return error.InvalidTableTransitionFence;
-            const plan = try split.prepare(a, ActivationControl.Receipt.from(prior), prior);
-            try record.value.verifySplitSide(a, &plan, .prior);
-            const release = try entries.SealCommand.forSplit(&plan, group, frozen.sequence, point, .release);
-            const encoded = try release.encode(a, target);
+        if (!std.meta.eql(observed.statement_target orelse return error.InvalidTimelineOwner, digest)) return error.InvalidTimelineOwner;
+        const sealing = action == .freeze;
+        const already_sealed = sealing and point.seal != null;
+        const plan = if (sealing) try authorization.split.prepare(a, ActivationControl.Receipt.from(prior), prior) else {};
+        if (sealing) try record.value.verifySplitSide(a, &plan, .prior);
+        const permit = SplitPermit{ .term = before.term, .index = before.applied_index + 1, .bytes = if (already_sealed) "" else blk: {
+            if (!sealing and point.seal == null) break :blk try entries.encode(a, target, .{ .close = point.closed }, null);
+            const frozen = if (sealing) authorization else try svc.statementSealAuthority(a, term, row, request);
+            const change = if (sealing) plan else try frozen.split.prepare(a, ActivationControl.Receipt.from(prior), prior);
+            if (!sealing) {
+                if (frozen.split.fence_generation != barrier.?.generation) return error.InvalidTableTransitionFence;
+                try record.value.verifySplitSide(a, &change, .prior);
+            }
+            const seal = try entries.SealCommand.forSplit(&change, group, frozen.sequence, point, if (sealing) .freeze else .release);
+            const encoded = try seal.encode(a, target);
             try store.checkStatementHandoff(group, before.term, before.applied_index + 1, encoded);
             break :blk encoded;
-        } else try entries.encode(a, target, .{ .close = point.closed }, null);
-        const preflight = try self.preflightStatementInstall(a, group, deadline);
-        const challenge = try svc.statementRetirementChallenge(term, prior, barrier.generation, barrier.rolling, request);
-        const permit = SplitPermit{ .term = before.term, .index = before.applied_index + 1, .bytes = bytes, .previous = digest, .kind = if (point.seal != null) .release else .close };
-        const local_deadline = self.dataRaftMonotonicNs() +| (deadline -| platform_time.monotonicNs());
-        const token = proposed: {
-            if (!try statementLock(&self.data_raft_mutex, deadline)) return error.ReadUnavailable;
-            defer self.data_raft_mutex.unlock();
-            var accepted: ?u64 = null;
-            try self.appendStatementControlLocked(group, before, preflight, challenge, bytes, local_deadline, &accepted, permit);
-            break :proposed apply.registerApplyOutcomeToken(group, accepted.?, before.term) catch return error.RaftBatchWriteOutcomeUnknown;
-        };
-        defer apply.cancelRegisteredApplyOutcome(token);
-        try self.waitForLocalRaftBatchApply(token, local_deadline);
-        if (try self.readTransactionBarrier(group, deadline) != apply) return error.NotLeader;
+        }, .previous = digest, .kind = if (sealing) .freeze else if (point.seal != null) .release else .close };
+        const challenge = if (sealing) plan.plan else try svc.statementRetirementChallenge(term, prior, barrier.?.generation, row, request);
+        if (!already_sealed) {
+            const bytes = permit.bytes;
+            const preflight = try self.preflightStatementInstall(a, group, deadline);
+            const local_deadline = self.dataRaftMonotonicNs() +| (deadline -| platform_time.monotonicNs());
+            const token = proposed: {
+                if (!try statementLock(&self.data_raft_mutex, deadline)) return error.ReadUnavailable;
+                defer self.data_raft_mutex.unlock();
+                var accepted: ?u64 = null;
+                try self.appendStatementControlLocked(group, before, preflight, challenge, bytes, local_deadline, &accepted, permit);
+                break :proposed apply.registerApplyOutcomeToken(group, accepted.?, before.term) catch return error.RaftBatchWriteOutcomeUnknown;
+            };
+            defer apply.cancelRegisteredApplyOutcome(token);
+            try self.waitForLocalRaftBatchApply(token, local_deadline);
+            if (try self.readTransactionBarrier(group, deadline) != apply) return error.NotLeader;
+        }
         const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
         const signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        if (sealing) {
+            const after = try store.observeMergeMembership(a, group);
+            const raw = after.statement_head orelse return error.InvalidTimelineOwner;
+            if (!std.meta.eql(after.statement_target, observed.statement_target) or raw.position.index > after.applied_index or
+                (if (already_sealed) !std.meta.eql(raw.position, head.position) else raw.position.index != permit.index or raw.position.term != permit.term))
+                return error.InvalidTimelinePosition;
+            const native = try verifier.drainedParent(lineage, route.bounds);
+            if (!std.meta.eql(placement, try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner)) return error.InvalidTimelineOwner;
+            const still = try svc.statementSealAuthority(a, term, row, request);
+            if (!std.mem.eql(u8, try still.encode(a), try authorization.encode(a))) return error.InvalidTableTransitionFence;
+            try request.ensureActive();
+            return ActivationControl.Split.Frozen.sign(&plan, ordinal, placement, native, raw, authorization.sequence, signer);
+        }
         // A later close or write can overtake readback. Resample only
         // the two heads under the original deadline. Never propose twice.
         while (true) {
@@ -15505,6 +15554,7 @@ pub const DataServer = struct {
                 return error.InvalidTableTransitionFence;
             switch (authorized.kind) {
                 .successor => if (!control.changesRoute(bytes)) return error.InvalidTableTransitionFence,
+                .freeze => if (authorized.previous == null or entries.sealAction(bytes) != .freeze) return error.InvalidTableTransitionFence,
                 .release => if (authorized.previous == null or entries.sealAction(bytes) != .release) return error.InvalidTableTransitionFence,
                 .close => if (authorized.previous == null or !entries.looksLikeEntry(bytes) or entries.sealAction(bytes) != null) return error.InvalidTableTransitionFence,
             }
@@ -60269,6 +60319,7 @@ fn consumerTests() type {
             try std.testing.expect(!ready.admitsStatementInstall(plan.conf_state_fingerprint +% 1));
             server.metadata_http_service = null;
             try std.testing.expectError(if (DataServer.statementProtocolReady()) error.DeadlineExceeded else error.UnsupportedRaftBatchProtocolVersion, DataServer.receiveStatementSuccessor(&server, alloc, 21, "docs", 1, @splat(0), 0));
+            try std.testing.expectError(error.MissingMetadataStore, server.freezeLocalStatementSplit(1, 21, undefined, .{}));
             try std.testing.expectError(error.MissingMetadataStore, server.retireLocalStatementSplit(1, 21, &.{ .prior = undefined, .generation = 1, .rolling = undefined }, .{}));
             try std.testing.expectError(error.MissingMetadataStore, server.installLocalStatementSplit(1, "docs", 1, 21, @splat(0), .{}));
             try std.testing.expectError(error.MissingMetadataStore, server.activateLocalStatement(1, null, .{}));

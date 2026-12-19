@@ -16399,6 +16399,15 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
                 try std.testing.expect(try lagging.snapshotBuilder().installSnapshot(a, group, 20, published_snapshot));
                 try lagging.requireStatementActivation(group, plan.next, .{});
                 try std.testing.expectError(error.InvalidMetadataSnapshot, lagging.snapshotBuilder().installSnapshot(a, group, 21, committed_snapshot));
+                // Also exercise a receiver which has SSF1 but never
+                // received SSD1. Its first birth must bind this request.
+                const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/skipped", .{tmp.sub_path});
+                defer a.free(path);
+                var skipped = try RaftApplyStore.init(a, .{ .root_dir = path });
+                defer skipped.deinit();
+                try std.testing.expect(try skipped.snapshotBuilder().installSnapshot(a, group, 10, pending_snapshot));
+                try std.testing.expect(try skipped.snapshotBuilder().installSnapshot(a, group, 20, published_snapshot));
+                try skipped.requireStatementActivation(group, plan.next, .{});
                 const child_row = try post.getRange(a, group, 303) orelse return error.MissingActivatedRange;
                 defer metadata_table_manager.freeRange(a, child_row);
                 try std.testing.expectEqualStrings("s", child_row.start_key);
@@ -16413,6 +16422,10 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
                 defer a.free(validated.next.ranges);
             }
             try apply_step(a, &receiver, group, active_digest, split.fence_generation, .cutover_pending, record, .rolling_back);
+            // A stale leader cannot restore an undecided freeze or its
+            // signed decision after rollback has won the phase CAS.
+            try std.testing.expectError(error.InvalidMetadataSnapshot, receiver.snapshotBuilder().installSnapshot(a, group, 30, pending_snapshot));
+            try std.testing.expectError(error.InvalidMetadataSnapshot, receiver.snapshotBuilder().installSnapshot(a, group, 31, committed_snapshot));
             try apply_step(a, &receiver, group, active_digest, split.fence_generation, .rolling_back, record, .rolled_back);
         }
         {
@@ -35953,7 +35966,8 @@ pub const RaftApplyStore = struct {
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
         var key: [192]u8 = undefined;
-        const bytes = try stagingGet(&txn, try statementSplitFreezeKey(&key, group, table)) orelse return null;
+        const bytes = try alloc.dupe(u8, try stagingGet(&txn, try statementSplitFreezeKey(&key, group, table)) orelse return null);
+        errdefer alloc.free(bytes);
         if (try stagingGet(&txn, try statementSplitDecisionKey(&key, group, table)) != null) return error.InvalidTableTransitionFence;
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
@@ -35962,7 +35976,7 @@ pub const RaftApplyStore = struct {
         const plan = try verifySplitCover(alloc, ColdCover{ .alloc = alloc }, &txn, group, request.prior, request.split, budget, null, true);
         defer alloc.free(plan.next.ranges);
         try budget.checkpoint();
-        return try alloc.dupe(u8, bytes);
+        return bytes;
     }
 
     /// A cold leader resolves the decision and historical keys from one
@@ -56007,14 +56021,14 @@ pub const RaftApplyStore = struct {
         const prior = proof.prior;
         if (prior.metadata_group != group or !std.meta.eql(active, statement_activation.Receipt.from(prior)) or
             prior.ranges.len != proof.acknowledgments.len) return false;
+        var row: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(rolling_back, &row, .{});
         const physical = prior.digest(a) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return false,
         };
         const base = try statementCoverTxn(a, txn, group, prior.incarnation, prior.table, prior.ranges, &.{}, .{}, true, try prior.timeline(), null) orelse return false;
         if (base.generation != generation) return false;
-        var row: [32]u8 = undefined;
-        std.crypto.hash.Blake3.hash(rolling_back, &row, .{});
         var freeze_buf: [192]u8 = undefined;
         const frozen = try stagingGet(txn, try statementSplitFreezeKey(&freeze_buf, group, prior.table));
         const digest = Retirement.challenge(physical, generation, row, frozen);
