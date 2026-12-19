@@ -477,7 +477,7 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 	if profile.Evidence == groundedImageEvidence && (*artifact.Units != 1 || *coverage.Attempted != 1) {
 		return q, fmt.Errorf("%s: image requires exactly one completed native reader unit", record.ID)
 	}
-	segments, err := qualifyProducerUnits(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact)
+	segments, err := walkQualifiedUnits(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact, q.OCRAttempted)
 	if err != nil {
 		return q, err
 	}

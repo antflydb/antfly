@@ -2621,7 +2621,7 @@ pub fn parseConfig(alloc: Allocator, raw: []const u8) !Config {
     try parseOcrOptions(alloc, object, &config);
     if (config.ocr_enabled) switch (config.ocr_executor) {
         .reader => try validateReaderConfigJson(alloc, config.ocr_config_json, effectiveOcrPrompt(config)),
-        .generator => try validateGeneratorConfigJson(alloc, config.ocr_config_json),
+        .generator => try validateGeneratorConfigJson(alloc, config.ocr_config_json, config.ocr_mode == .visual_descriptions),
     };
     if (config.ocr_mode == .visual_descriptions) {
         const ocr = object.get("ocr").?.object;
@@ -2650,7 +2650,7 @@ pub fn parseConfig(alloc: Allocator, raw: []const u8) !Config {
             config.ocr_model = pinned;
         }
         if (config.ocr_executor == .generator) {
-            for ([_][]const u8{ "tools", "tool_choice", "response_format", "chain", "fallback", "messages", "system_prompt" }) |key| if (producer.contains(key)) return error.InvalidDocumentExtractionConfig;
+            for ([_][]const u8{ "generator", "output_schema", "instructions", "output", "batch", "tools", "tool_choice", "tool_name", "tool_output", "response_format", "chain", "fallback", "messages", "system_prompt" }) |key| if (producer.contains(key)) return error.InvalidDocumentExtractionConfig;
         }
         const format = ocr.get("caption_format") orelse std.json.Value{ .string = if (config.ocr_executor == .reader) "grounding" else "regions" };
         if (format != .string) return error.InvalidDocumentExtractionConfig;
@@ -2924,7 +2924,7 @@ test "document extraction Apple OCR defaults to a plain prompt" {
     ));
 }
 
-fn validateGeneratorConfigJson(alloc: Allocator, raw: []const u8) !void {
+fn validateGeneratorConfigJson(alloc: Allocator, raw: []const u8, visual: bool) !void {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidDocumentExtractionConfig,
@@ -2941,7 +2941,13 @@ fn validateGeneratorConfigJson(alloc: Allocator, raw: []const u8) !void {
         std.mem.eql(u8, provider.string, "ollama") or
         std.mem.eql(u8, provider.string, "vertex") or
         std.mem.eql(u8, provider.string, "gemini");
-    if (!known_provider) return error.InvalidDocumentExtractionConfig;
+    // These adapters also take image parts and report a finish reason.
+    // Preserve the existing transcription contract for non-caption recipes.
+    const vision_adapter = visual and (std.mem.eql(u8, provider.string, "anthropic") or
+        std.mem.eql(u8, provider.string, "bedrock") or
+        std.mem.eql(u8, provider.string, "openrouter") or
+        std.mem.eql(u8, provider.string, "cloudflare"));
+    if (!known_provider and !vision_adapter) return error.InvalidDocumentExtractionConfig;
     if (object.get("max_tokens")) |value| {
         if (value != .integer or value.integer <= 0) return error.InvalidDocumentExtractionConfig;
     }
@@ -7882,4 +7888,16 @@ test "visual descriptions keep external provider model names separate from confi
     try std.testing.expectEqualStrings(@import("visual_descriptions.zig").page_prompt, config.ocr_prompt);
     try std.testing.expect(std.mem.indexOf(u8, config.ocr_config_json, "vision-2026@") == null);
     try std.testing.expect(std.mem.startsWith(u8, config.ocr_model, "openai/vision-2026@"));
+}
+
+test "visual descriptions cannot override the pinned generator or use constrained output" {
+    const prefix =
+        \\{"route_preset":"explicit_only","routes":[{"extractor":{"type":"pdf"}}],"ocr":{"mode":"visual_descriptions","caption_revision":"0123456789abcdef0123456789abcdef01234567","generator":{"provider":"anthropic","model":"vision"
+    ;
+    const a = std.testing.allocator;
+    var valid = try parseConfig(a, prefix ++ "}}}");
+    defer valid.deinit(a);
+    inline for (.{ ",\"generator\":{\"provider\":\"openai\",\"model\":\"other\"}", ",\"output_schema\":{\"type\":\"string\"}", ",\"tool_output\":\"arguments\"" }) |field| {
+        try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a, prefix ++ field ++ "}}}"));
+    }
 }

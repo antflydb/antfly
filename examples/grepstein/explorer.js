@@ -61,7 +61,7 @@ function regionMap(info) {
   const [x, y, right, top] = info.box, width = right - x, height = top - y;
   const map = document.createElement("div"), rotate = document.createElement("button");
   const canvas = document.createElement("div"), label = document.createElement("small");
-  label.textContent = "Source coordinates · select a text region";
+  label.textContent = info.method === "visual_page_description" ? "Whole-page bounds" : info.generated ? "Visual regions" : "Source coordinates · select a text region";
   rotate.type = "button";
   rotate.textContent = "Rotate map";
   let turns = 0;
@@ -249,7 +249,7 @@ function pageReview(card, info, url, offset, transcript, version) {
           if (!response.ok) throw new Error("Unavailable");
           return response.json();
         }).then(data => {
-          const overlay = regionMap(data);
+          const overlay = regionMap({...data, generated:info.generated, method:data.method ?? info.method});
           if (!signal.aborted && overlay) side.append(overlay);
         }).catch(error => {
           if (error.name !== "AbortError") side.append("Region map unavailable. Refresh the search to retry.");
@@ -387,6 +387,7 @@ async function searchPage(submitted, page) {
         link.rel = "noopener";
         card.append(link);
         let source = hit._source || hit.source || {};
+        if (captions && source.version) link.href += "&version=" + encodeURIComponent(source.version);
         let matches = hit.hierarchy?.matches || hit.hierarchy?.chunks || [];
         let first = matches[0] ? unitEvidence(matches[0]) : {};
         let page =

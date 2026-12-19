@@ -56,6 +56,11 @@ func qualifyMediaUnits(ctx context.Context, client *http.Client, tableURL, id, s
 	return qualifyProducerUnits(ctx, client, tableURL, id, source, expected, profile, corpusUnits)
 }
 func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string) (int, error) {
+	return walkQualifiedUnits(ctx, client, tableURL, id, source, expected, profile, unitsArtifact, -1)
+}
+
+func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, expectedAttempts int) (int, error) {
+	attempts := 0
 	visual := strings.HasPrefix(unitsArtifact, "document_units_captions_")
 	var headers http.Header
 	if visual {
@@ -117,6 +122,7 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 								Page            int             `json:"page_number"`
 								Source          string          `json:"source_url"`
 								Used            bool            `json:"transcript_used"`
+								Attempted       *bool           `json:"ocr_attempted"`
 								OCRUsed         bool            `json:"ocr_used"`
 								TranscriptSpans []struct {
 									Start     *uint64 `json:"start_ms"`
@@ -161,13 +167,19 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 			if units >= expected || hit.ID == "" || unit.Provenance.Source != source || (profile.Evidence != pdfPageEvidence && strings.TrimSpace(text) == "") {
 				return 0, fmt.Errorf("%s: missing native unit text/source evidence", id)
 			}
+			var regions []captionRegion
 			if visual {
 				p := unit.Provenance
-				valid := unit.Text != nil && !p.Quality.Verified
+				if p.Attempted != nil && *p.Attempted {
+					attempts++
+				}
+				valid := unit.Text != nil && !p.Quality.Verified && p.Attempted != nil && *p.Attempted == (p.Method != "visual_skipped")
 				if text == "" {
-					valid = valid && !p.OCRUsed && (p.Method == "visual_skipped" || (p.Method == "visual_abstained" && p.Status == "completed_no_text"))
+					valid = valid && !p.OCRUsed && (len(p.Regions) == 0 || string(p.Regions) == "null" || string(p.Regions) == "[]") && ((p.Method == "visual_skipped" && p.Status == "") || (p.Method == "visual_abstained" && p.Status == "completed_no_text"))
 				} else {
-					valid = valid && p.Status == "completed" && captionMethod(p.Method) && validCaptionIdentity(p.Model, p.Revision) && p.OCRUsed && validCaptionRegions(p.Regions, text)
+					var ok bool
+					regions, ok = captionRegions(p.Regions, text)
+					valid = valid && p.Status == "completed" && captionMethod(p.Method) && validCaptionIdentity(p.Model, p.Revision) && p.OCRUsed && ok && (p.Method != "visual_page_description" || len(regions) == 1)
 					evidence++
 				}
 				if !valid {
@@ -219,6 +231,9 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 		}
 		cursor = next
 	}
+	if visual && expectedAttempts >= 0 && attempts != expectedAttempts {
+		return 0, fmt.Errorf("%s: visual attempts differ from manifest", id)
+	}
 	if units != expected {
 		return 0, fmt.Errorf("%s: native unit inventory differs from manifest", id)
 	}
@@ -226,30 +241,35 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 }
 
 // Spans are UTF-8 byte offsets in the filtered description, one box per body.
-func validCaptionRegions(raw json.RawMessage, text string) bool {
-	_, ok := captionRegions(raw, text)
-	return ok
-}
-
 type captionRegion struct {
 	BBox []float64 `json:"bbox"`
 	Span []int     `json:"span"`
 }
 
 func captionRegions(raw json.RawMessage, text string) ([]captionRegion, bool) {
-	var regions []captionRegion
-	if len(raw) > 8192 || json.Unmarshal(raw, &regions) != nil || len(regions) == 0 || len(regions) > 8 {
+	var wire []struct {
+		BBox []*float64 `json:"bbox"`
+		Span []*int     `json:"span"`
+	}
+	if len(raw) > 8192 || json.Unmarshal(raw, &wire) != nil || len(wire) == 0 || len(wire) > 8 {
 		return nil, false
 	}
 	offset := 0
-	for i, r := range regions {
+	regions := make([]captionRegion, len(wire))
+	for i, entry := range wire {
+		b, s := entry.BBox, entry.Span
+		if len(b) != 4 || len(s) != 2 || b[0] == nil || b[1] == nil || b[2] == nil || b[3] == nil || s[0] == nil || s[1] == nil {
+			return nil, false
+		}
+		r := captionRegion{BBox: []float64{*b[0], *b[1], *b[2], *b[3]}, Span: []int{*s[0], *s[1]}}
+		regions[i] = r
 		if i > 0 {
 			if offset >= len(text) || text[offset] != '\n' {
 				return nil, false
 			}
 			offset++
 		}
-		if len(r.BBox) != 4 || len(r.Span) != 2 || r.Span[0] != offset || r.Span[1] <= offset || r.Span[1] > len(text) || r.BBox[0] >= r.BBox[2] || r.BBox[1] >= r.BBox[3] {
+		if r.Span[0] != offset || r.Span[1] <= offset || r.Span[1] > len(text) || r.BBox[0] >= r.BBox[2] || r.BBox[1] >= r.BBox[3] {
 			return nil, false
 		}
 		offset = r.Span[1]

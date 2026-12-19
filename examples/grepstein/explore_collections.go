@@ -252,7 +252,7 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 				http.Error(w, "Select one configured collection", 400)
 				return
 			}
-			if r.URL.Path == "/pdf" && selected[0].Profile != "pdf" {
+			if r.URL.Path == "/pdf" && selected[0].Profile != "pdf" && selected[0].Profile != "captions" {
 				http.NotFound(w, r)
 				return
 			}
