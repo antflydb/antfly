@@ -547,7 +547,11 @@ fn compatibilitySummaryForBackendWithControl(allocator: std.mem.Allocator, model
             var mapped = try c_file.MmapRegion.init(allocator, man.gguf_path.?);
             mapped.preserveFileCacheOnDeinit();
             defer mapped.deinit();
-            if (!qwen.matchesRelease(mapped.data.len, mapped.data[0..@min(qwen.header_bytes, mapped.data.len)]))
+            const header = mapped.data[0..@min(qwen.header_bytes, mapped.data.len)];
+            var parsed = gguf_format.parseStructure(allocator, header) catch
+                return .{ .level = .incompatible, .code = .artifact_unreadable, .message = "Qwen4 CUDA requires the qualified Qwen4-35B-A3B Q4_K_M checkpoint" };
+            defer parsed.deinit(allocator);
+            if (!qwen.qualifiesRelease(&parsed))
                 return .{ .level = .incompatible, .code = .artifact_unreadable, .message = "Qwen4 CUDA requires the qualified Qwen4-35B-A3B Q4_K_M checkpoint" };
             return summaryFromAssessment(assessment);
         }

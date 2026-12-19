@@ -157,13 +157,13 @@ fn pleConfig(gguf_path: []const u8, allocator: std.mem.Allocator) ![35]u64 {
 }
 
 /// The mapped bytes of the PLE table, kept by the store they come from.
-fn pleTable(allocator: std.mem.Allocator, gguf_path: []const u8) !struct { store: *tensor_store_mod.GgufStore, bytes: []const u8 } {
+fn pleTable(allocator: std.mem.Allocator, gguf_path: []const u8) !struct { store: *tensor_store_mod.GgufStore, bytes: []const u8, tensor_type: @import("gguf/root.zig").tensor_types.TensorType } {
     const store = try tensor_store_mod.GgufStore.initAbsolute(allocator, gguf_path);
     errdefer store.tensorStore().deinit();
     for (store.parsed.tensors) |t| if (std.mem.eql(u8, t.name, "per_layer_token_embd.weight")) {
         const len = @import("gguf/root.zig").tensor_types.byteLen(t.tensor_type, t.dimensions) orelse return error.UnsupportedTensorType;
         const offset: usize = @intCast(t.data_offset);
-        return .{ .store = store, .bytes = store.rawData()[offset..][0..@intCast(len)] };
+        return .{ .store = store, .bytes = store.rawData()[offset..][0..@intCast(len)], .tensor_type = t.tensor_type };
     };
     return error.TensorNotFound;
 }
@@ -274,7 +274,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     const cb = &opened.cb;
     const ple_table = try pleTable(allocator, gguf_path);
     defer ple_table.store.tensorStore().deinit();
-    var constants = qwen4.loadConstants(cb, allocator, cfg, ple_table.bytes) catch |err| {
+    const ple_table_format = qwen4.pleTableFormatFromTensorType(ple_table.tensor_type) catch |err| {
+        std.log.err("qwen4 ops: unsupported per_layer_token_embd.weight quantization: {s}", .{@errorName(err)});
+        return err;
+    };
+    var constants = qwen4.loadConstants(cb, allocator, cfg, ple_table.bytes, ple_table_format) catch |err| {
         std.log.err("qwen4 ops: loading constants failed: {s}", .{@errorName(err)});
         return err;
     };

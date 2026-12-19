@@ -37,6 +37,7 @@
 
 const std = @import("std");
 const ops = @import("../ops/ops.zig");
+const tensor_types = @import("../gguf/tensor_types.zig");
 const ComputeBackend = ops.ComputeBackend;
 const CT = ops.CT;
 
@@ -77,6 +78,23 @@ fn recurrentIndex(layer: usize) usize {
     return layer - layer / 4;
 }
 
+/// The on-disk quantization of `per_layer_token_embd.weight` (the PLE
+/// table). The qualified release this once pinned stored it as Q5_0;
+/// later releases of the same architecture have stored it as IQ4_NL
+/// instead (same 128-wide rows, a different block format), so the loader
+/// detects which one is present from the GGUF tensor type rather than
+/// assuming Q5_0.
+pub const PleTableFormat = enum { q5_0, iq4_nl };
+
+pub fn pleTableFormatFromTensorType(tensor_type: tensor_types.TensorType) !PleTableFormat {
+    if (tensor_type != .known) return error.UnsupportedTensorType;
+    return switch (tensor_type.known) {
+        .Q5_0 => .q5_0,
+        .IQ4_NL => .iq4_nl,
+        else => error.UnsupportedTensorType,
+    };
+}
+
 /// One 128-wide Q5_0 row: four 22-byte blocks of an F16 scale, 32 high
 /// bits and 16 bytes of low nibbles; `q = (nibble | high << 4) - 16`.
 fn dequantizeQ5_0Row(table: []const u8, row: usize, out: *[128]f32) !void {
@@ -93,6 +111,34 @@ fn dequantizeQ5_0Row(table: []const u8, row: usize, out: *[128]f32) !void {
             out[b * 32 + z] = d * @as(f32, @floatFromInt(q - 16));
         }
     }
+}
+
+/// ggml's fixed IQ4_NL code-to-value lookup table (`kvalues_iq4nl`).
+const iq4_nl_values = [16]i8{ -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+
+/// One 128-wide IQ4_NL row: four 18-byte blocks of an F16 scale and 16
+/// bytes of nibble codes; low nibble `j` decodes position `j`, high
+/// nibble `j` decodes position `j + 16`, both through `iq4_nl_values`.
+fn dequantizeIq4NlRow(table: []const u8, row: usize, out: *[128]f32) !void {
+    const row_bytes = 4 * 18;
+    const start = std.math.mul(usize, row, row_bytes) catch return error.InvalidTensorShape;
+    if (start + row_bytes > table.len) return error.InvalidTensorShape;
+    for (0..4) |b| {
+        const block = table[start + b * 18 ..][0..18];
+        const d: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little))));
+        const qs = block[2..18];
+        for (0..16) |j| {
+            out[b * 32 + j] = d * @as(f32, @floatFromInt(iq4_nl_values[qs[j] & 0xf]));
+            out[b * 32 + j + 16] = d * @as(f32, @floatFromInt(iq4_nl_values[qs[j] >> 4]));
+        }
+    }
+}
+
+fn dequantizePleRow(format: PleTableFormat, table: []const u8, row: usize, out: *[128]f32) !void {
+    return switch (format) {
+        .q5_0 => dequantizeQ5_0Row(table, row, out),
+        .iq4_nl => dequantizeIq4NlRow(table, row, out),
+    };
 }
 
 /// Small per-layer vectors the step reads every token, held as F32 device
@@ -121,10 +167,12 @@ pub const Constants = struct {
     ones: CT,
     ones_column: CT,
     ple_cfg: [35]u64,
-    /// `per_layer_token_embd` as mapped Q5_0 bytes (88 per 128-wide row,
-    /// about 14 GB): the step reads its 16 rows on the host, since a device
-    /// gather over a table this size overflows 32-bit offsets.
+    /// `per_layer_token_embd` as mapped quantized bytes (see
+    /// `PleTableFormat`; about 14 GB either way): the step reads its 16
+    /// rows on the host, since a device gather over a table this size
+    /// overflows 32-bit offsets.
     ple_table: []const u8,
+    ple_table_format: PleTableFormat,
 
     pub fn deinit(self: *Constants, cb: *const ComputeBackend) void {
         for (self.hc_attn_norm ++ self.hc_ffn_norm ++ self.shared_gate) |tensor| cb.free(tensor);
@@ -155,10 +203,11 @@ fn rowVector(cb: *const ComputeBackend, allocator: std.mem.Allocator, name: []co
 
 /// `ple_cfg` is the 35 `qwen4exp.ple.*` integers the n-gram hash reads:
 /// 3 layer multipliers, then 16 head offsets and 16 head vocabulary sizes.
-pub fn loadConstants(cb: *const ComputeBackend, allocator: std.mem.Allocator, ple_cfg: [35]u64, ple_table: []const u8) !Constants {
+pub fn loadConstants(cb: *const ComputeBackend, allocator: std.mem.Allocator, ple_cfg: [35]u64, ple_table: []const u8, ple_table_format: PleTableFormat) !Constants {
     var self: Constants = undefined;
     self.ple_cfg = ple_cfg;
     self.ple_table = ple_table;
+    self.ple_table_format = ple_table_format;
     var name_buf: [128]u8 = undefined;
     for (0..layers) |layer| {
         self.hc_attn_norm[layer] = try rowVector(cb, allocator, try std.fmt.bufPrint(&name_buf, "blk.{d}.hc_attn_norm.weight", .{layer}), residual_width);
@@ -476,7 +525,7 @@ const Step = struct {
         errdefer std.log.err("qwen4 ops: PLE failed", .{});
         const rows = self.pleRows();
         var values: [hidden]f32 = undefined;
-        for (rows, 0..) |row, h| try dequantizeQ5_0Row(self.constants.ple_table, @intCast(row), values[h * 128 ..][0..128]);
+        for (rows, 0..) |row, h| try dequantizePleRow(self.constants.ple_table_format, self.constants.ple_table, @intCast(row), values[h * 128 ..][0..128]);
         const embedded = try deviceF32(self.cb, &values, 1, hidden);
         defer self.cb.free(embedded);
         trace(self.cb, self.allocator, self.pos, "ple_rows", 1, embedded);
@@ -1078,6 +1127,47 @@ pub fn greedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, logits: C
     const values = try cb.toFloat32(logits, allocator);
     defer allocator.free(values);
     return @intCast(std.mem.indexOfMax(f32, values));
+}
+
+test "dequantizePleRow decodes Q5_0 and IQ4_NL rows per ggml's block formulas" {
+    // One Q5_0 block: scale 2.0, no high bits set, every nibble 5 (so the
+    // decoded value q = 5, matching ggml's `(q - 16) * d`).
+    var q5_block: [22]u8 = undefined;
+    std.mem.writeInt(u16, q5_block[0..2], @as(u16, @bitCast(@as(f16, 2.0))), .little);
+    std.mem.writeInt(u32, q5_block[2..6], 0, .little);
+    @memset(q5_block[6..22], 0x55);
+    var q5_table: [4 * 22]u8 = undefined;
+    for (0..4) |b| @memcpy(q5_table[b * 22 ..][0..22], &q5_block);
+
+    var q5_out: [128]f32 = undefined;
+    try dequantizePleRow(.q5_0, &q5_table, 0, &q5_out);
+    for (q5_out) |v| try std.testing.expectApproxEqAbs(@as(f32, 2.0 * (5 - 16)), v, 1e-6);
+
+    // One IQ4_NL block: scale 1.0, every nibble 0 (both low and high decode
+    // through `kvalues_iq4nl[0] == -127`).
+    var iq_block: [18]u8 = undefined;
+    std.mem.writeInt(u16, iq_block[0..2], @as(u16, @bitCast(@as(f16, 1.0))), .little);
+    @memset(iq_block[2..18], 0x00);
+    var iq_table: [4 * 18]u8 = undefined;
+    for (0..4) |b| @memcpy(iq_table[b * 18 ..][0..18], &iq_block);
+
+    var iq_out: [128]f32 = undefined;
+    try dequantizePleRow(.iq4_nl, &iq_table, 0, &iq_out);
+    for (iq_out) |v| try std.testing.expectApproxEqAbs(@as(f32, -127.0), v, 1e-6);
+
+    // A second row at a non-zero stride must not alias the first.
+    var iq_table2: [8 * 18]u8 = undefined;
+    @memset(&iq_table2, 0);
+    for (0..4) |b| @memcpy(iq_table2[(4 + b) * 18 ..][0..18], &iq_block);
+    var iq_out2: [128]f32 = undefined;
+    try dequantizePleRow(.iq4_nl, &iq_table2, 1, &iq_out2);
+    for (iq_out2) |v| try std.testing.expectApproxEqAbs(@as(f32, -127.0), v, 1e-6);
+}
+
+test "pleTableFormatFromTensorType accepts exactly the two known PLE encodings" {
+    try std.testing.expectEqual(PleTableFormat.q5_0, try pleTableFormatFromTensorType(.{ .known = .Q5_0 }));
+    try std.testing.expectEqual(PleTableFormat.iq4_nl, try pleTableFormatFromTensorType(.{ .known = .IQ4_NL }));
+    try std.testing.expectError(error.UnsupportedTensorType, pleTableFormatFromTensorType(.{ .known = .Q4_K }));
 }
 
 test "Qwen4 layer kinds and state indices" {

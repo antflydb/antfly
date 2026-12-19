@@ -69,11 +69,39 @@ pub const Matrix = struct {
     experts: u32 = 1,
 };
 pub const header_bytes = 32 << 20;
-pub fn matchesRelease(size: u64, header: []const u8) bool {
-    if (size != 36007915136 or header.len != header_bytes) return false;
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(header, &digest, .{});
-    return std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), "47d5c24027da8159f9be9bd17a4a41078e056a14c26bbe926004fd42a4602f61");
+
+/// The tensor count of the two known Qwen4-35B-A3B `qwen4exp` Q4_K_M
+/// releases this graph has run (the single-file checkpoint it was first
+/// qualified on, and the multi-shard release merged into one file by
+/// `gguf/merge.zig`): both publish the same 882 tensors, just requantized
+/// differently tensor-by-tensor.
+pub const expected_tensor_count: usize = 882;
+
+/// Content-based qualification for the Qwen4-35B-A3B `qwen4exp` release
+/// this graph's kernels are written against: the architecture name, decoder
+/// geometry, DSA indexer configuration, and PLE head counts every kernel
+/// below assumes, plus this release's tensor count.
+///
+/// Earlier qualification pinned one release by its exact file length and a
+/// SHA256 hash of its header. That broke the moment the upstream repo
+/// republished the same architecture as a differently-quantized, differently
+/// split release: same tensors, different bytes. Per-tensor quantization is
+/// instead resolved tensor-by-tensor as each weight loads (see
+/// `pleTableFormatFromTensorType` in `qwen4_ops.zig` for one example), so
+/// qualification only needs to confirm this is the geometry those loaders
+/// and kernels were written for.
+pub fn qualifiesRelease(parsed: *const fmt.File) bool {
+    const v = meta.View.init(parsed);
+    if (!std.mem.eql(u8, v.getString("general.architecture") orelse "", "qwen4exp")) return false;
+    if (v.getU64("qwen4exp.block_count") != 40 or v.getU64("qwen4exp.embedding_length") != 2048) return false;
+    if (v.getU64("qwen4exp.attention.indexer.top_k") != max_ctx or
+        v.getU64("qwen4exp.attention.indexer.head_count") != 4 or
+        v.getU64("qwen4exp.attention.indexer.key_length") != 128) return false;
+    for ([_][]const u8{ "qwen4exp.ple.layer_multipliers", "qwen4exp.ple.head_offsets", "qwen4exp.ple.head_vocab_sizes" }, [_]usize{ 3, 16, 16 }) |key, count| {
+        const field = v.find(key) orelse return false;
+        if (field.value != .array or field.value.array.values.len != count) return false;
+    }
+    return parsed.tensors.len == expected_tensor_count;
 }
 
 fn flatPacked(t: fmt.TensorInfo) bool {
@@ -96,9 +124,9 @@ const Packing = struct {
 pub const Storage = struct { peak: usize, resident: usize };
 pub fn storage(a: std.mem.Allocator, file: []const u8, workspace: usize) !Storage {
     const prefix = file[0..@min(file.len, header_bytes)];
-    if (!matchesRelease(file.len, prefix)) return error.UnsupportedRelease;
     var parsed = try fmt.parseWithExternalTokenizer(a, prefix);
     defer parsed.deinit(a);
+    if (!qualifiesRelease(&parsed)) return error.UnsupportedRelease;
     var resident: usize = workspace + @sizeOf([35]u64);
     var peak = resident;
     for (parsed.tensors) |t| {
@@ -150,16 +178,12 @@ const GgufModel = struct {
         const header = try scratch.alloc(u8, header_bytes);
         defer scratch.free(header);
         const header_len = try f.readPositionalAll(io, header, 0);
-        // All graph dimensions and GGUF encodings below are pinned to this release.
-        if (!matchesRelease(size, header[0..header_len])) return error.UnsupportedRelease;
         const parsed = try fmt.parseWithExternalTokenizer(arena, header[0..header_len]);
 
+        // All graph dimensions and GGUF encodings below are pinned to this release.
+        if (!qualifiesRelease(&parsed)) return error.UnsupportedRelease;
         try fmt.validateTensorDataRanges(&parsed, @intCast(size));
         const v = meta.View.init(&parsed);
-        if (!std.mem.eql(u8, v.getString("general.architecture") orelse "", "qwen4exp") or v.getU64("qwen4exp.block_count") != 40 or v.getU64("qwen4exp.embedding_length") != 2048) return error.UnsupportedRelease;
-        if (v.getU64("qwen4exp.attention.indexer.top_k") != max_ctx or
-            v.getU64("qwen4exp.attention.indexer.head_count") != 4 or
-            v.getU64("qwen4exp.attention.indexer.key_length") != 128) return error.UnsupportedRelease;
         var cfg: [35]u64 = undefined;
         var index: usize = 0;
         for ([_][]const u8{ "qwen4exp.ple.layer_multipliers", "qwen4exp.ple.head_offsets", "qwen4exp.ple.head_vocab_sizes" }, [_]usize{ 3, 16, 16 }) |s, c| {
