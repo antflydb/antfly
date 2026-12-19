@@ -72,13 +72,15 @@ fn resolve(a: A, server: *Server, ctx: Context, p: Policy) !Tables {
     return .{ .source = snap.tables[0].?.name, .catalog = snap.tables[1].?.name };
 }
 
-const Doc = struct { version: u64, json: S };
+const Doc = struct { version: u64, json: S, digest: [32]u8 };
+const grants = @import("tenant_grant.zig");
+const Predicate = local.storage_db_types.TransactionVersionPredicate;
 fn lookup(a: A, server: *Server, ctx: Context, table: S, key: S) !?Doc {
     try ctx.ensureActive();
     const reader = server.table_reads orelse return error.Forbidden;
-    const doc = (try reader.lookup(a, table, key, .{ .retry_remote_read_index = true, .execution_deadline_ns = ctx.deadline_ns, .cancellation = ctx.cancellation }, .read_index)) orelse return null;
+    const doc = (try reader.lookup(a, table, key, .{ .include_primary_digest = true, .retry_remote_read_index = true, .execution_deadline_ns = ctx.deadline_ns, .cancellation = ctx.cancellation }, .read_index)) orelse return null;
     if (doc.version == 0 or doc.json.len > 8 << 20) return error.Forbidden;
-    return .{ .version = doc.version, .json = doc.json };
+    return .{ .version = doc.version, .json = doc.json, .digest = doc.expected_content_digest orelse return error.Forbidden };
 }
 
 const resolution = local.sql_runtime.tenant_retrieval.resolution;
@@ -104,6 +106,8 @@ pub const Fence = struct {
     external: ?@import("tenant_external.zig").Check = null,
     tables: Tables = undefined,
     principal: S = "",
+    source_guards: std.ArrayList(Predicate) = .empty,
+    record_guards: std.ArrayList(Predicate) = .empty,
     sources: std.StringHashMapUnmanaged(SourceCheck) = .empty,
     records: std.StringHashMapUnmanaged(RecordCheck) = .empty,
     expires: i64 = std.math.maxInt(i64),
@@ -115,6 +119,7 @@ pub const Fence = struct {
 
     fn checkSource(self: *Fence, a: A, tmp: A, server: *Server, ctx: Context, owner: Owner) !SourceCheck {
         const doc = (try lookup(tmp, server, ctx, self.tables.catalog, owner.source_id)) orelse return .{};
+        try self.source_guards.append(a, .{ .key = try a.dupe(u8, owner.source_id), .expected_version = doc.version, .expected_content_digest = doc.digest });
         const catalog = std.json.parseFromSliceLeaky(Catalog, tmp, doc.json, .{ .ignore_unknown_fields = true }) catch return error.Forbidden;
         const s = catalog.source;
         const deadline = s.valid_until orelse return .{};
@@ -126,6 +131,7 @@ pub const Fence = struct {
 
     fn checkRecord(self: *Fence, a: A, tmp: A, server: *Server, ctx: Context, owner: Owner) !RecordCheck {
         const doc = (try lookup(tmp, server, ctx, self.tables.source, owner.record_key)) orelse return .{};
+        try self.record_guards.append(a, .{ .key = try a.dupe(u8, owner.record_key), .expected_version = doc.version, .expected_content_digest = doc.digest });
         return RecordCheck.parse(a, tmp, doc.json, doc.version, owner.source_id, self.principal);
     }
 
@@ -155,23 +161,37 @@ pub const Fence = struct {
         return allowed;
     }
 
-    pub fn recheck(self: *Fence, scratch: A, server: *Server, ctx: Context) !void {
+    pub fn recheck(self: *Fence, scratch: A, server: *Server, ctx: Context, before: grants.Cut) !void {
         const p = self.policy orelse return;
         var region = std.heap.ArenaAllocator.init(scratch);
         defer region.deinit();
         const tmp = region.allocator();
+        // Finish the upstream round trip first so that local changes
+        // committed while waiting for it participate in the final check.
+        if (self.external) |*check| try check.verify(scratch, server, ctx, true);
         const current = try resolve(tmp, server, ctx, p);
         if (!eq(current.source, self.tables.source) or !eq(current.catalog, self.tables.catalog)) return error.Forbidden;
-        inline for (.{ self.records, self.sources }, .{ self.tables.source, self.tables.catalog }) |checks, table| {
-            var it = checks.iterator();
-            while (it.next()) |entry| {
-                if (entry.value_ptr.version == 0) continue;
-                _ = region.reset(.free_all);
-                const doc = (try lookup(tmp, server, ctx, table, entry.key_ptr.*)) orelse return error.Forbidden;
-                try resolution.recheckVersion(entry.value_ptr.version, doc.version);
+        // Validate distinct records, catalog entries and the credential
+        // in one read-only distributed prepare. No document payload needs
+        // to be fetched a second time, even for very broad grants.
+        if (self.record_guards.items.len != 0 or self.source_guards.items.len != 0) {
+            const writer = server.table_writes orelse return error.Forbidden;
+            const control = try grants.controlTable(tmp, server, ctx, server.tenantProfile().?.grants_table_id orelse return error.Forbidden);
+            var checks: std.ArrayList(local.api_local_transaction_contract.TableCommitRequest) = .empty;
+            try checks.append(tmp, .{ .table_name = control, .predicates = &.{.{ .key = before.grant_key, .expected_version = before.version, .expected_content_digest = before.grant_digest orelse return error.Forbidden }} });
+            if (self.record_guards.items.len > 0) try checks.append(tmp, .{ .table_name = current.source, .predicates = self.record_guards.items });
+            if (self.source_guards.items.len > 0) try checks.append(tmp, .{ .table_name = current.catalog, .predicates = self.source_guards.items });
+            try ctx.ensureActive();
+            const result = (writer.commitTransactionWithCancellation(tmp, checks.items, .write, ctx.cancellation) catch {
+                try ctx.ensureActive();
+                return error.Forbidden;
+            }) orelse return error.Forbidden;
+            switch (result) {
+                .conflict => return error.Forbidden,
+                .committed => |commit| if (commit.propagation_pending or commit.visibility_pending or commit.visibility_repair_required) return error.Forbidden,
             }
+            try ctx.ensureActive();
         }
-        if (self.external) |*check| try check.verify(scratch, server, ctx, true);
         try self.checkTime(server);
     }
 

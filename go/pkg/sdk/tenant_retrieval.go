@@ -174,3 +174,67 @@ func (c *AntflyClient) searchTenant(ctx context.Context, statement, table string
 	}
 	return &result, nil
 }
+
+// SearchTenantDocuments ranks the caller's authorized primary documents.
+// The graph uses document keys and optional neighbors on each document.
+func (c *AntflyClient) SearchTenantDocuments(ctx context.Context, table string, search TenantSearch) (*TenantResults, error) {
+	return c.searchTenant(ctx, "SEARCH TENANT DOCUMENTS $1 ON $2", table, search)
+}
+
+// TenantChangePage holds invalidations from document batches. An
+// Invalidate flag means the local view needs a full refresh. Keys are
+// currently readable and must be fetched again to obtain their content.
+type TenantChangePage struct {
+	Cursor uint64 `json:"cursor"`
+	Events []struct {
+		Sequence   uint64   `json:"sequence"`
+		Keys       []string `json:"keys"`
+		Invalidate bool     `json:"invalidate"`
+	} `json:"events"`
+}
+
+// PollTenantChanges with a nil cursor returns the head before an initial
+// scan. A stale ring cursor returns a conflict and requires a new scan.
+func (c *AntflyClient) PollTenantChanges(ctx context.Context, table string, after *uint64, limit int) (*TenantChangePage, error) {
+	if !tenantIdentifier.MatchString(table) || limit < 1 || limit > 32 {
+		return nil, errors.New("invalid tenant change request")
+	}
+	opts, err := json.Marshal(struct {
+		After *uint64 `json:"after,omitempty"`
+		Limit int     `json:"limit"`
+	}{after, limit})
+	if err != nil {
+		return nil, err
+	}
+	name, _ := json.Marshal(table)
+	resp, err := c.ExecuteSQL(ctx, SQLRequest{Statement: "POLL TENANT CHANGES $1 ON $2", Parameters: []json.RawMessage{opts, name}})
+	if err != nil {
+		return nil, err
+	}
+	invalid := errors.New("inconsistent tenant change page")
+	if len(resp.Rows) != 1 || len(resp.Rows[0]) != 1 || len(resp.Columns) != 1 || resp.Columns[0].Name != "changes" {
+		return nil, invalid
+	}
+	var payload string
+	var page TenantChangePage
+	if json.Unmarshal(resp.Rows[0][0], &payload) != nil || json.Unmarshal([]byte(payload), &page) != nil || page.Events == nil || len(page.Events) > limit {
+		return nil, invalid
+	}
+	if after == nil {
+		if len(page.Events) > 0 {
+			return nil, invalid
+		}
+	} else {
+		seq := *after
+		for _, ev := range page.Events {
+			if ev.Sequence == 0 || ev.Sequence != seq+1 || ev.Keys == nil {
+				return nil, invalid
+			}
+			seq = ev.Sequence
+		}
+		if seq != page.Cursor {
+			return nil, invalid
+		}
+	}
+	return &page, nil
+}

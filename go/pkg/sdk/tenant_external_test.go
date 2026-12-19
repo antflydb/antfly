@@ -91,7 +91,8 @@ func TestTenantExternalACL(t *testing.T) {
 }
 
 // The SDK process owns this loopback endpoint for the life of the probe.
-// No primary, catalog, or grant writes occur between the live searches.
+// Only the last case changes local state, while the final upstream
+// decision is in flight. The credential grant remains unchanged.
 func testNativeExternalACL(t *testing.T, ctx context.Context, admin, reader *AntflyClient, scope TenantIndexScope, key string) {
 	port := os.Getenv("ANTFLY_TENANT_ACL_TEST_PORT")
 	if port == "" {
@@ -99,6 +100,7 @@ func testNativeExternalACL(t *testing.T, ctx context.Context, admin, reader *Ant
 	}
 	const principal = "basic:tenant-reader"
 	var calls, mode atomic.Int32
+	var revoked atomic.Bool
 	handler, err := NewTenantACLHandler(17, []byte(os.Getenv("ANTFLY_TENANT_ACL_SECRET")), func(_ context.Context, s TenantACLScope, items []TenantACLItem) (uint64, map[string]bool, error) {
 		if s.TenantID != "alpha" || s.AudienceID != "red" || s.Collection != "handbook" || s.Principal != principal {
 			return 0, nil, errors.New("wrong scope")
@@ -128,6 +130,22 @@ func testNativeExternalACL(t *testing.T, ctx context.Context, admin, reader *Ant
 		case 5:
 			if n >= 2 {
 				rev++
+			}
+		case 6:
+			if n == 4 {
+				// This callback precedes the last upstream reply. The server
+				// must still observe the local withdrawal before delivery.
+				doc := map[string]any{
+					"source_id":             liveSource,
+					"source":                map[string]string{"id": liveSource, "revision": "v1"},
+					"permissions":           map[string]bool{"public": true},
+					"knowledge_permissions": map[string]any{},
+				}
+				_, err := admin.Batch(ctx, liveTable, BatchRequest{Inserts: map[string]any{liveKey: doc}, SyncLevel: SyncLevelWrite})
+				if err != nil {
+					return 0, nil, err
+				}
+				revoked.Store(true)
 			}
 		}
 		return rev, allowed, nil
@@ -190,7 +208,7 @@ func testNativeExternalACL(t *testing.T, ctx context.Context, admin, reader *Ant
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, phase := range []int32{0, 1, 2, 3, 4, 5, 0} {
+	for _, phase := range []int32{0, 1, 2, 3, 4, 5, 0, 6} {
 		mode.Store(phase)
 		calls.Store(0)
 		got, err := reader.SearchTenantIndex(ctx, "tenant_docs", TenantSearch{Vector: []float32{1, 0}, K: 3, Exact: phase == 0})
@@ -204,9 +222,12 @@ func testNativeExternalACL(t *testing.T, ctx context.Context, admin, reader *Ant
 			t.Fatalf("external ACL phase %d result=%+v err=%v calls=%d", phase, got, err, calls.Load())
 		}
 	}
+	if !revoked.Load() || calls.Load() != 4 {
+		t.Fatal("local withdrawal did not commit during final upstream check")
+	}
 	_, current, err := admin.publicationGrant(ctx, key)
 	if err != nil || current != issued {
 		t.Fatal("unexpected grant update", err)
 	}
-	t.Log("tenant_external_acl batches=2 upstream withdrawal, release race, inconsistent revision and outage checked")
+	t.Log("tenant_external_acl batches=2 upstream withdrawal, local withdrawal during final reply, release race, inconsistent revision and outage checked")
 }

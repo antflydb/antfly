@@ -58,15 +58,10 @@ const Visibility = struct {
             publication: S,
             allow: S,
         }, a, raw, .{}) catch return error.Forbidden;
-        if (record.version != 1 or record.revision != cut.revision or record.expires != cut.access_expires or
+        if (record.revision != cut.revision or record.expires != cut.access_expires or
             !std.mem.eql(u8, record.grant_key, cut.grant_key) or
             !std.mem.eql(u8, record.publication, (cut.publication orelse return error.Forbidden).digest)) return error.Forbidden;
-        const decoder = std.base64.standard.Decoder;
-        const n = decoder.calcSizeForSlice(record.allow) catch return error.Forbidden;
-        if (n != (rows + 7) / 8) return error.Forbidden;
-        const bits = try a.alloc(u8, n);
-        decoder.decode(bits, record.allow) catch return error.Forbidden;
-        if (rows % 8 != 0 and bits[n - 1] >> @intCast(rows % 8) != 0) return error.Forbidden;
+        const bits = try engine.document_search.decodeVisibility(a, record.version, record.allow, rows);
         var count: usize = 0;
         for (bits) |b| count += @popCount(b);
         return .{ .bits = bits, .count = count };
@@ -77,7 +72,13 @@ const Visibility = struct {
     }
 
     fn any(self: Visibility, start: usize, len: usize) bool {
-        for (start..start + len) |i| if (self.allows(i)) return true;
+        var i = start;
+        const end = start + len;
+        while (i < end and i % 8 != 0) : (i += 1) if (self.allows(i)) return true;
+        if (i == end) return false;
+        const full = end / 8;
+        if (!std.mem.allEqual(u8, self.bits[i / 8 .. full], 0)) return true;
+        for (full * 8..end) |j| if (self.allows(j)) return true;
         return false;
     }
 };
@@ -281,6 +282,7 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
                 if (@popCount(query ^ @as(u8, @truncate(list.bucket))) > 2) continue;
                 for (list.docs) |ordinal| {
                     if (ordinal >= matches.len) return error.Forbidden;
+                    if (access) |v| if (!v.allows(at + ordinal)) continue;
                     matches[ordinal].angular = true;
                 }
             }
@@ -288,6 +290,7 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
                 if (!matchesTerm(text, list.term)) continue;
                 for (list.docs) |ordinal| {
                     if (ordinal >= matches.len) return error.Forbidden;
+                    if (access) |v| if (!v.allows(at + ordinal)) continue;
                     matches[ordinal].text = true;
                 }
             };

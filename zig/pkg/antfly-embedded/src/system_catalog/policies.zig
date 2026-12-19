@@ -211,12 +211,16 @@ pub const Record = struct {
     /// occurrence inside OR, a role-specific policy, or a grant cannot
     /// establish a mandatory boundary for every principal and operation.
     pub fn isTenantBoundary(self: Record, ordinal: usize, document: bool) bool {
+        return self.isTenantBoundaryOn(ordinal, document, "tenant_id");
+    }
+
+    pub fn isTenantBoundaryOn(self: Record, ordinal: usize, document: bool, tenant_column: []const u8) bool {
         if (self.permissive or !self.commands.select or !self.commands.insert or
             !self.commands.update or !self.commands.delete) return false;
         if (self.roles.len != 1 or !std.mem.eql(u8, self.roles[0], "PUBLIC")) return false;
         if (document != (self.document_fields != null)) return false;
         if (self.document_fields) |fields| {
-            if (ordinal >= fields.len or !std.mem.eql(u8, fields[ordinal], "tenant_id")) return false;
+            if (ordinal >= fields.len or !std.mem.eql(u8, fields[ordinal], tenant_column)) return false;
         }
         for ([_]?Predicate{ self.using, self.with_check }) |maybe| {
             const predicate = maybe orelse return false;

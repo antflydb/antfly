@@ -1621,9 +1621,51 @@ pub const AntflyApiHandler = struct {
         return next.call(ctx);
     }
 
-    /// Both linked and direct routes pass this gate before dispatch. Public
-    /// tenant access is limited to one-shot SQL. Other routes require a
-    /// distinct, unscoped local administrator and still run their own RBAC.
+    const tenant_docs = @import("sql/execution/tenant_documents.zig");
+
+    fn serveTenantDocuments(self: *AntflyApiHandler, ctx: *httpx.Context, identity: *?AuthenticatedIdentity, route: tenant_docs.Route, body: []const u8) !httpx.Response {
+        if (ctx.application_deadline_invalid or ctx.header("Idempotency-Key") != null) return jsonErrorResponse(ctx, 400, "invalid deadline or unsupported replay key");
+        var budget: SQLMemoryBudget = .{ .backing = std.heap.page_allocator, .limit = 128 << 20 };
+        var region = std.heap.ArenaAllocator.init(budget.allocator());
+        defer region.deinit();
+        const context = if (route.op == .batch) tableMutationContext(ctx, identity) else tableReadContext(ctx, identity);
+        const result = tenant_docs.execute(region.allocator(), self.api_server, identity, context, route, ctx.request.uri.query orelse "", body) catch |err| {
+            if (budget.exhausted) return jsonErrorResponse(ctx, 413, "tenant request exceeds memory budget");
+            return switch (err) {
+                error.TenantOverloaded => jsonErrorResponse(ctx, 429, "tenant concurrency limit reached"),
+                error.Forbidden, error.RowPolicyDenied, error.RowPolicyAuthenticationRequired, error.RowPolicyUnsupported, error.InvalidTenantClaim, error.InvalidTenantPolicy, error.TableNotFound, error.UndefinedTable => jsonErrorResponse(ctx, 403, "tenant operation unavailable"),
+                error.CursorExpired, error.VersionConflict, error.IntentConflict, error.RowPolicyCatalogChanged, error.CatalogGenerationChanged => jsonErrorResponse(ctx, 409, "tenant state changed"),
+                error.InvalidQueryRequest, error.InvalidSqlParameters, error.SqlTypeMismatch => jsonErrorResponse(ctx, 400, "invalid tenant operation"),
+                error.SqlProgramLimitExceeded => jsonErrorResponse(ctx, 413, "tenant operation exceeds limit"),
+                else => blk: {
+                    std.log.warn("tenant document request unavailable operation={s} err={s}", .{ @tagName(route.op), @errorName(err) });
+                    break :blk jsonErrorResponse(ctx, 503, "tenant operation unavailable");
+                },
+            };
+        };
+        try ctx.setHeader("cache-control", "no-store");
+        if (route.op == .search or route.op == .changes) {
+            return ctx.status(200).json(sql_wire.SQLResponse{
+                .columns = &.{.{ .name = if (route.op == .search) "retrieval" else "changes", .type = .string }},
+                .rows = &.{&.{.{ .string = result.body }}},
+                .rows_affected = 0,
+                .command_tag = "SELECT",
+                .transaction_status = .idle,
+            });
+        }
+        try ctx.setHeader("content-type", if (result.ndjson) "application/x-ndjson" else "application/json");
+        if (result.version) |version| {
+            const encoded = try std.fmt.allocPrint(ctx.allocator, "{d}", .{version});
+            defer ctx.allocator.free(encoded);
+            try ctx.setHeader("X-Antfly-Version", encoded);
+        }
+        _ = ctx.status(result.status);
+        _ = ctx.response.bodyOwned(ctx.allocator, try ctx.allocator.dupe(u8, result.body));
+        return ctx.response.build();
+    }
+
+    /// Both linked and direct routes pass this gate. The document handler
+    /// terminates dispatch here, including every error and unsupported shape.
     fn tenantIngressRejection(self: *AntflyApiHandler, ctx: *httpx.Context) !?httpx.Response {
         const server = self.api_server;
         if (server.tenantProfile() == null) return null;
@@ -1634,13 +1676,24 @@ pub const AntflyApiHandler = struct {
         // SQL has a dedicated credential and statement admission path, also
         // covering the private, authenticated SQL settlement protocol.
         if (ctx.request.method == .POST and std.mem.eql(u8, http_server_mod.stripApiPrefix(path), "/sql")) return null;
-        var identity = server.authenticateRequest(.{
+        var identity: ?AuthenticatedIdentity = server.authenticateRequest(.{
             .authorization = ctx.header("authorization"),
             .trusted_principal = ctx.header(http_server_mod.trusted_principal_header),
         }) catch return try unauthorizedResponse(ctx);
-        defer identity.deinit(server.alloc);
-        if (!ApiHttpServer.tenantOperator(identity)) return try jsonErrorResponse(ctx, 403, "operator access required");
-        std.log.info("tenant operator admission instance={x} method={s}", .{ identity.user_instance_id orelse return error.Forbidden, @tagName(ctx.request.method) });
+        defer if (identity) |*value| value.deinit(server.alloc);
+        if (!ApiHttpServer.tenantOperator(identity.?)) {
+            if (ctx.request.method == .GET or ctx.request.method == .POST) {
+                if (tenant_docs.route(http_server_mod.stripApiPrefix(path), ctx.request.method == .POST)) |request| {
+                    var target = request;
+                    const key = if (request.op == .lookup) (try decodePathParamOrBadRequest(ctx, request.key)) orelse return try jsonErrorResponse(ctx, 400, "invalid key") else null;
+                    defer if (key) |decoded| ctx.allocator.free(decoded);
+                    if (key) |decoded| target.key = decoded;
+                    return try self.serveTenantDocuments(ctx, &identity, target, if (ctx.request.method == .POST) (try ctx.body()) orelse "" else "");
+                }
+            }
+            return try jsonErrorResponse(ctx, 403, "operator access required");
+        }
+        std.log.info("tenant operator admission instance={x} method={s}", .{ identity.?.user_instance_id orelse return error.Forbidden, @tagName(ctx.request.method) });
         return null;
     }
 
@@ -4133,11 +4186,12 @@ pub const AntflyApiHandler = struct {
                 lookup_options.opts.relational_integrity_jobs_json = body;
         }
         const policy_authority = @import("../usermgr/mod.zig").row_policy_authority;
+        const document_policy = ctx.header(http_client.document_policy_header);
         const policy_token = ctx.header(policy_authority.principal_header);
         const policy_database = ctx.header(policy_authority.database_header);
         var decoded_policy_database: ?[]u8 = null;
         defer if (decoded_policy_database) |value| ctx.allocator.free(value);
-        if (policy_token != null or policy_database != null) {
+        if (policy_token != null or policy_database != null or document_policy != null) {
             // A legacy unauthenticated internal route must not turn a user
             // capability into an unfiltered integrity observation.
             const service_token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
@@ -4146,7 +4200,11 @@ pub const AntflyApiHandler = struct {
             if (!service_identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
             const token = policy_token orelse return textResponse(ctx, 400, "missing policy principal");
             const database = policy_database orelse return textResponse(ctx, 400, "missing policy database");
-            if (token.len == 0 or token.len > policy_authority.maximum_token_bytes or database.len == 0 or database.len > 3 * policy_authority.maximum_name_bytes or (credential_filter.len == 0 and !db_mod.types.supportsIntegrityReadProof(lookup_options.opts.include_primary_digest, lookup_options.opts.relational_integrity_jobs_json)))
+            if (document_policy) |kind| {
+                if (!std.mem.eql(u8, kind, "lookup") or db_mod.types.supportsIntegrityReadProof(lookup_options.opts.include_primary_digest, lookup_options.opts.relational_integrity_jobs_json))
+                    return textResponse(ctx, 400, "invalid document policy");
+            }
+            if (token.len == 0 or token.len > policy_authority.maximum_token_bytes or database.len == 0 or database.len > 3 * policy_authority.maximum_name_bytes or (document_policy == null and credential_filter.len == 0 and !db_mod.types.supportsIntegrityReadProof(lookup_options.opts.include_primary_digest, lookup_options.opts.relational_integrity_jobs_json)))
                 return textResponse(ctx, 400, "invalid policy observation authority");
             decoded_policy_database = (try decodePathParamOrBadRequest(ctx, database)) orelse return textResponse(ctx, 400, "invalid policy database");
             if (decoded_policy_database.?.len == 0 or decoded_policy_database.?.len > policy_authority.maximum_name_bytes)
@@ -4194,6 +4252,7 @@ pub const AntflyApiHandler = struct {
             },
         ) catch |err| return internalLookupErrorResponse(ctx, err);
         defer result.deinit(ctx.allocator);
+        if (document_policy != null) try ctx.setHeader(http_client.document_policy_ack, "1");
         try privacyFenceAck(ctx, lookup_options.opts.privacy_policy_version);
         if (credential_filter.len != 0) try ctx.setHeader("X-Antfly-Credential-Filter-Applied", "1");
         var version_buf: [20]u8 = undefined;
@@ -5607,11 +5666,36 @@ pub const AntflyApiHandler = struct {
             else => err,
         };
         defer input.deinit(ctx.allocator);
-        if (input.opts.privacy_original or input.opts.privacy_status) {
+        const authority = @import("../usermgr/mod.zig").row_policy_authority;
+        const mode = ctx.header(http_client.document_policy_header);
+        const proof = ctx.header(authority.principal_header);
+        const database = ctx.header(authority.database_header);
+        const protected = mode != null or proof != null or database != null;
+        if (protected or input.opts.privacy_original or input.opts.privacy_status) {
             const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
             var identity = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
             defer identity.deinit(self.api_server.alloc);
             if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        }
+        // Accept signed scope only from an authenticated service. Require
+        // an explicit mode even on legacy listeners so partial forwarding
+        // cannot turn a protected request into an ordinary document scan.
+        var decoded_database: ?[]u8 = null;
+        defer if (decoded_database) |db| ctx.allocator.free(db);
+        if (protected) {
+            const kind = mode orelse return textResponse(ctx, 400, "missing scan policy mode");
+            const token = proof orelse return textResponse(ctx, 400, "missing scan policy proof");
+            const encoded = database orelse return textResponse(ctx, 400, "missing scan policy database");
+            if (token.len == 0 or token.len > authority.maximum_token_bytes or encoded.len == 0 or encoded.len > 3 * authority.maximum_name_bytes) return textResponse(ctx, 400, "invalid scan policy");
+            decoded_database = (try decodePathParamOrBadRequest(ctx, encoded)) orelse return textResponse(ctx, 400, "invalid scan policy database");
+            if (decoded_database.?.len == 0 or decoded_database.?.len > authority.maximum_name_bytes) return textResponse(ctx, 400, "invalid scan policy database");
+            input.opts.row_policy_principal_proof = token;
+            input.opts.row_policy_database = decoded_database.?;
+            if (std.mem.eql(u8, kind, "all")) {
+                input.opts.include_documents = true;
+                input.opts.include_all_fields = true;
+            } else if (!std.mem.eql(u8, kind, "scan")) return textResponse(ctx, 400, "invalid scan policy mode");
+            try ctx.setHeader(http_client.document_policy_ack, "1");
         }
         // Native ScanOptions use platform monotonic time. HTTP request
         // deadlines can use a different .awake epoch on Darwin.
@@ -9279,6 +9363,9 @@ pub const AntflyApiHandler = struct {
             self.execution_entered = true;
             var grant_arena = std.heap.ArenaAllocator.init(self.prepared_response_budget.allocator());
             defer grant_arena.deinit();
+            var tenant_policies: sql_execution.Adapter.TenantPolicies = .{ .allocator = grant_arena.allocator() };
+            self.adapter.tenant_policies = &tenant_policies;
+            defer self.adapter.tenant_policies = null;
             const grants = @import("sql/execution/tenant_grant.zig");
             const grant = if (self.adapter.server.tenantTraffic(self.adapter.identity.*))
                 try grants.capture(grant_arena.allocator(), self.adapter.server, self.adapter.identity.* orelse return error.Forbidden, self.adapter.context)
@@ -9375,7 +9462,8 @@ pub const AntflyApiHandler = struct {
                         return error.TenantQuotaUnavailable;
                     };
                 }
-                if (knowledge.policy != null) try knowledge.recheck(index_budget.allocator(), self.adapter.server, try self.adapter.context.platformDeadline());
+                if (knowledge.policy != null) try knowledge.recheck(index_budget.allocator(), self.adapter.server, try self.adapter.context.platformDeadline(), before);
+                try tenant_policies.validate(&self.adapter);
                 const after = try grants.capture(grant_arena.allocator(), self.adapter.server, self.adapter.identity.* orelse return error.Forbidden, self.adapter.context);
                 try before.recheck(after);
                 try knowledge.checkTime(self.adapter.server);
@@ -10093,6 +10181,15 @@ pub const AntflyApiHandler = struct {
         if (tenant_lease != null and (request.connection_id != null or request.session_id != null))
             return jsonErrorResponse(ctx, 403, "tenant profile requires one-shot statements");
         const tenant_policy = @import("sql/catalog/tenant_policy.zig");
+        const docs = tenant_retrieval.document_search;
+        if (std.mem.eql(u8, request.statement orelse "", docs.search_statement) or std.mem.eql(u8, request.statement orelse "", docs.changes_statement)) {
+            if (tenant_lease == null or request.database != null or request.namespace != null or request.limit != null or request.read_requirements != null or body.len > 65536) return jsonErrorResponse(ctx, 403, "tenant statement requires the default scope");
+            const params = request.parameters orelse return jsonErrorResponse(ctx, 400, "missing tenant parameters");
+            if (params.len != 2) return jsonErrorResponse(ctx, 400, "invalid tenant parameters");
+            const table = tenant_policy.identifier(params[1]) catch return jsonErrorResponse(ctx, 400, "invalid tenant table");
+            const data = try std.json.Stringify.valueAlloc(parsed.arena.allocator(), params[0], .{});
+            return self.serveTenantDocuments(ctx, &identity, .{ .table = table, .op = if (std.mem.eql(u8, request.statement.?, docs.search_statement)) .search else .changes }, data);
+        }
         var retrieval: ?tenant_retrieval.Request = null;
         const indexed = std.mem.eql(u8, request.statement orelse "", tenant_retrieval.index_statement);
         if (indexed or std.mem.eql(u8, request.statement orelse "", tenant_retrieval.statement)) {
@@ -23514,6 +23611,23 @@ test "httpx SQL policy observation rejects public capabilities even in legacy in
     defer api_server.deinit();
     var handler: AntflyApiHandler = .{ .api_server = &api_server };
     const authority = @import("../usermgr/mod.zig").row_policy_authority;
+    {
+        var request = try httpx.Request.init(a, .POST, "http://127.0.0.1/internal/v1/groups/7/tables/docs/documents");
+        defer request.deinit();
+        try request.setHeader(authority.principal_header, "opaque.signed-capability");
+        try request.setHeader(authority.database_header, "default");
+        try request.setHeader(http_client.document_policy_header, "all");
+        var ctx = httpx.Context.init(a, undefined, &request);
+        defer ctx.deinit();
+        const params = [_]httpx.RouteParam{
+            .{ .name = "group_id", .value = "7" },
+            .{ .name = "table_name", .value = "docs" },
+        };
+        ctx.params = &params;
+        var response = try handler.internalGroupScan(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 401), response.status.code);
+    }
     for ([_][]const u8{
         "http://127.0.0.1/internal/v1/groups/7/tables/docs/documents/a?read_consistency=read_index&_primary_digest=true",
         "http://127.0.0.1/internal/v1/groups/7/tables/docs/documents/a?read_consistency=read_index&_relational_integrity_jobs=%7B%22kind%22%3A%22observations%22%7D",

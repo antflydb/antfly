@@ -237,10 +237,24 @@ source ID, acquisition, publication, record revision and local mention.
 Deleting a record, changing a revision, withdrawing a reader or retiring
 a source removes that support on the next read. The earlier of the pinned
 and live source deadlines applies to each source independently. The
-issuer deadline applies to the whole grant. A changed table ID or a
-version change seen at the final checks blocks the pending response.
-These checks span multiple keys. They do not provide a transaction
-across the source catalog, records and grant.
+issuer deadline applies to the whole grant.
+
+For versions 4 and 5, the reader collects each observed primary version
+and content digest once. Before releasing the result it verifies the
+physical table identities and submits a single predicate-only transaction
+covering those catalog entries, records and the credential grant. A
+conflict, failed validation or unresolved visibility discards the result.
+Missing records supply no evidence. This validation covers committed
+Antfly state. External decisions, policy publication and network delivery
+remain separate checks. A change after the final check can race delivery.
+
+The [native tenant design](tenant-isolation.md#retrieval-and-indexes)
+keeps these tables separate from ordinary application documents. The
+document API cannot read a mixed-audience projection. Issuers may opt in
+to [compressed visibility bitmaps](../reference/auth.md#contribution-access)
+once all readers support them. The reader skips denied pages and applies
+the bitmap to angular and text postings. Live permission checks still
+apply to remaining contributions before entity resolution.
 
 Use a fresh record revision for changed content and a fresh publication
 for a new acquisition. A live permission restored on the same evidence

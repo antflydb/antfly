@@ -57,13 +57,20 @@ pub fn compile(alloc: std.mem.Allocator, parameters: []const Value) ![]u8 {
             if (equal(op, command)) break;
         } else return error.InvalidTenantPolicy;
     }
+    var column: ?[]const u8 = null;
     for ([_][]const u8{ "using", "with_check" }) |key| {
         const term = try only(try member(policy, key), "term");
-        const attribute = try only(try only(term, "tenant_id"), "$auth");
+        if (term != .object or term.object.count() != 1) return error.InvalidTenantPolicy;
+        const field = try identifier(.{ .string = term.object.keys()[0] });
+        if (column) |prior| if (!std.mem.eql(u8, prior, field)) return error.InvalidTenantPolicy;
+        column = field;
+        const attribute = try only(try only(term, field), "$auth");
         if (!equal(attribute, "metadata.tenant_id")) return error.InvalidTenantPolicy;
     }
-    const check = "tenant_id = auth_attribute('tenant_id')";
-    return std.fmt.allocPrint(alloc, "CREATE POLICY \"{s}\" ON \"{s}\" AS RESTRICTIVE FOR ALL TO PUBLIC USING (" ++ check ++ ") WITH CHECK (" ++ check ++ ")", .{ name, table });
+    const field = column orelse return error.InvalidTenantPolicy;
+    const check = if (std.mem.eql(u8, field, "tenant_id")) "tenant_id = auth_attribute('tenant_id')" else try std.fmt.allocPrint(alloc, "\"{s}\" = auth_attribute('tenant_id')", .{field});
+    defer if (!std.mem.eql(u8, field, "tenant_id")) alloc.free(check);
+    return std.fmt.allocPrint(alloc, "CREATE POLICY \"{s}\" ON \"{s}\" AS RESTRICTIVE FOR ALL TO PUBLIC USING ({s}) WITH CHECK ({s})", .{ name, table, check, check });
 }
 
 test "tenant policy JSON only defines the complete restrictive boundary" {

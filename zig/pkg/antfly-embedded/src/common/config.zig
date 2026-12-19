@@ -1083,10 +1083,10 @@ pub const Config = struct {
             defer parsed.deinit();
             var profile = parsed.value;
             try profile.validate();
-            profile.tables = try alloc.dupe(TenantProfile.Table, profile.tables);
+            try profile.cloneTables(alloc);
             break :blk profile;
         } else null;
-        errdefer if (tenant_profile) |profile| alloc.free(profile.tables);
+        errdefer if (tenant_profile) |profile| profile.freeTables(alloc);
         return .{
             .tenant_isolation = tenant_profile,
             .pgwire = pgwire,
@@ -1354,7 +1354,7 @@ pub const Config = struct {
     }
 
     pub fn deinit(self: *Config) void {
-        if (self.tenant_isolation) |profile| self.registry.allocator.free(profile.tables);
+        if (self.tenant_isolation) |profile| profile.freeTables(self.registry.allocator);
         if (self.pgwire) |wire| {
             if (wire.bind_host) |host| self.registry.allocator.free(host);
             if (wire.replication_publication) |publication| self.registry.allocator.free(publication);

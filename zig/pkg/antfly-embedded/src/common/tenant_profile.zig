@@ -101,11 +101,21 @@ pub const Profile = struct {
         policy_generation: ?u64 = null,
         catalog_epoch: ?u64 = null,
         tenant_keys: bool = false,
+        tenant_column: []const u8 = "tenant_id",
+        /// Accept successors only after verifying their mandatory boundary.
+        follow_policy: bool = false,
+        document_api: bool = false,
+        document_writes: bool = false,
         /// Only the fixed, grant-bound retrieval projection can read this
         /// relation. Ordinary SQL must never expose another audience's rows.
         audience_scoped: bool = false,
 
         pub fn requireServing(self: Table, generation: ?u64, epoch: ?u64) !void {
+            if (self.follow_policy) {
+                if ((generation orelse 0) < (self.policy_generation orelse return error.Forbidden) or
+                    (epoch orelse 0) < (self.catalog_epoch orelse return error.Forbidden)) return error.Forbidden;
+                return;
+            }
             if (self.policy_generation != generation or self.catalog_epoch != epoch)
                 return error.Forbidden;
         }
@@ -123,12 +133,34 @@ pub const Profile = struct {
         }
         for (self.tables, 0..) |entry, i| {
             if (entry.table_id == 0 or entry.table_id == self.grants_table_id) return error.InvalidConfig;
+            if (entry.tenant_column.len == 0 or entry.tenant_column.len > 63) return error.InvalidConfig;
+            for (entry.tenant_column, 0..) |c, j| if (c != '_' and !std.ascii.isLower(c) and !(j > 0 and std.ascii.isDigit(c))) return error.InvalidConfig;
+            if (entry.shared_reference and (entry.follow_policy or entry.document_api)) return error.InvalidConfig;
+            if (entry.document_api and (!entry.tenant_keys or entry.audience_scoped)) return error.InvalidConfig;
+            if (entry.document_writes and (!entry.document_api or self.grants_table_id == null)) return error.InvalidConfig;
             if (entry.audience_scoped and (entry.shared_reference or self.grants_table_id == null)) return error.InvalidConfig;
             for (self.tables[0..i]) |other| if (other.table_id == entry.table_id) return error.InvalidConfig;
             if (entry.shared_reference) {
                 if (entry.tenant_keys or entry.policy_generation != null or entry.catalog_epoch != null) return error.InvalidConfig;
             } else if ((entry.policy_generation orelse 0) == 0 or (entry.catalog_epoch orelse 0) == 0) return error.InvalidConfig;
         }
+    }
+
+    pub fn cloneTables(self: *Profile, a: Allocator) !void {
+        const owned = try a.dupe(Table, self.tables);
+        errdefer a.free(owned);
+        var copied: usize = 0;
+        errdefer for (owned[0..copied]) |item| a.free(item.tenant_column);
+        for (owned) |*item| {
+            item.tenant_column = try a.dupe(u8, item.tenant_column);
+            copied += 1;
+        }
+        self.tables = owned;
+    }
+
+    pub fn freeTables(self: Profile, a: Allocator) void {
+        for (self.tables) |item| a.free(item.tenant_column);
+        a.free(self.tables);
     }
 
     /// Keep an entire tenant together when an automatic range split can
@@ -295,4 +327,27 @@ test "external authority requires both a pinned grant table and a bounded local 
         p.external_acl = bad;
         try std.testing.expectError(error.InvalidConfig, p.validate());
     }
+}
+
+test "following validated publications still pins the floor and isolates document capabilities" {
+    var tables = [_]Profile.Table{.{ .table_id = 9, .policy_generation = 4, .catalog_epoch = 8, .tenant_column = "org_id", .follow_policy = true, .document_api = true, .tenant_keys = true }};
+    var profile: Profile = .{ .tables = &tables };
+    try profile.validate();
+    try tables[0].requireServing(5, 9);
+    try std.testing.expectError(error.Forbidden, tables[0].requireServing(3, 9));
+    try std.testing.expectError(error.Forbidden, tables[0].requireServing(5, 7));
+    try std.testing.expectError(error.Forbidden, tables[0].requireServing(null, null));
+    tables[0].document_writes = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    profile.grants_table_id = 11;
+    try profile.validate();
+    var copy = profile;
+    try copy.cloneTables(std.testing.allocator);
+    defer copy.freeTables(std.testing.allocator);
+    tables[0].tenant_column = "a OR b";
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    try std.testing.expectEqualStrings("org_id", copy.tables[0].tenant_column);
+    tables[0].tenant_column = "org_id";
+    tables[0].audience_scoped = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
 }

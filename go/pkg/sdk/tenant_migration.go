@@ -1,0 +1,405 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sdk
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
+	jsonv2 "github.com/go-json-experiment/json"
+)
+
+// TenantMigrationPlan covers a complete, immutable assignment of legacy
+// document keys to tenant-local keys. Reserve keys for new writes in advance.
+// Keep the source, empty target and tenant_grants private, prohibit concurrent
+// DDL and route every source writer through this migration until cutover.
+type TenantMigrationPlan struct {
+	Source        string
+	SourceID      uint64
+	Target        string
+	TargetID      uint64
+	GrantsTableID uint64
+	Column        string
+	Owners        map[string]TenantMigrationOwner
+}
+
+type TenantMigrationOwner struct {
+	TenantID string `json:"tenant_id"`
+	LocalID  string `json:"local_id"`
+}
+
+type TenantMigrationProgress struct {
+	Plan     string `json:"plan"`
+	Next     int    `json:"next"`
+	Sequence uint64 `json:"sequence"`
+	Sealed   bool   `json:"sealed"`
+}
+
+type migrationEntry struct {
+	key, dest, tenant string
+}
+
+// TenantMigration coordinates a bounded copy and concurrent trusted writers
+// using a durable control row. It never grants privileges or switches readers.
+type TenantMigration struct {
+	client      *AntflyClient
+	spec        TenantMigrationPlan
+	rows        []migrationEntry
+	key, digest string
+}
+
+const migrationControl = "tenant_grants"
+
+// TenantMigration compiles an immutable plan. Reopen the same plan on
+// restart and call Progress before resuming. Changing a binding or owner
+// invalidates the control record.
+func (c *AntflyClient) TenantMigration(spec TenantMigrationPlan) (*TenantMigration, error) {
+	if spec.Column == "" {
+		spec.Column = "tenant_id"
+	}
+	if !tenantIdentifier.MatchString(spec.Column) || strings.HasPrefix(spec.Column, "_") || !tenantIdentifier.MatchString(spec.Source) || !tenantIdentifier.MatchString(spec.Target) || spec.Source == spec.Target || spec.Source == migrationControl || spec.Target == migrationControl ||
+		spec.SourceID == 0 || spec.TargetID == 0 || spec.GrantsTableID == 0 || spec.SourceID == spec.TargetID || spec.SourceID == spec.GrantsTableID || spec.TargetID == spec.GrantsTableID || len(spec.Owners) == 0 {
+		return nil, errors.New("invalid tenant migration bindings")
+	}
+	m := &TenantMigration{client: c, key: fmt.Sprintf("m1/%d", spec.SourceID)}
+	seen := make(map[string]bool, len(spec.Owners))
+	for key, owner := range spec.Owners {
+		p, err := NewTenantPartition(owner.TenantID)
+		if err != nil || !tenantKeyValid(key) || !tenantKeyValid(owner.LocalID) {
+			return nil, errors.New("invalid migration key or owner")
+		}
+		dest, err := p.Key(owner.LocalID)
+		if err != nil || seen[dest] {
+			return nil, errors.New("duplicate migration destination")
+		}
+		seen[dest] = true
+		m.rows = append(m.rows, migrationEntry{key, dest, owner.TenantID})
+	}
+	sort.Slice(m.rows, func(i, j int) bool { return m.rows[i].key < m.rows[j].key })
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		return nil, err
+	}
+	m.digest = fmt.Sprintf("%x", sha256.Sum256(raw))
+	spec.Owners = nil
+	m.spec = spec
+	return m, nil
+}
+
+func (m *TenantMigration) verifyTables(ctx context.Context) error {
+	for name, id := range map[string]uint64{m.spec.Source: m.spec.SourceID, m.spec.Target: m.spec.TargetID, migrationControl: m.spec.GrantsTableID} {
+		table, err := m.client.GetTable(ctx, name)
+		if err != nil {
+			return err
+		}
+		if table.TableId != strconv.FormatUint(id, 10) {
+			return errors.New("migration table identity changed")
+		}
+	}
+	return nil
+}
+
+func observeMigrationKey(tx *Transaction, table, key string, version uint64) {
+	tx.readSet = append(tx.readSet, oapi.TransactionReadItem{Table: table, Key: key, Version: strconv.FormatUint(version, 10)})
+}
+
+// Preserve JSON numbers across the raw lookup and the transaction builder.
+// Every absence, including a delete before its copy step, is conditional.
+func (m *TenantMigration) read(ctx context.Context, tx *Transaction, table, key string) ([]byte, error) {
+	resp, err := m.client.client.LookupKey(ctx, table, key, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		observeMigrationKey(tx, table, key, 0)
+		return nil, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("migration lookup returned %d", resp.StatusCode)
+	}
+	v, err := strconv.ParseUint(resp.Header.Get("X-Antfly-Version"), 10, 64)
+	if err != nil || v == 0 {
+		return nil, errors.New("migration lookup has no primary version")
+	}
+	raw, overflow, err := readLimitedBody(resp.Body, 2<<20)
+	if err != nil || overflow || len(raw) == 0 {
+		return nil, errors.New("invalid migration row size")
+	}
+	observeMigrationKey(tx, table, key, v)
+	return raw, nil
+}
+
+func (m *TenantMigration) state(ctx context.Context, tx *Transaction) (TenantMigrationProgress, error) {
+	var s TenantMigrationProgress
+	if err := m.verifyTables(ctx); err != nil {
+		return s, err
+	}
+	raw, err := m.read(ctx, tx, migrationControl, m.key)
+	if err != nil {
+		return s, err
+	}
+	// Missing or null fields cannot imply a zero cursor or reopen a seal.
+	var record struct {
+		Plan     string `json:"plan"`
+		Sequence uint64 `json:"sequence"`
+		Next     *int   `json:"next"`
+		Sealed   *bool  `json:"sealed"`
+	}
+	if jsonv2.Unmarshal(raw, &record, jsonv2.RejectUnknownMembers(true)) != nil || record.Next == nil || record.Sealed == nil {
+		return s, errors.New("incomplete migration checkpoint")
+	}
+	s = TenantMigrationProgress{Plan: record.Plan, Sequence: record.Sequence, Next: *record.Next, Sealed: *record.Sealed}
+	if s.Plan != m.digest || s.Sequence == 0 || s.Next < 0 || s.Next > len(m.rows) || s.Sealed && s.Next != len(m.rows) {
+		return TenantMigrationProgress{}, errors.New("missing or incompatible migration checkpoint")
+	}
+	return s, nil
+}
+
+func (m *TenantMigration) Progress(ctx context.Context) (TenantMigrationProgress, error) {
+	return m.state(ctx, m.client.NewTransaction())
+}
+
+func (m *TenantMigration) commit(ctx context.Context, tx *Transaction, s TenantMigrationProgress, writes map[string]BatchRequest) (TenantMigrationProgress, error) {
+	s.Sequence++
+	if s.Sequence == 0 {
+		return TenantMigrationProgress{}, errors.New("migration sequence exhausted")
+	}
+	control := map[string]any{"plan": s.Plan, "next": s.Next, "sequence": s.Sequence, "sealed": s.Sealed}
+	writes[migrationControl] = BatchRequest{Inserts: map[string]any{m.key: control}, SyncLevel: SyncLevelWrite}
+	result, err := tx.Commit(ctx, writes)
+	if err != nil {
+		return TenantMigrationProgress{}, err
+	}
+	// A durable decision with outstanding propagation can be reconciled
+	// by reading every affected primary and the new checkpoint. Never
+	// resubmit an uncertain write or treat a repair requirement as success.
+	if result.Status == "committed_recovery_pending" || result.Status == "committed_visibility_pending" {
+		confirm, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		for confirm.Err() == nil {
+			if m.visible(confirm, s, writes) {
+				return s, nil
+			}
+			select {
+			case <-confirm.Done():
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	}
+	if result.Status != "committed" {
+		return TenantMigrationProgress{}, fmt.Errorf("migration transaction %s at sequence %d, check progress before resuming", result.Status, s.Sequence)
+	}
+	return s, nil
+}
+
+func sameMigrationImage(raw []byte, want any) bool {
+	canonical := func(b []byte) ([]byte, error) {
+		if !json.Valid(b) {
+			return nil, errors.New("invalid migration image")
+		}
+		d := json.NewDecoder(bytes.NewReader(b))
+		d.UseNumber()
+		var obj map[string]any
+		if err := d.Decode(&obj); err != nil {
+			return nil, err
+		}
+		return json.Marshal(obj)
+	}
+	expected, err := json.Marshal(want)
+	if err != nil {
+		return false
+	}
+	a, err := canonical(expected)
+	if err != nil {
+		return false
+	}
+	b, err := canonical(raw)
+	return err == nil && bytes.Equal(a, b)
+}
+
+func (m *TenantMigration) visible(ctx context.Context, expected TenantMigrationProgress, writes map[string]BatchRequest) bool {
+	current, err := m.Progress(ctx)
+	if err != nil || current != expected {
+		return false
+	}
+	tx := m.client.NewTransaction()
+	for table, batch := range writes {
+		if table == migrationControl {
+			continue
+		}
+		for key, image := range batch.Inserts {
+			raw, err := m.read(ctx, tx, table, key)
+			if err != nil || !sameMigrationImage(raw, image) {
+				return false
+			}
+		}
+		for _, key := range batch.Deletes {
+			raw, err := m.read(ctx, tx, table, key)
+			if err != nil || raw != nil {
+				return false
+			}
+		}
+	}
+	current, err = m.Progress(ctx)
+	return err == nil && current == expected
+}
+
+// Begin creates the control row only if absent. Finish draining old writers
+// before calling it. It never resets an existing or completed migration.
+func (m *TenantMigration) Begin(ctx context.Context) (TenantMigrationProgress, error) {
+	if err := m.verifyTables(ctx); err != nil {
+		return TenantMigrationProgress{}, err
+	}
+	tx := m.client.NewTransaction()
+	observeMigrationKey(tx, migrationControl, m.key, 0)
+	return m.commit(ctx, tx, TenantMigrationProgress{Plan: m.digest}, map[string]BatchRequest{})
+}
+
+func (m *TenantMigration) images(row migrationEntry, raw []byte) (map[string]any, map[string]any, error) {
+	var fields map[string]json.RawMessage
+	if len(raw) > 2<<20 || jsonv2.Unmarshal(raw, &fields) != nil || fields == nil {
+		return nil, nil, errors.New("expected a plain JSON migration document")
+	}
+	old := make(map[string]any, len(fields))
+	next := make(map[string]any, len(fields)+1)
+	for name, field := range fields {
+		if name == "" || name[0] == '_' || name == "audience_id" || name == "evidence_id" {
+			return nil, nil, errors.New("reserved or audience field in migration document")
+		}
+		if name == m.spec.Column || name == "tenant_id" {
+			var owner string
+			if json.Unmarshal(field, &owner) != nil || owner != row.tenant {
+				return nil, nil, errors.New("conflicting migration owner")
+			}
+		}
+		old[name], next[name] = field, field
+	}
+	next[m.spec.Column] = row.tenant
+	return old, next, nil
+}
+
+// Copy advances a sorted prefix in a single conditional transaction. A
+// competing Write, Delete or Copy invalidates the old checkpoint.
+func (m *TenantMigration) Copy(ctx context.Context, limit int) (TenantMigrationProgress, error) {
+	if limit < 1 || limit > 128 {
+		return TenantMigrationProgress{}, errors.New("invalid migration batch size")
+	}
+	tx := m.client.NewTransaction()
+	s, err := m.state(ctx, tx)
+	if err != nil {
+		return TenantMigrationProgress{}, err
+	}
+	if s.Sealed || s.Next == len(m.rows) {
+		return s, nil
+	}
+	writes := map[string]BatchRequest{}
+	inserts := map[string]any{}
+	end := min(s.Next+limit, len(m.rows))
+	for _, row := range m.rows[s.Next:end] {
+		raw, err := m.read(ctx, tx, m.spec.Source, row.key)
+		if err != nil {
+			return TenantMigrationProgress{}, err
+		}
+		observeMigrationKey(tx, m.spec.Target, row.dest, 0)
+		if raw == nil {
+			continue
+		}
+		_, doc, err := m.images(row, raw)
+		if err != nil {
+			return TenantMigrationProgress{}, err
+		}
+		inserts[row.dest] = doc
+	}
+	if len(inserts) > 0 {
+		writes[m.spec.Target] = BatchRequest{Inserts: inserts, SyncLevel: SyncLevelWrite}
+	}
+	s.Next = end
+	return m.commit(ctx, tx, s, writes)
+}
+
+// Write accepts a complete replacement image, including for a reserved
+// insert. Once a key has been copied it updates both copies atomically.
+func (m *TenantMigration) Write(ctx context.Context, key string, raw json.RawMessage) (TenantMigrationProgress, error) {
+	if len(raw) == 0 {
+		return TenantMigrationProgress{}, errors.New("missing migration document")
+	}
+	return m.change(ctx, key, raw)
+}
+
+func (m *TenantMigration) Delete(ctx context.Context, key string) (TenantMigrationProgress, error) {
+	return m.change(ctx, key, nil)
+}
+
+func (m *TenantMigration) change(ctx context.Context, key string, raw json.RawMessage) (TenantMigrationProgress, error) {
+	i := sort.Search(len(m.rows), func(i int) bool { return m.rows[i].key >= key })
+	if i == len(m.rows) || m.rows[i].key != key {
+		return TenantMigrationProgress{}, errors.New("unassigned migration key")
+	}
+	tx := m.client.NewTransaction()
+	s, err := m.state(ctx, tx)
+	if err != nil {
+		return TenantMigrationProgress{}, err
+	}
+	if s.Sealed {
+		return TenantMigrationProgress{}, errors.New("legacy writes sealed")
+	}
+	row := m.rows[i]
+	old := BatchRequest{Deletes: []string{key}, SyncLevel: SyncLevelWrite}
+	next := BatchRequest{Deletes: []string{row.dest}, SyncLevel: SyncLevelWrite}
+	if raw != nil {
+		src, dst, err := m.images(row, raw)
+		if err != nil {
+			return TenantMigrationProgress{}, err
+		}
+		old = BatchRequest{Inserts: map[string]any{key: src}, SyncLevel: SyncLevelWrite}
+		next = BatchRequest{Inserts: map[string]any{row.dest: dst}, SyncLevel: SyncLevelWrite}
+	}
+	writes := map[string]BatchRequest{m.spec.Source: old}
+	if i < s.Next {
+		writes[m.spec.Target] = next
+	}
+	return m.commit(ctx, tx, s, writes)
+}
+
+// Seal prevents further participating writes once every assignment has
+// been processed. Verify ownership and install policies before routing
+// tenant traffic to the target. Keep the sealed checkpoint permanently.
+func (m *TenantMigration) Seal(ctx context.Context) (TenantMigrationProgress, error) {
+	tx := m.client.NewTransaction()
+	s, err := m.state(ctx, tx)
+	if err != nil {
+		return TenantMigrationProgress{}, err
+	}
+	if s.Sealed {
+		return s, nil
+	}
+	if s.Next != len(m.rows) {
+		return TenantMigrationProgress{}, errors.New("migration is incomplete")
+	}
+	s.Sealed = true
+	return m.commit(ctx, tx, s, map[string]BatchRequest{})
+}

@@ -17,6 +17,7 @@ package sdk
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -255,5 +256,36 @@ func TestTenantBatchedStageVerifiesEveryChildBeforeRoot(t *testing.T) {
 				t.Fatal("unexpected staging", ref, err, batches, len(verified))
 			}
 		})
+	}
+}
+
+func TestCompressedTenantVisibility(t *testing.T) {
+	enabled := WithTenantBitmapCompression(t.Context())
+	for _, size := range []int{0, 1, 9, 510, 10000, 65536} {
+		for _, fill := range []byte{0, 255, 77} {
+			bits := make([]byte, (size+7)/8)
+			for i := range bits {
+				bits[i] = fill
+			}
+			if size%8 != 0 {
+				bits[len(bits)-1] &= (1 << (size % 8)) - 1
+			}
+			version, encoded := encodeTenantVisibility(enabled, bits)
+			if size == 65536 && fill == 255 && (version != 2 || encoded != "ACD/") {
+				t.Fatal(version, encoded)
+			}
+			if compat, _ := encodeTenantVisibility(t.Context(), bits); compat != 1 {
+				t.Fatal("legacy reader format changed")
+			}
+			decoded, err := (tenantVisibility{Version: version, Allow: encoded}).decode(size)
+			if err != nil || !slices.Equal(bits, decoded) {
+				t.Fatal(size, fill, err)
+			}
+		}
+	}
+	for _, data := range [][]byte{{0, 0, 255}, {1, 0, 1}, {0, 32, 255}, {255, 255, 1}, {0, 16, 0, 0, 16, 0}, {255}} {
+		if _, err := (tenantVisibility{Version: 2, Allow: base64.StdEncoding.EncodeToString(data)}).decode(65535); err == nil {
+			t.Fatal("unsafe visibility accepted", data)
+		}
 	}
 }

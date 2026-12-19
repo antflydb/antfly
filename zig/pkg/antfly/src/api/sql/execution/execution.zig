@@ -664,9 +664,42 @@ pub const Adapter = struct {
             a.destroy(self);
         }
     };
+    /// A join and all its subqueries share a single policy read set. The
+    /// arena belongs to the HTTP operation, never to the plan cache.
+    pub const TenantPolicies = struct {
+        const Stamp = @import("antfly_local_sources").system_catalog_policies.PublicationStamp;
+        const Cut = struct { generation: u64, epoch: u64, schema: u32 };
+        allocator: std.mem.Allocator,
+        cuts: std.AutoHashMapUnmanaged(u64, Cut) = .empty,
+
+        fn record(self: *TenantPolicies, id: u64, observed: Cut) !void {
+            const entry = try self.cuts.getOrPut(self.allocator, id);
+            if (entry.found_existing and !std.meta.eql(entry.value_ptr.*, observed)) return error.Forbidden;
+            entry.value_ptr.* = observed;
+        }
+
+        pub fn validate(self: *TenantPolicies, root: *Adapter) !void {
+            var internal = root.context;
+            internal.row_policy_install_authority = true;
+            var it = self.cuts.iterator();
+            while (it.next()) |entry| {
+                try internal.ensureActive();
+                const id = entry.key_ptr.*;
+                const bytes = try root.server.source.systemCatalog(self.allocator, internal, .{ .policy_publication_status = id });
+                const stamp = std.json.parseFromSliceLeaky(Stamp, self.allocator, bytes, .{ .ignore_unknown_fields = true }) catch return error.Forbidden;
+                try stamp.validateShape();
+                if (stamp.table_id != id or stamp.phase != .active) return error.Forbidden;
+                const current = try stamp.servingAuthority() orelse return error.Forbidden;
+                const expected = entry.value_ptr.*;
+                if (stamp.schema_version != expected.schema or current.generation != expected.generation or current.catalog_epoch != expected.epoch) return error.Forbidden;
+            }
+        }
+    };
     /// Set exclusively by the fixed retrieval projection in the HTTP worker.
     tenant_retrieval: bool = false,
     tenant_index_table: ?u64 = null,
+    tenant_policies: ?*TenantPolicies = null,
+
     sql_authority: ?@import("antfly_local_sources").system_catalog_privileges.Authority = null,
     /// Once a native read is retained, statistics attachment is cache-only.
     statistics_reads_started: bool = false,
@@ -2055,7 +2088,7 @@ pub const Adapter = struct {
         const classification = try self.server.tenantProfile().?.lookup(table.id);
         if (classification.shared_reference) return;
         const ordinal = for (table.columns, 0..) |column, i| {
-            if (column.type == .string and std.mem.eql(u8, column.name, "tenant_id")) break i;
+            if (column.type == .string and std.mem.eql(u8, column.name, classification.tenant_column)) break i;
         } else return error.Forbidden;
         const caller = (self.identity.* orelse return error.Forbidden).username;
         var context = self.context;
@@ -2070,7 +2103,11 @@ pub const Adapter = struct {
             !std.mem.eql(u8, snapshot.principal, caller) or !std.mem.eql(u8, database, snapshot.database)) return error.Forbidden;
         try classification.requireServing(snapshot.policy_generation, snapshot.catalog_epoch);
         for (snapshot.records) |record| {
-            if (record.table_id == table.id and record.isTenantBoundary(ordinal, table.storage_mode == .document)) return;
+            if (record.table_id != table.id or !record.isTenantBoundaryOn(ordinal, table.storage_mode == .document, classification.tenant_column)) continue;
+            if (self.tenant_policies) |cuts| {
+                try cuts.record(table.id, .{ .generation = snapshot.policy_generation, .epoch = snapshot.catalog_epoch, .schema = snapshot.schema_version });
+            } else if (classification.follow_policy) return error.Forbidden;
+            return;
         }
         return error.Forbidden;
     }
@@ -2152,7 +2189,12 @@ pub const Adapter = struct {
                 table.graph != null or table.external_base_source != null or table.private_generation != null)
                 return error.Forbidden;
             if (self.tenant_index_table) |id| if (table.id != id) return error.Forbidden;
-            if ((try self.server.tenantProfile().?.lookup(table.id)).audience_scoped != self.tenant_retrieval) return error.Forbidden;
+            const entry = try self.server.tenantProfile().?.lookup(table.id);
+            if (entry.audience_scoped != self.tenant_retrieval) return error.Forbidden;
+            if (self.tenant_policies) |cuts| {
+                if (!entry.shared_reference and !cuts.cuts.contains(table.id))
+                    try self.requireTenantBoundary(alloc, (table.scope orelse return error.Forbidden).database, table);
+            } else if (entry.follow_policy) return error.Forbidden;
         }
         if (table.private_generation != null) return @import("private_relation.zig").verifyRead(self, alloc, table);
         if (table.partition_route != null)

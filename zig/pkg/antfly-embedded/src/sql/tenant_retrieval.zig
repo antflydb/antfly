@@ -58,6 +58,7 @@ pub const Request = struct {
         _ = try norm(self.vector);
     }
 };
+pub const document_search = @import("tenant_documents.zig");
 pub const resolution = @import("tenant_resolution.zig");
 pub const Hit = struct {
     aliases: ?[]const String = null,

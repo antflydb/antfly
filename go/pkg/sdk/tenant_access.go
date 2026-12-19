@@ -44,6 +44,73 @@ type TenantContributionAccess struct {
 	Allow           map[string]uint64 `json:"allow"`
 }
 
+type tenantCompressionKey struct{}
+
+// WithTenantBitmapCompression opts a publisher into smaller run-length
+// encoded grants when beneficial. Upgrade every reader before enabling it.
+func WithTenantBitmapCompression(ctx context.Context) context.Context {
+	return context.WithValue(ctx, tenantCompressionKey{}, true)
+}
+
+func encodeTenantVisibility(ctx context.Context, bits []byte) (int, string) {
+	if enabled, _ := ctx.Value(tenantCompressionKey{}).(bool); enabled && len(bits) > 3 {
+		var packed []byte
+		for start := 0; start < len(bits); {
+			end := start + 1
+			for end < len(bits) && bits[end] == bits[start] {
+				end++
+			}
+			size := end - start
+			packed = append(packed, byte(size), byte(size>>8), bits[start])
+			start = end
+			if len(packed) >= len(bits) {
+				break
+			}
+		}
+		if len(packed) < len(bits) {
+			return 2, base64.StdEncoding.EncodeToString(packed)
+		}
+	}
+	return 1, base64.StdEncoding.EncodeToString(bits)
+}
+
+func (v tenantVisibility) decode(rows int) ([]byte, error) {
+	invalid := errors.New("invalid current visibility bitmap")
+	if rows < 0 || rows > 65536 || len(v.Allow) > 10924 {
+		return nil, invalid
+	}
+	raw, err := base64.StdEncoding.Strict().DecodeString(v.Allow)
+	if err != nil || base64.StdEncoding.EncodeToString(raw) != v.Allow {
+		return nil, invalid
+	}
+	size := (rows + 7) / 8
+	bits := raw
+	switch v.Version {
+	case 1:
+	case 2:
+		if len(raw)%3 != 0 || len(raw) >= size {
+			return nil, invalid
+		}
+		bits = make([]byte, 0, size)
+		for len(raw) > 0 {
+			count := int(raw[0]) | int(raw[1])<<8
+			if count == 0 || count > size-len(bits) || len(bits) > 0 && bits[len(bits)-1] == raw[2] {
+				return nil, invalid
+			}
+			for range count {
+				bits = append(bits, raw[2])
+			}
+			raw = raw[3:]
+		}
+	default:
+		return nil, invalid
+	}
+	if len(bits) != size || rows%8 != 0 && bits[len(bits)-1]>>(rows%8) != 0 {
+		return nil, invalid
+	}
+	return bits, nil
+}
+
 type tenantVisibility struct {
 	Version     int    `json:"version"`
 	GrantKey    string `json:"grant_key"`
@@ -151,7 +218,8 @@ func (m *tenantManifest) change(ctx context.Context, read tenantPageReader, bits
 }
 
 func (c *AntflyClient) writeVisibility(ctx context.Context, key string, version uint64, grant TenantGrant, bits []byte) (uint64, error) {
-	raw, err := json.Marshal(tenantVisibility{Version: 1, GrantKey: key, Revision: grant.Revision, Expires: grant.AccessExpires, Publication: grant.Publication.Digest, Allow: base64.StdEncoding.EncodeToString(bits)})
+	encoding, allow := encodeTenantVisibility(ctx, bits)
+	raw, err := json.Marshal(tenantVisibility{Version: encoding, GrantKey: key, Revision: grant.Revision, Expires: grant.AccessExpires, Publication: grant.Publication.Digest, Allow: allow})
 	if err != nil || len(raw) > 32<<10 {
 		return 0, errors.New("tenant visibility record exceeds limit")
 	}
@@ -249,16 +317,16 @@ func (c *AntflyClient) restrictTenantContributions(ctx context.Context, tenant, 
 	if err = c.readTenantPage(ctx, grant.AccessDigest, &current); err != nil {
 		return 0, err
 	}
-	if current.Version != 1 || current.GrantKey != key || current.Publication != pub.Digest || current.Expires != grant.AccessExpires || current.Revision != grant.Revision {
+	if current.GrantKey != key || current.Publication != pub.Digest || current.Expires != grant.AccessExpires || current.Revision != grant.Revision {
 		return 0, errors.New("invalid current access binding")
 	}
 	m, err := c.contributionDirectory(ctx, tenant, grant.AudienceID, pub)
 	if err != nil {
 		return 0, err
 	}
-	bits, err := base64.StdEncoding.Strict().DecodeString(current.Allow)
-	if err != nil || len(bits) != (m.Rows+7)/8 || m.Rows%8 != 0 && bits[len(bits)-1]>>(m.Rows%8) != 0 {
-		return 0, errors.New("invalid current visibility bitmap")
+	bits, err := current.decode(m.Rows)
+	if err != nil {
+		return 0, err
 	}
 	prior := slices.Clone(bits)
 	expiry := grant.AccessExpires

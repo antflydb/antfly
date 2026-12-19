@@ -17,6 +17,7 @@ package sdk
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -88,7 +89,7 @@ func TenantPolicyRequest(table string, policy []byte) (SQLRequest, error) {
 		return SQLRequest{}, invalid
 	}
 	seen := map[string]bool{}
-	var name string
+	var name, column string
 	for decoder.More() {
 		token, err := decoder.Token()
 		field, ok := token.(string)
@@ -118,8 +119,17 @@ func TenantPolicyRequest(table string, policy []byte) (SQLRequest, error) {
 				delete(required, op)
 			}
 		case "using", "with_check":
-			for _, expected := range []any{json.Delim('{'), "term", json.Delim('{'), "tenant_id", json.Delim('{'), "$auth", "metadata.tenant_id", json.Delim('}'), json.Delim('}'), json.Delim('}')} {
-				if token, err := decoder.Token(); err != nil || token != expected {
+			for i, expected := range []any{json.Delim('{'), "term", json.Delim('{'), nil, json.Delim('{'), "$auth", "metadata.tenant_id", json.Delim('}'), json.Delim('}'), json.Delim('}')} {
+				token, err := decoder.Token()
+				if i == 3 {
+					field, ok := token.(string)
+					if !ok || !tenantIdentifier.MatchString(field) || column != "" && field != column {
+						return SQLRequest{}, invalid
+					}
+					column = field
+					expected = field
+				}
+				if err != nil || token != expected {
 					return SQLRequest{}, invalid
 				}
 			}
@@ -133,6 +143,33 @@ func TenantPolicyRequest(table string, policy []byte) (SQLRequest, error) {
 	if _, err := decoder.Token(); err != io.EOF {
 		return SQLRequest{}, invalid
 	}
-	const check = "tenant_id = auth_attribute('tenant_id')"
+	return tenantDefinition(table, column, name)
+}
+
+// EnableTenantIsolation creates a mandatory boundary and enables RLS.
+// Keep the table private until both DDL operations have published. This
+// does not add a permissive policy or widen an existing role's privileges.
+func (c *AntflyClient) EnableTenantIsolation(ctx context.Context, table, column string) error {
+	request, err := tenantDefinition(table, column, "tenant_boundary")
+	if err != nil {
+		return err
+	}
+	if _, err = c.ExecuteSQL(ctx, request); err != nil {
+		return fmt.Errorf("create tenant boundary: %w", err)
+	}
+	if _, err = c.ExecuteSQL(ctx, SQLRequest{Statement: fmt.Sprintf(`ALTER TABLE "%s" ENABLE ROW LEVEL SECURITY`, table)}); err != nil {
+		return fmt.Errorf("enable row security after creating tenant_boundary: %w", err)
+	}
+	return nil
+}
+
+func tenantDefinition(table, column, name string) (SQLRequest, error) {
+	if !tenantIdentifier.MatchString(table) || !tenantIdentifier.MatchString(column) || !tenantIdentifier.MatchString(name) {
+		return SQLRequest{}, errors.New("invalid tenant policy identifier")
+	}
+	check := "tenant_id = auth_attribute('tenant_id')"
+	if column != "tenant_id" {
+		check = fmt.Sprintf(`"%s" = auth_attribute('tenant_id')`, column)
+	}
 	return SQLRequest{Statement: fmt.Sprintf("CREATE POLICY \"%s\" ON \"%s\" AS RESTRICTIVE FOR ALL TO PUBLIC USING (%s) WITH CHECK (%s)", name, table, check, check)}, nil
 }

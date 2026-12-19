@@ -208,7 +208,7 @@ def test_tenant_quota_process_loss(tenant_cluster):
     c.assert_processes_alive()
 
 
-def _install_tenant_policy(c, admin, table_id):
+def _install_tenant_policy(c, admin, table_id, column="tenant_id"):
     leader = c.metadata_stable_leader_id(timeout_s=30)
     assert leader
     base = c.metadata_admin_urls[leader - 1]
@@ -227,7 +227,7 @@ def _install_tenant_policy(c, admin, table_id):
     ddl(
         "CREATE POLICY app_access ON tenant_docs AS PERMISSIVE FOR ALL TO PUBLIC USING (true) WITH CHECK (true)"
     )
-    test = {"term": {"tenant_id": {"$auth": "metadata.tenant_id"}}}
+    test = {"term": {column: {"$auth": "metadata.tenant_id"}}}
     ddl(
         "CREATE TENANT POLICY $1 ON $2",
         {
@@ -268,15 +268,8 @@ def _install_tenant_policy(c, admin, table_id):
     return pin
 
 
-@pytest.mark.skipif(
-    not os.getenv("ANTFLY_TENANT_CLUSTER_SCALE"),
-    reason="opt-in replicated tenant capacity run",
-)
-def test_tenant_cluster_capacity(tenant_cluster):
-
-    c = tenant_cluster
-    n = int(os.environ["ANTFLY_TENANT_CLUSTER_SCALE"])
-    assert 3 <= n <= 10000
+def _install_document_cluster(c, n, *, documents=False):
+    column = "account" if documents else "tenant_id"
     schema = {
         "storage_mode": "document",
         "default_type": "row",
@@ -285,8 +278,7 @@ def test_tenant_cluster_capacity(tenant_cluster):
                 "schema": {
                     "type": "object",
                     "properties": {
-                        k: {"type": "string"}
-                        for k in ("tenant_id", "label", "embedding")
+                        k: {"type": "string"} for k in (column, "label", "embedding")
                     },
                 }
             }
@@ -307,7 +299,7 @@ def test_tenant_cluster_capacity(tenant_cluster):
                 tenant = f"t{i}"
                 encoded = _encode(tenant.encode())
                 docs[f"t/{encoded}/YQ"] = {
-                    "tenant_id": tenant,
+                    column: tenant,
                     "label": tenant,
                     "embedding": "[1,0]",
                 }
@@ -318,7 +310,14 @@ def test_tenant_cluster_capacity(tenant_cluster):
                 }
             for table, data in (("tenant_docs", docs), ("tenant_grants", grants)):
                 _seed_cluster_docs_when_writable(c, admin, table, data, timeout_s=60)
-        pin = _install_tenant_policy(c, admin, c.table_ids["tenant_docs"])
+        pin = _install_tenant_policy(c, admin, c.table_ids["tenant_docs"], column)
+        if documents:
+            pin.update(
+                tenant_column=column,
+                document_api=True,
+                document_writes=True,
+                follow_policy=True,
+            )
     config = json.loads(c.config_path.read_text())
     config["enable_auth"] = True
     config["tenant_isolation"] = {
@@ -333,7 +332,117 @@ def test_tenant_cluster_capacity(tenant_cluster):
             c.restart_crashed_node(metadata=metadata, index=index)
             assert c.metadata_stable_leader_id(timeout_s=30)
             assert wait_until(c.all_data_nodes_registered, timeout_s=45)
-    endpoints = [url + ANTFLY_PUBLIC_API_ROOT for url in c.metadata_admin_urls]
+    return [url + ANTFLY_PUBLIC_API_ROOT for url in c.metadata_admin_urls]
+
+
+def test_tenant_document_grant_withdrawal(tenant_cluster):
+    c = tenant_cluster
+    endpoints = _install_document_cluster(c, 3, documents=True)
+    key = "t/" + _encode(b"t0") + "/YQ"
+    path = "/tables/tenant_docs"
+    cursor = {"search_after": [key], "fields": ["label"]}
+    poll = {
+        "statement": "POLL TENANT CHANGES $1 ON $2",
+        "parameters": [{"after": 0}, "tenant_docs"],
+    }
+
+    def read(base, route, body, expected, tenant="t0"):
+        # Registration can precede routing convergence after rolling restart.
+        # Only replay reads, never a mutation or an authorization decision.
+        deadline = time.monotonic() + 30
+        while True:
+            response = requests.post(
+                base + route,
+                headers=_headers(tenant, "tenant_docs"),
+                json=body,
+                allow_redirects=False,
+                timeout=15,
+            )
+            # Restart a whole read-only SELECT on a retryable snapshot conflict.
+            retry_select = (
+                response.status_code == 409
+                and body.get("statement", "").startswith("SELECT ")
+                and response.json().get("code") == "40001"
+                and response.json().get("retryable") is True
+            )
+            if (
+                (response.status_code != 503 and not retry_select)
+                or route.endswith("/batch")
+                or time.monotonic() >= deadline
+            ):
+                break
+            time.sleep(0.15)
+        assert response.status_code == expected, (
+            route,
+            response.status_code,
+            response.text[:350],
+            [
+                line
+                for line in c.debug_logs().splitlines()
+                if "tenant document request unavailable" in line
+            ][-3:],
+        )
+        if expected == 403:
+            assert "rows" not in response.json() and "responses" not in response.json()
+            assert key not in response.text
+        return response.json()
+
+    for base in endpoints:
+        result = read(
+            base, "/sql", {"statement": "SELECT account, label FROM tenant_docs"}, 200
+        )
+        assert result["rows"] == [["t0", "t0"]]
+        page = read(base, path + "/query", {"fields": ["label"]}, 200)
+        hits = page["responses"][0]["hits"]
+        assert hits["total"]["value"] == 1
+        assert hits["hits"][0]["_source"] == {"label": "t0"}
+        assert hits["hits"][0]["_sort"] == [key]
+        lookup = base + path + "/documents/" + key.replace("/", "%2F")
+        for who, expected in (("t0", 200), ("t1", 403)):
+            image = requests.get(
+                lookup,
+                headers=_headers(who, "tenant_docs"),
+                allow_redirects=False,
+                timeout=15,
+            )
+            assert image.status_code == expected, (image.status_code, image.text[:300])
+            if expected == 200:
+                assert image.json()["account"] == "t0"
+            else:
+                assert "label" not in image.json()
+        read(base, path + "/query", cursor, 403, "t1")
+        read(base, path + "/batch", {"deletes": [key]}, 403)
+        read(base, "/sql", poll, 200)
+
+    # Change just one grant, then resume the page and poll via every ingress.
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        grant = f"v1/{_encode(b't0')}/{_encode(b'trusted:tenant-e2e:reader')}"
+        _seed_cluster_docs_when_writable(
+            c,
+            admin,
+            "tenant_grants",
+            {grant: {"enabled": False, "revision": 1, "audience_id": "red"}},
+        )
+    for base in endpoints:
+        read(base, path + "/query", cursor, 403)
+        read(base, "/sql", poll, 403)
+        page = read(
+            base, path + "/query", {"vector": [1, 0], "fields": ["label"]}, 200, "t1"
+        )
+        assert page["responses"][0]["hits"]["hits"][0]["_source"] == {"label": "t1"}
+    c.assert_processes_alive()
+
+
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_TENANT_CLUSTER_SCALE"),
+    reason="opt-in replicated tenant capacity run",
+)
+def test_tenant_cluster_capacity(tenant_cluster):
+    c = tenant_cluster
+    n = int(os.environ["ANTFLY_TENANT_CLUSTER_SCALE"])
+    assert 3 <= n <= 10000
+    endpoints = _install_document_cluster(c, n)
     report = measure(endpoints, n, 6, lambda tenant: _headers(tenant, "tenant_docs"))
     assert [run["reads"] for run in report] == [n, 2 * n]
     c.assert_processes_alive()

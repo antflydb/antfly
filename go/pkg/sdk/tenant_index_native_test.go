@@ -57,7 +57,7 @@ func TestTenantNativeIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
+	ctx, cancel := context.WithTimeout(WithTenantBitmapCompression(context.Background()), 7*time.Minute)
 	defer cancel()
 	job := TenantIndexJob{Scope: TenantIndexScope{"alpha", "red", "handbook", 9, table, 16}}
 	rng := rand.New(rand.NewPCG(37, 19))
@@ -73,6 +73,7 @@ func TestTenantNativeIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	testNativeTenantMigration(t, ctx, admin)
 	testNativeExternalACL(t, ctx, admin, reader, job.Scope, key)
 	grant := TenantGrant{Enabled: true, Revision: 1, AudienceID: "red", Withdrawn: []string{"e00000", "e09999"}}
 	if _, err := admin.Batch(ctx, "tenant_grants", BatchRequest{Inserts: map[string]any{key: grant}, SyncLevel: SyncLevelWrite}); err != nil {

@@ -54,7 +54,7 @@ const Campaign = struct {
         defer read.deinit(manager.alloc);
         var write = try users.Permission.initOwned(manager.alloc, .table, "tenant_docs", .write);
         defer write.deinit(manager.alloc);
-        var writer = try manager.createUserWithMetadata("tenant-writer", "test-only-password", &.{ read, write }, "{\"tenant_id\":\"alpha\"}");
+        var writer = try manager.createUserWithMetadata("tenant-writer", "test-only-password", &.{ read, write }, "{\"tenant_id\":\"alpha\",\"auth_revision\":1}");
         defer writer.deinit(manager.alloc);
         var tenant = try manager.createUserWithMetadata("tenant-reader", "test-only-password", &.{read}, "{\"tenant_id\":\"alpha\",\"tenant_ids\":[\"alpha\",\"beta\"],\"auth_revision\":1}");
         defer tenant.deinit(manager.alloc);
@@ -964,6 +964,134 @@ test "mounted SQL original joins revoke signed grants and partition graph eviden
     var config = try local.common_config.Config.parseFromSlice(std.testing.allocator, "{\"enable_auth\":true}");
     defer config.deinit();
     try fixture.runWithState(GrantCampaign, .{ .config = &config });
+}
+
+const DocumentsCampaign = struct {
+    pub const native_auth = true;
+    pub const cold_catalog = true;
+    pub const configureAuth = GrantCampaign.configureAuth;
+    config: *local.common_config.Config,
+    base: Campaign = .{ .tenant_keys = true },
+    grants_id: u64 = 0,
+    pub fn nodeConfig(self: *@This()) *const local.common_config.Config {
+        return self.config;
+    }
+    pub fn beforeRestart(self: *@This(), ctx: *fixture.Context) !void {
+        var arena = std.heap.ArenaAllocator.init(ctx.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const schema = try std.json.parseFromSliceLeaky(Json, a,
+            \\{"storage_mode":"document","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"enabled":{"type":"boolean"},"audience_id":{"type":"string"},"revision":{"type":"integer"}}}}}}
+        , .{});
+        const grant = try std.json.parseFromSliceLeaky(Json, a,
+            \\{"enabled":true,"revision":1,"audience_id":"red"}
+        , .{});
+        try Campaign.seed(ctx, "tenant_grants", schema, &.{
+            .{ .key = try GrantCampaign.grants.keyAlloc(a, "alpha", "basic:tenant-reader"), .value = grant },
+            .{ .key = try GrantCampaign.grants.keyAlloc(a, "alpha", "basic:tenant-writer"), .value = grant },
+        });
+        self.grants_id = (try fixture.waitServingSchema(ctx, "tenant_grants", 0)).table_id;
+        try self.base.publishTenantPolicy(ctx);
+    }
+    pub fn afterCatalogDrain(self: *@This()) !void {
+        var table = self.base.approved.?;
+        table.document_api = true;
+        table.follow_policy = true;
+        table.document_writes = true;
+        const a = std.testing.allocator;
+        const raw = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .grants_table_id = self.grants_id, .tables = .{table} } }, .{});
+        defer a.free(raw);
+        const config = try local.common_config.Config.parseFromSlice(a, raw);
+        self.config.deinit();
+        self.config.* = config;
+    }
+    fn check(ctx: *fixture.Context, path: []const u8, body: ?[]const u8, status: u16, contains: ?[]const u8) !void {
+        var result = try fixture.request(ctx.alloc, ctx.transport, ctx.reader_headers, ctx.base, path, if (body == null) .GET else .POST, body);
+        defer result.deinit(ctx.alloc);
+        errdefer std.debug.print("tenant docs {s} expected {d} got {d} {s}\n", .{ path, status, result.status, result.body });
+        try std.testing.expectEqual(status, result.status);
+        if (contains) |value| try std.testing.expect(std.mem.indexOf(u8, result.body, value) != null);
+        try std.testing.expect(std.mem.indexOf(u8, result.body, "hidden") == null);
+    }
+    const docs = "/db/v1/tables/tenant_docs/documents";
+    const batch = "/db/v1/tables/tenant_docs/batch";
+    const search = "/db/v1/tables/tenant_docs/query";
+    const sql = "/db/v1/sql";
+    const poll =
+        \\{"statement":"POLL TENANT CHANGES $1 ON $2","parameters":[{"after":0},"tenant_docs"]}
+    ;
+    pub fn afterRestart(self: *@This(), ctx: *fixture.Context) !void {
+        _ = try fixture.waitServingSchema(ctx, "tenant_grants", 0);
+        _ = try fixture.waitServingSchema(ctx, "tenant_docs", 0);
+        var arena = std.heap.ArenaAllocator.init(ctx.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var reader = ctx.*;
+        var writer = ctx.*;
+        reader.reader_headers = &.{.{ .name = "authorization", .value = try fixture.basicAuthorization(a, "tenant-reader", "test-only-password") }};
+        writer.reader_headers = &.{.{ .name = "authorization", .value = try fixture.basicAuthorization(a, "tenant-writer", "test-only-password") }};
+        try check(&reader, docs ++ "/t%2FYWxwaGE%2FYQ", null, 200, "visible");
+        try check(&reader, docs ++ "/t%2FYmV0YQ%2FYg", null, 403, null);
+        try check(&reader, docs, "{\"fields\":[\"label\"]}", 200, "visible");
+        try check(&reader, docs, "{\"from\":\"t/YmV0YQ/Yg\"}", 403, null);
+        try check(&reader, search,
+            \\{"text":"visible","vector":[0,1],"fields":["label"],"aggregations":{"n":{"type":"count"}}}
+        , 200, "visible");
+        try check(&reader, search, "{\"search_after\":[\"t/YmV0YQ/Yg\"]}", 403, null);
+        const put =
+            \\{"inserts":{"t/YWxwaGE/Yw":{"tenant_id":"alpha","label":"created","embedding":"[1,0]","neighbors":"[\"t/YWxwaGE/YQ\",\"t/YmV0YQ/Yg\"]"}},"sync_level":"write"}
+        ;
+        try check(&reader, batch, put, 403, null);
+        try check(&writer, batch, "{\"deletes\":[\"t/YmV0YQ/Yg\"]}", 403, null);
+        try check(&writer, batch,
+            \\{"inserts":{"t/YWxwaGE/Yw":{"tenant_id":"beta","label":"foreign"}}}
+        , 403, null);
+        try check(&writer, batch, put, 201, "committed");
+        try check(&reader, docs ++ "/t%2FYWxwaGE%2FYw", null, 200, "created");
+        try check(&reader, sql,
+            \\{"statement":"SEARCH TENANT DOCUMENTS $1 ON $2","parameters":[{"vector":[0,1],"anchor":"t/YWxwaGE/Yw","max_depth":2},"tenant_docs"]}
+        , 200, "visible");
+        try check(&reader, sql, poll, 200, "t/YWxwaGE/Yw");
+        try check(&writer, batch, "{\"deletes\":[\"t/YWxwaGE/Yw\"]}", 201, "committed");
+        try check(&reader, docs ++ "/t%2FYWxwaGE%2FYw", null, 404, null);
+        try check(&reader, sql, poll, 200, "invalidate");
+        try check(&reader, sql,
+            \\{"statement":"POLL TENANT CHANGES $1 ON $2","parameters":[{"after":3},"tenant_docs"]}
+        , 409, null);
+        // Exercise withdrawal while the policy still permits the row.
+        const key = try GrantCampaign.grants.keyAlloc(a, "alpha", "basic:tenant-reader");
+        try GrantCampaign.write(ctx, "tenant_grants", try std.fmt.allocPrint(a, "{{\"deletes\":[\"{s}\"],\"sync_level\":\"write\"}}", .{key}));
+        try check(&reader, sql, poll, 403, null);
+        try check(&reader, docs, "{}", 403, null);
+        try check(&writer, sql, poll, 200, "invalidate");
+        const select = "SELECT tenant_id, label FROM tenant_docs";
+        try Campaign.expectPair(&writer, select, "alpha", "visible");
+        // Publish two successors while the listener and its minimum
+        // generation stay unchanged. Losing the tenant predicate entirely
+        // must close both the document and SQL read paths.
+        const lifecycle = @import("sql_policy_lifecycle_integration_test.zig");
+        const pin = self.base.approved.?;
+        try lifecycle.command(ctx, ctx.admin_headers, "CREATE POLICY hide_visible ON tenant_docs AS RESTRICTIVE FOR SELECT TO PUBLIC USING (label = 'other')", null);
+        const next = try lifecycle.waitPublication(ctx, pin.table_id, .active, pin.policy_generation.?);
+        try check(&writer, docs ++ "/t%2FYWxwaGE%2FYQ", null, 404, null);
+        try lifecycle.command(ctx, ctx.admin_headers, "DROP POLICY hide_visible ON tenant_docs", null);
+        const restored = try lifecycle.waitPublication(ctx, pin.table_id, .active, next);
+        try check(&writer, docs ++ "/t%2FYWxwaGE%2FYQ", null, 200, "visible");
+        try Campaign.expectPair(&writer, select, "alpha", "visible");
+        try lifecycle.command(ctx, ctx.admin_headers, "DROP POLICY tenant_boundary ON tenant_docs", null);
+        _ = try lifecycle.waitPublication(ctx, pin.table_id, .active, restored);
+        try check(&writer, docs ++ "/t%2FYWxwaGE%2FYQ", null, 403, null);
+        var denied = try query(&writer, select, false, &.{});
+        defer denied.deinit(ctx.alloc);
+        try std.testing.expect(denied.status >= 400 and denied.status < 500);
+        try std.testing.expect(std.mem.indexOf(u8, denied.body, "visible") == null);
+    }
+};
+
+test "mounted SQL original joins document profile fences batch query graph cursor and change polling" {
+    var config = try local.common_config.Config.parseFromSlice(std.testing.allocator, "{\"enable_auth\":true}");
+    defer config.deinit();
+    try fixture.runWithState(DocumentsCampaign, .{ .config = &config });
 }
 
 const ConcurrentProbe = struct {

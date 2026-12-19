@@ -17820,7 +17820,7 @@ fn scanRemoteToSink(
         &request_cancellation
     else
         null;
-    const streamed = streaming_client.fetchGroupScanStream(
+    const streamed = streaming_client.fetchGroupScanStreamWithPolicy(
         base_uri,
         group_id,
         table_name,
@@ -17828,6 +17828,7 @@ fn scanRemoteToSink(
         timeout_ms,
         cancellation,
         stream_adapter.writer(),
+        opts,
     ) catch |err| switch (err) {
         error.Timeout => return error.DeadlineExceeded,
         error.Cancelled => return error.Canceled,
@@ -17837,7 +17838,7 @@ fn scanRemoteToSink(
     // Metadata workers can use an executor without response streaming. A
     // bounded value-free census is still one request over one owner snapshot;
     // never paginate ordinary document reads to emulate that snapshot.
-    if (opts.privacy_status and opts.limit > 0 and opts.limit <= 100) {
+    if (opts.row_policy_principal_proof.len == 0 and opts.privacy_status and opts.limit > 0 and opts.limit <= 100) {
         var response = try streaming_client.fetchGroupScanControlled(base_uri, group_id, table_name, stream_body, timeout_ms, cancellation);
         defer response.deinit(alloc);
         _ = try scanRemainingTimeoutMs(opts);

@@ -35,6 +35,7 @@ const Grant = struct {
 
 pub const Cut = struct {
     grant_key: []const u8 = "",
+    grant_digest: ?[32]u8 = null,
     publication: ?Publication = null,
     access_digest: []const u8 = "",
     access_expires: i64 = 0,
@@ -46,6 +47,7 @@ pub const Cut = struct {
     pub fn recheck(self: Cut, next: Cut) !void {
         // Also detect disable + re-enable and revoke + restore at the
         // same application revision while a statement was in flight.
+        if (!std.meta.eql(self.grant_digest, next.grant_digest)) return error.Forbidden;
         if (self.version != next.version or self.revision != next.revision or
             !std.mem.eql(u8, self.audience_id, next.audience_id) or
             self.access_expires != next.access_expires or
@@ -108,7 +110,7 @@ fn readGrant(a: Allocator, server: *http.ApiHttpServer, identity: http.Authentic
     const reader = server.table_reads orelse return error.Forbidden;
     const table = try controlTable(a, server, request, id);
     const active = try request.platformDeadline();
-    const found = (try reader.lookup(a, table, key, .{ .retry_remote_read_index = true, .execution_deadline_ns = active.deadline_ns, .cancellation = active.cancellation }, .read_index)) orelse return error.Forbidden;
+    const found = (try reader.lookup(a, table, key, .{ .include_primary_digest = true, .retry_remote_read_index = true, .execution_deadline_ns = active.deadline_ns, .cancellation = active.cancellation }, .read_index)) orelse return error.Forbidden;
     if (found.version == 0 or found.json.len > 2048) return error.Forbidden;
     const grant = std.json.parseFromSliceLeaky(Grant, a, found.json, .{}) catch return error.Forbidden;
     if (!grant.enabled or grant.revision != revision or grant.audience_id.len == 0 or grant.audience_id.len > 256 or
@@ -122,7 +124,7 @@ fn readGrant(a: Allocator, server: *http.ApiHttpServer, identity: http.Authentic
             grant.access_expires <= @divFloor(server.internalAuthRealtimeNs(), std.time.ns_per_s)) return error.Forbidden;
         for (grant.access_digest) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.Forbidden;
     } else if (grant.access_expires != 0) return error.Forbidden;
-    return .{ .grant_key = key, .access_digest = grant.access_digest, .access_expires = grant.access_expires, .publication = grant.publication, .withdrawn = grant.withdrawn, .version = found.version, .audience_id = grant.audience_id, .revision = revision };
+    return .{ .grant_key = key, .grant_digest = found.expected_content_digest, .access_digest = grant.access_digest, .access_expires = grant.access_expires, .publication = grant.publication, .withdrawn = grant.withdrawn, .version = found.version, .audience_id = grant.audience_id, .revision = revision };
 }
 
 pub fn controlTable(a: Allocator, server: *http.ApiHttpServer, request: local.api_operation.RequestContext, id: u64) ![]const u8 {
