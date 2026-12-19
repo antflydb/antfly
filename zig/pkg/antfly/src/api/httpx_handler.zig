@@ -3334,7 +3334,7 @@ pub const AntflyApiHandler = struct {
         return switch (err) {
             error.CapacityUnavailable => .{ .status = 503, .message = "CapacityUnavailable" },
             error.IndexRebuilding => .{ .status = 503, .message = "IndexRebuilding" },
-            error.MetricNotReady, error.MetricStale => .{ .status = 503, .message = @errorName(err) },
+            error.MetricNotReady, error.MetricStale, error.EnrichmentRetryInProgress => .{ .status = 503, .message = @errorName(err) },
             error.IncompletePublishedSnapshot => .{ .status = 503, .message = "IncompletePublishedSnapshot" },
             error.ResourceBudgetExceeded => .{ .status = 413, .message = "inspection limit exceeded" },
             error.IndexGenerationMismatch => .{
@@ -15949,7 +15949,7 @@ const SchemaReconcileWriteSource = struct {
 };
 
 test "typed internal HTTP errors preserve conflict semantics" {
-    for ([_]anyerror{ error.CapacityUnavailable, error.IndexRebuilding, error.IncompletePublishedSnapshot, error.MetricNotReady, error.MetricStale }) |failure| {
+    for ([_]anyerror{ error.CapacityUnavailable, error.IndexRebuilding, error.IncompletePublishedSnapshot, error.MetricNotReady, error.MetricStale, error.EnrichmentRetryInProgress }) |failure| {
         const availability = AntflyApiHandler.sharedInternalHttpErrorSpec(failure).?;
         try std.testing.expectEqual(@as(u16, 503), availability.status);
         try std.testing.expectEqualStrings(@errorName(failure), availability.message);

@@ -6519,6 +6519,7 @@ fn remotePublicBatchError(alloc: std.mem.Allocator, status: u16, body: []const u
 }
 
 fn remoteStorageReadUnavailableError(body: []const u8) anyerror {
+    if (std.mem.eql(u8, body, "EnrichmentRetryInProgress")) return error.EnrichmentRetryInProgress;
     if (std.mem.eql(u8, body, "CapacityUnavailable")) return error.CapacityUnavailable;
     if (std.mem.eql(u8, body, "IndexRebuilding")) return error.IndexRebuilding;
     if (std.mem.eql(u8, body, "MetricNotReady")) return error.MetricNotReady;
@@ -6994,6 +6995,7 @@ fn consumerTests() type {
                 error.GroupLeaderUnavailable,
                 remoteStorageReadUnavailableError("group leader unavailable"),
             );
+            try std.testing.expectEqual(error.EnrichmentRetryInProgress, remoteStorageReadUnavailableError("EnrichmentRetryInProgress"));
             try std.testing.expectEqual(error.UnexpectedHttpStatus, remoteStorageReadUnavailableError("unrecognized failure"));
             const Stream = struct {
                 status: u16,

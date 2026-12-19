@@ -1153,7 +1153,12 @@ def _assert_retired_resolver(api, *, cluster=None, scoped=False):
                 if cluster is not None and reply.status_code == 503:
                     observations[index]["query"] = reply.text[:200]
                     continue
-                reply.raise_for_status()
+                if not reply.ok:
+                    logs = cluster.debug_logs() if cluster is not None else ""
+                    pytest.fail(
+                        f"Graph query failed on gateway {index} for {prefix} "
+                        f"({reply.status_code}): {reply.text[:512]}\n{observations}\n{logs}"
+                    )
                 nodes = reply.json()["responses"][0]["graph_results"]["n"]["nodes"]
                 observations[index]["keys"] = {node["key"] for node in nodes}
             if observations and all(
