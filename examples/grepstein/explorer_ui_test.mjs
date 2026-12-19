@@ -576,3 +576,18 @@ test("release partitions render a bounded page with navigable checksums", async 
   prev.onclick();
   assert.match(text(rows()[0]),/digest50/);
 });
+
+test("generated captions identify the source page and stay out of quotation workflows",async()=>{
+  const doc=hit("Photograph",[{page_number:2,method:"visual_page_description"}],{page_start:10});
+  doc._source.version="pinned";
+  let copied;
+  const f=fixture(async()=>reply({collection:{id:"visual",profile:"captions"},hits:[doc]}),
+    {grepsteinPlatform:"https://platform.grepstein.io",navigator:{clipboard:{writeText(value){copied=value;}}}});
+  await flush();
+  await f.submit();
+  assert.match(text(f.results),/AI-generated description/);
+  await named(f.results,"Copy for agent").onclick();
+  assert.match(copied,/"generated": true/);
+  assert.match(copied,/version=pinned#page=11/);
+  assert.match(copied,/visual_page_description/);
+});

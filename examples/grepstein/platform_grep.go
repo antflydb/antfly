@@ -145,6 +145,13 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 	for _, c := range cs {
 		name := c.ID
 		p := originalPipeline
+		if c.Profile == "captions" {
+			var err error
+			p, err = visualPipeline(c.TextIndex)
+			if err != nil {
+				return err
+			}
+		}
 		if c.Profile == "pdf" {
 			pdfID = c.ID
 			name = "pdf"
@@ -167,7 +174,9 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 			return errors.New("missing GrepAF text index")
 		}
 		entries[name] = entry{c, p}
-		order = append(order, name)
+		if c.Profile != "captions" {
+			order = append(order, name)
+		}
 	}
 	if _, ok := entries["pdf"]; !ok {
 		return errors.New("missing PDF binding")
@@ -193,7 +202,13 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 			if !ok {
 				return
 			}
-			profile, err := processingProfile(e.collection.Profile)
+			var profile corpusProfile
+			var err error
+			if p.visual() {
+				profile = captionProfile()
+			} else {
+				profile, err = processingProfile(e.collection.Profile)
+			}
 			if err != nil {
 				http.Error(w, "Profile unavailable", 503)
 				return
@@ -206,8 +221,7 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 		config["page_size"] = 20
 		sendJSON(w, config)
 	})
-	for _, name := range order {
-		e := entries[name]
+	for name, e := range entries {
 		registerTraversal(m, client, name, e.collection, e.fallback)
 	}
 	return nil
@@ -280,6 +294,9 @@ func registerTraversal(m *http.ServeMux, client *http.Client, name string, c exp
 		return publicPipeline(w, r, client, c, fallback)
 	}
 	fields := []string{"page_number", "page_label", "page_bbox", "page_rotation", "char_start", "char_end"}
+	if c.Profile == "captions" {
+		fields = append(fields, "text_regions", "reader_model", "reader_revision", "method")
+	}
 	if c.Profile == "transcription" {
 		fields = []string{"transcript_spans", "start_time_ms", "end_time_ms", "speaker", "char_start", "char_end"}
 	}
@@ -337,6 +354,9 @@ func registerTraversal(m *http.ServeMux, client *http.Client, name string, c exp
 		if kind == p.units || kind == p.chunks {
 			projection := []string{"text"}
 			for _, f := range fields {
+				if f == "text_regions" && kind != p.units {
+					continue
+				}
 				projection = append(projection, "provenance."+f)
 			}
 			body["fields"] = projection
@@ -419,6 +439,16 @@ func registerTraversal(m *http.ServeMux, client *http.Client, name string, c exp
 					}
 					provenance := object(s["provenance"])
 					location := publicFields(provenance, fields...)
+					delete(location, "text_regions")
+					if p.visual() && kind == p.units && text != "" {
+						rawRegions, err := json.Marshal(provenance["text_regions"])
+						regions, ok := captionRegions(rawRegions, text)
+						if err != nil || !ok || !captionMethod(provenance["method"]) || (provenance["method"] == "visual_page_description" && len(regions) != 1) {
+							http.Error(w, "Invalid generated location", 502)
+							return
+						}
+						location["text_regions"] = regions
+					}
 					if c.Profile == "transcription" {
 						addPublicTiming(location, provenance)
 					}
@@ -447,7 +477,7 @@ func registerDocs(m *http.ServeMux) {
 		case "releases/{release}":
 			add("release", "path", true)
 		case "search":
-			op["description"] = "Full text searches one passage for all words. Use double quotes for phrases, uppercase AND, OR and NOT, parentheses and trailing * for prefixes of at least two characters. The response includes has_more when another page can be requested (pages 1–50). A false value indicates the end of results or the page limit. Slots are shared across independently ranked collections. Optional hierarchy.matches[]._highlights.text fragments use UTF-8 byte offsets within the passage and half-open spans within the fragment."
+			op["description"] = "PDF captions are generated and only searched by explicit collection ID. Full text searches one passage for all words. Use double quotes for phrases, uppercase AND, OR and NOT, parentheses and trailing * for prefixes of at least two characters. The response includes has_more when another page can be requested (pages 1–50). A false value indicates the end of results or the page limit. Slots are shared across independently ranked collections. Optional hierarchy.matches[]._highlights.text fragments use UTF-8 byte offsets within the passage and half-open spans within the fragment."
 			op["responses"].(map[string]any)["400"] = map[string]string{"description": "Invalid search syntax or parameters. The response body contains a correction hint."}
 			add("q", "query", true)
 			for _, k := range []string{"collection", "mode", "page"} {
@@ -478,7 +508,7 @@ func registerDocs(m *http.ServeMux) {
 	m.HandleFunc("GET /docs", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'")
-		io.WriteString(w, `<!doctype html><title>Grepstein API</title><style>body{max-width:54rem;margin:5rem auto;font:18px/1.6 system-ui;color:#204e40;background:#f8f7f3}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>Grepstein API</h1><a href="/openapi.json">OpenAPI</a> · <a href="/v1/collections">Collections</a> · <a href="/v1/grep.json">Download grep.json</a><p>Run grepaf --table-config grep.json PATTERN to search PDF text. <a href="/v1/grep.json?collection=all">All collections</a> includes every configured media profile. Custom filters are disabled.</p><h2>Try GET /v1/search</h2><p>Full text requires all words in a passage. Try <code>"Eric Trump"</code>, <code>Eric OR Trump</code> or <code>("Palm Beach" OR Manhattan) AND flight*</code>. Use uppercase operators and at least two characters before *.</p><p>Up to 20 matches shared across collections per page. Pages 1–50. Rankings may change during updates. Use an id and collection with /v1/document or /v1/original. Include the source version and original page number for corrections or /v1/page-regions.</p><form><input name="q" required maxlength="2048" placeholder="Search text"><input name="collection" value="all"><select name="mode"><option>text</option><option>semantic</option></select><input name="page" value="1" type="number" min="1" max="50"><button>Run</button></form><pre></pre><script src="/docs.js"></script>`)
+		io.WriteString(w, `<!doctype html><title>Grepstein API</title><style>body{max-width:54rem;margin:5rem auto;font:18px/1.6 system-ui;color:#204e40;background:#f8f7f3}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>Grepstein API</h1><a href="/openapi.json">OpenAPI</a> · <a href="/v1/collections">Collections</a> · <a href="/v1/grep.json">Download grep.json</a><p>Run grepaf --table-config grep.json PATTERN to search PDF text. <a href="/v1/grep.json?collection=all">All collections</a> excludes generated PDF descriptions. Select the captions collection explicitly for AI-generated descriptions. Verify these against original pages before citing. Custom filters are disabled.</p><h2>Try GET /v1/search</h2><p>Full text requires all words in a passage. Try <code>"Eric Trump"</code>, <code>Eric OR Trump</code> or <code>("Palm Beach" OR Manhattan) AND flight*</code>. Use uppercase operators and at least two characters before *.</p><p>Up to 20 matches shared across collections per page. Pages 1–50. Rankings may change during updates. Use an id and collection with /v1/document or /v1/original. Include the source version and original page number for corrections or /v1/page-regions.</p><form><input name="q" required maxlength="2048" placeholder="Search text"><input name="collection" value="all"><select name="mode"><option>text</option><option>semantic</option></select><input name="page" value="1" type="number" min="1" max="50"><button>Run</button></form><pre></pre><script src="/docs.js"></script>`)
 	})
 	m.HandleFunc("GET /docs.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")

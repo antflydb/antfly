@@ -156,6 +156,9 @@ func (f passageFragment) valid(text string) bool {
 }
 
 func publicHits(raw json.RawMessage, limit int) (json.RawMessage, error) {
+	return collectionHits(raw, limit, explorerCollection{})
+}
+func collectionHits(raw json.RawMessage, limit int, c explorerCollection) (json.RawMessage, error) {
 	var hits struct {
 		Hits []struct {
 			ID        string         `json:"_id"`
@@ -204,6 +207,16 @@ func publicHits(raw json.RawMessage, limit int) (json.RawMessage, error) {
 				evidence["transcript_spans"] = []any{publicFields(object(spans[0]), "start_ms", "end_ms")}
 			}
 			match := map[string]any{"_source": map[string]string{"text": m.Source.Text}, "hierarchy": map[string]any{"ancestors": map[string]any{"unit": map[string]any{"artifact_name": u.Artifact, "provenance": evidence}}}}
+			if c.Profile == "captions" {
+				pipeline, err := visualPipeline(c.TextIndex)
+				if err != nil || u.Artifact != pipeline.units || !captionMethod(p["method"]) {
+					return nil, errors.New("unexpected caption source")
+				}
+				match["generated"] = true
+				delete(evidence, "quality")
+			} else if captionMethod(p["method"]) || strings.HasPrefix(u.Artifact, "document_units_captions_") {
+				return nil, errors.New("unexpected generated source")
+			}
 			if f := m.Highlights["text"]; len(f) == 1 && f[0].valid(m.Source.Text) {
 				match["_highlights"] = map[string]any{"text": f}
 			}
@@ -227,7 +240,7 @@ func publicDocument(c explorerCollection, client *http.Client, w http.ResponseWr
 	fields := "title,version,mime_type,metadata.page_start,metadata.page_end,metadata.original_pages"
 	key := "v" + reviewHash([]byte(q.Get("version")))
 	member := "p" + strconv.Itoa(page)
-	if page > 0 {
+	if page > 0 && c.Profile != "captions" {
 		fields += ",ocr_reviews." + key + "." + member
 	}
 	raw, err := corpusRequestWithContext(r.Context(), client, "GET", c.tableURL+"/documents/"+url.PathEscape(id)+"?fields="+fields, nil)
@@ -261,7 +274,7 @@ func publicDocument(c explorerCollection, client *http.Client, w http.ResponseWr
 				Page    int    `json:"original_page"`
 			}
 		}
-		if json.Unmarshal(doc.Reviews[key][member], &correction) == nil && correction.Location.Version == doc.Version && correction.Location.Page == page {
+		if c.Profile != "captions" && json.Unmarshal(doc.Reviews[key][member], &correction) == nil && correction.Location.Version == doc.Version && correction.Location.Page == page {
 			out["correction"] = correction.Text
 		}
 	}
