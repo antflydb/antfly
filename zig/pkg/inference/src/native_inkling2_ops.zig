@@ -139,6 +139,23 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         @as(f64, @floatFromInt(backend_opened - checkpoint_opened)) / 1e9,
         @as(f64, @floatFromInt(weights_loaded - backend_opened)) / 1e9,
     });
+    if (comptime build_options.enable_cuda) {
+        if (opened.cuda_compute) |compute| {
+            const stats = compute.stats;
+            std.log.info(
+                "inkling2 ops: load upload breakdown alloc={d:.2}s hostcopy={d:.2}s sync={d:.2}s f32_host_convert={d:.2}s upload_syncs={d} from_float32_calls={d} from_float32_mb={d:.1}",
+                .{
+                    @as(f64, @floatFromInt(stats.upload_alloc_ns)) / 1e9,
+                    @as(f64, @floatFromInt(stats.upload_hostcopy_ns)) / 1e9,
+                    @as(f64, @floatFromInt(stats.upload_sync_ns)) / 1e9,
+                    @as(f64, @floatFromInt(inkling2.upload_f32_host_copy_ns)) / 1e9,
+                    stats.upload_syncs,
+                    stats.from_float32_calls,
+                    @as(f64, @floatFromInt(stats.from_float32_bytes)) / (1024.0 * 1024.0),
+                },
+            );
+        }
+    }
     defer model.deinit(cb);
     var seq = try inkling2.Sequence.init(cb, allocator, &model, @intCast(prompt.suffix.len + max_tokens + 1));
     defer seq.deinit(cb);

@@ -1235,6 +1235,13 @@ pub const RuntimeStats = struct {
     eval_forced_syncs: usize = 0,
     from_float32_calls: usize = 0,
     from_float32_bytes: usize = 0,
+    /// Nanoseconds inside `fromConstantBytesOp`'s non-pinned upload path,
+    /// under `ANTFLY_INFERENCE_CUDA_UPLOAD_TIMING=1` only (checked inline so
+    /// a normal run pays no timer calls): device allocation, the pageable
+    /// H2D copy itself, and the per-upload drain-sync after it.
+    upload_alloc_ns: u64 = 0,
+    upload_hostcopy_ns: u64 = 0,
+    upload_sync_ns: u64 = 0,
     to_float32_calls: usize = 0,
     gliner_label_gru_calls: usize = 0,
     gliner_label_gru_no_residual_calls: usize = 0,
@@ -19360,6 +19367,13 @@ fn fromFloat32Op(ctx: *anyopaque, data: []const f32) anyerror!CT {
 
 /// Common typed upload for imported constants and eager tensors. Preserve the
 /// byte representation; arithmetic eligibility is checked by kernel selection.
+/// Checked inline, not cached, matching the other `ANTFLY_INFERENCE_CUDA_*`
+/// debug flags in this file: a normal run never sets this, so the cost is
+/// one env lookup per upload, with no timers started.
+fn uploadTimingEnabled() bool {
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_UPLOAD_TIMING", false);
+}
+
 fn fromConstantBytesOp(ctx: *anyopaque, data: []const u8, dtype: ops.GraphDType, shape: []const i64) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (shape.len > 8) return error.InvalidShape;
@@ -19375,7 +19389,10 @@ fn fromConstantBytesOp(ctx: *anyopaque, data: []const u8, dtype: ops.GraphDType,
     const owned_shape = try self.allocator.dupe(i64, shape);
     errdefer self.allocator.free(owned_shape);
     if (data.len == 0) return try createTensorWithDType(self, .{}, owned_shape, 0, tensor_dtype);
+    const upload_timing = uploadTimingEnabled();
+    const alloc_started: u64 = if (upload_timing) platform.time.monotonicNs() else 0;
     var device = try allocDeviceBuffer(self, data.len);
+    if (upload_timing) self.stats.upload_alloc_ns += platform.time.monotonicNs() - alloc_started;
     errdefer discardUnpublishedDeviceBuffer(self, &device);
     const tried_pinned_scalar_upload = pinnedScalarUploadEligible(self, data);
     const copied_from_pinned = (try copyFromPinnedScalarUploadRing(self, device, data)) or
@@ -19383,8 +19400,12 @@ fn fromConstantBytesOp(ctx: *anyopaque, data: []const u8, dtype: ops.GraphDType,
         (try copyFromPinnedOcrInputArena(self, device, data));
     if (!copied_from_pinned) {
         if (tried_pinned_scalar_upload) self.stats.pinned_scalar_upload_fallbacks += 1;
+        const copy_started: u64 = if (upload_timing) platform.time.monotonicNs() else 0;
         try copyFromHostTracked(self, device, data);
+        if (upload_timing) self.stats.upload_hostcopy_ns += platform.time.monotonicNs() - copy_started;
+        const sync_started: u64 = if (upload_timing) platform.time.monotonicNs() else 0;
         try synchronizeAndDrainDeferredDeviceFrees(self);
+        if (upload_timing) self.stats.upload_sync_ns += platform.time.monotonicNs() - sync_started;
         self.stats.upload_syncs += 1;
     }
     self.stats.from_float32_calls += 1;

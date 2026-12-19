@@ -64,12 +64,21 @@ fn uploadBytes(cb: *const ComputeBackend, bytes: []const u8) !CT {
     return (try cb.fromConstantBytes(bytes, .u8, &.{@intCast(bytes.len)})) orelse error.UnsupportedTensorType;
 }
 
+/// Host nanoseconds spent in `uploadF32`'s unaligned-copy staging, under
+/// `ANTFLY_INFERENCE_CUDA_UPLOAD_TIMING=1` only; the device-side allocation,
+/// H2D copy, and sync for this same call land in `CudaCompute.stats`.
+pub var upload_f32_host_copy_ns: u64 = 0;
+
 /// F32 bytes (possibly unaligned in the mapping) as a device `[rows, cols]`.
 fn uploadF32(cb: *const ComputeBackend, allocator: std.mem.Allocator, bytes: []const u8, rows: usize, cols: usize) !CT {
     if (bytes.len != rows * cols * 4) return error.InvalidInkling2Weight;
     const values = try allocator.alloc(f32, rows * cols);
     defer allocator.free(values);
+    const platform = @import("antfly_platform");
+    const timing = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_UPLOAD_TIMING", false);
+    const started: u64 = if (timing) platform.time.monotonicNs() else 0;
     @memcpy(std.mem.sliceAsBytes(values), bytes);
+    if (timing) upload_f32_host_copy_ns += platform.time.monotonicNs() - started;
     return cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(values, &.{ @intCast(rows), @intCast(cols) }));
 }
 
