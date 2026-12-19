@@ -1089,12 +1089,12 @@ def cloud_status(mode, report, keys, ciphers, fleet):
                 and (type(copy["size_bytes"]) is not int or copy["size_bytes"] < 0)
             ):
                 raise ValueError("invalid GCS generation metadata")
-            matched, unresolved = provider(
-                [copy["kms_key_name"]],
-                name=copy["name"],
-                generation=copy["generation"],
-                state=copy["state"],
-            )
+            # A soft-deleted name and generation can identify several copies.
+            # Preserve the same identity used by inventory and fleet bindings.
+            resource = {k: copy[k] for k in ("name", "generation", "state")}
+            if copy.get("restore_token") is not None:
+                resource["restore_token"] = copy["restore_token"]
+            matched, unresolved = provider([copy["kms_key_name"]], **resource)
             if (
                 unresolved
                 or copy["unresolved_retiring_keys"] != []

@@ -12705,7 +12705,9 @@ When inventory prefixes overlap, the verifier compares evidence for the
 same S3 object version or GCS generation across reports. Conflicting key
 assignments or ciphertext digests block retirement. Distinct versions
 can use different storage keys even if the encrypted payload is identical.
-GCS restore tokens distinguish soft-deleted copies. For the same
+GCS restore tokens distinguish soft-deleted copies. Fleet dependencies
+and the resource entries in the dependency manifest retain each token,
+including when the object name and generation match. For the same
 generation and restore token, reports must agree on state, reported
 size and metageneration where available.
 [GCS archive key reconciliation](../docs/reference/backup-preflight.md#reconcile-gcs-archive-recoveries-with-fleet-keys) ·

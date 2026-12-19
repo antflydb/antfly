@@ -991,6 +991,36 @@ def inventories(retirement, tmp_path):
     return plan, reports, write, now
 
 
+def test_fleet_distinguishes_soft_deleted_gcs_copies(inventories, tmp_path):
+    plan, reports, write, now = inventories
+    scope = next(s for s in plan["scopes"] if s["id"] == "gcs")
+    inventory_path = tmp_path / scope["inventory"]
+    inventory = json.loads(inventory_path.read_bytes())
+    inventory["copies"].append(dict(inventory["copies"][0], restore_token="other"))
+    raw = json.dumps(inventory).encode()
+    inventory_path.write_bytes(raw)
+    report = reports["gcs"]
+    scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+        raw
+    ).hexdigest()
+    target = report["retiring_keys"][0]
+    report["copies"][0].update(kms_key_name=target, required_retiring_keys=[target])
+    report["copies"].append(dict(report["copies"][0], restore_token="other"))
+    report["status"] = evidence.DEPENDENCY
+
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.DEPENDENCY
+    key = next(k for k in result["fleet"]["keys"] if k["key"] == target)
+    assert key["dependencies"] == [
+        dict(scope_id="gcs", **copy) for copy in inventory["copies"]
+    ]
+    manifest = result["dependency_manifest"]
+    gcs = next(s for s in manifest["scopes"] if s["id"] == "gcs")
+    assert [
+        row["resource"] for row in gcs["resources"] if "name" in row["resource"]
+    ] == inventory["copies"]
+
+
 def test_version_three_matches_independent_inventories(inventories, capsys):
     plan, reports, write, _ = inventories
     assert evidence.main([str(write())]) == 0
