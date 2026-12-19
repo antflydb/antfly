@@ -652,6 +652,11 @@ fi
         "interrupt_log_race",
         "resume_log_race",
         "resume_claim_race",
+        "resume_checkpoint_race",
+        "interrupt_checkpoint_race",
+        "terminating_checkpoint",
+        "terminating_pod",
+        "terminating_claim",
         "bad_interruption_exit",
         "tampered_interruption",
         "lost_claim",
@@ -749,11 +754,20 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
         if args[0] == "logs":
             events.append(args[-1])
             if args[-1] == "rotate":
+                if fault == "resume_checkpoint_race":
+                    objects["configmap"]["metadata"]["uid"] = "substituted"
+                if fault in {"terminating_checkpoint", "terminating_pod"}:
+                    resource = "pod" if fault == "terminating_pod" else "configmap"
+                    objects[resource]["metadata"]["deletionTimestamp"] = (
+                        "2026-12-19T00:00:00Z"
+                    )
                 if fault == "resume_log_race":
                     objects["pod"]["metadata"]["uid"] = "substituted"
                 if fault == "resume_claim_race":
                     del objects["annotations"]
             if args[-1] == "interrupt-rotation":
+                if fault == "interrupt_checkpoint_race":
+                    objects["configmap"]["metadata"]["uid"] = "substituted"
                 if fault == "interrupt_log_race":
                     objects["pod"]["metadata"]["uid"] = "substituted"
                 if fault == "false_interruption":
@@ -775,6 +789,9 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
                 {
                     "metadata": {
                         "uid": "other" if changed else "claim",
+                        "deletionTimestamp": "2026-12-19T00:00:00Z"
+                        if fault == "terminating_claim"
+                        else None,
                         "resourceVersion": "42",
                         "annotations": objects.get("annotations", {}),
                     }
@@ -843,7 +860,11 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
         assert not drill.restarts
         if fault == "prepare_log_race":
             assert "create-configmap" not in events
-        if fault in {"interrupt_log_race", "false_interruption"}:
+        if fault in {
+            "interrupt_log_race",
+            "false_interruption",
+            "interrupt_checkpoint_race",
+        }:
             assert events.count("delete") == 1
         if fault in {
             "wrong_exit",

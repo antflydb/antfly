@@ -27,16 +27,29 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import kind_encrypted_volumes as volumes
 
 
+def seal_bytes(key, path, data, identity):
+    return volumes.seal(key, path, [data], identity)[:2]
+
+
+def read_bytes(*args):
+    with volumes.unseal(*args) as reader:
+        return reader.read()
+
+
+def capture_bytes(*args, **kwargs):
+    return b"".join(volumes.capture_archive(*args, **kwargs))
+
+
 @pytest.mark.parametrize(
     "change", ["cluster", "voter", "pvc", "ciphertext", "truncate", "key"]
 )
 def test_reject_mismatched_physical_copy(tmp_path, change):
     path = tmp_path / "archive"
-    cipher = AESGCM(AESGCM.generate_key(bit_length=256))
+    cipher = AESGCM.generate_key(bit_length=256)
     args = ["fixture", 4, "uid"]
     original = b"physical volume data"
-    volumes.seal(cipher, path, original, volumes.binding(*args))
-    assert volumes.unseal(cipher, path, volumes.binding(*args)) == original
+    seal_bytes(cipher, path, original, volumes.binding(*args))
+    assert read_bytes(cipher, path, volumes.binding(*args)) == original
     if change == "cluster":
         args[0] = "other"
     if change == "voter":
@@ -50,9 +63,9 @@ def test_reject_mismatched_physical_copy(tmp_path, change):
     if change == "truncate":
         path.write_bytes(path.read_bytes()[:-1])
     if change == "key":
-        cipher = AESGCM(AESGCM.generate_key(bit_length=256))
+        cipher = AESGCM.generate_key(bit_length=256)
     with pytest.raises(InvalidTag):
-        volumes.unseal(cipher, path, volumes.binding(*args))
+        read_bytes(cipher, path, volumes.binding(*args))
 
 
 @pytest.mark.parametrize(
@@ -77,7 +90,7 @@ def test_keep_all_claims_if_last_copy_fails(tmp_path, monkeypatch, fault):
     def archive(node):
         if node == 6:
             if fault == "empty":
-                return b""
+                return
             if fault in ("tampered", "truncate"):
                 path = tmp_path / "1"
                 path.write_bytes(
@@ -87,7 +100,7 @@ def test_keep_all_claims_if_last_copy_fails(tmp_path, monkeypatch, fault):
                 bindings[1] = ("1", "another")
             if fault == "uid":
                 bindings[1] = ("another", "pv-1")
-        return bytearray(b"copy")
+        yield b"copy"
 
     def reject_delete(runner, kube, kind, name, uid):
         assert runner is run and kube == drill.kube
@@ -169,27 +182,25 @@ def test_reject_duplicate_physical_volumes(monkeypatch):
 
 def test_capture_deadline_and_limit(monkeypatch):
     monkeypatch.setattr(volumes, "LIMIT", 4)
-    assert volumes.capture_archive([sys.executable, "-c", "print('abc')"]) == b"abc\n"
+    assert capture_bytes([sys.executable, "-c", "print('abc')"]) == b"abc\n"
     with pytest.raises(ValueError, match="size limit"):
-        volumes.capture_archive([sys.executable, "-c", "print('abcd')"])
+        capture_bytes([sys.executable, "-c", "print('abcd')"])
     with pytest.raises(subprocess.TimeoutExpired):
-        volumes.capture_archive(
-            [sys.executable, "-c", "import time;time.sleep(5)"], timeout=0.1
-        )
+        capture_bytes([sys.executable, "-c", "import time;time.sleep(5)"], timeout=0.1)
     with pytest.raises(RuntimeError, match="capture failed"):
-        volumes.capture_archive([sys.executable, "-c", "raise SystemExit(1)"])
+        capture_bytes([sys.executable, "-c", "raise SystemExit(1)"])
 
 
 def test_decryption_rechecks_retained_digest(tmp_path):
     path = tmp_path / "archive"
-    cipher = AESGCM(AESGCM.generate_key(bit_length=256))
-    size, digest = volumes.seal(cipher, path, bytearray(b"original"), b"same")
+    cipher = AESGCM.generate_key(bit_length=256)
+    size, digest = seal_bytes(cipher, path, bytearray(b"original"), b"same")
     receipt = dict(archive_bytes=size, sha256=digest)
-    assert volumes.unseal(cipher, path, b"same", receipt) == b"original"
+    assert read_bytes(cipher, path, b"same", receipt) == b"original"
     path.unlink()
-    volumes.seal(cipher, path, bytearray(b"replaced"), b"same")
+    seal_bytes(cipher, path, bytearray(b"replaced"), b"same")
     with pytest.raises(RuntimeError, match="archive changed"):
-        volumes.unseal(cipher, path, b"same", receipt)
+        read_bytes(cipher, path, b"same", receipt)
 
 
 @pytest.mark.parametrize("changed_at", ["cold", "post-write", None])
@@ -240,34 +251,36 @@ def test_restored_bindings_checked_across_write(monkeypatch, changed_at):
 def test_archive_size_changed_during_read(tmp_path, monkeypatch, delta):
     from types import SimpleNamespace
 
-    cipher = AESGCM(AESGCM.generate_key(bit_length=256))
+    cipher = AESGCM.generate_key(bit_length=256)
     path = tmp_path / "archive"
-    size, _ = volumes.seal(cipher, path, b"test", b"identity")
+    size, _ = seal_bytes(cipher, path, b"test", b"identity")
     monkeypatch.setattr(
         volumes,
         "os",
         SimpleNamespace(fstat=lambda fd: SimpleNamespace(st_size=size + delta)),
     )
     with pytest.raises(RuntimeError, match="archive changed"):
-        volumes.unseal(cipher, path, b"identity")
+        read_bytes(cipher, path, b"identity")
 
 
-def test_small_volume_read_scales_with_file_size(tmp_path, monkeypatch):
+@pytest.mark.parametrize("length", [4, 2 * volumes.BLOCK + 73])
+def test_volume_reads_are_bounded_by_file_and_block_size(tmp_path, monkeypatch, length):
     from unittest.mock import MagicMock
 
-    cipher = AESGCM(AESGCM.generate_key(bit_length=256))
+    cipher = AESGCM.generate_key(bit_length=256)
     path = tmp_path / "archive"
-    size, _ = volumes.seal(cipher, path, b"test", b"identity")
+    data = b"x" * length
+    size, _ = seal_bytes(cipher, path, data, b"identity")
     reader = MagicMock()
+    reader.parent = path.parent
     with path.open("rb") as source:
         reader.open.return_value.__enter__.return_value = MagicMock(wraps=source)
-        assert volumes.unseal(cipher, reader, b"identity") == b"test"
-        reader.open.return_value.__enter__.return_value.read.assert_called_once_with(
-            size + 1
-        )
+        assert read_bytes(cipher, reader, b"identity") == data
+        calls = reader.open.return_value.__enter__.return_value.read.call_args_list
+        assert all(0 < call.args[0] <= min(size, volumes.BLOCK) for call in calls)
     monkeypatch.setattr(volumes, "LIMIT", 3)
     with pytest.raises(ValueError, match="fixture size"):
-        volumes.unseal(cipher, path, b"identity")
+        read_bytes(cipher, path, b"identity")
 
 
 def test_deleted_claim_replaced_while_waiting():
@@ -295,3 +308,45 @@ def test_deleted_claim_replaced_while_waiting():
         ],
         ["get", "pvc", "voter-1", "--ignore-not-found", "-o", "json"],
     ]
+
+
+def test_physical_stream_interoperates_and_rewinds_before_comparison(tmp_path):
+    key = AESGCM.generate_key(bit_length=256)
+    path = tmp_path / "volume"
+    identity = b"volume-identity"
+    data = b"x" * (2 * volumes.BLOCK + 31)
+    volumes.seal(
+        key, path, (data[i : i + 6721] for i in range(0, len(data), 6721)), identity
+    )
+    blob = path.read_bytes()
+    assert AESGCM(key).decrypt(blob[:12], blob[12:], identity) == data
+    nonce = b"0123456789ab"
+    path.write_bytes(nonce + AESGCM(key).encrypt(nonce, data, identity))
+    with volumes.unseal(key, path, identity) as reader:
+        for _ in range(2):
+            volumes.feed_archive(
+                [
+                    sys.executable,
+                    "-c",
+                    f"import sys;assert sys.stdin.buffer.read()==b'x'*{len(data)}",
+                ],
+                reader,
+            )
+        with pytest.raises(subprocess.TimeoutExpired):
+            volumes.feed_archive(
+                [sys.executable, "-c", "import time;time.sleep(5)"], reader, timeout=0.1
+            )
+
+
+def test_physical_stream_never_exposes_provisional_plaintext(tmp_path):
+    key = AESGCM.generate_key(bit_length=256)
+    path = tmp_path / "volume"
+    volumes.seal(key, path, [b"x" * volumes.BLOCK, b"tail"], b"identity")
+    with path.open("r+b") as out:
+        out.seek(-1, 2)
+        last = out.read(1)[0]
+        out.seek(-1, 2)
+        out.write(bytes([last ^ 1]))
+    with pytest.raises(InvalidTag):
+        with volumes.unseal(key, path, b"identity"):
+            pytest.fail("exposed provisional plaintext")

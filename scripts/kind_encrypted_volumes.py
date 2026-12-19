@@ -25,12 +25,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import closing, contextmanager
 from pathlib import Path
 
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from kind_encrypted_data import DATA, DataDrill
 from kind_encrypted_voters import NODES, run, voter_scheduling
+from recovery.spool import BLOCK, encrypted_spool
 from recovery.kind import VOLUME_LIMIT as LIMIT, VOLUME_OVERHEAD, delete_resource, main
 
 
@@ -38,41 +40,103 @@ def binding(incarnation, node, uid):
     return json.dumps(["kind-voter-v1", incarnation, node, uid]).encode()
 
 
-def seal(cipher, path, data, identity):
-    if not data or len(data) > LIMIT:
-        raise ValueError("invalid fixture size")
+def seal(key, path, chunks, identity):
     nonce = secrets.token_bytes(12)
-    ciphertext = cipher.encrypt(nonce, data, identity)
-    digest = hashlib.sha256(nonce)
-    digest.update(ciphertext)
+    encryptor = Cipher(algorithms.AES(key), modes.GCM(nonce)).encryptor()
+    encryptor.authenticate_additional_data(identity)
+    digest = hashlib.sha256()
+    original = hashlib.sha256()
+    size = 0
     with path.open("xb") as out:
-        out.write(nonce)
-        out.write(ciphertext)
-    return len(nonce) + len(ciphertext), digest.hexdigest()
+
+        def write(data):
+            if out.write(data) != len(data):
+                raise OSError("short physical backup write")
+            digest.update(data)
+
+        write(nonce)
+        for chunk in chunks:
+            size += len(chunk)
+            if size > LIMIT:
+                raise ValueError("invalid fixture size")
+            original.update(chunk)
+            write(encryptor.update(chunk))
+        if not size:
+            raise ValueError("invalid fixture size")
+        write(encryptor.finalize())
+        write(encryptor.tag)
+    return size + VOLUME_OVERHEAD, digest.hexdigest(), original.digest()
 
 
-def unseal(cipher, path, identity, receipt=None):
+def _decrypt(source, key, identity, size, receipt):
+    nonce = source.read(12)
+    if len(nonce) != 12:
+        raise RuntimeError("physical archive changed")
+    decryptor = Cipher(algorithms.AES(key), modes.GCM(nonce)).decryptor()
+    decryptor.authenticate_additional_data(identity)
+    digest = hashlib.sha256(nonce)
+    remaining = size - VOLUME_OVERHEAD
+    while remaining:
+        chunk = source.read(min(BLOCK, remaining))
+        if not chunk:
+            raise RuntimeError("physical archive changed")
+        remaining -= len(chunk)
+        digest.update(chunk)
+        yield decryptor.update(chunk)
+    tag = source.read(17)
+    if len(tag) != 16:
+        raise RuntimeError("physical archive changed")
+    digest.update(tag)
+    if receipt is not None and (
+        size != receipt["archive_bytes"] or digest.hexdigest() != receipt["sha256"]
+    ):
+        raise RuntimeError("physical archive changed")
+    decryptor.finalize_with_tag(tag)
+
+
+@contextmanager
+def unseal(key, path, identity, receipt=None):
+    # Do not expose provisional GCM plaintext to tar. The spool encrypts
+    # every block with a fresh temporary key and exhausts _decrypt, including
+    # the final tag and receipt checks, before it exposes a reader.
     with path.open("rb") as source:
-        # BufferedReader.read reserves the requested length up front. Size
-        # against the open descriptor so a tiny archive never reserves LIMIT.
         size = os.fstat(source.fileno()).st_size
         if not VOLUME_OVERHEAD < size <= LIMIT + VOLUME_OVERHEAD:
             raise ValueError("invalid sealed fixture size")
-        blob = source.read(size + 1)
-        if len(blob) != size:
-            raise RuntimeError("physical archive changed")
-    if receipt is not None and (
-        len(blob) != receipt["archive_bytes"]
-        or hashlib.sha256(blob).hexdigest() != receipt["sha256"]
-    ):
-        raise RuntimeError("physical archive changed")
-    return cipher.decrypt(blob[:12], memoryview(blob)[12:], identity)
+        chunks = _decrypt(source, key, identity, size, receipt)
+        with encrypted_spool(path.parent, size - VOLUME_OVERHEAD, chunks) as reader:
+            yield reader
+
+
+def feed_archive(command, reader, timeout=90):
+    deadline = time.monotonic() + timeout
+    reader.seek(0)
+    with subprocess.Popen(command, stdin=subprocess.PIPE, bufsize=0) as process:
+        try:
+            os.set_blocking(process.stdin.fileno(), False)
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdin, selectors.EVENT_WRITE)
+                while chunk := reader.read(BLOCK):
+                    pending = memoryview(chunk)
+                    while pending:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not selector.select(remaining):
+                            raise subprocess.TimeoutExpired(command, timeout)
+                        count = process.stdin.write(pending)
+                        if count:
+                            pending = pending[count:]
+            process.stdin.close()
+            if process.wait(timeout=max(0, deadline - time.monotonic())):
+                raise RuntimeError("physical volume transfer failed")
+        finally:
+            if process.poll() is None:
+                process.kill()
 
 
 def capture_archive(command, timeout=90):
     # A timeout on wait alone cannot stop a blocked read from kubectl.
     deadline = time.monotonic() + timeout
-    data = bytearray()
+    size = 0
     with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
         try:
             with selectors.DefaultSelector() as selector:
@@ -81,18 +145,16 @@ def capture_archive(command, timeout=90):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0 or not selector.select(remaining):
                         raise subprocess.TimeoutExpired(command, timeout)
-                    chunk = process.stdout.read1(
-                        min(1024 * 1024, LIMIT + 1 - len(data))
-                    )
+                    chunk = process.stdout.read1(min(BLOCK, LIMIT + 1 - size))
                     if not chunk:
                         break
-                    data.extend(chunk)
-                    if len(data) > LIMIT:
+                    size += len(chunk)
+                    if size > LIMIT:
                         raise ValueError("physical fixture exceeds size limit")
+                    yield chunk
             process.wait(timeout=max(0, deadline - time.monotonic()))
             if process.returncode:
                 raise RuntimeError("physical volume capture failed")
-            return data
         finally:
             if process.poll() is None:
                 process.kill()
@@ -192,7 +254,7 @@ class VolumeDrill(DataDrill):
         return capture_archive(command)
 
     def replace_volumes(self, directory):
-        cipher = AESGCM(AESGCM.generate_key(bit_length=256))
+        key = secrets.token_bytes(32)
         nodes = self.diagnostic_nodes
         names = [f"voter-{node}" for node in nodes]
         for node in nodes:
@@ -210,12 +272,11 @@ class VolumeDrill(DataDrill):
                 raise RuntimeError("unexpected source PVC")
             identity = binding(self.incarnation, node, uid)
             path = directory / str(node)
-            data = self.archive(node)
-            original = hashlib.sha256(data).digest()
-            size, digest = seal(cipher, path, data, identity)
-            del data
-            if hashlib.sha256(unseal(cipher, path, identity)).digest() != original:
-                raise RuntimeError("backup verification failed")
+            with closing(self.archive(node)) as chunks:
+                size, digest, original = seal(key, path, chunks, identity)
+            with unseal(key, path, identity) as verified:
+                if hashlib.file_digest(verified, "sha256").digest() != original:
+                    raise RuntimeError("backup verification failed")
             evidence.append(
                 dict(
                     voter=node,
@@ -273,31 +334,28 @@ class VolumeDrill(DataDrill):
             uid, volume = restored[node]
             item["restored_uid"] = uid
             item["restored_volume"] = volume
-            data = unseal(
-                cipher,
+            with unseal(
+                key,
                 directory / str(node),
                 binding(self.incarnation, node, self.claims[node]),
                 item,
-            )
-            for mode in ("-xzf", "-dzf"):
-                subprocess.run(
-                    self.kube
-                    + [
-                        "exec",
-                        "-i",
-                        f"copy-{node}",
-                        "--",
-                        "tar",
-                        "-C",
-                        "/disk",
-                        mode,
-                        "-",
-                    ],
-                    input=data,
-                    check=True,
-                    timeout=90,
-                )
-            del data
+            ) as verified:
+                for mode in ("-xzf", "-dzf"):
+                    feed_archive(
+                        self.kube
+                        + [
+                            "exec",
+                            "-i",
+                            f"copy-{node}",
+                            "--",
+                            "tar",
+                            "-C",
+                            "/disk",
+                            mode,
+                            "-",
+                        ],
+                        verified,
+                    )
         run(self.kube + ["delete", "pod", *copies, "--wait=true"])
         return evidence
 

@@ -451,7 +451,7 @@ class Drill:
         )
         interrupted, prepared, before, binding, pod = rotation.exercise()
         self.connect(node)
-        rotation.check_claim(binding)
+        rotation.check_binding(binding)
         current = rotation.get("pod", name)
         rotation.check_manifest(current, rotation.replacement, binding)
         resumed = rotation.check_pod(current, "rotate", 0)
@@ -461,7 +461,7 @@ class Drill:
         ):
             raise RuntimeError("unexpected replacement pod")
         after = rotation.checked_logs("rotate", resumed, 0)
-        rotation.check_claim(binding)
+        rotation.check_binding(binding)
         receipts = rotation_evidence(before, after, node, targets)
         self.restarts.append(
             dict(

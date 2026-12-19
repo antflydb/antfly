@@ -12744,11 +12744,14 @@ The `rotation_restarts` array binds each voter to its original PVC UID,
 checkpoint digest and three distinct pod UIDs. The verifier checks
 uniqueness across voters and compares every rejoin with the same PVC
 inventory. After collecting each init container log by pod name, the
-drill checks its UID and termination status again. It checks the PVC pin
-again after reading the final log. The interruption marker must be the
+drill checks its UID and termination status again. It rechecks both the
+immutable checkpoint and the PVC pin after the interruption and final
+logs, and before creating a replacement. A terminating pod, checkpoint
+or PVC cannot establish recovery. The interruption marker must be the
 last line, and predecessor rejection requires exit 1 and a final storage
 CLI diagnostic ending in `(error.Unavailable)`. Offline tests exercise
-pod replacement during each log read and loss of the final PVC pin.
+pod replacement during each log read, checkpoint replacement and loss
+of the final PVC pin.
 These checks assume a trusted Kubernetes control plane and
 restricted access to the PVC annotations, pods and Secrets. The drill
 keeps the supervising harness alive. It does not exercise Colony
@@ -12816,15 +12819,41 @@ keyrings. It tests loss of all six database volumes within that cluster.
 Portable backup compatibility, long-term key escrow and recovery in a
 new Kubernetes cluster require separate evidence.
 
-The local helper sizes its read from the open archive and checks for
-truncation and growth. On Python 3.12 with cryptography 51.0.1,
-`tracemalloc` around `unseal` and a plaintext digest measured peak
-Python allocations of 2, 32, 128 and 256 MiB for synthetic payloads
-of 1, 16, 64 and 128 MiB respectively. Requesting the full fixture
-limit on every read had reserved 128 MiB even for a 1 MiB payload.
-This measurement excludes subprocesses, native library allocations
-and the database engine. The helper still holds a complete ciphertext
-and plaintext during decryption.
+The streaming drill passed on three local kind nodes using the existing
+stripped Linux arm64 Debug package `9dfb7c70c826`. Six sealed copies
+totaled 1,616,032 bytes. All 24 envelopes verified on fresh PVCs and
+the ninth write succeeded after recovery. Offline replay also passed.
+The larger measurements below use synthetic data outside the cluster.
+
+The [volume helper](../scripts/kind_encrypted_volumes.py) streams capture
+into the existing AES-256-GCM format. It uses the voter, cluster incarnation
+and source PVC identity as associated data. Restore reads up to 1 MiB at a
+time into a [temporary encrypted spool](../scripts/recovery/spool.py).
+The spool reader becomes available only after the complete stream passes
+size, tag and any supplied receipt checks. Extraction and comparison each
+rewind the verified spool and feed tar over a pipe with a 90-second
+deadline. Allow extra disk space for one encrypted spool per active
+restore. The temporary key is independent of the archive key.
+
+On Python 3.12.11 with cryptography 51.0.1, `tracemalloc` around
+`unseal` and a plaintext digest measured these peak Python allocations.
+The streaming test supplied the retained ciphertext receipt and compared
+the plaintext digest with the input. The baseline held the entire
+ciphertext and plaintext together.
+
+| Compressed fixture | Previous | Streaming |
+|---:|---:|---:|
+| 1 MiB | 2 MiB | 3.0 MiB |
+| 16 MiB | 32 MiB | 3.3 MiB |
+| 64 MiB | 128 MiB | 3.3 MiB |
+| 128 MiB | 256 MiB | 3.3 MiB |
+
+Streaming seal used about 1 MiB of traced memory with a preallocated
+1 MiB input block. A separate 128 MiB synthetic pipe test measured
+5.0 MiB peak across capture, seal, unseal and both output passes. Each
+receiver checked the SHA-256 digest of its input. These measurements
+exclude subprocesses, native allocations, filesystem caches and the
+database engine.
 
 Stripped Linux arm64 Debug package `615c5863fcb1` passed the Lite drill
 and both rolling drills. The six catalog and fifteen data stores

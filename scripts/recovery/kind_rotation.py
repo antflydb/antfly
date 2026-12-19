@@ -81,6 +81,8 @@ class Rotation:
         if not self.claim or not claim or claim["metadata"]["uid"] != self.claim:
             raise RuntimeError("rotation PVC changed")
         meta = claim["metadata"]
+        if meta.get("deletionTimestamp"):
+            raise RuntimeError("rotation PVC is terminating")
         if binding is not None and meta.get("annotations", {}).get(_BINDING) != binding:
             raise RuntimeError("rotation PVC checkpoint changed")
         return meta
@@ -90,6 +92,7 @@ class Rotation:
         containers = pod["status"].get("initContainerStatuses", [])
         if (
             not uid
+            or pod["metadata"].get("deletionTimestamp")
             or len(containers) != 1
             or containers[0]["name"] != step
             or containers[0]["restartCount"] != 0
@@ -164,6 +167,10 @@ class Rotation:
     def load(self, config):
         if not config or config.get("immutable") is not True:
             raise RuntimeError("missing immutable rotation checkpoint")
+        if not config["metadata"].get("uid") or config["metadata"].get(
+            "deletionTimestamp"
+        ):
+            raise RuntimeError("rotation checkpoint identity unavailable")
         record = json.loads(
             config["data"]["checkpoint"], object_pairs_hook=unique_fields
         )
@@ -175,6 +182,12 @@ class Rotation:
         rotation_inventory(before, self.voter, self.targets, 1)
         binding = digest([config["metadata"]["uid"], record])
         return record["prepared"], before, binding
+
+    def check_binding(self, binding):
+        _, _, observed = self.load(self.get("configmap", self.name + "-rotation"))
+        if observed != binding:
+            raise RuntimeError("rotation checkpoint changed")
+        self.check_claim(binding)
 
     def reconcile(self, boundary=lambda _: None, *, inject=False):
         # A fresh worker receives only the plan. In particular it cannot
@@ -222,10 +235,11 @@ class Rotation:
             output = self.checked_logs("interrupt-rotation", uid, 78)
             if output.rstrip().splitlines()[-1:] != ["rotation-interrupted"]:
                 raise RuntimeError("missing interruption marker")
+            self.check_binding(binding)
             delete_resource(self.run, self.kube, "pods", self.name, uid)
             pod = None
         if pod is None:
-            self.check_claim(binding)
+            self.check_binding(binding)
             replacement = dict(self.interruption if inject else self.replacement)
             replacement["metadata"] = dict(
                 replacement["metadata"], annotations={_BINDING: binding}
