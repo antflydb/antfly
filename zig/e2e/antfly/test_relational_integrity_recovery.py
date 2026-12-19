@@ -2274,8 +2274,9 @@ def test_schema_rewrite_recovers_dependency_cohort(
 
         timings.mark("rewrite.verify_old_generation")
         if crash == "reply_loss":
+            # Keep the proxy armed across coordinator retries. The job's
+            # publication deadline also bounds the wait for an accepted reply.
             fault.heal_with_lost_reply()
-            assert fault.reply_dropped.wait(30), "no accepted publication reply dropped"
         else:
             coordinator = wait_until(
                 coordinator_index,
@@ -2350,6 +2351,11 @@ def test_schema_rewrite_recovers_dependency_cohort(
             f"job={completed}, observations={observations}, "
             f"owner_failures={fault.failed_responses()}\n{cluster.debug_logs()}"
         )
+        if crash == "reply_loss":
+            assert fault.reply_dropped.is_set(), (
+                f"no accepted publication reply dropped for job={completed}, "
+                f"owner_failures={fault.failed_responses()}\n{cluster.debug_logs()}"
+            )
         assert completed["result"]["committed_table_count"] == 2, completed
         timings.mark("rewrite.wait_cohort_published")
 
