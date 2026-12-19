@@ -1505,6 +1505,42 @@ default fixture with `0998d7700acd` measured median peaks of 734 MiB
 normally and 762 MiB with `--low-memory-candidate`. The alternate allocator
 gave no consistent improvement for this workload.
 
+#### Releasing encoder scratch during full-document restore
+
+During native catalog restore the [text encoder](pkg/antfly-embedded/src/storage/db/catalog/index_manager.zig)
+uses the [restore allocator](pkg/antfly-embedded/src/storage/lite/restore_allocator.zig)
+for scratch on threaded libc builds. It returns allocations above 32 KiB
+directly to the OS. The existing memory budget still accounts for the
+encoder. Live ingestion, the output sink and pinned catalog records keep
+their existing allocators. This applies with either restore allocator mode.
+
+The [benchmark](../scripts/bench/embedded_archive_restore.py) reports
+`activation_new_peak_bytes`, the sum of increases in the process high-water
+mark sampled at image activation, and `activation_rss_change_bytes`, the
+sum of signed RSS changes since each preceding sample. A merge or vector
+rebuild between two activations can raise the high-water mark independently.
+Neither metric measures live allocations directly.
+
+The stripped ReleaseFast baseline-CPU macOS arm64 comparison used the
+same default full-document fixture above (`42688d37e475`, four alternating
+pairs). The smaller-row fixture (`70e4d177c5c2`, three pairs) used
+`--encrypted-source --rows 4096 --value-bytes 1024 --index-searches 16
+--vector-dimensions 128 --primary-dense`. All 14 restores passed row,
+full-text and vector checks with `--cold-reopen` and zero worker retries.
+
+| Rows | Library SHA-256 prefix | Median peak increase at activation | Median peak through close | Median CPU | Median elapsed |
+|---|---|---:|---:|---:|---:|
+| 16 | `cf84daa67032` | 602 MiB | 767 MiB | 10.527 s | 10.467 s |
+| 16 | `44a03ea9551f` | 314 MiB | 564 MiB | 10.771 s | 10.718 s |
+| 4,096 | `cf84daa67032` | 42 MiB | 294 MiB | 1.608 s | 1.686 s |
+| 4,096 | `44a03ea9551f` | 36 MiB | 294 MiB | 1.590 s | 1.662 s |
+
+All four large-row trials peaked during the final drain with one text
+merge. They reached 478–482 MiB through activation and 563–565 MiB through
+close. The full-document fixture still indexes the opaque payload. The
+smaller-row results show little change in overall memory. These measurements
+describe a shared host and do not establish a fixed memory limit.
+
 ### Mixed text and vector restore on encrypted APFS
 
 A staged restore opens its private generation with background index replay

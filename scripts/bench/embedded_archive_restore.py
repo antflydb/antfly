@@ -524,6 +524,26 @@ RESTORE_TIMINGS = {
 }
 
 
+def activation_memory(phases):
+    """Measure only the increments sampled at image activation across tables."""
+    peak = 0
+    new_peak = 0
+    rss_change = 0
+    for i, phase in enumerate(phases):
+        if phase["phase"] == "activate_image":
+            if i == 0:
+                raise ValueError("missing memory sample before image activation")
+            # A preceding table's merges or vector rebuilds may have raised
+            # the process high-water mark. Never charge those bytes again.
+            new_peak += max(0, phase["peak_rss_bytes"] - peak)
+            rss_change += phase["rss_bytes"] - phases[i - 1]["rss_bytes"]
+        peak = max(peak, phase["peak_rss_bytes"])
+    return {
+        "activation_new_peak_bytes": new_peak,
+        "activation_rss_change_bytes": rss_change,
+    }
+
+
 def profiled_restore(
     root,
     destination=None,
@@ -599,6 +619,7 @@ def profiled_restore(
         if not modes or any(mode is not low_memory for mode in modes):
             raise ValueError("restore allocator mode missing or unexpected")
     report["restore_phases"] = phases
+    report.update(activation_memory(phases))
     primary = phases[1]  # parse_profile requires stage_primary here.
     report["stage_primary_ns"] = primary["ns"]
     for key, label in RESTORE_TIMINGS.items():
@@ -718,6 +739,8 @@ def compare(
                     "stage_primary_ns",
                     *RESTORE_TIMINGS,
                     "peak_through_primary_bytes",
+                    "activation_new_peak_bytes",
+                    "activation_rss_change_bytes",
                     "staged_primary_file_bytes",
                     "publication_ns",
                     "publication_rss_change_bytes",

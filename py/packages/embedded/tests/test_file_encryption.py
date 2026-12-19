@@ -429,22 +429,32 @@ def test_encrypted_restore_reopens_mixed_size_rows_without_archive(require_nativ
         assert db.check()["valid"]
 
 
-def test_encrypted_restore_preserves_text_field_selection_after_reopen(require_native, tmp_path):
+@pytest.mark.parametrize("term_only", [False, True], ids=["all-fields", "term-only"])
+def test_encrypted_restore_preserves_text_field_selection_after_reopen(require_native, tmp_path, term_only):
     source, archive, target = (tmp_path / name for name in ("source.aflite", "backup.afe", "target.aflite"))
     writer, transfer, reader = (write_ring(tmp_path / name) for name in ("writer", "transfer", "reader"))
     index = "full_text_index_v0"
-    row = {"term": "searchabletoken", "payload": "opaquevaluetoken " + "v" * (1024 * 1024)}
+    # Exercise large postings and verify both ends of the indexed field after
+    # the encoder has released its temporary buffers.
+    payload = " ".join(f"opaquevalue{i:06}" for i in range(65536))
+    row = {"term": "searchabletoken", "payload": payload}
 
     def verify(db):
         assert db.lookup("row") == row
-        for field, token, expected in (("term", "searchabletoken", ["row"]), ("payload", "opaquevaluetoken", [])):
+        payload_hits = [] if term_only else ["row"]
+        for field, token, expected in (
+            ("term", "searchabletoken", ["row"]),
+            ("payload", "opaquevalue000000", payload_hits),
+            ("payload", "opaquevalue065535", payload_hits),
+        ):
             request = {"full_text_index": index, "full_text_search": {"field": field, "match": token}, "limit": 2}
             hits = db.search(request)["responses"][0]["hits"]["hits"]
             assert [hit["_id"] for hit in hits] == expected
 
     with af.create(source, file_keyring=writer) as db:
-        assert db.delete_index(index)
-        db.add_index({"name": index, "kind": "full_text", "config_json": json.dumps({"field": "term"})})
+        if term_only:
+            assert db.delete_index(index)
+            db.add_index({"name": index, "kind": "full_text", "config_json": json.dumps({"field": "term"})})
         db.batch_json({"inserts": {"row": row}})
         db.run_until_idle()
         verify(db)

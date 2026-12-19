@@ -71,6 +71,27 @@ def test_profile_rejects_missing_or_invalid_evidence(stderr):
         parse_profile(stderr)
 
 
+def test_activation_memory_excludes_intervening_work_and_counts_each_peak_once():
+    from embedded_archive_restore import activation_memory
+
+    events = parse_profile(profile())
+    for event, peak, rss in zip(
+        events,
+        (9, 10, 10, 30, 80, 80, 84, 90, 90, 90, 90),
+        (4, 9, 7, 21, 66, 45, 40, 43, 42, 36, 33),
+        strict=True,
+    ):
+        event.update(peak_rss_bytes=peak, rss_bytes=rss)
+    assert activation_memory(events) == {
+        "activation_new_peak_bytes": 24,
+        "activation_rss_change_bytes": 9,
+    }
+    events[6]["peak_rss_bytes"] = 80
+    assert activation_memory(events)["activation_new_peak_bytes"] == 20
+    with pytest.raises(ValueError, match="before image activation"):
+        activation_memory(events[3:])
+
+
 def test_publication_profile_splits_file_handoff_and_activation(monkeypatch, tmp_path):
     import subprocess
     import embedded_archive_restore as bench
@@ -221,6 +242,8 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
         assert metrics["stage_primary_ns"] == 1
         assert metrics["populate_generation_ns"] == 8
         assert metrics["activate_image_ns"] == 3 + 6
+        assert metrics["activation_new_peak_bytes"] == 0
+        assert metrics["activation_rss_change_bytes"] == 0
         assert metrics["drain_ns"] == 4 + 7
         assert metrics["dense_rebuild_ns"] == metrics["sparse_rebuild_ns"] == 0
         assert metrics["peak_through_primary_bytes"] == 9

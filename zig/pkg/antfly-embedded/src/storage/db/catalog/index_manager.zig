@@ -30780,6 +30780,17 @@ pub const IndexManager = struct {
         return @max(start + 1, end);
     }
 
+    fn textEncoderAllocator(self: *const IndexManager) Allocator {
+        // A private Lite restore can build many large segments in succession.
+        // Return large encoder buffers to the OS between segments. The output
+        // sink and its pinned catalog bytes keep their original owner.
+        if (comptime builtin.link_libc and !builtin.single_threaded and builtin.os.tag != .freestanding) {
+            if (self.restoring_catalog and self.text_main_backend == .native_catalog)
+                return @import("../../lite/restore_allocator.zig").allocator;
+        }
+        return introducer_mod.textBuildScratchAllocator();
+    }
+
     fn indexPreparedTextProjectionSourceDocsWithArena(
         self: *IndexManager,
         arena: std.mem.Allocator,
@@ -30940,8 +30951,9 @@ pub const IndexManager = struct {
                     };
                     // Encoder buffers must return physical storage as fields/chunks finish.
                     // The projection has its own independent input lifetime.
-                    var segment_tracking = PhaseTrackingAllocator.init(introducer_mod.textBuildScratchAllocator(), &segment_alloc_stats);
-                    const segment_alloc = if (detailed_profile_enabled) segment_tracking.allocator() else introducer_mod.textBuildScratchAllocator();
+                    const scratch = self.textEncoderAllocator();
+                    var segment_tracking = PhaseTrackingAllocator.init(scratch, &segment_alloc_stats);
+                    const segment_alloc = if (detailed_profile_enabled) segment_tracking.allocator() else scratch;
                     const runtime_index_sort = if (entry.runtime_schema) |schema| schema.index_sort else &.{};
                     const index_sort = try textIndexSortFieldsForSegmentAlloc(segment_alloc, runtime_index_sort);
                     defer segment_alloc.free(index_sort);
