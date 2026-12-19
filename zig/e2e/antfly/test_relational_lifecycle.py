@@ -38,7 +38,9 @@ def _constraint_status(api, table, prefix="/tables"):
         if hasattr(api, "request_raw")
         else api._request("GET", path)
     )
-    if response.status_code in (404, 504) or (
+    # A gateway can lose its read proof during schema installation. Only
+    # poll this read within the caller's deadline. Never repeat the DDL.
+    if response.status_code in (404, 503, 504) or (
         response.status_code == 409
         and "constraint schema or ownership changed; refresh and retry" in response.text
     ):

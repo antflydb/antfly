@@ -569,6 +569,19 @@ while storage publication is frozen. A retained snapshot permits repair
 before checking the historical prefix hash.
 [Peer recovery test](../../bench/consensus/http_replication_test.zig) · [Table adapter](../../pkg/antfly/src/data/quepaxa_table.zig)
 
+A quorum read can finish before a local index catches up. For graph-only
+queries the [hosted reader](../../pkg/antfly/src/api/table_reads.zig) can
+route the initial generation lookup and traversal to the assigned projection
+worker. The worker still checks the requested read barrier and index
+visibility. A pending enrichment returns a retryable availability error
+through the internal HTTP client. Stale reads keep their original route.
+
+During schema activation, each replica must prove its own target index is
+ready. If a later apply restarts backfill or leaves replay behind on the same
+schema and storage root, the [repair queue](../../pkg/antfly/src/data/schema_repair_schedule.zig)
+reopens the completed group. Debt on an older index cannot reopen that
+target, and a pending repair keeps its existing backoff.
+
 The [storage owner](../../pkg/antfly/src/api/kernel_owner_source.zig) also uses the barrier when a catalog or coordinator decision can arrive ahead of the local shard log.
 
 - Before a cold open installs a versioned schema from an ordinary catalog observation, the voter catches up through a fresh quorum read. It holds neither the registry lock nor an open reservation during replay. It rechecks the descriptor after the wait. This prevents a new CHECK constraint from rejecting an earlier committed insert on a lagging replica. Ordered replay uses the descriptor in the command and bypasses the wait.
@@ -618,6 +631,22 @@ From `zig/`, run `zig build raft-mounted-batch-writer-test quepaxa-shard-http-te
 Both engines deliver ordered commands to Antfly's existing state machine. The data and metadata namespaces each expose `ApplyStore` and `ApplyStoreConfig`, with the previous Raft-prefixed spellings available to callers. Reads can use Antfly's `ReadSafetyBarrier` contract.
 
 Research and retrieval jobs capture a `GroupWorkAuthority` token when claiming an attempt. Every result chunk and the final job row carry that original token to the publication destination. The token binds the consensus engine, group ID, metadata incarnation, node and assignment. Raft compares the term and identity under its proposal lock. QuePaxa compares the committed owner and identity at the prefix on which it conditions the next slot. Restoring a rolled-back history requires provisioning a fresh incarnation before workers resume. [Worker claims and publication](../../pkg/antfly/src/api/research_jobs.zig)
+
+A restore can validate foreign keys across hidden shards before their
+routes appear in the public catalog. The [transaction coordinator](../../pkg/antfly/src/api/distributed_txn.zig)
+retains the plan ID and each participant's scope in the transaction record.
+After deciding, it can repeat delivery to a follower twice on transient
+failure using the same transaction ID, version and outcome. A failed
+delivery leaves the participant enlisted for recovery.
+
+The [recovery worker](../../pkg/antfly/src/data/runtime.zig) verifies that
+both participants belong to the same plan. Each target validates its own
+scope against the plan. QuePaxa checks the worker assignment at the exact
+prefix used to order coordinator resolution, acknowledgments and cleanup.
+A transfer that advances the prefix invalidates the pending proposal.
+The [mounted restore test](../../pkg/antfly/src/data_runtime_test_root.zig)
+changes ownership during validation and verifies that only the current
+worker can resolve at the current prefix, then reopens the voter.
 
 Context maintenance captures shard authority before planning. The worker
 uses the same token for source proposals and outbox acknowledgments. Raft
