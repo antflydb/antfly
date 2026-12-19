@@ -122,7 +122,7 @@ fn encodeReplacementPatchImpl(
     comptime filter: bool,
     comptime smaller_only: bool,
 ) !?[]u8 {
-    if (!isLookupValueKind(target)) return error.InvalidPostingPatchTarget;
+    _ = try replacementPatchTarget(@backingInt(target));
     if (base.len > std.math.maxInt(u32) or replacement.len > std.math.maxInt(u32)) {
         return error.PostingWalRecordTooLarge;
     }
@@ -350,16 +350,7 @@ pub fn applyReplacementPatchAlloc(
     if (!std.mem.eql(u8, payload[0..4], &replacement_patch_magic)) return error.BadPostingPatchMagic;
     if (payload[4] != replacement_patch_version) return error.UnsupportedPostingPatchVersion;
     if (payload[6] != 0 or payload[7] != 0) return error.UnsupportedPostingPatchFlags;
-    const target: RecordKind = switch (payload[5]) {
-        @backingInt(RecordKind.base) => .base,
-        @backingInt(RecordKind.quantized_checkpoint) => .quantized_checkpoint,
-        @backingInt(RecordKind.posting_state) => .posting_state,
-        @backingInt(RecordKind.node_range) => .node_range,
-        @backingInt(RecordKind.vector_leaf) => .vector_leaf,
-        @backingInt(RecordKind.vector_metadata) => .vector_metadata,
-        @backingInt(RecordKind.index_metadata) => .index_metadata,
-        else => return error.InvalidPostingPatchTarget,
-    };
+    const target = try replacementPatchTarget(payload[5]);
     const base_len: usize = @intCast(std.mem.readInt(u32, payload[8..12], .big));
     const replacement_len: usize = @intCast(std.mem.readInt(u32, payload[12..16], .big));
     const op_count: usize = @intCast(std.mem.readInt(u32, payload[16..20], .big));
@@ -786,10 +777,18 @@ const lookup_record_kinds = [_]RecordKind{
     .row_chunk,
 };
 
-fn isLookupValueKind(kind: RecordKind) bool {
-    return switch (kind) {
-        .base, .quantized_checkpoint, .posting_state, .node_range, .vector_leaf, .vector_metadata, .index_metadata, .row_chunk => true,
-        else => false,
+/// Immutable row chunks are lookup values, but never patch bases.
+/// Keep the writer, decoder and replay planner on the same wire contract.
+pub fn replacementPatchTarget(tag: u8) !RecordKind {
+    return switch (tag) {
+        @backingInt(RecordKind.base) => .base,
+        @backingInt(RecordKind.quantized_checkpoint) => .quantized_checkpoint,
+        @backingInt(RecordKind.posting_state) => .posting_state,
+        @backingInt(RecordKind.node_range) => .node_range,
+        @backingInt(RecordKind.vector_leaf) => .vector_leaf,
+        @backingInt(RecordKind.vector_metadata) => .vector_metadata,
+        @backingInt(RecordKind.index_metadata) => .index_metadata,
+        else => error.InvalidPostingPatchTarget,
     };
 }
 
@@ -1818,4 +1817,13 @@ test "smaller posting patches preserve exact encoding and skip unprofitable lite
     var deny = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
     try std.testing.expect(try smallerReplacementPatchAlloc(deny.allocator(), .base, &base, next[0..41], false) == null);
     try std.testing.expectError(error.InvalidPostingPatchTarget, smallerReplacementPatchAlloc(deny.allocator(), .commit, "", "", false));
+}
+
+test "posting patch encoders reject immutable row chunks before allocation" {
+    var deny = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const a = deny.allocator();
+    const bytes: [4096]u8 = @splat(1);
+    try std.testing.expectError(error.InvalidPostingPatchTarget, encodeReplacementPatchAlloc(a, .row_chunk, &bytes, &bytes));
+    try std.testing.expectError(error.InvalidPostingPatchTarget, encodeFilteredReplacementPatchAlloc(a, .row_chunk, &bytes, &bytes));
+    try std.testing.expectError(error.InvalidPostingPatchTarget, smallerReplacementPatchAlloc(a, .row_chunk, &bytes, &bytes, true));
 }
