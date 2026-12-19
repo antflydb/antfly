@@ -137,6 +137,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "index repair terminal log state survives metadata churn for local groups",
         "data runtime exact repair requeue is allocation-free and failed new enqueue is atomic",
         "data runtime repair queue links and removes debt in constant time",
+        "data runtime startup catch-up selects dirty tables and deferred groups without cold siblings",
         "data runtime startup catch-up parks scheduler when only quarantined debt remains",
         "data runtime raft status changes force immediate store status publication",
         "system catalog initial report collection is isolated fenced and cancellable",

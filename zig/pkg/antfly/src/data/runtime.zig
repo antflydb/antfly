@@ -35948,10 +35948,11 @@ pub const DataServer = struct {
             const table = snapshot.tables[table_index];
             const route: Route = .{ .group_id = range.group_id, .range_index = i, .table_index = table_index };
             if (table.read_schema_json.len != 0) {
+                const root_generation = self.liveRuntimeWriteSource().visibleRootGenerationForRepair(range.group_id);
                 try self.schema_repair_schedule.observe(self.alloc, route, .{
                     .table_id = table.table_id,
                     .schema_hash = table_route.schema_hash,
-                    .root_generation = self.liveRuntimeWriteSource().visibleRootGenerationForRepair(range.group_id),
+                    .root_generation = root_generation,
                     .ownership_generation = ownership_generation,
                 });
                 if (self.schema_repair_schedule.completed(range.group_id)) {
@@ -35967,7 +35968,19 @@ pub const DataServer = struct {
                         table_route.target_version = version;
                         var name: [64]u8 = undefined;
                         const target = try std.fmt.bufPrint(&name, "full_text_index_v{d}", .{version});
-                        self.schema_repair_schedule.observeTargetDebt(range.group_id, target, status.stats.indexes);
+                        // Only use row counts from this physical generation.
+                        // A cached observation can schedule a repair but cannot
+                        // authorize schema cutover.
+                        const identity = status.stats.doc_identity;
+                        const live_ordinals = if (runtime_status.statusRuntimeFresh(status) and
+                            status.metadata.lsm_root_generation == root_generation and
+                            identity.namespace_table_id == table.table_id and
+                            identity.namespace_shard_id == antfly.metadata.table_manager.rangeDocIdentityShardId(range) and
+                            identity.namespace_range_id == antfly.metadata.table_manager.rangeDocIdentityRangeId(range))
+                            identity.live_ordinals
+                        else
+                            0;
+                        self.schema_repair_schedule.observeTargetDebt(range.group_id, target, status.stats.indexes, live_ordinals);
                     }
                 }
             } else if (full_scan or manifest_retry or dirty_tables.contains(table.name) or containsSortedDeferredStartupCatchUpGroup(deferred_groups, range.group_id)) {
@@ -58112,10 +58125,14 @@ fn consumerTests() type {
             var dirty = queue.take();
             defer dirty.deinit(alloc);
             const Table = struct { table_id: u64, name: []const u8, read_schema_json: []const u8 = "", schema_json: []const u8 = "{}", indexes_json: []const u8 = "[]" };
-            const Range = struct { table_id: u64, group_id: u64 };
+            const Range = antfly.metadata.table_manager.RangeRecord;
             const snapshot = .{
                 .tables = &[_]Table{ .{ .table_id = 1, .name = "active" }, .{ .table_id = 2, .name = "idle" }, .{ .table_id = 3, .name = "deferred" } },
-                .ranges = &[_]Range{ .{ .table_id = 1, .group_id = 11 }, .{ .table_id = 2, .group_id = 22 }, .{ .table_id = 3, .group_id = 33 } },
+                .ranges = &[_]Range{
+                    .{ .table_id = 1, .group_id = 11, .start_key = "" },
+                    .{ .table_id = 2, .group_id = 22, .start_key = "" },
+                    .{ .table_id = 3, .group_id = 33, .start_key = "" },
+                },
             };
             const deferred = [_]antfly.public_api.ProvisionedTableWriteSource.DeferredStartupCatchUp{.{ .group_id = 33, .generation = 1 }};
             const targeted = try server.collectStartupCatchUpRoutes(snapshot, &.{ 11, 22, 33 }, &deferred, &dirty, false, 0);

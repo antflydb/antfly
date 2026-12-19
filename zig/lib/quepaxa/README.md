@@ -579,10 +579,12 @@ visibility. A pending enrichment returns a retryable availability error
 through the internal HTTP client. Stale reads keep their original route.
 
 During schema activation, each replica must prove its own target index is
-ready. If a later apply restarts backfill or leaves replay behind on the same
-schema and storage root, the [repair queue](../../pkg/antfly/src/data/schema_repair_schedule.zig)
-reopens the completed group. Debt on an older index cannot reopen that
-target, and a pending repair keeps its existing backoff.
+ready. The [repair queue](../../pkg/antfly/src/data/schema_repair_schedule.zig)
+reopens a completed group if backfill restarts, replay falls behind, or a
+fresh observation of the same root and range shows fewer indexed documents
+than live primary rows. Chunk documents may raise the count above that
+minimum. Debt on an older index cannot reopen the target, and a pending
+repair keeps its existing backoff.
 
 The [storage owner](../../pkg/antfly/src/api/kernel_owner_source.zig) also uses the barrier when a catalog or coordinator decision can arrive ahead of the local shard log.
 

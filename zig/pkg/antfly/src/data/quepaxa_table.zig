@@ -3689,6 +3689,19 @@ fn hasOnlyPlainFullText(a: std.mem.Allocator, indexes_json: []const u8) bool {
 // These checks use the catalog contract and queue logic without a physical DB.
 const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
     @import("antfly_source_root").implementation_tests_only) struct {} else struct {
+    test "OCR recovery catalog sets the QuePaxa decoder floor without DAG activation" {
+        var req: types.BatchRequest = .{ .artifact_catalog = .{
+            .namespace = @splat(1),
+            .catalogs = .{},
+            .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = local.storage_db_artifact_inventory.ocr_recovery_protocol },
+        } };
+        const a = std.testing.allocator;
+        try std.testing.expect(!isDagActivationCommand(req));
+        try std.testing.expectEqual(protocol.batch_ocr_recovery_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
+        req.artifact_catalog.?.binding.effect_protocol = local.storage_db_artifact_inventory.visual_description_protocol;
+        try std.testing.expectEqual(protocol.batch_visual_description_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
+    }
+
     test "QuePaxa coalesces document writes with uncustomized full-text indexes" {
         const a = std.testing.allocator;
         try std.testing.expect(hasOnlyPlainFullText(a, "{}"));
@@ -4196,19 +4209,6 @@ fn requiredBatchProtocol(a: std.mem.Allocator, req: types.BatchRequest) !u16 {
         try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req),
         local.api_internal_batch.requiresExactPrepareProtocol(req),
     ).?;
-}
-
-test "OCR recovery catalog sets the QuePaxa decoder floor without DAG activation" {
-    var req: types.BatchRequest = .{ .artifact_catalog = .{
-        .namespace = @splat(1),
-        .catalogs = .{},
-        .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = local.storage_db_artifact_inventory.ocr_recovery_protocol },
-    } };
-    const a = std.testing.allocator;
-    try std.testing.expect(!isDagActivationCommand(req));
-    try std.testing.expectEqual(protocol.batch_ocr_recovery_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
-    req.artifact_catalog.?.binding.effect_protocol = local.storage_db_artifact_inventory.visual_description_protocol;
-    try std.testing.expectEqual(protocol.batch_visual_description_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
 }
 
 fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {

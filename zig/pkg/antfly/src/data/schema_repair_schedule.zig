@@ -75,12 +75,17 @@ pub const Schedule = struct {
     /// A successful repair turn can race a later apply that starts a new
     /// backfill under the same schema and root. Reopen only the completed
     /// target. Never clear a pending repair's disk or operator backoff.
-    pub fn observeTargetDebt(self: *Schedule, group: u64, target: []const u8, indexes: anytype) void {
+    pub fn observeTargetDebt(self: *Schedule, group: u64, target: []const u8, indexes: anytype, live_ordinals: u64) void {
         const entry = self.entries.getPtr(group) orelse return;
         if (!entry.complete or entry.seen != self.epoch) return;
         for (indexes) |index| {
             if (!std.mem.eql(u8, index.name, target)) continue;
-            if (!index.backfill_active and !index.replay_catch_up_required and index.replay_applied_sequence >= index.replay_target_sequence) return;
+            // Match catalog activation's lower bound. A newly opened target
+            // can look idle before its backfill starts. Chunk documents can
+            // legitimately push the count above the number of primary rows.
+            if (!index.backfill_active and !index.replay_catch_up_required and
+                index.replay_applied_sequence >= index.replay_target_sequence and
+                index.doc_count >= live_ordinals) return;
             entry.complete = false;
             entry.retry_at_ms = 0;
             self.append(group);
@@ -166,6 +171,7 @@ test "schema repair reopens only the lagging target without disturbing delayed w
     const target = "full_text_index_v1";
     const Index = struct {
         name: []const u8,
+        doc_count: u64 = 0,
         backfill_active: bool = false,
         replay_catch_up_required: bool = false,
         replay_applied_sequence: u64 = 5,
@@ -174,18 +180,29 @@ test "schema repair reopens only the lagging target without disturbing delayed w
     var indexes = [_]Index{ .{ .name = "full_text_index_v0", .backfill_active = true }, .{ .name = target } };
     queue.beginSync(1000);
     try queue.observe(a, route, identity);
-    queue.observeTargetDebt(6, target, &indexes);
+    queue.observeTargetDebt(6, target, &indexes, 0);
+    try std.testing.expect(queue.completed(6));
+    // An idle placeholder cannot cover an existing primary row.
+    queue.observeTargetDebt(6, target, &indexes, 1);
+    try std.testing.expectEqual(route, queue.take(1000).?);
+    queue.finish(6, false, 1500);
+    queue.observeTargetDebt(6, target, &indexes, 1);
+    try std.testing.expect(queue.take(1499) == null);
+    try std.testing.expectEqual(route, queue.take(1500).?);
+    queue.finish(6, true, 0);
+    indexes[1].doc_count = 2;
+    queue.observeTargetDebt(6, target, &indexes, 1);
     try std.testing.expect(queue.completed(6));
     indexes[1].backfill_active = true;
-    queue.observeTargetDebt(6, target, &indexes);
-    try std.testing.expectEqual(route, queue.take(1000).?);
+    queue.observeTargetDebt(6, target, &indexes, 1);
+    try std.testing.expectEqual(route, queue.take(1500).?);
     queue.finish(6, false, 2000);
-    queue.observeTargetDebt(6, target, &indexes);
+    queue.observeTargetDebt(6, target, &indexes, 0);
     try std.testing.expect(queue.take(1999) == null);
     try std.testing.expectEqual(route, queue.take(2000).?);
     queue.finish(6, true, 0);
     indexes[1] = .{ .name = target, .replay_applied_sequence = 2, .replay_target_sequence = 3 };
-    queue.observeTargetDebt(6, target, &indexes);
+    queue.observeTargetDebt(6, target, &indexes, 0);
     try std.testing.expectEqual(route, queue.take(2000).?);
     try std.testing.expectEqual(@as(usize, 1), queue.pending);
 }
