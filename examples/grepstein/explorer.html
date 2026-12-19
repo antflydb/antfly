@@ -3,98 +3,286 @@
   <meta charset="utf-8" /><meta
     name="viewport"
     content="width=device-width,initial-scale=1"
-  /><title>Grepstein</title>
+  /><title>grepstein</title><link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <style>
+    :root {
+      color-scheme: light dark;
+      --page: #f3f4f2;
+      --surface: #fff;
+      --ink: #15191c;
+      --quiet: #586166;
+      --rule: #d3d8d6;
+      --tint: #e9ecea;
+      --mark: #ffe169;
+      --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --control: 2.5rem;
+      --gutter: 4.75rem;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --page: #121416;
+        --surface: #1b1e21;
+        --ink: #e6e8e6;
+        --quiet: #9aa3a6;
+        --rule: #2e3336;
+        --tint: #24282b;
+        --mark: #5c4d00;
+      }
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     body {
-      font: 17px system-ui;
-      max-width: 1050px;
-      margin: 3rem auto;
-      padding: 0 1.5rem;
-      background: #f8f7f3;
-      color: #202b29;
+      font: 1rem/1.5 var(--sans);
+      max-width: 52rem;
+      margin: 0 auto;
+      padding: 1.5rem 2rem 4rem;
+      background: var(--page);
+      color: var(--ink);
     }
-    h1 {
-      font-size: 3rem;
-      margin-bottom: 0.3rem;
-    }
-    input,
-    select,
-    button {
+    h1 { font: 700 1.375rem/1.2 var(--mono); margin: 0 0 1rem; letter-spacing: -.03em; }
+    h1 a { text-decoration: none; }
+    h2 { font-size: 1rem; line-height: 1.3; margin: 0; overflow-wrap: anywhere; }
+    h3 { font-size: .9375rem; line-height: 1.3; margin: 0; overflow-wrap: anywhere; }
+    p { margin: 0; }
+    a { color: inherit; text-decoration-color: var(--quiet); text-underline-offset: .18em; }
+    a:hover { text-decoration-color: currentColor; }
+    small, .quiet { color: var(--quiet); font-size: .8125rem; }
+    mark { background: var(--mark); color: inherit; border-radius: 2px; padding: 0 .1em; margin: 0 -.1em; }
+    :focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+    .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+    /* Controls share one height, one inset and one chevron. */
+    input, select, button, textarea {
       font: inherit;
-      padding: 0.7rem;
-      border: 1px solid #bac6bd;
+      color: inherit;
+      margin: 0;
+      border: 1px solid var(--rule);
       border-radius: 6px;
+      background-color: var(--surface);
+      max-width: 100%;
     }
-    input {
-      flex: 1;
-      min-width: 100px;
-    }
-    form {
-      display: flex;
-      gap: 0.5rem;
-      flex-wrap: wrap;
-    }
-    button {
-      background: #204e40;
-      color: white;
+    input, select, button { height: var(--control); padding: 0 .75rem; }
+    textarea { width: 100%; padding: .5rem .75rem; }
+    select {
+      appearance: none;
+      padding-right: 2.25rem;
+      background-image:
+        linear-gradient(45deg, transparent 50%, currentColor 50%),
+        linear-gradient(135deg, currentColor 50%, transparent 50%);
+      background-position: calc(100% - .875rem - 5px) 50%, calc(100% - .875rem) 50%;
+      background-size: 5px 5px;
+      background-repeat: no-repeat;
       cursor: pointer;
     }
-    article,
-    details {
-      background: white;
-      border: 1px solid #d8dfd9;
+    /* A value filled from the browser's suggestions keeps the field's own colours. */
+    input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:focus, input:autofill {
+      -webkit-text-fill-color: var(--ink);
+      caret-color: var(--ink);
+      box-shadow: 0 0 0 100vmax var(--surface) inset;
+    }
+    button { cursor: pointer; }
+    button:hover { background-color: var(--tint); }
+    button:disabled { opacity: .55; cursor: default; }
+    button.text {
+      height: auto;
+      padding: 0;
+      border: 0;
+      border-radius: 2px;
+      background: none;
+      color: var(--quiet);
+      font-size: .8125rem;
+      text-decoration: underline;
+      text-decoration-color: var(--rule);
+      text-underline-offset: .18em;
+    }
+    button.text:hover { color: var(--ink); text-decoration-color: currentColor; }
+
+    /* Search is one field: the query, where to look, how to match. */
+    #top .lede { max-width: 38rem; margin-bottom: 1.25rem; }
+    #search {
+      display: flex;
+      align-items: center;
+      padding: .25rem;
+      border: 1px solid var(--rule);
+      border-radius: 10px;
+      background: var(--surface);
+    }
+    #search:focus-within { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink); }
+    #search input, #search select { border: 0; border-radius: 6px; background-color: transparent; }
+    #search input { flex: 1; min-width: 0; outline: 0; }
+    #search select { flex: 0 1 auto; min-width: 0; max-width: 30%; border-left: 1px solid var(--rule); border-radius: 0; padding-left: .875rem; }
+    #search select:focus-visible, #search button:focus-visible { outline-offset: -2px; }
+    #search button {
+      flex: none;
+      margin-left: .25rem;
+      padding: 0 1.125rem;
+      border-color: var(--ink);
+      background: var(--ink);
+      color: var(--page);
+      font-weight: 600;
+    }
+    #search button:hover { opacity: .88; }
+    #syntax { display: block; margin-top: .75rem; }
+    #top .note { max-width: 46rem; margin-top: .25rem; }
+    #status { min-height: 1.5rem; margin: 1.5rem 0 .5rem; font-size: .875rem; color: var(--quiet); }
+
+    /* Before a search the page is only the search. */
+    html:not(.searched) body:not(:has(#operations)) { padding-top: 18vh; }
+    html:not(.searched) h1 { font-size: 2.25rem; margin-bottom: .75rem; }
+
+    /* After one, the name and the search share a line. */
+    .searched #top .lede { display: none; }
+    .searched body:not(:has(#operations)) #top { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 1.5rem; align-items: center; }
+    .searched body:not(:has(#operations)) #top h1 { margin: 0; }
+    .searched body:not(:has(#operations)) #top :is(#syntax, .note) { grid-column: 2; }
+
+    /* Results read as one column until a passage is selected. Then the page
+       widens: results on the left, the selected page on the right. */
+    body:has(#viewer.open), body:has(#operations) { max-width: 88rem; }
+    #reader { display: grid; grid-template-columns: minmax(0, 1fr); column-gap: 2rem; align-items: start; }
+    #reader:has(#viewer.open) { grid-template-columns: minmax(0, 30rem) minmax(0, 1fr); }
+    #results { grid-column: 1; min-width: 0; }
+    #results[aria-busy="true"] { opacity: .5; }
+    .filter { margin-bottom: .75rem; font-size: .875rem; }
+
+    article { border-top: 1px solid var(--rule); padding: .875rem 0; }
+    article > header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 1rem; margin-bottom: .375rem; }
+    article > header small { flex: none; font-variant-numeric: tabular-nums; }
+    article h3 a { text-decoration: none; }
+    article h3 a:hover { text-decoration: underline; }
+    article > audio { display: block; width: 100%; height: 2.25rem; margin: .5rem 0; }
+    article > button.text, article > details { margin: .375rem 0 0 var(--gutter); }
+    article > strong { display: block; font-size: .8125rem; }
+
+    /* A passage: where it is, in the margin, then what it says. */
+    .hit {
+      display: grid;
+      grid-template-columns: var(--gutter) minmax(0, 1fr);
+      width: calc(100% + 1.5rem);
+      max-width: none;
+      height: auto;
+      margin: 0 -.75rem;
+      padding: .5rem .75rem;
+      border: 0;
+      background: none;
       border-radius: 8px;
-      padding: 1rem;
-      margin: 1rem 0;
+      text-align: left;
     }
-    pre {
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-      font: 14px ui-monospace;
+    .hit:hover { background: var(--tint); }
+    .hit.current { background: var(--surface); }
+    .where { padding-top: .2rem; color: var(--quiet); font-size: .8125rem; font-variant-numeric: tabular-nums; }
+    .hit.current .where { color: var(--ink); font-weight: 600; }
+    .quote { font: 1.0625rem/1.55 var(--serif); overflow-wrap: anywhere; }
+    .clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; }
+    .lines { white-space: pre-line; }
+    .flag { display: block; margin-top: .25rem; font: 600 .8125rem/1.4 var(--sans); }
+
+    #viewer {
+      grid-column: 2;
+      grid-row: 1 / span 99;
+      position: sticky;
+      top: 1rem;
+      max-height: calc(100vh - 2rem);
+      overflow: auto;
+      padding: 1.25rem;
+      border: 1px solid var(--rule);
+      border-radius: 10px;
+      background: var(--surface);
+      outline: 0;
     }
-    small {
-      color: #57675e;
+    #viewer > * + * { margin-top: 1rem; }
+    #viewer:not(.open) { display: none; }
+    #viewer > header { display: flex; align-items: baseline; gap: 1rem; }
+    #viewer > header > div { flex: 1; min-width: 0; }
+    #viewer > header a { flex: none; font-size: .8125rem; }
+    #viewer > header small { font-variant-numeric: tabular-nums; }
+    .compare { display: grid; gap: 1rem; }
+    .compare iframe { width: 100%; height: min(74vh, 64rem); border: 1px solid var(--rule); border-radius: 6px; background: var(--tint); }
+    .compare .quote { max-width: 44rem; }
+    .compare > div:empty { display: none; }
+    .compare > div > * + * { margin-top: .75rem; }
+
+    details > summary { width: fit-content; color: var(--quiet); font-size: .8125rem; cursor: pointer; }
+    details > summary:hover { color: var(--ink); }
+    details[open] > summary { margin-bottom: .75rem; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; font: .8125rem/1.5 var(--mono); margin: 0; }
+    dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .25rem 1rem; margin: 0 0 .75rem; font-size: .8125rem; }
+    dt { color: var(--quiet); }
+    dd { margin: 0; overflow-wrap: anywhere; }
+
+    .pager { display: flex; align-items: center; gap: .75rem; border-top: 1px solid var(--rule); padding-top: 1rem; font-size: .875rem; }
+    .research { grid-column: 1 / -1; margin-top: 1rem; font-size: .875rem; }
+    .research strong { display: block; }
+    .actions { display:flex; flex-wrap:wrap; gap: .75rem; margin-top:.5rem; font-size:.8125rem; }
+    footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--rule); color: var(--quiet); font-size: .8125rem; }
+
+    /* Reviewer and operator surfaces open pages in place, side by side when there is room. */
+    #operations { margin-bottom: 2rem; }
+    #operations label, #operations button { display: inline-block; margin: 0 .5rem .5rem 0; }
+    #operations details { margin: 1rem 0; }
+    #operations summary { color: inherit; font-size: 1rem; font-weight: 600; }
+    #top h2 { margin: 0 0 .75rem; }
+    @media (min-width: 64rem) {
+      /* Beside the list the open passage is already in view. */
+      #viewer .compare > .quote:not(.lines) { display: none; }
+      details > .compare { grid-template-columns: 1fr 1fr; }
+      details > .compare iframe { grid-column: 1; grid-row: 1 / span 2; }
     }
-    a {
-      color: #205f49;
+
+    /* On a narrow screen the page takes over, with a way back. */
+    @media (max-width: 63.99rem) {
+      body { padding: 1.25rem 1rem 3rem; }
+      #reader, #reader:has(#viewer.open) { display: block; }
+      body:has(#viewer.open) { overflow: hidden; }
+      #viewer.open { position: fixed; inset: 0; overscroll-behavior: contain; z-index: 1; max-height: none; border: 0; border-radius: 0; padding: 1rem; }
+      #viewer > header { flex-wrap: wrap; gap: .5rem; }
+      #viewer > header > div { flex: 1 0 100%; }
+      #viewer > header button { margin-left: auto; }
+      .compare iframe { height: 70vh; }
     }
-    audio { display: block; width: 100%; margin: 1rem 0; }
-    #operations { border-top: 3px solid #205f49; padding-top: 1rem; }
-    #operations label, #operations button { display: inline-block; margin: .35rem .5rem .35rem 0; }
-    #operations summary { cursor: pointer; font-weight: 600; }
-    #operations input, textarea { max-width: 100%; box-sizing: border-box; }
-    textarea { width: 100%; }
-    #operations button:disabled { opacity: .6; }
-    #status {
-      min-height: 2rem;
-      margin-top: 1rem;
+    @media (max-width: 52rem) {
+      html:not(.searched) body:not(:has(#operations)) { padding-top: 2.5rem; }
+      .searched body:not(:has(#operations)) #top { display: block; }
+      .searched body:not(:has(#operations)) #top h1 { margin-bottom: .75rem; }
+      #search { flex-wrap: wrap; }
+      #search input { flex-basis: 100%; }
+      #search select { flex: 1 1 11rem; max-width: 100%; min-width: 0; border-top: 1px solid var(--rule); margin-top: .25rem; }
+      #search input + select { border-left: 0; }
+      #search button { flex-basis: 100%; margin: .25rem 0 0; }
+      :root { --gutter: 3.75rem; }
     }
   </style>
-  <h1>Grepstein</h1>
-  <p>
-    Search PDFs, images, and audio transcripts. Follow source, page, and timestamp evidence and explore extracted
-    relationships.
-  </p>
-  <small
-    >Extracted relationships are model outputs, not verified claims. Inclusion
-    in a record does not establish wrongdoing.</small
-  >
-  <form id="search">
-    <select id="collection" aria-label="Record collection"><option value="all">All records</option></select>
-    <input
-      id="query" aria-describedby="syntax"
-      aria-label="Search records"
-      placeholder="Name, place, or phrase"
-      maxlength="2048"
-      required
-    /><select id="mode" aria-label="Search mode">
-      <option value="text">Full text</option>
-      <option value="semantic">Semantic</option>
-      <option value="graph">Graph evidence</option></select
-    ><button>Search</button>
-  </form>
-  <small id="syntax">By default, all words must occur in one passage. Use quotes for a phrase, OR for alternatives, and * for a word prefix.</small>
+  <header id="top">
+    <h1><a href="/">grepstein</a></h1>
+    <p class="lede">
+      Search the text of released PDFs, images and audio. Every result opens at its page or timestamp in the original.
+    </p>
+    <form id="search" role="search">
+      <input
+        id="query" aria-describedby="syntax"
+        aria-label="Search records"
+        placeholder="Name, place, or phrase"
+        maxlength="2048"
+        required
+      /><select id="collection" aria-label="Record collection"><option value="all">All records</option></select
+      ><select id="mode" aria-label="Search mode">
+        <option value="text">Exact words</option>
+        <option value="semantic">Similar meaning</option>
+        <option value="graph">Graph evidence</option></select
+      ><button>Search</button>
+    </form>
+    <small id="syntax">By default, all words must occur in one passage. Use quotes for a phrase, OR for alternatives, and * for a word prefix.</small>
+    <p class="note quiet">
+      Inclusion in a record does not establish wrongdoing. Text is machine-read and can contain errors, so check it
+      against the original.<span id="graph-note"> Extracted relationships are model outputs, not verified claims.</span>
+    </p>
+  </header>
   <p id="status" role="status"></p>
-  <main id="results"></main>
+  <div id="reader">
+    <main id="results"></main>
+    <aside id="viewer" tabindex="-1" aria-label="Source page"></aside>
+  </div>
   <script src="/explorer.js"></script>
 </html>

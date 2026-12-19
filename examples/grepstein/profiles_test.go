@@ -118,7 +118,7 @@ func TestTranscriptQualificationChecksEveryUnitAndTimeSpan(t *testing.T) {
 				}
 				if requests == 2 {
 					cursor, ok := body["search_after"].([]any)
-					if !ok || len(cursor) != 2 || cursor[1] != "unit99" {
+					if body["remote_snapshot"] != "recording-cut" || !ok || len(cursor) != 2 || cursor[1] != "unit99" {
 						t.Errorf("bad continuation: %v", body)
 					}
 				}
@@ -145,7 +145,7 @@ func TestTranscriptQualificationChecksEveryUnitAndTimeSpan(t *testing.T) {
 				if problem == "provider-error" {
 					status = 503
 				}
-				page := map[string]any{"status": status, "hits": map[string]any{"hits": hits}}
+				page := map[string]any{"remote_snapshot": "recording-cut", "status": status, "hits": map[string]any{"hits": hits}}
 				if problem == "missing-hits" {
 					delete(page, "hits")
 				}

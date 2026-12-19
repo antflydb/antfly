@@ -211,4 +211,4 @@ _arguments -s \
  '--workspace-watch-limit[workspace-watch-limit]:value:' \
  '--workspace-watch-memory-limit[workspace-watch-memory-limit]:value:' \
  '--yes[yes]' \
- '1:command or pattern:(ask files auth sources doctor decision-doctor skill cache workspace)' '*:path:_files'
+ '1:command or pattern:(ask files auth source sources doctor decision-doctor skill cache workspace)' '*:path:_files'
