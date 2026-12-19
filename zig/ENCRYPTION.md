@@ -3052,8 +3052,17 @@ Rejected field KMS connections and denial of either key left the pending
 file digest and job unchanged. The recovery identity published the
 verified copy using three or fewer decrypt requests. After cold reopen,
 the test checked partial and full disclosure at the first, middle and
-last keys. This synthetic source uses the current SDK. A released-writer
-upgrade and a hosted KMS drill require independent evidence.
+last keys. This synthetic source uses the current SDK.
+
+The same library passed all fourteen embedded cases after adding two
+digest-pinned v0.3.10 exports. The document case resumed from staging
+and the relational case resumed after rename. The latter checked the
+1,025-row receipt, retained index grant and SQL projection, redaction
+and exact binary values at rows 0, 255, 256 and 1,024. Each portable
+import used an extra file key for private staging. The checks bound
+migration and job inspection to eleven KMS requests per portable export
+and ten per direct Lite input. File inventory is measured separately.
+Hosted KMS and rolling upgrades require independent evidence.
 
 A repeat of all 40 cases on the same binaries retained the metadata
 coordinator's `signed_recovery` measurements. Publication took 17.513 s

@@ -342,8 +342,8 @@ part of the second. Use the third to compare restore times across runs.
 The full cutover includes intentional failure and recovery exercises.
 
 Add `--embedded-library "$ANTFLY_LIBRARY"` with the path to the stripped
-native library to require eleven more SDK cases and record its digest.
-Expect 43 passes with signed recovery or 41 without. The twelve embedded
+native library to require thirteen more SDK cases and record its digest.
+Expect 45 passes with signed recovery or 43 without. The fourteen embedded
 cases, including the CLI archive restore, share strict loopback KMS checks.
 The fixture compares every KMS request with the proxy's negotiated group
 after shutdown. Each downgrade control must reach ClientHello and send
@@ -364,6 +364,8 @@ zero KMS requests to that endpoint.
   the source. Failed TLS checks and independently denied file and field keys
   must preserve the pending job and file digest. A separate recovery identity
   finishes publication and verifies nested field grants after cold reopen.
+  Two additional cases use pinned v0.3.10 document and relational exports
+  and check the extra file key used to encrypt the private import.
 - Managed file tests interrupt rewrap before copying, after staging and
   after publication, and exercise staged cancellation. A separate writer
   checks the fence. After rotation the recovery identity can read the

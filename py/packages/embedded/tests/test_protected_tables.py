@@ -506,8 +506,7 @@ def _column_schemas():
     return plain, roles, schema
 
 
-@pytest.mark.parametrize("phase", ["import", "copy", "cancel"])
-def test_released_portable_column_interruption(require_native, tmp_path, phase):
+def released_column_export(tmp_path):
     # v0.3.10 Darwin arm64 CLI 158465942293. Reproduce with lite init,
     # lite schema set (_column_schemas()[0]), one lite batch containing
     # the rows below (notes as Base64), then lite check and lite export.
@@ -516,6 +515,12 @@ def test_released_portable_column_interruption(require_native, tmp_path, phase):
     source = tmp_path / "released.afb"
     source.write_bytes(gzip.decompress(archive.read_bytes()))
     assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+    return source, digest
+
+
+@pytest.mark.parametrize("phase", ["import", "copy", "cancel"])
+def test_released_portable_column_interruption(require_native, tmp_path, phase):
+    source, digest = released_column_export(tmp_path)
     secret, options, _ = _migration_config(tmp_path)
     _, roles, schema = _column_schemas()
     path = tmp_path / "main"

@@ -28,7 +28,14 @@ from pathlib import Path
 import pytest
 from kms_fixture import BACKUP, RECOVERY, WRITER, kms_server
 from test_file_encryption import write_ring
-from test_protected_tables import _migration_config, _proof, _signed_table_schema
+from test_protected_tables import (
+    _column_schemas,
+    _migration_config,
+    _proof,
+    _signed_table_schema,
+    released_column_export,
+    released_field_export,
+)
 
 import antfly_embedded as af
 
@@ -517,9 +524,7 @@ def test_sdk_strict_pq_field_rewrap_revocation(require_native, tmp_path, kms, mo
 @pytest.mark.parametrize("kms", ["strict_pq"], indirect=True)
 @pytest.mark.parametrize("installed", [False, True], ids=["staged", "installed"])
 def test_sdk_strict_pq_resume_plaintext_migration(require_native, tmp_path, kms, monkeypatch, installed):
-    ring, calls, denied, _, _, recovery_env = kms
     secret, options, schema = _migration_config(tmp_path)
-    options.update(file_keyring=str(ring("file", BACKUP)), field_keyring=str(ring("fields", RECOVERY)))
     schema["managed_encryption"] = {
         "fields": ["patient.notes", "patient.diagnosis"],
         "read_role": "reader",
@@ -533,16 +538,74 @@ def test_sdk_strict_pq_resume_plaintext_migration(require_native, tmp_path, kms,
     }
     with af.create(source, storage=af.Storage.LITE) as writer:
         writer.batch_json({"inserts": rows})
+    _resume_migration(kms, monkeypatch, path, source, secret, options, schema, len(rows), installed)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        notes = _proof(secret, policy, ["reader", "notes"], "read", relational=False)
+        full = _proof(secret, policy, ["reader", "notes", "diagnosis"], "read", relational=False)
+        for key in ("0", str(len(rows) // 2), str(len(rows) - 1)):
+            expected = rows[key]["patient"]
+            visible = {"notes": expected["notes"], "visits": expected["visits"]}
+            assert table.get(notes, key, decrypt=True) == ({"patient": visible}, None)
+            assert table.get(full, key, decrypt=True) == (rows[key], None)
+
+
+@pytest.mark.parametrize("kms", ["strict_pq"], indirect=True)
+@pytest.mark.parametrize("relational", [False, True], ids=["document", "relational"])
+def test_sdk_strict_pq_resume_released_migration(require_native, tmp_path, kms, monkeypatch, relational):
+    secret, options, schema = _migration_config(tmp_path)
+    path = tmp_path / "managed"
+    if relational:
+        source, digest = released_column_export(tmp_path)
+        _, roles, schema = _column_schemas()
+    else:
+        archive, digest = released_field_export()
+        source = tmp_path / "released.afb"
+        shutil.copyfile(archive, source)
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+    _resume_migration(
+        kms, monkeypatch, path, source, secret, options, schema, 1025 if relational else 1, installed=relational
+    )
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        if not relational:
+            read = _proof(secret, policy, ["reader"], "read", relational=False)
+            decrypt = _proof(secret, policy, ["reader", "decryptor"], "read", relational=False)
+            assert table.get(read, "a") == ({"count": 1}, None)
+            assert table.get(decrypt, "a", decrypt=True) == ({"count": 1, "notes": "released-test-value"}, None)
+            return
+        assert policy["index_read_roles"] == schema["managed_encryption"]["index_read_roles"]
+        read = _proof(secret, policy, roles[:1], "read", relational=True)
+        indexed = _proof(secret, policy, [roles[0], "4" * 32], "read", relational=True)
+        decrypt = _proof(secret, policy, [roles[0], roles[2]], "read", relational=True)
+        for i in (0, 255, 256, 1024):
+            key = f"row-{i:05d}"
+            private = b"binary-private-legacy-\x00\xff" + i.to_bytes(4, "little") + b"x" * 1024
+            assert table.get(read, key) == ({"visits": i}, None)
+            assert table.select(indexed, "SELECT visits FROM reports WHERE visits = $1", [i])["rows"] == [[str(i)]]
+            assert table.get(decrypt, key, decrypt=True) == ({"visits": i}, private)
+
+
+def _resume_migration(kms, monkeypatch, path, source, secret, options, schema, row_count, installed):
+    ring, calls, denied, _, _, recovery_env = kms
+    options.update(file_keyring=str(ring("file", BACKUP)), field_keyring=str(ring("fields", RECOVERY)))
     request = dict(
         source=str(source), source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(), operator_secret=secret
     )
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         receipt = db.migrate_plaintext_table("reports", schema, stage_only=True, **request)
-        assert receipt["rows"] == len(rows)
+        assert receipt["rows"] == row_count
         (job,) = db.pending_plaintext_migrations(operator_secret=secret)
         # Bound migration and job inspection separately from file inventory.
-        assert len(calls) <= 10
+        # A portable export needs an additional encrypted import file.
+        portable = source.suffix == ".afb"
+        assert calls.count(("TrentService.Encrypt", BACKUP)) == 1 + int(portable)
+        assert len(calls) <= 10 + int(portable)
         inventory = db.protected_table("reports").file_inventory(operator_secret=secret)
     source.unlink()
     _use_recovery_identity(monkeypatch, recovery_env)
@@ -577,17 +640,6 @@ def test_sdk_strict_pq_resume_plaintext_migration(require_native, tmp_path, kms,
         assert db.pending_plaintext_migrations(operator_secret=secret) == []
     assert len(calls) - before <= 3
     assert set(calls[before:]) == {("TrentService.Decrypt", key) for key in (BACKUP, RECOVERY)}
-    with af.open(path, storage=af.Storage.DIRECTORY) as db:
-        db.configure_protected_tables(options, signing_secret=secret)
-        table = db.protected_table("reports")
-        policy = table.policy()["policy"]
-        notes = _proof(secret, policy, ["reader", "notes"], "read", relational=False)
-        full = _proof(secret, policy, ["reader", "notes", "diagnosis"], "read", relational=False)
-        for key in ("0", str(len(rows) // 2), str(len(rows) - 1)):
-            expected = rows[key]["patient"]
-            visible = {"notes": expected["notes"], "visits": expected["visits"]}
-            assert table.get(notes, key, decrypt=True) == ({"patient": visible}, None)
-            assert table.get(full, key, decrypt=True) == (rows[key], None)
 
 
 @pytest.mark.parametrize("failure", ["before-copy", "staged", "cancel-staged", "published", "older-writer"])

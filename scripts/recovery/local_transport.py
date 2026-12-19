@@ -103,6 +103,10 @@ SDK_RECOVERY = {
             "staged-strict_pq",
             "installed-strict_pq",
         ),
+        "test_sdk_strict_pq_resume_released_migration": (
+            "document-strict_pq",
+            "relational-strict_pq",
+        ),
         "test_sdk_strict_pq_managed_rewrap": (
             "before-copy-strict_pq",
             "staged-strict_pq",
