@@ -315,14 +315,24 @@ def test_large_batch_repairs_a_lagging_cold_voter(three_by_three_backup_cluster)
         # must supply that marker when its donor is subsequently offline.
         for survivor in (donor, 0):
             cluster.restart_cold_majority(metadata=False, voters=(survivor, lagging))
-            assert_workload_state(
-                session,
-                cluster.data_api_urls[lagging],
-                table,
-                int(definition["table_id"]),
-                rows=rows,
-                timeout_s=60,
-            )
+            try:
+                assert_workload_state(
+                    session,
+                    cluster.data_api_urls[lagging],
+                    table,
+                    int(definition["table_id"]),
+                    rows=rows,
+                    timeout_s=60,
+                )
+            except AssertionError as exc:
+                # Preserve the first response. A second read could hide a
+                # barrier failure as the cold voter finishes applying.
+                exc.add_note(
+                    f"{cluster.backend} survivor={survivor} lagging={lagging} "
+                    f"marker_committed={'after' in rows}"
+                )
+                exc.add_note(cluster.debug_logs())
+                raise
             if survivor == donor:
                 marker = {"after": {"payload": "repaired"}}
                 receipt = backups._batch_cluster_docs_when_writable(
