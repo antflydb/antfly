@@ -197,6 +197,13 @@ pub fn stepOperands(comptime op: Op) []const []const u8 {
         .cacheAppendAttention => &.{"#6"},
         // length
         .cacheAttention => &.{"#4"},
+        // A view or copy of a cache's live rows: first row, row count.
+        .sliceRows2D => &.{ "#2", "#3" },
+        .copyRows2D => &.{ "#2", "#4" },
+        // rows_a: the rows already cached
+        .concatRows2D => &.{"#3"},
+        // enc_seq: the live key rows of a cached prefix
+        .crossAttention => &.{"#7"},
         // The step's cache row and the visible key range; the range's page
         // fields move once a page, by value.
         .pagedRelativeAttention => &.{ "attention.start", "range.visible_start", "range.visible_end" },

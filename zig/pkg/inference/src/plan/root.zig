@@ -358,6 +358,27 @@ fn tinyForward(cb: *const ops.ComputeBackend, a: std.mem.Allocator, input: []con
     return cb.toFloat32(again, a);
 }
 
+/// A projection of row `start` of the input: the row is a declared step
+/// operand of `sliceRows2D` (`traits.stepOperands`), every other scalar is
+/// the same at each step.
+fn stepForward(cb: *const ops.ComputeBackend, a: std.mem.Allocator, input: []const f32, start: usize) ![]f32 {
+    const whole = try cb.fromFloat32Shape(input, &.{ 3, 2 });
+    defer cb.free(whole);
+    const x = try cb.sliceRows2D(a, whole, start, 1, 2);
+    defer cb.free(x);
+    const weight = try cb.fromFloat32Shape(&.{ 1, -1, 0.5, -2, 0.25, 1, 0, 1 }, &.{ 4, 2 });
+    defer cb.free(weight);
+    const bias = try cb.fromFloat32Shape(&.{ 0.1, -0.2, 0.3, -0.4 }, &.{4});
+    defer cb.free(bias);
+    const hidden = try cb.linear(x, weight, bias, 1, 2, 4);
+    defer cb.free(hidden);
+    const active = try cb.relu(hidden);
+    defer cb.free(active);
+    const again = try cb.relu(active);
+    defer cb.free(again);
+    return cb.toFloat32(again, a);
+}
+
 test "plan compute matches eager execution and drops unread work" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);
@@ -1189,15 +1210,17 @@ test "plan compute relaunches static segments and not dynamic ones" {
     try std.testing.expect(Relaunching.relaunches >= 2);
     try std.testing.expect(Relaunching.recorded_inputs > 0);
     try std.testing.expectEqual(Relaunching.relaunches, plan.stats.relaunched);
-    // Under a dynamic scalar that its calls take (the row count), every
-    // segment records again.
+    // Under a dynamic scalar that a declared operand takes (the sliced
+    // row), every segment records again.
+    const row = try stepForward(&native.cb, a, &input, 2);
+    defer a.free(row);
     const before = Relaunching.relaunches;
     for (0..3) |_| {
         plan.beginDynamic(6, &.{2});
-        const out = try tinyForward(&cb, a, &input, true);
+        const out = try stepForward(&cb, a, &input, 2);
         defer a.free(out);
         try plan.end();
-        try std.testing.expectEqualSlices(f32, expected, out);
+        try std.testing.expectEqualSlices(f32, row, out);
     }
     try std.testing.expectEqual(before, Relaunching.relaunches);
 }
@@ -1207,8 +1230,6 @@ test "plan compute relaunches decode steps on a backend that runs them from devi
     var native = try TestBackend.init(a);
     defer native.deinit(a);
     const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
-    const expected = try tinyForward(&native.cb, a, &input, true);
-    defer a.free(expected);
     var vtable: ops.ComputeBackend.VTable = undefined;
     const capable = Capable.backend(native.cb, &vtable);
     vtable.regions.plan_segment = .{
@@ -1216,7 +1237,7 @@ test "plan compute relaunches decode steps on a backend that runs them from devi
         .submit = Relaunching.submit,
         .cancel = Relaunching.cancel,
         .relaunch = Relaunching.relaunch,
-        .step_ops = &.{"linear"},
+        .step_ops = &.{"sliceRows2D"},
     };
     Relaunching.cb = native.cb;
     Relaunching.relaunches = 0;
@@ -1225,14 +1246,16 @@ test "plan compute relaunches decode steps on a backend that runs them from devi
     const plan = try PlanCompute.create(a, capable, .{ .frames = true, .fuse = false });
     defer plan.destroy();
     const cb = plan.backend();
-    // The row count (2) is the step's position: `linear` is a step entry,
-    // so the segment is relaunched, and told which step it is.
+    // The sliced row (2) is the step's position: `sliceRows2D` is a step
+    // entry, so the segment is relaunched, and told which step it is.
+    const row = try stepForward(&native.cb, a, &input, 2);
+    defer a.free(row);
     for (0..4) |step| {
         plan.beginStep(6, 2, 40 + step);
-        const out = try tinyForward(&cb, a, &input, true);
+        const out = try stepForward(&cb, a, &input, 2);
         defer a.free(out);
         try plan.end();
-        try std.testing.expectEqualSlices(f32, expected, out);
+        try std.testing.expectEqualSlices(f32, row, out);
     }
     try std.testing.expect(Relaunching.relaunches >= 2);
     try std.testing.expectEqual(ops.ComputeBackend.PlanStep{ .position = 2, .length = 43 }, Relaunching.last_step.?);
@@ -1240,10 +1263,10 @@ test "plan compute relaunches decode steps on a backend that runs them from devi
     const before = Relaunching.relaunches;
     for (0..3) |_| {
         plan.beginDynamic(7, &.{2});
-        const out = try tinyForward(&cb, a, &input, true);
+        const out = try stepForward(&cb, a, &input, 2);
         defer a.free(out);
         try plan.end();
-        try std.testing.expectEqualSlices(f32, expected, out);
+        try std.testing.expectEqualSlices(f32, row, out);
     }
     try std.testing.expectEqual(before, Relaunching.relaunches);
 }
@@ -1295,7 +1318,7 @@ test "plan compute keys a relaunchable frame by the host data its calls took" {
     try std.testing.expect(Relaunching.relaunches >= 3);
 }
 
-test "plan compute takes dynamic slots from the guide once a forward is recorded" {
+test "plan compute binds dynamic scalars to declared operands only" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);
     defer native.deinit(a);
@@ -1305,9 +1328,11 @@ test "plan compute takes dynamic slots from the guide once a forward is recorded
     const plan = try PlanCompute.create(a, native.cb, .{});
     defer plan.destroy();
     const cb = plan.backend();
-    // `linear` takes 2, 3 and 4 as plain operands. Recorded where none is
-    // the dynamic value, the forward stays guided where one equals it.
-    for ([_]u64{ 10, 2, 3, 4, 11 }) |dynamic| {
+    // `linear` takes 2, 3 and 4 as plain operands and declares none as a
+    // step operand: whichever of them a dynamic scalar equals, and in
+    // whichever forward the plan is recorded, every later forward is
+    // guided.
+    for ([_]u64{ 2, 10, 3, 4, 11 }) |dynamic| {
         plan.beginDynamic(9, &.{dynamic});
         const out = try tinyForward(&cb, a, &input, false);
         defer a.free(out);
@@ -1315,14 +1340,24 @@ test "plan compute takes dynamic slots from the guide once a forward is recorded
         try std.testing.expectEqualSlices(f32, expected, out);
     }
     try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
-    // Recorded where one does, the next forward records it again, once.
-    for ([_]u64{ 2, 10, 3, 4, 11 }) |dynamic| {
-        plan.beginDynamic(10, &.{dynamic});
-        const out = try tinyForward(&cb, a, &input, false);
+    // A declared operand that follows the dynamic scalar stays guided as
+    // both move; one that stops following it is a different call.
+    var want: [3][]f32 = undefined;
+    for (&want, 0..) |*slot, start| slot.* = try stepForward(&native.cb, a, &input, start);
+    defer for (want) |slot| a.free(slot);
+    for ([_]usize{ 0, 2, 1, 2 }) |start| {
+        plan.beginDynamic(10, &.{start});
+        const out = try stepForward(&cb, a, &input, start);
         defer a.free(out);
         try plan.end();
-        try std.testing.expectEqualSlices(f32, expected, out);
+        try std.testing.expectEqualSlices(f32, want[start], out);
     }
+    try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
+    plan.beginDynamic(10, &.{7});
+    const out = try stepForward(&cb, a, &input, 2);
+    defer a.free(out);
+    try plan.end();
+    try std.testing.expectEqualSlices(f32, want[2], out);
     try std.testing.expectEqual(@as(u64, 1), plan.stats.divergences);
 }
 
