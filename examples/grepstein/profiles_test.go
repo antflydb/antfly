@@ -269,6 +269,9 @@ func TestImageProfileNativeGrounding(t *testing.T) {
 		text  string
 		valid bool
 	}{
+		{"![image](0,12,825,950) Disk\n![footer](892,968,992,989)\tAB123456", true},
+		{"![image](1,2,3,4)body", false},
+		{"![image](1,2,3,4) ![text](0,1,2,3) other", false},
 		{imageFixtureGrounding, true}, {"unstructured description", false},
 		{"![image](0,0,1001,1000)\nDescription", false},
 		{"![image](10,0,1,1000)\nDescription", false},
@@ -370,5 +373,22 @@ func TestQualificationDispatchUsesSavedProfile(t *testing.T) {
 				t.Fatalf("profile %s: q=%+v err=%v", name, q, err)
 			}
 		})
+	}
+}
+
+func TestCandidateEvidence(t *testing.T) {
+	const id = "doj-03:EFTA00004898.pdf:p0000026"
+	for _, tc := range []struct {
+		text string
+		ok   bool
+	}{
+		{"heading\nEFTA00004931", true}, {"EFTA0004931", false}, {"EFTA000049310", false}, {"EFT A00004931", false}, {"<FiGuRe>description</figure> EFTA00004931", false}, {"", false},
+	} {
+		if err := candidateEvidence(id, 9, tc.text); (err == nil) != tc.ok {
+			t.Errorf("%q: %v", tc.text, err)
+		}
+	}
+	if err := candidateEvidence("ordinary", 1, ""); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -486,6 +486,13 @@ retries. Pages that still truncate at the allowed ceiling require inspection and
 an explicitly qualified extraction strategy; never discard their warnings or
 mark them repaired merely because a manifest exists.
 
+Before attaching or promoting a candidate, Grepstein checks the literal
+page text for generated figure markup and verifies the expected EFTA stamp
+on each numbered DOJ page. The window start plus the unit offset identifies
+the original page. An ID mismatch blocks qualification. Compare the source
+page and its extraction before retrying or reviewing it. These checks
+leave the original v1 rollback path available.
+
 For a targeted retry of a sparse PDF, set `execution.max_ocr_recovery_regions`
 on its extraction artifact to a number from 1 to 8. After a pinned reader
 reports `ReadOutputTruncated` or `DocumentUnresolved`, Antfly can make up to that many additional

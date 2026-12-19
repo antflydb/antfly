@@ -549,6 +549,9 @@ func validateCandidatePDF(raw []byte, record corpusRecord) error {
 	if !okFirst || !okLast || first < 1 || first != float64(int(first)) || last-first+1 != float64(m.Count) {
 		return fmt.Errorf("%s: candidate PDF page count differs from publication", record.ID)
 	}
+	if parts := stampedWindow.FindStringSubmatch(record.ID); parts != nil && parts[2] != fmt.Sprintf("%07d", int(first)) {
+		return fmt.Errorf("%s: PDF window start differs from publication", record.ID)
+	}
 	if *m.Incomplete != 0 || m.Retryable == nil || *m.Retryable != 0 {
 		return fmt.Errorf("%s: incomplete candidate PDF", record.ID)
 	}

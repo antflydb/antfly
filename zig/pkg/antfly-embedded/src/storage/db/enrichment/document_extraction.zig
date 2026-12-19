@@ -1581,10 +1581,12 @@ pub fn pageQuality(u: Unit) PageQuality {
         return .{};
     }
     if (u.ocr_output_quality == null) return .{};
+    if (std.mem.indexOf(u8, u.ocr_output_quality.?, "\"native_stamp_conflict\":true") != null) return .{ .status = .needs_review, .reasons = &.{"identifier_disagreement"} };
     if (std.mem.endsWith(u8, u.extraction_warning orelse "", ";quality_retry=identifier_disagreement")) return .{ .status = .needs_review, .reasons = &.{"identifier_disagreement"} };
     const warning = u.extraction_warning orelse "";
     const prior = beforeRetry(warning);
     if (std.mem.endsWith(u8, prior, ";barcode_disagreement")) return .{ .status = .needs_review, .reasons = &.{"identifier_disagreement"} };
+    if (std.mem.indexOf(u8, u.ocr_output_quality.?, "\"generated_figure\":true") != null) return .{ .status = .needs_review, .reasons = &.{ "uncovered_text_regions", "generated_figure" } };
     if (std.mem.eql(u8, u.method, "ocr_photo_candidate")) return .{ .status = .needs_review, .reasons = &.{"uncovered_text_regions"} };
     if (hasMissingContactLabels(u)) return .{ .status = .needs_review, .reasons = &.{ "uncovered_text_regions", "missing_contact_labels" } };
     const visual = if (u.native_text_diagnostics) |d| d.has_nontext_visual else std.mem.eql(u8, u.unit_type, "image");
