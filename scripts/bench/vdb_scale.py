@@ -894,6 +894,9 @@ POLICY_FLAGS = {
     "capture": ("CHECKPOINT_DURING_CAPTURE",),
     "replay_handoff": ("CHECKPOINT_DURING_CAPTURE", "DENSE_CHECKPOINT_YIELD"),
     "headroom": ("REPLAY_HEADROOM",),
+    "legacy_checkpoint": (),
+    "adaptive_checkpoint": ("ADAPTIVE_CHECKPOINT",),
+    "adaptive_isolated": ("ADAPTIVE_CHECKPOINT", "STORAGE_IO", "SCAN_ROTATION"),
     "broad": ("BROAD_POSTING_REWRITE",),
     "coalesce_broad": ("BROAD_POSTING_REWRITE", "COALESCE_BROAD"),
     "flat_base": ("BROAD_POSTING_REWRITE", "FLAT_BASE_REWRITE"),
@@ -1033,6 +1036,11 @@ POLICY_FLAGS["row_io"] = (*POLICY_FLAGS["row_edges"], "PATCH_WINDOW")
 
 
 def arm_args(arm):
+    if arm == "adaptive_protected":
+        return arm_args("adaptive_isolated") + [
+            "-e",
+            "ANTFLY_EXPERIMENT_HOT_POSTING_MIB=256",
+        ]
     if arm in EXACT_ARMS:
         args = ["-e", "ANTFLY_EXPERIMENT_VECTOR_READ_PROFILE=1"]
         if arm == "exact_cached":
@@ -1051,11 +1059,25 @@ def arm_args(arm):
     if arm == "shipping":
         return []
     if arm in POLICY_FLAGS:
-        return [
-            arg
-            for flag in POLICY_FLAGS[arm]
-            for arg in ("-e", f"ANTFLY_EXPERIMENT_{flag}=1")
-        ]
+        # Keep the factorial controls independent after both switches default on.
+        counterpart = {
+            "BROAD_POSTING_REWRITE": "CHECKPOINT_PAGE_PLAN",
+            "CHECKPOINT_PAGE_PLAN": "BROAD_POSTING_REWRITE",
+        }
+        if arm == "legacy_checkpoint":
+            return [
+                arg
+                for name in counterpart
+                for arg in ("-e", f"ANTFLY_EXPERIMENT_{name}=0")
+            ]
+        flags = POLICY_FLAGS[arm]
+        args = []
+        for flag in flags:
+            args.extend(["-e", f"ANTFLY_EXPERIMENT_{flag}=1"])
+            other = counterpart.get(flag)
+            if other and other not in flags:
+                args.extend(["-e", f"ANTFLY_EXPERIMENT_{other}=0"])
+        return args
     if arm not in ("candidate", "incremental"):
         raise ValueError("unknown benchmark arm")
     flags = FLAGS + (INCREMENTAL if arm == "incremental" else ())
@@ -1627,6 +1649,10 @@ def prefix_questions(questions, data, rows, manifest, *, replay_probe=False):
 def run(a):
     import httpx
 
+    track = getattr(a, "posting_lifecycle", False)
+    if track:
+        import vdb_retirement as retirement
+
     root = a.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
     name = "af-scale-" + hashlib.sha256(str(root).encode()).hexdigest()[:12]
@@ -1688,6 +1714,11 @@ def run(a):
         "seed_sha256": digest(a.snapshot / "seed.json") if seed else None,
     }
 
+    if track:
+        receipt["posting_lifecycle"] = {
+            "probe_sha256": digest(Path(retirement.__file__)),
+            "samples": [],
+        }
     if trace_inserts:
         receipt.update(diagnostic_only=True, trace_inserts=trace_inserts)
     if replay_probe:
@@ -1955,6 +1986,13 @@ def run(a):
             if worker.done():
                 worker.result()
                 raise RuntimeError("serving ended during ingestion")
+            if track:
+                lifecycle["samples"].append(
+                    {
+                        "elapsed_s": clock() - origin,
+                        "files": retirement.inventory(run_cmd, name),
+                    }
+                )
             completed = samples[sample_cursor:]
             sample_cursor += len(completed)
             rec["serving_completed"] = {
@@ -2238,6 +2276,9 @@ def run(a):
             stop()
             return
         target_before_batch = status("replacement").get("dense_replay_target_sequence")
+        if track:
+            lifecycle = receipt["posting_lifecycle"]
+            lifecycle["initial"] = retirement.inventory(run_cmd, name)
         receipt["baseline"] = sample()
         if getattr(a, "async_witness", False):
             witness_lane = WitnessLane()
@@ -2352,6 +2393,17 @@ def run(a):
         )
         # Shutdown/restart destroys the cgroup. Account for work during
         # warm serving and recall before those counters are lost.
+        if track:
+            retirement.observe_lifecycle(
+                lambda: replacement_boundary(status("replacement"), a.rows),
+                lambda: retirement.inventory(run_cmd, name),
+                lambda i: search("replacement", q[i][0]),
+                sample,
+                device_difference,
+                save,
+                lifecycle,
+                digest=ranking_digest,
+            )
         validation_start = clock()
         receipt["warm_after"] = warm()
         receipt["serving_status"] = status("serve")
@@ -2363,6 +2415,8 @@ def run(a):
                 root / "validation.jsonl",
                 sample=sample if profile_scans else None,
             )
+            if track:
+                retirement.check_validation(lifecycle, before)
             receipt.update(recall)
             receipt["replacement_warm"] = replacement_warm(
                 q,
@@ -2372,6 +2426,8 @@ def run(a):
                 a.rows,
                 sample=sample if profile_scans else None,
             )
+        if track:
+            lifecycle["pre_restart"] = retirement.inventory(run_cmd, name)
         receipt["after_validation"] = sample()
         receipt["validation_s"] = clock() - validation_start
         if disk:
@@ -2471,6 +2527,8 @@ def run(a):
         if native:
             restart["native_through_search"] = through_search
         restart["search_sample_s"] = clock() - t
+        if track:
+            lifecycle["post_restart"] = retirement.inventory(run_cmd, name)
         audit = getattr(a, "recovery_audit", "sample")
         if audit != "sample":
             save()
@@ -2506,6 +2564,7 @@ def run(a):
             receipt["probe_finished"] = True
         receipt["verified"] = (
             not replay_probe
+            and (not track or not lifecycle["changed"])
             and not receipt["errors"]
             and not receipt["skips"]
             and receipt["arrivals"] > 0
@@ -2567,6 +2626,7 @@ def parse_args(argv=None):
             "candidate",
             "incremental",
             *POLICY_FLAGS,
+            "adaptive_protected",
             *PROTECTED_ARMS,
             *REFILL_ARMS,
             *EXACT_ARMS,
@@ -2577,6 +2637,11 @@ def parse_args(argv=None):
         "--native-macos",
         action="store_true",
         help="Run an uncapped native standalone process on loopback using fresh local storage.",
+    )
+    p.add_argument(
+        "--posting-lifecycle",
+        action="store_true",
+        help="Observe bounded checkpoint retirement before validation on Linux",
     )
     p.add_argument("--rows", type=int, default=N)
     p.add_argument("--preload", type=int, default=65536)
@@ -2633,6 +2698,16 @@ def parse_args(argv=None):
         help="Short replay only. Suppress intermediate replacement witnesses during catch-up.",
     )
     a = p.parse_args(argv)
+    if a.posting_lifecycle and (
+        not a.snapshot
+        or a.replay_probe
+        or a.scan_interference
+        or a.skip_effort_sweep
+        or a.trace_inserts is not None
+    ):
+        p.error(
+            "posting lifecycle requires a seeded prefix comparison with restart rankings"
+        )
     if a.read_iops is not None and not a.read_iops_device:
         p.error("--read-iops requires --read-iops-device")
     if a.native_macos and (

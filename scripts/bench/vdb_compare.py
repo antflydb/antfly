@@ -5645,6 +5645,11 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
     reference_audit = recovery_evidence(base)
     for receipt, _ in receipts.values():
         check(
+            receipt.get("posting_lifecycle", {}).get("probe_sha256")
+            == base.get("posting_lifecycle", {}).get("probe_sha256"),
+            "unmatched posting lifecycle",
+        )
+        check(
             receipt.get("audit_mode", "sample") == base.get("audit_mode", "sample"),
             "unmatched recovery audits",
         )
