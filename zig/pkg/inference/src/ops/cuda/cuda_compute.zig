@@ -45842,13 +45842,14 @@ test "CUDA grouped projection outputs retire optional declines and every partial
         fn spanDecline(a: std.mem.Allocator) !void {
             var self = init(a);
             defer std.debug.assert(live == 0 and self.ctx.device_allocations.snapshot().live == 0);
-            var input_shape = [_]i64{ 1, 256 };
+            // Two rows: one row declines before allocating.
+            var input_shape = [_]i64{ 2, 256 };
             var weight_shape = [_]i64{ 256, 256 };
             var bias_shape = [_]i64{256};
-            var input = CudaTensor{ .buffer = .{ .ptr = 4096, .len = 1024 }, .shape = &input_shape, .elem_count = 256, .dtype = .f32 };
+            var input = CudaTensor{ .buffer = .{ .ptr = 4096, .len = 2048 }, .shape = &input_shape, .elem_count = 512, .dtype = .f32 };
             var weight = CudaTensor{ .buffer = .{ .ptr = 8192, .len = 36864 }, .shape = &weight_shape, .elem_count = 65536, .dtype = .f32, .quant_type = .{ .known = .Q4_K } };
             var bias = CudaTensor{ .buffer = .{ .ptr = 16384, .len = 1024 }, .shape = &bias_shape, .elem_count = 256, .dtype = .f32 };
-            try std.testing.expectEqual(@as(?ops.LinearPairResult, null), try linearPairSpanQ4(&self, &input, null, &weight, &bias, &weight, &bias, 1, 256, 256, .shared));
+            try std.testing.expectEqual(@as(?ops.LinearPairResult, null), try linearPairSpanQ4(&self, &input, null, &weight, &bias, &weight, &bias, 2, 256, 256, .shared));
             try std.testing.expectEqual(@as(usize, 2), allocated);
             try std.testing.expectEqual(@as(usize, 0), live);
         }
