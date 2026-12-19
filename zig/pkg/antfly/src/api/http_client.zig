@@ -2020,7 +2020,7 @@ pub const ApiHttpClient = struct {
         switch (resp.status) {
             200 => try requirePrivacyAck(resp, try privacyVersionFromBody(self.alloc, body)),
             400 => return remotePreflightError(resp.body),
-            408 => return error.Timeout,
+            408, 504 => return error.Timeout,
             409 => return remoteGroupConflictError(resp.body),
             422 => {
                 if (std.mem.eql(u8, resp.body, "ValueSearchLimitExceeded")) return error.ValueSearchLimitExceeded;
@@ -2094,7 +2094,7 @@ pub const ApiHttpClient = struct {
         defer resp.deinit(self.alloc);
         switch (resp.status) {
             200 => try requirePrivacyAck(resp, try privacyVersionFromBody(self.alloc, body)),
-            408 => return error.Timeout,
+            408, 504 => return error.Timeout,
             400 => return remotePreflightError(resp.body),
             404 => return remotePreflightError(resp.body),
             409 => return remotePreflightError(resp.body),
@@ -2554,7 +2554,7 @@ pub const ApiHttpClient = struct {
         switch (resp.status) {
             200 => {},
             400 => return error.InvalidGraphExpandWireRequest,
-            408 => return error.Timeout,
+            408, 504 => return error.Timeout,
             404 => return error.UnknownGroup,
             409 => return remoteGroupConflictError(resp.body),
             503 => return remoteStorageReadUnavailableError(resp.body),
@@ -2605,7 +2605,7 @@ pub const ApiHttpClient = struct {
         switch (resp.status) {
             200 => {},
             400 => return error.InvalidGraphHydrateWireRequest,
-            408 => return error.Timeout,
+            408, 504 => return error.Timeout,
             404 => return error.UnknownGroup,
             409 => return remoteGroupConflictError(resp.body),
             503 => return remoteStorageReadUnavailableError(resp.body),
@@ -2656,7 +2656,7 @@ pub const ApiHttpClient = struct {
         switch (resp.status) {
             200 => {},
             400 => return error.InvalidGraphEdgesWireRequest,
-            408 => return error.Timeout,
+            408, 504 => return error.Timeout,
             404 => return error.UnknownGroup,
             409 => return remoteGroupConflictError(resp.body),
             422 => return remoteGraphEdgesError(resp.body),
@@ -2698,7 +2698,7 @@ pub const ApiHttpClient = struct {
         switch (resp.status) {
             200 => {},
             400 => return error.InvalidGraphEdgesWireRequest,
-            408 => return error.Timeout,
+            408, 504 => return error.Timeout,
             404 => return error.GraphEdgesBatchUnsupported,
             409 => return remoteGroupConflictError(resp.body),
             422 => return remoteGraphEdgesError(resp.body),
@@ -6519,6 +6519,7 @@ fn remotePublicBatchError(alloc: std.mem.Allocator, status: u16, body: []const u
 }
 
 fn remoteStorageReadUnavailableError(body: []const u8) anyerror {
+    if (std.mem.eql(u8, body, "temporarily unavailable")) return error.StorageReadTemporarilyUnavailable;
     if (std.mem.eql(u8, body, "EnrichmentRetryInProgress")) return error.EnrichmentRetryInProgress;
     if (std.mem.eql(u8, body, "CapacityUnavailable")) return error.CapacityUnavailable;
     if (std.mem.eql(u8, body, "IndexRebuilding")) return error.IndexRebuilding;
@@ -6995,6 +6996,7 @@ fn consumerTests() type {
                 error.GroupLeaderUnavailable,
                 remoteStorageReadUnavailableError("group leader unavailable"),
             );
+            try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, remoteStorageReadUnavailableError("temporarily unavailable"));
             try std.testing.expectEqual(error.EnrichmentRetryInProgress, remoteStorageReadUnavailableError("EnrichmentRetryInProgress"));
             try std.testing.expectEqual(error.UnexpectedHttpStatus, remoteStorageReadUnavailableError("unrecognized failure"));
             const Stream = struct {
