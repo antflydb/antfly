@@ -1371,19 +1371,39 @@ def recovery_json_sha256(value):
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+def read_managed_proof(path):
+    with Path(path).open("rb") as stream:
+        proof = stream.read(64 * 1024 + 1)
+    if not proof or len(proof) > 64 * 1024:
+        raise ValueError("invalid managed recovery proof")
+    return proof
+
+
+def check_public_projection(table, proof, probe):
+    visible, hidden = table.get(proof, probe["key"])
+    if hidden is not None or recovery_json_sha256(visible) != probe["public_sha256"]:
+        raise ValueError("recovered public projection differs from expected digest")
+
+
 def check_managed_recovery_rows(db, probes):
     for probe in probes:
         table = db.protected_table(probe["table"])
-        with Path(probe["proof_file"]).open("rb") as stream:
-            proof = stream.read(64 * 1024 + 1)
-        if not proof or len(proof) > 64 * 1024:
-            raise ValueError("invalid managed recovery proof")
-        visible, hidden = table.get(proof, probe["key"])
-        if (
-            hidden is not None
-            or recovery_json_sha256(visible) != probe["public_sha256"]
-        ):
-            raise ValueError("recovered public projection differs from expected digest")
+        proof = read_managed_proof(probe["proof_file"])
+        if "public_proof_file" in probe:
+            from antfly_embedded.errors import InvalidArgumentError
+
+            public = read_managed_proof(probe["public_proof_file"])
+            if public == proof:
+                raise ValueError("expected independent public and decrypt proofs")
+            check_public_projection(table, public, probe)
+            try:
+                table.get(public, probe["key"], decrypt=True)
+            except InvalidArgumentError:
+                # A failed read with an expired proof cannot establish denial.
+                check_public_projection(table, public, probe)
+            else:
+                raise ValueError("public recovery grant allowed decryption")
+        check_public_projection(table, proof, probe)
         expected_columns = probe["private_columns_sha256"]
         if expected_columns is None:
             decrypted, private = table.get(proof, probe["key"], decrypt=True)

@@ -326,7 +326,7 @@ def load_managed_recovery_checks(path, observed):
         <= config.keys()
         <= {"version", "tables", "ordinary_tables", "probes"}
         or type(config["version"]) is not int
-        or config["version"] != 1
+        or config["version"] not in (1, 2)
         or not isinstance(config["probes"], list)
     ):
         raise VerificationError("invalid managed recovery checks")
@@ -340,6 +340,10 @@ def load_managed_recovery_checks(path, observed):
         "decrypted_json_sha256",
         "private_columns_sha256",
     }
+    proof_fields = ["proof_file"]
+    if config["version"] == 2:
+        required.add("public_proof_file")
+        proof_fields.append("public_proof_file")
     for probe in config["probes"]:
         if (
             not isinstance(probe, dict)
@@ -347,7 +351,7 @@ def load_managed_recovery_checks(path, observed):
             or probe["table"] not in tables
             or any(
                 not isinstance(probe[field], str) or not probe[field]
-                for field in ("key", "proof_file")
+                for field in ("key", *proof_fields)
             )
             or any(
                 not isinstance(probe[field], str)
@@ -368,13 +372,19 @@ def load_managed_recovery_checks(path, observed):
             )
         ):
             raise VerificationError("invalid protected column digests")
-        identity = (probe["table"], probe["key"], probe["proof_file"])
+        generations = []
+        for field in proof_fields:
+            proof = path.parent / probe[field]
+            observation = recovery_generation(proof)
+            observed.append(observation)
+            generations.append(observation[1])
+            probe[field] = str(proof)
+        if len(set(generations)) != len(generations):
+            raise VerificationError("expected independent public and decrypt proofs")
+        identity = (probe["table"], probe["key"], tuple(generations))
         if identity in covered:
             raise VerificationError("duplicate managed recovery probe")
         covered.add(identity)
-        proof = path.parent / probe["proof_file"]
-        observed.append(recovery_generation(proof))
-        probe["proof_file"] = str(proof)
     if {table for table, _, _ in covered} != set(tables):
         raise VerificationError("expected a recovery probe for each managed table")
     return config, hashlib.sha256(raw).hexdigest()

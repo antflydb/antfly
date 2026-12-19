@@ -13736,6 +13736,17 @@ and the stripped CLI and SDK blocked retirement of a retained field key.
 It also rejected a mismatched protected column digest. Hosted recovery
 and provider identity checks remain open.
 
+[Version 2 managed recovery checks](../docs/reference/s3-storage.md#recovering-managed-rows-from-a-retained-s3-archive)
+require a separate public-only grant for every probe. The cold reader
+checks the same redacted projection before and after the expected decrypt
+denial. It then validates the authorized private values. A fleet plan pins
+the checks digest, so using the old single-proof format changes the pin.
+The packaged local drill with CLI `341c4bc308bb` and SDK `3ddd6ab1632e`
+verified a nested document and two binary columns through local and
+simulated S3 and GCS recovery. A second valid decrypt-capable grant passed
+as a version 1 reader and failed as the version 2 public reader for both
+table types. This checks the supplied grants at restore time only.
+
 For fleet plans 3–8, inventory audits of the same bucket must agree
 on the S3 owner, region and default key or the GCS project and default
 key. GCS reports must also agree on the bucket creation time and

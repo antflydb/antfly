@@ -5319,3 +5319,92 @@ def test_directory_source_artifact_binds_pages_and_envelope(
         assert component.key_reference == "wrapping"
         assert component.ciphers == {"aes256-gcm", "xchacha20-poly1305"}
         assert row["logical_bytes"] == logical and row["size_bytes"] == size
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_managed_probe_observes_each_proof_generation(tmp_path, version):
+    from recovery.drills import load_managed_recovery_checks
+
+    path = tmp_path / "checks.json"
+    probe = dict(
+        table="records",
+        key="row",
+        proof_file="decrypt",
+        public_sha256="ab" * 32,
+        decrypted_json_sha256="cd" * 32,
+        private_columns_sha256=None,
+    )
+    (tmp_path / "decrypt").write_bytes(b"decrypt grant")
+    if version == 2:
+        probe["public_proof_file"] = "public"
+        (tmp_path / "public").write_bytes(b"read grant")
+    path.write_text(
+        json.dumps(dict(version=version, tables=["records"], probes=[probe]))
+    )
+    observed = []
+    config, digest = load_managed_recovery_checks(path, observed)
+    assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert retention.current_generations(observed)
+    assert config["probes"][0]["proof_file"] == str(tmp_path / "decrypt")
+    if version == 2:
+        assert config["probes"][0]["public_proof_file"] == str(tmp_path / "public")
+    (tmp_path / ("public" if version == 2 else "decrypt")).write_bytes(b"new grant")
+    assert not retention.current_generations(observed)
+
+
+@pytest.mark.parametrize("change", ["missing", "null", "alias", "downgrade", "unknown"])
+def test_reject_ambiguous_managed_public_proof(tmp_path, change):
+    from recovery.drills import VerificationError, load_managed_recovery_checks
+
+    path = tmp_path / "checks.json"
+    probe = dict(
+        table="reports",
+        key="row",
+        proof_file="decrypt",
+        public_proof_file="public",
+        public_sha256="ab" * 32,
+        decrypted_json_sha256="cd" * 32,
+        private_columns_sha256={"notes": "ab" * 32},
+    )
+    (tmp_path / "decrypt").write_bytes(b"grant")
+    if change == "alias":
+        (tmp_path / "public").hardlink_to(tmp_path / "decrypt")
+    else:
+        (tmp_path / "public").write_bytes(b"public grant")
+    config = dict(version=2, tables=["reports"], probes=[probe])
+    if change == "missing":
+        del probe["public_proof_file"]
+    elif change == "null":
+        probe["public_proof_file"] = None
+    elif change == "downgrade":
+        config["version"] = 1
+    elif change == "unknown":
+        config["version"] = 3
+    path.write_text(json.dumps(config))
+    with pytest.raises(VerificationError):
+        load_managed_recovery_checks(path, [])
+
+
+def test_managed_checks_count_distinct_grant_pairs_once(tmp_path):
+    from recovery.drills import VerificationError, load_managed_recovery_checks
+
+    path = tmp_path / "checks.json"
+    for name in ("reader-a", "reader-b", "decrypt"):
+        (tmp_path / name).write_text(name)
+    probe = dict(
+        table="reports",
+        key="row",
+        proof_file="decrypt",
+        public_sha256="ab" * 32,
+        decrypted_json_sha256="cd" * 32,
+        private_columns_sha256=None,
+    )
+    probes = [dict(probe, public_proof_file=f"reader-{name}") for name in ("a", "b")]
+    config = dict(version=2, tables=["reports"], probes=probes)
+    path.write_text(json.dumps(config))
+    assert len(load_managed_recovery_checks(path, [])[0]["probes"]) == 2
+    (tmp_path / "same-reader").hardlink_to(tmp_path / "reader-a")
+    probes[1]["public_proof_file"] = "same-reader"
+    path.write_text(json.dumps(config))
+    with pytest.raises(VerificationError, match="duplicate"):
+        load_managed_recovery_checks(path, [])

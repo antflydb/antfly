@@ -1219,10 +1219,12 @@ as the Lite drill. For a managed embedded archive, supply a recovery
 directory keyring distinct from the archive keyring, historical table
 authority, and a trusted checks file. Install the matching
 `antfly_embedded` Python SDK and native library in the recovery workload.
-Use the [version 1 managed checks format](s3-storage.md#recovering-managed-rows-from-a-retained-s3-archive)
-shared with S3. Include every managed and ordinary table name and at least
-one authorized probe per managed table. Keep the operator secret and
-short-lived proofs in mounted files.
+Use the [version 2 managed checks format](s3-storage.md#recovering-managed-rows-from-a-retained-s3-archive)
+shared with S3 and local recovery. Include every managed and ordinary
+table name and at least one probe per managed table. Mount the operator
+secret, a public-only proof and a decrypt-capable proof in separate files.
+Pin the updated checks digest in the fleet plan. A version 1 receipt
+cannot satisfy that pin.
 
 ```sh
 python3 scripts/verify_gcs_backup_recovery.py \

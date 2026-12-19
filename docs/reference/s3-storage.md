@@ -382,13 +382,27 @@ python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile au
   --checks "$RECOVERY_CHECKS"
 ```
 
-Keep a trusted version 1 checks file with `version`, `tables` (managed
+Keep a trusted version 2 checks file with `version`, `tables` (managed
 table names), `ordinary_tables` (ordinary named tables, if present), and
 `probes`. Include a probe for each managed table. Each probe has `table`,
-`key`, `proof_file`, `public_sha256`, `decrypted_json_sha256`, and
-`private_columns_sha256`. The proof file contains the raw bytes of a
-short-lived read and decrypt proof issued by the enrolled authority.
-Its path can be relative to the checks file. Provide the expected digests
+`key`, `proof_file`, `public_proof_file`, `public_sha256`,
+`decrypted_json_sha256`, and `private_columns_sha256`.
+
+Mount two separate files containing short-lived raw proofs issued by the
+enrolled authority. Paths can be relative to the checks file.
+
+- `proof_file` authorizes the public read and the expected decrypted values.
+- `public_proof_file` authorizes the same public projection with no decrypt
+  permission. The worker requires a successful public read, denial of an
+  explicit decrypt request, and a second successful public read. An expired
+  proof, missing row or service failure cannot establish access denial.
+
+Version 1 checks remain readable and omit `public_proof_file`. They only
+check redaction and authorized reads with the decrypt-capable grant. Pin
+the SHA-256 of the version 2 checks file in the recovery plan to require the
+separate public access test. Each distinct pair tested on a row contributes one probe.
+
+Provide the expected digests
 independently of the downloaded archive. Hash JSON encoded as UTF-8 with
 sorted keys, ASCII escaping, and no whitespace between tokens. Set
 `private_columns_sha256` to null for a document, or to an object mapping

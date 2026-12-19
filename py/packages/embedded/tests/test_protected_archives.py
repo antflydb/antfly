@@ -532,7 +532,7 @@ def _drill_pinned_managed_rows(
 
     ciphertext = archive.read_bytes()
     checks_path = archive.parent / "managed-recovery-checks.json"
-    checks = {"version": 1, "tables": list(probes), "ordinary_tables": ["ordinary"], "probes": []}
+    checks = {"version": 2, "tables": list(probes), "ordinary_tables": ["ordinary"], "probes": []}
     secret = operator.read_bytes()
     for table, (policy, roles, public, decrypted, private) in probes.items():
         proof_file = archive.parent / f"{table}.proof"
@@ -541,11 +541,15 @@ def _drill_pinned_managed_rows(
         )
         with os.fdopen(os.open(proof_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
             stream.write(token)
+        public_file = archive.parent / f"{table}.public.proof"
+        with os.fdopen(os.open(public_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
+            stream.write(_proof(secret, policy, [roles["read_role"]], "read", relational=private is not None))
         checks["probes"].append(
             dict(
                 table=table,
                 key="row",
                 proof_file=proof_file.name,
+                public_proof_file=public_file.name,
                 public_sha256=recovery_json_sha256(public),
                 decrypted_json_sha256=recovery_json_sha256(decrypted),
                 private_columns_sha256=None
@@ -702,6 +706,40 @@ def _drill_pinned_managed_rows(
     assert result == {"archive_recovery_count": 1}
 
     rerun_gcs = _drill_managed_gcs(monkeypatch, args, archive, checks, ciphertext, receipt)
+    # A different valid grant with decrypt permission cannot stand in for
+    # a public-only reader, even when all row and column hashes match.
+    for name, (policy, roles, _, _, private) in probes.items():
+        public_file = archive.parent / f"{name}.public.proof"
+        saved = public_file.read_bytes()
+        public_file.write_bytes(
+            _proof(
+                secret,
+                policy,
+                [roles["read_role"], roles["decrypt_role"]],
+                "read",
+                relational=private is not None,
+                principal="second-decryptor",
+            )
+        )
+        # Use both valid decrypt grants as v1 probes first. This excludes
+        # a malformed or expired proof as the cause of the v2 rejection.
+        legacy = json.loads(checks_path.read_bytes())
+        legacy["version"] = 1
+        for probe in legacy["probes"]:
+            alternate = probe.pop("public_proof_file")
+            if probe["table"] == name:
+                probe["proof_file"] = alternate
+        checks_path.write_text(json.dumps(legacy))
+        with redirect_stdout(io.StringIO()) as output:
+            assert rerun_gcs() == 0, output.getvalue()
+        assert json.loads(output.getvalue())["managed_restore"]["verified_probe_count"] == 2
+        checks_path.write_text(json.dumps(checks))
+        with redirect_stdout(io.StringIO()) as output:
+            assert rerun_gcs() == 2
+        assert "managed_restore" not in json.loads(output.getvalue())
+        assert not list(scratch.iterdir())
+        public_file.write_bytes(saved)
+
     tampered = json.loads(checks_path.read_bytes())
     tampered["probes"][1]["private_columns_sha256"]["reading"] = "00" * 32
     checks_path.write_text(json.dumps(tampered))

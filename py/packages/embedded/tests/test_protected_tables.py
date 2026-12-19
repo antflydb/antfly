@@ -42,9 +42,9 @@ def test_policy_hex_preserves_binary_and_utf8_identifiers():
     assert _policy_hex("\x00é") == "00c3a9"
 
 
-def _proof(secret, policy, grants, access, *, relational, auth_revision=7, catalog_epoch=None):
+def _proof(secret, policy, grants, access, *, relational, auth_revision=7, catalog_epoch=None, principal="test-user"):
     payload = {
-        "principal": "test-user",
+        "principal": principal,
         "roles": ["$antfly.sql.role:" + role if relational else role for role in grants],
         "sql_roles": grants if relational else [],
         "auth_revision": auth_revision,
