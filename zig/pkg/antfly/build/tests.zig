@@ -1942,6 +1942,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "portable backup refuses retained retirement and topology authority without a catalog",
             "portable accepted-generation proof requires a sealed v3 reader and canonical unique scope",
             "portable standalone import detaches informational cohort without granting authority",
+            "portable row policy metadata requires a protected ordered cohort",
             "public catalog translation preserves runtime config and incarnation",
             "native backup receipt envelope",
             "portable accepted-generation proof page reads only canonical sealed decoder metadata",

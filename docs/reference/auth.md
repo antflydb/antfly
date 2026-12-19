@@ -818,15 +818,15 @@ Only a cluster operator should restore shared tables and private control
 state. Restoring a previously enabled grant can undo a later withdrawal.
 
 For online recovery to a fresh cluster, use an operator account with
-the coordinated table or cluster backup endpoint. Set `"format": "native"`
-explicitly. Upgrade all owners and coordinators first. The default
-portable format returns HTTP 409 for a managed table, even when it is
-one of several selected tables. The server checks the full selection
-before creating an attempt marker. A protected table needs an active
-policy matching the profile and a logged storage generation. A backup
+the coordinated table or cluster backup endpoint. Use the default
+portable format or set `"format": "native"`. Upgrade every coordinator,
+owner and reader first. Protected portable archives require AFB2 reader 9
+and protected native images require manifest version 7. The server checks
+the full selection before creating an attempt marker. A protected table
+needs an active policy matching the profile and a logged storage generation. A backup
 of the private grant table alone is incomplete for tenant recovery.
 
-1. Store the native repository privately. It contains data for all
+1. Store the backup repository privately. It contains data for all
    tenants in each selected table. Keep the exact policy definitions,
    settings and current permission records separately.
 2. Keep the destination closed to clients. Restore into fresh tables
@@ -836,10 +836,12 @@ of the private grant table alone is incomplete for tenant recovery.
 3. Recreate the original policies and settings and enable row security
    on each protected table. A program mismatch blocks activation.
    Wait for the new policy publications to become active.
-4. Reconcile the grants with current records, including every withdrawal
-   since the backup. Rotate credentials, configure the new grants table
-   ID and policy pins and test both allowed and denied access before
-   reopening ingress.
+4. Rotate credentials and configure the new grants table ID and policy
+   pins. A grant present at the coordinated restore boundary cannot
+   authorize a request. Only a newer grant version can. Keep grant
+   writers and publication jobs stopped. Set a fresh `grant_epoch` on
+   every ingress, then [reissue current grants](#reissuing-current-grants).
+   Verify both allowed and denied access before reopening ingress.
 
 For a single tenant use the snapshot and incremental log procedure above.
 For a whole stopped deployment, the local Raft test exercises
@@ -856,11 +858,15 @@ the following procedure with unchanged node identities and storage paths.
    Restore a complete matching generation to clean paths. Preserve node
    and store identities. Keep the old deployment fenced. Rotate gateway
    signing credentials and reconcile local credentials before reuse.
+   Before startup, change `tenant_isolation.grant_epoch` on every node
+   to a fresh positive unsigned 64-bit value kept outside the image.
+   A cold image restores the old version history as well as its grants.
+   Reusing the old configuration could therefore revive old permissions.
 4. Start metadata first, then data processes. Check leadership and replica
    convergence. Compare restored permissions with an independent, current
-   authority. Apply withdrawals, credential revisions and contribution
-   ACL changes through the latest confirmed revision. If the current
-   state cannot be established, keep the affected access disabled.
+   authority. Reissue only confirmed grants in the new epoch, including
+   current credential revisions, withdrawals and contribution ACLs.
+   Leave uncertain grants out of the reissue list.
 5. Check table IDs and policy publications against profile pins. Through
    each ingress, verify an allowed tenant, a revoked tenant and an ungranted
    principal. Confirm the permitted result contains only its own rows.
@@ -868,6 +874,75 @@ the following procedure with unchanged node identities and storage paths.
 
 This test uses the same executable and paths for both boots. It covers
 neither changes in cluster membership nor copying a running database.
+
+#### Reissuing current grants
+
+Each grant must match `tenant_isolation.grant_epoch`. Both default to
+zero for existing deployments. A new value invalidates every older grant,
+including a grant whose credential and revision still match. Allocate a
+never-reused epoch per recovery. Keep ingress private until every node
+uses the new configuration. Supply the same value on future grants,
+including grants created by new provisioning. The Go SDK exposes
+`TenantGrant.GrantEpoch` and retains it when rotating publications.
+
+Ask the current permission issuer to sign the exact UTF-8 bytes of a
+JSON manifest like the one below with its Ed25519 key. Pin its public
+key independently. Supply the recovered table ID and the
+`X-Antfly-Version` of each existing grant to the issuer. The issuer
+chooses the full current grant from its own records, including any
+withdrawals. Never copy permissions from the archive. Use Unix seconds
+for `expires`, a short validity window and exact integers for IDs,
+versions and epochs. The tool adds `grant_epoch` to each grant.
+
+```json
+{
+  "format": "antfly-grant-recovery-v1",
+  "api_root": "https://recovery.example.com/db/v1",
+  "table_id": 37,
+  "grant_epoch": 91,
+  "expires": 1800000000,
+  "grants": [{
+    "tenant": "t1",
+    "principal": "basic:reader",
+    "version": 98237192,
+    "grant": {"enabled": true, "revision": 3, "audience_id": "red", "withdrawn": ["a"]}
+  }]
+}
+```
+
+From the repository root, supply the operator password through
+`ANTFLY_RECOVERY_PASSWORD`. To collect the stored versions in bulk,
+start with the same manifest without the `version` members. This
+read-only command creates a new private file for the issuer to review.
+It never enumerates grants or copies grant values from the backup.
+
+```sh
+uv run zig/scripts/tenant_grant_recovery.py candidates.json \
+  --api-root https://recovery.example.com/db/v1 --user admin \
+  --table-id 37 --grant-epoch 91 --collect-versions current.json
+```
+
+Verify the completed list against current decisions at the issuer and
+sign those exact bytes. To apply it, use a trusted API root, the issuer's
+PEM public key and the raw detached signature.
+
+```sh
+uv run zig/scripts/tenant_grant_recovery.py current.json \
+  --api-root https://recovery.example.com/db/v1 --user admin \
+  --table-id 37 --grant-epoch 91 \
+  --issuer-key issuer.pem --signature current.json.sig
+```
+
+The tool checks the signature, target and expiry, then conditionally
+replaces at most 100 existing grants per transaction. It checks each
+version and verifies the stored result. A failed run may have committed
+earlier batches. Retry the same valid list to acknowledge identical
+newer records. A changed record requires a fresh issuer decision. An
+omission leaves the stored row unchanged. Under the fresh epoch, archived
+rows stay denied. A later withdrawal of an already reissued grant needs
+an explicit revocation. Keep the issuer current throughout the operation
+and check for changes before reopening. Provision brand-new grants
+through the normal issuer path.
 
 ### Running a native transform in a worker
 
@@ -1756,7 +1831,7 @@ native transform, incremental backup, multiple insert pages, lost client
 progress, duplicate resumption and a complete readback. The streaming
 test saves an encrypted base and a two-fragment increment, shuts down
 the source and restores to a fresh cluster with a new local credential.
-Run `-k "operator_cluster_restore or online_backup_admission or native_policy_transfer"` for
+Run `-k "operator_cluster_restore or online_backup_admission or tenant_policy_transfer"` for
 [operator recovery](#recovering-the-cluster-with-private-grants) and
 the backup admission checks.
 
@@ -1795,6 +1870,17 @@ Another tenant retains its authorized results.
 
 The outage case stops the metadata and document leaders simultaneously
 and checks the surviving ingress endpoints with the deployment observer.
+The rotating outage case requires all 24 tenants on every surviving
+ingress for each pair of stopped processes. The data-only case stops
+the grants leader, keeps all three SQL ingresses live and waits for
+full coverage on each. From `zig/`, use the following command to
+increase the number of tenants for that case.
+
+```sh
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_TENANT_OUTAGE_SCALE=1000 \
+  uv run --project e2e/antfly pytest -q -s e2e/antfly/test_tenant_failover.py -k tenant_data_only_outage
+```
+
 The pgwire case checks read-only transactions, prepared SELECTs and
 buffered cursor delivery across grant replacement and revocation. The
 write case uses one API server for SQL mutations, another for job delivery
@@ -1901,8 +1987,12 @@ during the outage, and complete recovery before measuring capacity.
 All clients keep probing throughout the interruption, alternating hot
 and rotating tenants. Only complete read and denial pairs between loss
 observations count. Set `--min-outage-pairs-per-second` to gate aggregate
-surviving throughput. Repeat `--observe-outage` to check several hosts
-in sequence. The runner checks the surviving majority for every planned
+surviving throughput. Set `--min-outage-tenants-per-ingress` to require
+a distinct tenant count at each surviving endpoint within the same
+uninterrupted loss window. The `verified_tenants` array reports these
+counts in endpoint order. Signed qualification requires this objective
+to be between two and the configured tenant count. Repeat
+`--observe-outage` to check several hosts in sequence. The runner checks the surviving majority for every planned
 interruption before emitting the first ready signal. Verify that the
 previous host has rejoined all its groups before inducing the next fault.
 
@@ -1981,7 +2071,8 @@ uv run --project e2e/antfly --with cryptography python e2e/antfly/tenant_capacit
   --host-events events.json --report result.json \
   --tenants 10000 --rows-per-tenant 8 --clients 6 --duration-seconds 600 \
   --min-qps 75 --max-p99-ms 250 --max-retries 0 \
-  --max-other-p99-ratio 1.25 --min-outage-pairs-per-second 5
+  --max-other-p99-ratio 1.25 --min-outage-pairs-per-second 5 \
+  --min-outage-tenants-per-ingress 100
 ```
 
 The driver prints `tenant_controller_challenge` with a fresh `run_id`,

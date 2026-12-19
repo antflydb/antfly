@@ -27558,8 +27558,11 @@ pub const DB = struct {
             portable_backup.freeSourceGenerationAdmissionSummary(summary.alloc, entries);
             summary.output.* = null;
         };
-        var row_policy_lease = try self.local_execution.row_policy_gate.enterRawRead();
+        if (handle.fence.role != .backup_snapshot or !handle.fence.namespace.eql(self.core.identity_namespace)) return error.InvalidTopologyFence;
+        var row_policy_lease = try self.local_execution.row_policy_gate.enterBackupRead();
         defer row_policy_lease.release();
+        if (row_policy_lease.read_phase == .active and self.local_execution.row_policy_authority_secret == null)
+            return error.RowPolicyAuthorityUnavailable;
         const checkpoint: RowPolicyOutputCheckpoint = .{ .upstream = cancellation, .lease = &row_policy_lease };
         const output_cancellation = checkpoint.token();
         if (options.source_certificate) |certificate| certificate.output.* = null;
@@ -27580,8 +27583,10 @@ pub const DB = struct {
         if (try snapshotPathExists(io, tombstone)) return error.BackupSealReleased;
         var opened = try seal.open(self.alloc, io, root, handle);
         defer opened.deinit();
-        // The live policy may have been disabled since the seal was taken.
-        if (opened.parsed.value.primary.row_policy_digest != null) return error.RowPolicyAuthenticationRequired;
+        const policy_digest = opened.parsed.value.primary.row_policy_digest;
+        if (policy_digest != null and (self.local_execution.row_policy_authority_secret == null or
+            options.capture != .full or options.source_copy != null or options.source_certificate != null))
+            return error.RowPolicyAuthenticationRequired;
         for (opened.parsed.value.files) |file| {
             try cancellation.check();
             const path = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ root, file.path });
@@ -27591,7 +27596,7 @@ pub const DB = struct {
         }
         var export_options = options;
         export_options.cancellation = output_cancellation;
-        export_options.cohort = .{ .seal = handle, .namespace = handle.fence.namespace };
+        export_options.cohort = .{ .seal = handle, .namespace = handle.fence.namespace, .row_policy_digest = policy_digest };
         if (std.mem.eql(u8, opened.parsed.value.primary.artifact_format, "antfly-lsm-checkpoint")) {
             const primary = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ root, db_core.primary_lsm_checkpoint_directory_name });
             defer self.alloc.free(primary);
@@ -52130,6 +52135,20 @@ pub const DB = struct {
                 var catalog = try @import("relational/integrity/catalog.zig").decode(alloc, bytes);
                 defer catalog.deinit();
                 try @import("relational/integrity/activation.zig").requireReady(&txn, catalog);
+            }
+        }
+        // Bind the target watermark after all imported revisions have been
+        // installed. A restored grant must be reissued above this boundary.
+        if (phase == .validated and next.scope.rewrite == null and next.scope.population == null and
+            self.core.table_catalog.storage_mode == .document and next.rows != 0)
+        {
+            const floor_bytes = txn.get(ttl_mod.document_version_watermark_key) catch |err| switch (err) {
+                error.NotFound => null,
+                else => return err,
+            };
+            if (floor_bytes) |bytes| {
+                if (bytes.len != 8) return error.InvalidTimestamp;
+                next.restored_document_version = std.mem.readInt(u64, bytes[0..8], .little);
             }
         }
         next.phase = phase;

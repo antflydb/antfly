@@ -32,6 +32,9 @@ pub const Profile = struct {
     /// A private, replicated default.public.tenant_grants table. Its ID is
     /// pinned independently of classifications and cannot be tenant-readable.
     grants_table_id: ?u64 = null,
+    /// An independent issuer can rotate this after restoring a cold image.
+    /// Zero preserves deployments that have never enrolled an epoch.
+    grant_epoch: u64 = 0,
     pgwire_reads: bool = false,
     /// Permit credential-bound read-only blocks and buffered SELECT cursors.
     pgwire_sessions: bool = false,
@@ -163,7 +166,7 @@ pub const Profile = struct {
     pub fn validate(self: Profile) !void {
         try self.transaction_limits.validate();
         if (self.pgwire_sessions and !self.pgwire_reads) return error.InvalidConfig;
-        if (self.pgwire_reads and self.grants_table_id == null) return error.InvalidConfig;
+        if ((self.pgwire_reads or self.grant_epoch != 0) and self.grants_table_id == null) return error.InvalidConfig;
         if (self.max_concurrent_requests == 0 or self.tables.len > 4096 or self.grants_table_id == 0) return error.InvalidConfig;
         if (self.external_acl) |acl| {
             if (self.grants_table_id == null or acl.authority_id == 0 or acl.port == 0 or acl.timeout_ms == 0 or acl.timeout_ms > 30000)

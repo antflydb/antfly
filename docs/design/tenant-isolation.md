@@ -407,9 +407,9 @@ revocations and credential revisions and verify the destination's table
 IDs and active policy publications. Fail closed for permissions whose
 current state cannot be established.
 
-An operator can select `format=native` on a coordinated table or cluster
-backup. Before creating a repository marker, the coordinator checks the
-full selection against the configured policy generation and epoch. The
+A coordinated table or cluster backup accepts the default portable format
+and explicit native format. The coordinator checks the policy generation
+and epoch for every selected table before creating a repository marker. The
 metadata transaction that grants the cohort lock rechecks those versions
 and requires an active publication. Schema-only UNLOGGED images cannot
 meet this requirement. The replicated backup fence accepts only the
@@ -417,14 +417,14 @@ existing isolated begin, release and cancel commands. A native seal
 takes a read lease at the active policy epoch. Policy publication drains
 that lease. The seal and v7 native manifest commit to the schema and
 compiled policy program at the same cut as the primary store. Older
-readers reject v7. A sealed protected image cannot be exported as
-portable rows, even if the live table subsequently disables its policy.
-The default portable selection of a managed table still returns
-HTTP 409 before a marker or freeze, including mixed backups. Private
-control tables alone retain their ordinary operator admission.
+readers reject v7. The portable exporter checks the bundle at the same
+sealed cut, writes it once after the private cohort proof and requires
+AFB2 reader 9. A detached restore cannot consume that bundle. Neither
+format transfers a policy acknowledgement to the new owner. Mixed
+backups use the same admission checks as single-table backups.
 
-The read-only source decoder checks the manifest against the installed
-bundle and its source catalog. Import pages, including pages for an empty
+The read-only source decoder verifies the installed bundle against
+its source catalog and schema. Import pages, including pages for an empty
 table, bind the requirement into replicated progress and completion
 receipts. Every range of a table must agree. Publication durably sets the
 new owner to `preparing` with a restore marker in the same transaction
@@ -443,25 +443,46 @@ Owners independently verify both the pending and serving installs. Only
 a matching serving install clears the owner marker. Fresh owner receipts
 and target policy pins are required before serving tenants.
 
-The local native test backed up a three-shard document table and a
-single-shard relational table in separate runs. Each had 140 tenants
-and a private grants table. It restored into a fresh cluster after
-shutting down the source, checked denial before and after restarting
-all three data processes, rejected an empty policy set, then published
-the matching program. After the operator replayed a later withdrawal,
-all three ingresses denied the revoked and ungranted tenants. Two
-other tenants each read only their own row.
+On coordinated restore each nonempty document owner records the imported
+version watermark in the validation receipt. Metadata takes the maximum
+across the table's ranges, publishes it with the target ID and returns it
+when resolving the private grants table. Both request admission and final
+authorization require a strictly newer grant version. This protects
+against stale records even when the issuer keeps the same revision.
+A whole-directory rollback also rolls back metadata. For that procedure
+the operator supplies a fresh positive `grant_epoch` from outside the
+image. Every grant must match the configured epoch. Zero preserves the
+existing deployment default. Use a fresh epoch for signed reissue in
+either recovery mode and keep all other grant writers paused.
+
+The [grant recovery tool](../reference/auth.md#reissuing-current-grants)
+takes independent issuer decisions, collects only version preconditions
+from the destination and verifies the signed list before writing.
+A transaction conditionally updates up to 100 records. A second run can
+confirm identical, newer versions without rewriting them. A 201-record
+CLI test stops the second transaction, resumes with the same signed
+bytes and checks that the first 100 grants keep their versions.
+
+The local test matrix covers the portable and native formats with a
+three-shard document table and a single-shard relational table in
+separate runs. Each case used 140 tenants and a private grants table.
+After shutting down the source, the test restored into a fresh cluster.
+It checked denial before and after restarting all three data processes,
+rejected an empty policy set, then published the matching program. All three ingresses still denied the archived
+grants. After conditional reissue, two tenants each read only their own
+row. The revoked tenant's original enabled record remained untouched
+and access stayed denied.
 
 The cold recovery test stopped all six processes before copying the
 files. It restarted the source, withdrew a grant and verified denial on
 all three ingresses. After stopping again, it moved the newer files aside
 and restored the original generation with a rotated gateway secret.
 An administrator verified that the restored grant was still enabled.
-The old assertion failed on every ingress. Reapplying the independent
-withdrawal kept the revoked and ungranted tenants out, while another
-tenant could read its own row. This exercises the original Raft identities
-and paths. Native cohort recovery and logical tenant snapshots support
-a fresh cluster.
+The old assertion and fresh assertions with archived grants failed on
+every ingress. Only a grant reissued in the new epoch permitted a read.
+Replaying the reissue after a later withdrawal failed. This exercises the
+original Raft identities and paths. Coordinated recovery in either format
+and logical tenant snapshots support a fresh cluster.
 
 ### Server-managed SQL, index and replica jobs
 
@@ -968,7 +989,22 @@ host and time overlap. Deployment operators supply the inventory, source
 events and service objectives. Local process restarts alone cannot
 establish independent host loss or production throughput.
 
-In a separate data-only outage the local fixture stopped the elected
+The coverage test stopped one metadata process and one data process
+together, rotating through all three pairs with a restart between faults.
+Every surviving ingress checked all 24 tenants and paired each successful
+read with an ungranted denial. The longest gap between successful checks
+was 39.95 seconds. This fit the local fixture's 45-second budget and
+would exceed the deployment driver's 30-second default. An operator
+should select a budget from the application's service objectives.
+
+A larger local run stopped the elected grant store with 1,000 tenants,
+four documents per tenant and six clients. All three SQL ingresses
+independently served all 1,000 tenants during 68.18 seconds of observed
+loss. Each completed 1,332 successful reads paired with ungranted denials.
+The driver checked 15,984 returned rows. The longest gap between checks
+was 4.83 seconds. This tests process failure on one host.
+
+In an earlier data-only outage the local fixture stopped the elected
 grant store and kept all three SQL processes running. Six clients used
 24 tenants with four rows each. During 5.02 seconds of observed loss
 each ingress completed 46 pairs of authorized reads and denied requests.
@@ -980,7 +1016,11 @@ uses a pinned operator key. A fresh challenge binds independent host
 events to the deployment, inventory bytes and run. It requires a
 surviving quorum for each proposed fault, coverage of every declared
 host including data-only stores, complete recovery between observations,
-and explicit load and outage objectives. The operator remains responsible
+and explicit load and outage objectives. The driver tracks distinct
+authorized tenants per surviving ingress between confirmed loss samples.
+Each ingress rotates independently through the population. A responding
+listener resets coverage along with the interruption window.
+The operator remains responsible
 for the truth of the placement and fault reports. The local tests use
 synthetic signed records to exercise verification.
 

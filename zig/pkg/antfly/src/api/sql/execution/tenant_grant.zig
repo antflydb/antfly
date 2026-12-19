@@ -24,6 +24,7 @@ const authority = @import("../../../usermgr/mod.zig").row_policy_authority;
 const Allocator = std.mem.Allocator;
 const Publication = local.sql_runtime.tenant_retrieval.Publication;
 const Grant = struct {
+    grant_epoch: u64 = 0,
     publication: ?Publication = null,
     replicate: bool = false,
     export_rows: bool = false,
@@ -124,12 +125,15 @@ fn readGrant(a: Allocator, server: *http.ApiHttpServer, identity: http.Authentic
     if (revision == 0) return error.Forbidden;
     const key = try keyAlloc(a, tenant, identity.credential_principal);
     const reader = server.table_reads orelse return error.Forbidden;
-    const table = try controlTable(a, server, request, id);
+    const control = try resolveControl(a, server, request, id);
+    const table = control.name;
     const active = try request.platformDeadline();
     const found = (try reader.lookup(a, table, key, .{ .include_primary_digest = true, .retry_remote_read_index = true, .execution_deadline_ns = active.deadline_ns, .cancellation = active.cancellation }, .read_index)) orelse return error.Forbidden;
-    if (found.version == 0 or found.json.len > 2048) return error.Forbidden;
+    // Compare against the published import boundary at both admission
+    // and response release. Archived grants never authorize new requests.
+    if (found.version <= control.restored_document_version or found.json.len > 2048) return error.Forbidden;
     const grant = std.json.parseFromSliceLeaky(Grant, a, found.json, .{}) catch return error.Forbidden;
-    if (!grant.enabled or grant.revision != revision or grant.audience_id.len == 0 or grant.audience_id.len > 256 or
+    if (grant.grant_epoch != server.tenantProfile().?.grant_epoch or !grant.enabled or grant.revision != revision or grant.audience_id.len == 0 or grant.audience_id.len > 256 or
         std.mem.indexOfScalar(u8, grant.audience_id, 0) != null) return error.Forbidden;
     try request.ensureActive();
     if (grant.transforms.len > 16 or (grant.transforms.len != 0 and !grant.native_jobs)) return error.Forbidden;
@@ -150,6 +154,10 @@ fn readGrant(a: Allocator, server: *http.ApiHttpServer, identity: http.Authentic
 }
 
 pub fn controlTable(a: Allocator, server: *http.ApiHttpServer, request: local.api_operation.RequestContext, id: u64) ![]const u8 {
+    return (try resolveControl(a, server, request, id)).name;
+}
+
+fn resolveControl(a: Allocator, server: *http.ApiHttpServer, request: local.api_operation.RequestContext, id: u64) !domain.ResolvedTable {
     // Only the fixed catalog target and derived document key are privileged.
     // No user-controlled physical name, query, fields or consistency option.
     const context: local.api_operation.RequestContext = .{ .deadline_io = request.deadline_io, .deadline_ns = request.deadline_ns, .cancellation = request.cancellation };
@@ -159,5 +167,5 @@ pub fn controlTable(a: Allocator, server: *http.ApiHttpServer, request: local.ap
     if (snapshot.tables.len != 1) return error.Forbidden;
     const table = snapshot.tables[0] orelse return error.Forbidden;
     if (table.table_id != id or table.native_service != null or table.sql_persistence != null) return error.Forbidden;
-    return table.name;
+    return table;
 }

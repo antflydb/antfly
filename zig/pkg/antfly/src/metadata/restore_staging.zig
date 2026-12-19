@@ -2229,7 +2229,8 @@ pub const PopulationProgress = struct {
 
 pub const OwnerReceipt = struct {
     pub fn nativeJsonSkipField(self: @This(), comptime name: []const u8) bool {
-        return (std.mem.eql(u8, name, "required_row_policy") and self.required_row_policy == null) or
+        return (std.mem.eql(u8, name, "restored_document_version") and self.restored_document_version == 0) or
+            (std.mem.eql(u8, name, "required_row_policy") and self.required_row_policy == null) or
             (std.mem.eql(u8, name, "population") and self.population == null) or
             (std.mem.eql(u8, name, "frozen_population") and self.frozen_population == null) or
             (std.mem.eql(u8, name, "native_empty_acceptance") and self.native_empty_acceptance == null);
@@ -2237,6 +2238,7 @@ pub const OwnerReceipt = struct {
     pub fn jsonStringify(self: @This(), jw: anytype) @TypeOf(jw.*).Error!void {
         try @import("antfly_local_sources").storage_db_relational_integrity_json.write(self, jw);
     }
+    restored_document_version: u64 = 0,
     required_row_policy: ?Digest = null,
     native_empty_acceptance: ?@import("native_restore_acceptance.zig").Acceptance = null,
     population: ?@import("antfly_local_sources").storage_db_relational_population_contract.Cursor = null,

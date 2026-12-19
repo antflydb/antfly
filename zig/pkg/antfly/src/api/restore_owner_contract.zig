@@ -135,6 +135,7 @@ pub const Request = struct {
 };
 pub const Response = struct {
     required_row_policy: ?staging.Digest = null,
+    restored_document_version: u64 = 0,
     native_empty_identity: ?@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Identity = null,
     phase: staging.Phase,
     rows: u64,
@@ -149,7 +150,8 @@ pub const Response = struct {
     tail_next: u32 = 0,
     source_next_offset: u64 = 0,
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
-        return ((comptime std.mem.eql(u8, field, "required_row_policy")) and self.required_row_policy == null) or
+        return ((comptime std.mem.eql(u8, field, "restored_document_version")) and self.restored_document_version == 0) or
+            ((comptime std.mem.eql(u8, field, "required_row_policy")) and self.required_row_policy == null) or
             ((comptime std.mem.eql(u8, field, "native_empty_identity")) and self.native_empty_identity == null) or
             ((comptime std.mem.eql(u8, field, "native_empty_receipt")) and self.native_empty_receipt == null) or
             ((comptime std.mem.eql(u8, field, "native_empty_commit")) and self.native_empty_commit == null) or

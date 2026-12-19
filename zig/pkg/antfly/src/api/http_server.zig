@@ -19589,7 +19589,7 @@ pub const ApiHttpServer = struct {
         return error.NotFound;
     }
 
-    // A protected cut needs a coordinated native seal and a fresh policy
+    // A protected cut needs a coordinated seal and a fresh policy
     // publication on restore. Uncoordinated table exports cannot supply it.
     fn requiresTenantPolicyBackup(self: *const ApiHttpServer, table_id: u64) bool {
         const profile = self.tenantProfile() orelse return false;
@@ -23016,7 +23016,7 @@ pub const ApiHttpServer = struct {
             const record = tables_api.findTableByName(&authoritative_snapshot, name) orelse continue;
             const entry = profile.lookup(record.table_id) catch continue;
             if (entry.shared_reference) continue;
-            if (req.format != .native or self.source.vtable.compare_and_set_backup_cohort == null or
+            if (self.source.vtable.compare_and_set_backup_cohort == null or
                 (if (record.sql_persistence) |native| native.kind == .unlogged else false))
                 return error.TenantPolicyBackupConflict;
             var internal = operation_request;
@@ -25033,7 +25033,7 @@ pub const ApiHttpServer = struct {
                     .validating => .validated,
                     .canceling => .canceled,
                     else => unreachable,
-                }, .{ .group_id = range.group_id, .range_id = if (range.range_id == 0) range.group_id else range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = result.receipt, .required_row_policy = if (phase == .validating) result.required_row_policy else null, .population = if (phase == .importing) result.population else null }, context) catch |zig017_err| {
+                }, .{ .group_id = range.group_id, .range_id = if (range.range_id == 0) range.group_id else range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = result.receipt, .required_row_policy = if (phase == .validating) result.required_row_policy else null, .restored_document_version = if (phase == .validating) result.restored_document_version else 0, .population = if (phase == .importing) result.population else null }, context) catch |zig017_err| {
                     zig017_return_error = zig017_err;
                     return zig017_err;
                 });

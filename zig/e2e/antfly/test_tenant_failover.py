@@ -1526,6 +1526,61 @@ def test_tenant_restore_and_transform(tenant_cluster):
     c.assert_processes_alive()
 
 
+def _assert_archived_grants_denied(endpoints, tenants):
+    def denied(base, tenant):
+        response = requests.post(
+            base + "/sql",
+            headers=_headers(tenant, "tenant_docs"),
+            json={"statement": "SELECT tenant_id, label FROM tenant_docs"},
+            timeout=15,
+        )
+        if response.status_code == 503 or retryable_snapshot_conflict(response):
+            assert "rows" not in response.json()
+            return False
+        assert response.status_code == 403 and "rows" not in response.json(), (
+            tenant,
+            response.text[:200],
+        )
+        return True
+
+    for base in endpoints:
+        for tenant in tenants:
+            assert wait_until(lambda b=base, t=tenant: denied(b, t), timeout_s=30)
+
+
+def _reissue_current_grants(c, admin, tenants, epoch):
+    import tenant_grant_recovery as recovery
+
+    base = c.data_api_urls[0]
+    table_id = c.table_ids["tenant_grants"]
+    principal = "trusted:tenant-e2e:reader"
+    manifest = {
+        "format": recovery.FORMAT,
+        "api_root": base,
+        "table_id": table_id,
+        "grant_epoch": epoch,
+        "expires": int(time.time()) + 120,
+        "grants": [],
+    }
+    for tenant in tenants:
+        manifest["grants"].append(
+            {
+                "tenant": tenant,
+                "principal": principal,
+                "grant": {"enabled": True, "revision": 1, "audience_id": "red"},
+            }
+        )
+
+    manifest = recovery.collect(admin, manifest, base, table_id, epoch)
+
+    def reconcile():
+        return recovery.reissue(admin, manifest, base, table_id, epoch)
+
+    assert reconcile() == len(tenants)
+    assert reconcile() == len(tenants)
+    return reconcile
+
+
 def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch):
     """Restore the entire stopped deployment to the same node and path identities."""
     c = tenant_cluster
@@ -1599,6 +1654,10 @@ def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch):
                 continue
             shutil.move(path, retired / path.name)
         shutil.copytree(image, c.root, dirs_exist_ok=True)
+        config = json.loads(c.config_path.read_text())
+        epoch = secrets.randbits(62) + 1
+        config["tenant_isolation"]["grant_epoch"] = epoch
+        c.config_path.write_text(json.dumps(config))
         # The issuer is private during reconciliation. Previously issued
         # gateway assertions must not work with the recovered permissions.
         secret = secrets.token_hex(32)
@@ -1621,8 +1680,16 @@ def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch):
                 timeout=15,
             )
             assert denied.status_code in (401, 403) and "rows" not in denied.json()
-        _seed_cluster_docs_when_writable(c, admin, "tenant_grants", withdrawals)
+        _assert_archived_grants_denied(endpoints, ("t0", "t1"))
+        reconcile = _reissue_current_grants(c, admin, ("t1",), epoch)
         verify(endpoints, withdrawn=True)
+        t1 = f"v1/{_encode(b't1')}/{_encode(b'trusted:tenant-e2e:reader')}"
+        _seed_cluster_docs_when_writable(
+            c, admin, "tenant_grants", {t1: {"enabled": False, "revision": 1}}
+        )
+        with pytest.raises(RuntimeError, match="grant changed"):
+            reconcile()
+        _assert_archived_grants_denied(endpoints, ("t0", "t1"))
         c.assert_processes_alive()
 
 
@@ -1649,17 +1716,25 @@ def test_tenant_online_backup_admission(tenant_cluster, tmp_path):
         assert denied.status_code == 403, (route, denied.status_code, denied.text[:200])
     with requests.Session() as admin:
         admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
-        for path, selection in (
-            ("/backup", {}),
-            ("/backup", {"table_names": ["tenant_grants", "tenant_docs"]}),
-            ("/tables/tenant_docs/backup", {}),
+        for index, (path, selection, status) in enumerate(
+            (
+                ("/backup", {}, 200),
+                ("/backup", {"table_names": ["tenant_grants", "tenant_docs"]}, 200),
+                ("/tables/tenant_docs/backup", {"format": "portable"}, 201),
+            )
         ):
-            result = admin.post(base + path, json={**location, **selection}, timeout=30)
-            assert result.status_code == 409, result.text[:200]
-            assert "tenant row policies" in result.text
-            assert not list(repository.iterdir())
-        # The same ID remains usable for an explicit selection of a private
-        # control table. The failed attempts left no marker or cohort fence.
+            result = admin.post(
+                c.backup_url(timeout_s=30) + path,
+                json={**location, **selection, "backup_id": f"portable-{index}"},
+                timeout=60,
+            )
+            assert result.status_code == status, result.text[:250]
+            if status == 200:
+                assert result.json()["status"] == "completed"
+                assert {t["name"] for t in result.json()["tables"]} == {
+                    "tenant_grants",
+                    "tenant_docs",
+                }
         control = admin.post(
             base + "/backup",
             json={**location, "table_names": ["tenant_grants"]},
@@ -1684,8 +1759,9 @@ def test_tenant_online_backup_admission(tenant_cluster, tmp_path):
 
 
 @pytest.mark.parametrize("storage_mode,shards", [("document", 3), ("relational", 1)])
-def test_tenant_native_policy_transfer(
-    recovery_cluster, tmp_path, storage_mode, shards
+@pytest.mark.parametrize("backup_format", ["portable", "native"])
+def test_tenant_policy_transfer(
+    recovery_cluster, tmp_path, storage_mode, shards, backup_format
 ):
     """Restore all tables privately and reconcile later withdrawals before serving."""
     repository = tmp_path / "repository"
@@ -1733,7 +1809,7 @@ def test_tenant_native_policy_transfer(
             denied = requests.post(
                 endpoints[leader - 1] + "/" + route,
                 headers=_headers("t0", "tenant_docs"),
-                json={**location, "format": "native"},
+                json={**location, "format": backup_format},
                 timeout=15,
             )
             assert denied.status_code == 403, (
@@ -1743,7 +1819,7 @@ def test_tenant_native_policy_transfer(
             )
         backup = admin.post(
             source.backup_url(timeout_s=30) + "/backup",
-            json={**location, "format": "native"},
+            json={**location, "format": backup_format},
             timeout=60,
         )
         assert backup.status_code == 200, (
@@ -1763,10 +1839,13 @@ def test_tenant_native_policy_transfer(
             json.loads(path.read_bytes())
             for path in repository.rglob("native-generation.json")
         ]
-        protected = [m for m in manifests if m["format_version"] == 7]
-        assert len(protected) == shards and len(manifests) == shards + 1
-        policies = {bytes(m["primary"]["row_policy_digest"]) for m in protected}
-        assert len(policies) == 1 and len(next(iter(policies))) == 32
+        if backup_format == "native":
+            protected = [m for m in manifests if m["format_version"] == 7]
+            assert len(protected) == shards and len(manifests) == shards + 1
+            policies = {bytes(m["primary"]["row_policy_digest"]) for m in protected}
+            assert len(policies) == 1 and len(next(iter(policies))) == 32
+        else:
+            assert not manifests
         _seed_cluster_docs_when_writable(source, admin, "tenant_grants", withdrawals)
         verify(endpoints, withdrawn=True)
 
@@ -1849,17 +1928,14 @@ def test_tenant_native_policy_transfer(
             mismatch.text[:250],
         )
         assert_quarantined()
-        # The grant in this backup predates the withdrawal. The operator
-        # uses an independent record of changes while ingress stays private.
-        _seed_cluster_docs_when_writable(
-            destination, admin, "tenant_grants", withdrawals
-        )
         pin = _install_tenant_policy(
             destination, admin, destination.table_ids["tenant_docs"]
         )
         if storage_mode == "relational":
             pin["native_sql_writes"] = True
         endpoints = _activate_tenant_tables(destination, [pin])
+        _assert_archived_grants_denied(endpoints, ("t0", "t1", "t139"))
+        _reissue_current_grants(destination, admin, ("t1", "t139"), 0)
         verify(endpoints, withdrawn=True)
         destination.assert_processes_alive()
 
@@ -2322,7 +2398,9 @@ def test_tenant_outage_observation(tenant_cluster):
 
 def test_tenant_data_only_outage(tenant_cluster):
     c = tenant_cluster
-    endpoints = _install_document_cluster(c, 24, rows_per_tenant=4)
+    tenants = int(os.getenv("ANTFLY_TENANT_OUTAGE_SCALE", "24"))
+    assert 3 <= tenants <= 100000
+    endpoints = _install_document_cluster(c, tenants, rows_per_tenant=4)
     leader = c.metadata_stable_leader_id(timeout_s=30)
     assert leader
     group = next(
@@ -2337,17 +2415,19 @@ def test_tenant_data_only_outage(tenant_cluster):
         lambda tenant: _headers(tenant, "tenant_docs"),
         data_root=c.data_api_urls[owner],
         minimum=5,
-        timeout=100,
+        timeout=100 + tenants / 2,
         max_interruption=45,
         clients=6,
-        tenants=24,
+        tenants=tenants,
+        min_tenants_per_ingress=tenants,
         rows_per_tenant=4,
         on_ready=lambda: _stop(c, False, owner),
         on_confirmed=lambda: c.restart_crashed_node(metadata=False, index=owner),
     )
     assert report["observed_offline_s"] >= 5
     assert report["verified_rows"] == sum(report["verified_pairs"]) * 4
-    assert all(n >= 4 for n in report["verified_pairs"])
+    assert report["verified_tenants"] == [tenants] * len(endpoints)
+    assert all(n >= tenants for n in report["verified_pairs"])
     assert wait_until(c.all_data_nodes_registered, timeout_s=45)
     c.assert_processes_alive()
 
@@ -2376,12 +2456,14 @@ def test_tenant_rotating_outages_under_load(tenant_cluster):
             tenants=24,
             rows_per_tenant=4,
             min_pairs_per_second=0.05,
+            min_tenants_per_ingress=24,
             on_ready=lose,
             on_confirmed=rejoin,
         )
         assert report["verified_rows"] == sum(report["verified_pairs"]) * 4
+        assert report["verified_tenants"] == [0 if i == index else 24 for i in range(3)]
         assert all(
-            v >= 4 if i != index else v == 0
+            v >= 24 if i != index else v == 0
             for i, v in enumerate(report["verified_pairs"])
         )
         assert c.metadata_stable_leader_id(timeout_s=30)

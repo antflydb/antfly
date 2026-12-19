@@ -311,11 +311,18 @@ progress, cancellation, and publication are one backup/restore lifecycle.
 
 ### Restoring a protected table
 
-For [protected native images](native-backup-seals.md#protected-native-images),
+For [protected native and portable cohorts](native-backup-seals.md#protected-native-images),
 replicated import progress binds the required program digest to the staged
 generation. Metadata counts validated ranges once per owner receipt and
 requires a common digest across the whole table. Cancellation discards the
 temporary requirement. Publication transfers it to the destination table ID.
+
+Validated document owners also bind their imported version watermark to
+the completion receipt. Metadata retains the maximum across ranges and
+publishes it with the destination table identity. A subsequent lookup of
+the private grants table returns that boundary in the same catalog read.
+The SQL grant check requires a strictly newer version. Replaying an owner
+receipt cannot lower the boundary. Cancellation discards the staged value.
 
 Catalog visibility and row access have separate conditions. Each owner
 atomically publishes its completion receipt and a non-serving catalog

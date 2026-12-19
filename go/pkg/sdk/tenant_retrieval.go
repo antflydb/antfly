@@ -31,6 +31,8 @@ import (
 // Bump Revision whenever the audience changes. Withdrawn removes individual
 // evidence IDs from this principal's index before resolution or traversal.
 type TenantGrant struct {
+	// GrantEpoch must match the recovery epoch pinned in tenant_isolation.
+	GrantEpoch uint64 `json:"grant_epoch,omitempty"`
 	// Replicate authorizes an unfiltered local writer to sync and cut over
 	// configured replicas. Only grant this to a dedicated migration worker.
 	Replicate bool `json:"replicate,omitempty"`

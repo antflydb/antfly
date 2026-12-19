@@ -149,6 +149,24 @@ def test_outage_counts_only_interior_rounds(monkeypatch):
     )
     assert result["during_checks"] == [2, 2, 2]
     assert result["verified_pairs"] == [4, 4, 4]
+    assert result["verified_tenants"] == [1, 1, 1]
+
+
+def test_outage_covers_non_coprime_populations(monkeypatch):
+    states = iter(["ok"] + ["offline"] * 20 + ["ok"])
+    monkeypatch.setattr(runner, "probe_data_listener", lambda _: next(states))
+    monkeypatch.setattr(runner, "probe_outage_endpoint", lambda *a, **kw: "ok")
+    result = runner.observe_outage(
+        ROOTS,
+        None,
+        None,
+        data_root=ROOTS[0],
+        minimum=0.001,
+        clients=6,
+        tenants=25,
+        min_tenants_per_ingress=25,
+    )
+    assert result["verified_tenants"] == [25] * len(ROOTS)
 
 
 @pytest.fixture
@@ -276,6 +294,7 @@ def test_deployment_gate(controller, tmp_path, monkeypatch, capsys):
     start_time = time.time() - 200
 
     def observe(roots, index, headers, *, data_root, **kwargs):
+        assert kwargs["min_tenants_per_ingress"] == 25
         seen.append((index, data_root))
         start = start_time + 20 * len(seen)
         return {
@@ -325,6 +344,10 @@ def test_deployment_gate(controller, tmp_path, monkeypatch, capsys):
         runner.main()
     assert not seen and not report.exists()
     argv.extend(["--min-outage-pairs-per-second", "5"])
+    with pytest.raises(SystemExit):
+        runner.main()
+    assert not seen and not report.exists()
+    argv.extend(["--min-outage-tenants-per-ingress", "25"])
     runner.main()
     assert seen == [
         (0, None),

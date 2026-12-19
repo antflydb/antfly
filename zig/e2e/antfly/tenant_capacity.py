@@ -480,6 +480,7 @@ def observe_outage(
     clients=None,
     tenants=1,
     min_pairs_per_second=None,
+    min_tenants_per_ingress=1,
     on_ready=None,
     on_confirmed=None,
     data_root=None,
@@ -494,7 +495,7 @@ def observe_outage(
         clients = len(endpoints)
     if (
         not len(endpoints) <= clients <= 128
-        or tenants < 1
+        or not 1 <= min_tenants_per_ingress <= tenants
         or (
             min_pairs_per_second is not None
             and (not math.isfinite(min_pairs_per_second) or min_pairs_per_second <= 0)
@@ -517,15 +518,22 @@ def observe_outage(
 
     count = len(endpoints)
     turn = 0
+    distinct = [set() for _ in endpoints]
+    cursors = list(range(count))
+
+    def next_tenant(slot):
+        # Advance independently for each ingress. A global client stride
+        # can miss most tenants when the population shares a factor with it.
+        if tenants == 1 or (slot < count and turn % 2 == 0):
+            return 0
+        i = slot % count
+        tenant = 1 + cursors[i] % (tenants - 1)
+        cursors[i] += 1
+        return tenant
 
     def probe(slot):
         i = slot % count
-        # Mix one hot principal with rotating customers on every ingress.
-        tenant = (
-            0
-            if tenants == 1 or (slot < count and turn % 2 == 0)
-            else 1 + (turn * clients + slot) % (tenants - 1)
-        )
+        tenant = selected[slot]
         return probe_outage_endpoint(
             endpoints[i],
             i,
@@ -546,6 +554,7 @@ def observe_outage(
             listener = (
                 pool.submit(probe_data_listener, data_root) if data_root else None
             )
+            selected = [next_tenant(slot) for slot in range(clients)]
             results = list(pool.map(probe, range(clients)))
             turn += 1
             status = []
@@ -587,13 +596,17 @@ def observe_outage(
                     # A target probe can complete before concurrent SQL probes.
                     # Credit a whole round only after a subsequent loss sample.
                     if pending is not None:
-                        for i, result in enumerate(pending):
+                        prior, customers = pending
+                        for i, result in enumerate(prior):
                             if i != index and result == "ok":
                                 during[i] += 1
-                                pairs[i] += len(results[i::count])
-                    pending = status
+                                pairs[i] += len(customers[i::count])
+                                distinct[i].update(customers[i::count])
+                    pending = status, selected
                 if now - offline >= minimum and all(
-                    n >= 2 for i, n in enumerate(during) if i != index
+                    n >= 2 and len(distinct[i]) >= min_tenants_per_ingress
+                    for i, n in enumerate(during)
+                    if i != index
                 ):
                     confirmed = now
                     confirmed_unix = time.time()
@@ -606,6 +619,7 @@ def observe_outage(
                 pending = None
                 during = [0] * len(status)
                 pairs = [0] * count
+                distinct = [set() for _ in endpoints]
             elif healthy:
                 rate = sum(pairs) / (confirmed - offline)
                 if min_pairs_per_second is not None and rate < min_pairs_per_second:
@@ -621,6 +635,7 @@ def observe_outage(
                     "confirmed_unix": confirmed_unix,
                     "clients": clients,
                     "verified_pairs": pairs,
+                    "verified_tenants": [len(seen) for seen in distinct],
                     "verified_rows": sum(pairs) * rows_per_tenant,
                     "pairs_per_second": rate,
                     "observed_offline_s": confirmed - offline,
@@ -632,7 +647,7 @@ def observe_outage(
                 return report
             time.sleep(0.01 if offline is not None else 0.25)
     raise RuntimeError(
-        "missing healthy baseline, sustained transport loss or complete recovery"
+        "missing healthy baseline, sustained transport loss, tenant coverage or complete recovery"
     )
 
 
@@ -676,6 +691,11 @@ def main():
         help="independent operator host events to correlate after the load run",
     )
     parser.add_argument("--min-outage-pairs-per-second", type=float)
+    parser.add_argument(
+        "--min-outage-tenants-per-ingress",
+        type=int,
+        help="minimum distinct authorized tenants per surviving ingress during each outage",
+    )
     parser.add_argument(
         "--report",
         type=Path,
@@ -740,6 +760,7 @@ def main():
                     args.max_retries,
                     args.max_other_p99_ratio,
                     args.min_outage_pairs_per_second,
+                    args.min_outage_tenants_per_ingress,
                 )
             ):
                 parser.error(
@@ -775,9 +796,15 @@ def main():
     ):
         parser.error("invalid workload shape")
     if (
-        args.host_events or args.min_outage_pairs_per_second is not None
+        args.host_events
+        or args.min_outage_pairs_per_second is not None
+        or args.min_outage_tenants_per_ingress is not None
     ) and not targets:
         parser.error("host events and outage thresholds require an outage observation")
+    if args.min_outage_tenants_per_ingress is not None and not (
+        (2 if controller else 1) <= args.min_outage_tenants_per_ingress <= args.tenants
+    ):
+        parser.error("invalid outage tenant coverage for this workload")
     print("tenant_placement", json.dumps(placement), flush=True)
     if controller:
         print(
@@ -802,6 +829,7 @@ def main():
                 tenants=args.tenants,
                 clients=args.clients,
                 min_pairs_per_second=args.min_outage_pairs_per_second,
+                min_tenants_per_ingress=args.min_outage_tenants_per_ingress or 1,
                 rows_per_tenant=args.rows_per_tenant,
                 timeout=args.outage_timeout_seconds,
                 max_interruption=args.max_peer_gap_seconds,

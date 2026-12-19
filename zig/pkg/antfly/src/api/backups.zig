@@ -154,7 +154,7 @@ pub const metadata_capability_unavailable_body =
 pub const metadata_capability_retry_after_seconds: u32 = 5;
 pub const integrity_failure_message = "backup artifact failed integrity verification";
 pub const tenant_policy_backup_conflict =
-    "tenant row policies require a coordinated native backup with an active matching policy";
+    "tenant row policies require a coordinated backup with an active matching policy";
 
 pub const backup_already_exists_body =
     "{\"code\":\"backup_already_exists\",\"error\":\"backup id already exists\",\"message\":\"backup id already exists\",\"retryable\":false}";

@@ -107,7 +107,7 @@ func (c *AntflyClient) PublishTenantIndex(ctx context.Context, job TenantIndexJo
 		return nil, err
 	}
 	confirmed := func(current TenantGrant) bool {
-		return current.AccessDigest == "" && current.AccessExpires == 0 && current.Enabled && current.AudienceID == target.AudienceID && current.Revision == target.Revision &&
+		return current.GrantEpoch == grant.GrantEpoch && current.AccessDigest == "" && current.AccessExpires == 0 && current.Enabled && current.AudienceID == target.AudienceID && current.Revision == target.Revision &&
 			slices.Equal(current.Withdrawn, grant.Withdrawn) && current.Publication != nil && *current.Publication == *pub
 	}
 	if prev != nil && prev.Generation == pub.Generation {
@@ -134,6 +134,9 @@ func (c *AntflyClient) replaceTenantGrant(ctx context.Context, key string, versi
 	}
 	// Keep uint64 table IDs and revisions out of float64 interface conversions.
 	doc := map[string]any{"publication": grant.Publication, "enabled": grant.Enabled, "revision": grant.Revision, "audience_id": grant.AudienceID}
+	if grant.GrantEpoch != 0 {
+		doc["grant_epoch"] = grant.GrantEpoch
+	}
 	if grant.AccessDigest != "" {
 		doc["access_digest"] = grant.AccessDigest
 		doc["access_expires"] = grant.AccessExpires
@@ -151,7 +154,7 @@ func (c *AntflyClient) replaceTenantGrant(ctx context.Context, key string, versi
 		return 0, errors.New("grant rotation not confirmed")
 	}
 	current, v, err := c.publicationGrant(ctx, key)
-	if err != nil || v == version || current.Enabled != grant.Enabled || current.AudienceID != grant.AudienceID ||
+	if err != nil || v == version || current.GrantEpoch != grant.GrantEpoch || current.Enabled != grant.Enabled || current.AudienceID != grant.AudienceID ||
 		current.Revision != grant.Revision || current.Publication == nil || *current.Publication != *grant.Publication ||
 		!slices.Equal(current.Withdrawn, grant.Withdrawn) || current.AccessDigest != grant.AccessDigest || current.AccessExpires != grant.AccessExpires {
 		return 0, errors.New("publication readback failed")
