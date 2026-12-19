@@ -352,6 +352,8 @@ pub fn runFromArgs(
         try inference.native_transcribe.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "qwen4-ops")) {
         try inference.native_qwen4_ops.main(allocator, init.io, command_args);
+    } else if (std.mem.eql(u8, command, "gguf-merge")) {
+        try inference.native_gguf_merge.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "inkling2-ops")) {
         try inference.native_inkling2_ops.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "diarize")) {

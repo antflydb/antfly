@@ -159,6 +159,7 @@ pub const native_classify = @import("native_classify.zig");
 pub const native_rerank = @import("native_rerank.zig");
 pub const native_transcribe = @import("native_transcribe.zig");
 pub const native_qwen4_ops = @import("native_qwen4_ops.zig");
+pub const native_gguf_merge = @import("native_gguf_merge.zig");
 pub const native_inkling2_ops = @import("native_inkling2_ops.zig");
 pub const native_parakeet = @import("native_parakeet.zig");
 pub const native_nemotron3_diarization = @import("native_nemotron3_diarization.zig");
@@ -376,6 +377,7 @@ test {
     _ = native_rerank;
     _ = native_transcribe;
     _ = native_qwen4_ops;
+    _ = native_gguf_merge;
     _ = @import("architectures/qwen4_ops.zig");
     _ = @import("architectures/qwen4_vision.zig");
     _ = native_inkling2_ops;
