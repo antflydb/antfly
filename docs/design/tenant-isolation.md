@@ -184,6 +184,43 @@ background jobs, pgwire, agents and MCP still require scope propagation,
 current grant checks on every resumption and owner-level qualification.
 Keep administrative operations on private credentials and listeners.
 
+### Local measurements
+
+The [tested revision](https://github.com/antflydb/antfly/commit/642c7c438e54b1b01b41d12579ccae47a9cab546)
+ran on an Apple M4 Max with 36 GiB of RAM. Three metadata processes and
+three data processes shared one host. Each scale used a fresh cluster,
+one document per tenant with the same local key and vector, a separate
+grant per tenant, and six clients. Every signed SQL query had to return
+exactly the caller's one row. Each ingress also had to reject an ungranted
+caller. The skewed pass visits every tenant in reverse order and adds
+one extra read of the busiest tenant after each visit.
+
+| Tenants | Traffic | Reads | Retries | Reads/s | p50 ms | p95 ms | p99 ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | Uniform | 10 | 0 | 71.3 | 59.5 | 73.2 | 73.2 |
+| 10 | Skewed | 20 | 0 | 96.7 | 46.3 | 67.7 | 67.7 |
+| 100 | Uniform | 100 | 0 | 116.2 | 46.1 | 58.7 | 67.8 |
+| 100 | Skewed | 200 | 0 | 119.0 | 45.7 | 60.4 | 74.6 |
+| 1,000 | Uniform | 1,000 | 0 | 122.2 | 45.7 | 61.5 | 86.9 |
+| 1,000 | Skewed | 2,000 | 0 | 118.7 | 46.0 | 67.2 | 102.8 |
+| 10,000 | Uniform | 10,000 | 0 | 114.9 | 47.4 | 71.1 | 102.6 |
+| 10,000 | Skewed | 20,000 | 0 | 115.0 | 47.3 | 71.9 | 106.3 |
+
+All checked responses matched their expected scope. The smaller runs
+are functional checks with few samples. These are single runs, with
+other tests active during some measurements. They do not establish
+production capacity, per-tenant latency guarantees or performance under
+a saturated writer. No physical host or zone failed during these runs.
+
+A separate mounted SDK probe used 10,000 contributions in one collection.
+Ten approximate searches recovered 98 of the 100 exact top results while
+scoring 49,526 candidates across 99,980 eligible inputs. Withdrawing 257
+contributions took 3.20 seconds. The live source case checked 10,000
+mentions across 100 primary records. Exact retrieval took 2.31 seconds.
+A second search after an ACL withdrawal and a record revision took 2.38
+seconds. These measurements cover the published collection path. The
+bounded primary document query has a different size limit and cost.
+
 ## Design references
 
 - [PostgreSQL row security](https://www.postgresql.org/docs/current/ddl-rowsecurity.html)
