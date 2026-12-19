@@ -85,6 +85,17 @@ pub const Receipt = struct {
         return std.fmt.bufPrint(buffer, "\x00\x00__metadata__:row_policy_receipt:{d}:{s}", .{ self.generation, @tagName(self.phase) });
     }
 
+    /// Repeated publication can advance its Raft position. Every other
+    /// field, including both digests, must still describe the same cut.
+    pub fn covers(self: @This(), expected: @This()) bool {
+        if (self.applied_index < expected.applied_index or self.applied_term < expected.applied_term or
+            (self.applied_index == expected.applied_index and self.applied_term != expected.applied_term)) return false;
+        var comparable = expected;
+        comparable.applied_term = self.applied_term;
+        comparable.applied_index = self.applied_index;
+        return std.meta.eql(comparable, self);
+    }
+
     pub fn encode(self: @This()) [receipt_encoded_len]u8 {
         var out: [receipt_encoded_len]u8 = @splat(0);
         @memcpy(out[0..4], "ARPR");

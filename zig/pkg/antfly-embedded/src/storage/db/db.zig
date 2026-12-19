@@ -10015,31 +10015,52 @@ pub const DB = struct {
     /// marker commit atomically on every replica. Receipt publication is a
     /// separate owner-local completion after old leases drain; no metadata ACK
     /// is available until that completion is durable.
-    fn readRowPolicyReceiptLocked(self: *DB, expected: row_policy_bundle_mod.Receipt) !row_policy_bundle_mod.Receipt {
+    fn readRowPolicyReceiptLocked(self: *DB, expected: row_policy_bundle_mod.Receipt) !?row_policy_bundle_mod.Receipt {
         var key_buf: [128]u8 = undefined;
         const key = try expected.key(&key_buf);
-        const bytes = self.core.store.get(self.alloc, key) catch return error.InvalidRowPolicyReceipt;
+        const bytes = self.core.store.get(self.alloc, key) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
+        };
         defer self.alloc.free(bytes);
         const stored = try row_policy_bundle_mod.Receipt.decode(bytes);
-        var publication = expected;
-        publication.applied_term = stored.applied_term;
-        publication.applied_index = stored.applied_index;
-        if (stored.applied_index < expected.applied_index or !std.meta.eql(publication, stored)) return error.InvalidRowPolicyReceipt;
+        if (!stored.covers(expected)) return error.InvalidRowPolicyReceipt;
         return stored;
     }
 
-    fn readRowPolicyApplyResultLocked(self: *DB, expected: row_policy_bundle_mod.Receipt) !?row_policy_bundle_mod.Receipt {
-        const receipt = self.readRowPolicyReceiptLocked(expected) catch |err| switch (err) {
-            error.InvalidRowPolicyReceipt => null,
-            else => return err,
-        };
-        if (receipt) |stored| return stored;
-        const pending = (try self.pendingRowPolicyReceipt()) orelse return error.InvalidRowPolicyReceipt;
-        var publication = expected;
-        publication.applied_term = pending.applied_term;
-        publication.applied_index = pending.applied_index;
-        if (pending.applied_index < expected.applied_index or !std.meta.eql(pending, publication)) return error.RowPolicyCatalogChanged;
-        return null;
+    fn readRowPolicyApplyResultLocked(self: *DB, expected: row_policy_bundle_mod.Receipt, replay_snapshot: @import("../../system_catalog/policies.zig").InstallSnapshot) !?row_policy_bundle_mod.Receipt {
+        if (try self.readRowPolicyReceiptLocked(expected)) |stored| return stored;
+        const pending = try self.pendingRowPolicyReceipt();
+        if (pending) |intent| if (intent.covers(expected)) return null;
+
+        // A lagging replica can apply a later phase without ever issuing a
+        // local ACK for the earlier one. After restart the Raft replay can
+        // start before that transition. Require evidence of the identical
+        // publication at a strictly later index and return no earlier ACK.
+        // Never advance the gate, replace the current intent or infer an
+        // authorization from the ordered high-water mark alone.
+        var next = expected;
+        var bundle = replay_snapshot;
+        while (true) {
+            next.phase = switch (next.phase) {
+                .pending_install => .serving_install,
+                .serving_install => .active,
+                .pending_disable => .serving_disable,
+                .serving_disable => .disabled,
+                .active, .disabled => break,
+            };
+            bundle.phase = next.phase;
+            const bytes = try std.json.Stringify.valueAlloc(self.alloc, bundle, .{});
+            defer self.alloc.free(bytes);
+            std.crypto.hash.sha2.Sha256.hash(bytes, &next.bundle_digest, .{});
+            if (pending) |intent| if (intent.applied_index > expected.applied_index and intent.covers(next)) return null;
+            if (try self.readRowPolicyReceiptLocked(next)) |prior| {
+                if (prior.applied_index <= expected.applied_index) return error.InvalidRowPolicyReceipt;
+                return null;
+            }
+        }
+        if (pending != null) return error.RowPolicyCatalogChanged;
+        return error.InvalidRowPolicyReceipt;
     }
 
     pub const pendingRowPolicyReceipt = local_mutation.pendingRowPolicyReceipt;
@@ -10252,7 +10273,7 @@ pub const DB = struct {
         };
         if (already_applied) {
             lockApply(self);
-            const already = self.readRowPolicyApplyResultLocked(expected_receipt) catch |err| {
+            const already = self.readRowPolicyApplyResultLocked(expected_receipt, header) catch |err| {
                 self.core.unlockApply();
                 return err;
             };
@@ -10269,7 +10290,7 @@ pub const DB = struct {
             .already_applied => true,
             .apply => false,
         }) {
-            const already = try self.readRowPolicyApplyResultLocked(expected_receipt);
+            const already = try self.readRowPolicyApplyResultLocked(expected_receipt, header);
             self.core.unlockApply();
             apply_held = false;
             if (replication_lsn) |lsn| try self.recordReplicationApplied(lsn);
