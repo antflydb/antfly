@@ -2470,7 +2470,17 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 }
             } else try requireRows(req);
             const minimum = try requiredBatchProtocol(a, req);
-            const required_protocol = if (private_control != null) @max(row_protocol, minimum) else writeProtocol(req, minimum);
+            // Activate the final receipt format while all voters can still
+            // accept the merge. Cleanup can then run on a cold majority.
+            const required_protocol = if (private_control) |control| blk: {
+                const floor = if (control.* == .merge and req.merge_checkpoint != null and req.merge_checkpoint.?.kind == .accept)
+                    protocol.batch_merge_cutover_receipt_protocol_version
+                else if (control.* == .merge and req.online_source != null and req.online_source.? == .admit)
+                    protocol.batch_online_merge_history_protocol_version
+                else
+                    row_protocol;
+                break :blk @max(floor, minimum);
+            } else writeProtocol(req, minimum);
             if (required_protocol > decoder_version or minimum > required_protocol)
                 return error.UnsupportedRaftBatchProtocolVersion;
             if (req.sync_level != .propose and !self.sink.supportsCommandResults()) return error.ApplicationResultsUnavailable;
@@ -2530,7 +2540,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
             const waits_for_visibility = req.sync_level != .propose and req.sync_level != .write;
             {
-                var waiter: WriteQueue.Waiter = .{ .work = .{ .req = req, .fence = fence, .deadline = deadline, .quorum = quorum, .work_token = work_token, .proposal_receipt = proposal_receipt, .identity = identity, .control = private_control, .index_root_generation = index_root_generation } };
+                var waiter: WriteQueue.Waiter = .{ .work = .{ .req = req, .required_protocol = required_protocol, .fence = fence, .deadline = deadline, .quorum = quorum, .work_token = work_token, .proposal_receipt = proposal_receipt, .identity = identity, .control = private_control, .index_root_generation = index_root_generation } };
                 if (!try self.write_queue.acquire(&waiter)) return;
                 defer self.write_queue.release(self.peer.io);
                 try self.submitQueuedRows(a, table, waiter.work);
@@ -2569,6 +2579,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .fence = fence,
                 .deadline = deadline,
                 .quorum = quorum,
+                .required_protocol = @max(row_protocol, command.requiredProtocol()),
                 .ordered_control = .{ .command = command, .receipt = receipt },
             } };
             if (!try self.write_queue.acquire(&waiter)) return error.ChangefeedCapabilityUnsupported;
@@ -2827,20 +2838,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         null;
                     const active = if (batch_admission) |state| state.protocol_version else try projection.raftBatchProtocolVersionForRequest(group);
                     if (active < row_protocol or active > decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
-                    const required = if (work.ordered_control) |control|
-                        @max(row_protocol, control.command.requiredProtocol())
-                    else if (work.control) |control| required_version: {
-                        // Activate the receiver's final receipt format while
-                        // all voters are available to accept a new merge.
-                        // Post-cutover cleanup can then run on a cold majority.
-                        const minimum = if (control.* == .merge and req.merge_checkpoint != null and req.merge_checkpoint.?.kind == .accept)
-                            protocol.batch_merge_cutover_receipt_protocol_version
-                        else if (control.* == .merge and req.online_source != null and req.online_source.? == .admit)
-                            protocol.batch_online_merge_history_protocol_version
-                        else
-                            row_protocol;
-                        break :required_version @max(minimum, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req));
-                    } else try queuedWriteProtocol(a, req);
+                    const required = work.required_protocol;
                     // Consult the local projection of the prefix that will
                     // authorize the slot. The receiver may copy into a wider
                     // physical range before metadata publishes it.
@@ -3832,6 +3830,9 @@ const RequestKey = union(enum) {
 const RequestIdentity = struct { key: RequestKey, digest: request_identity.Digest };
 
 const QueuedRows = struct {
+    // Carry admission through retries. A second command classifier here can
+    // silently lose a decoder requirement before protocol activation.
+    required_protocol: u16,
     req: types.BatchRequest,
     fence: metadata.CatalogRouteFence,
     deadline: u64,
@@ -3920,6 +3921,7 @@ const RowBatch = struct {
                 self.deletes[num_deletes] = next.req.deletes[0];
                 num_deletes += 1;
             }
+            work.required_protocol = @max(work.required_protocol, next.required_protocol);
             work.deadline = @min(work.deadline, next.deadline);
             work.quorum.clock.deadline_ns = @min(work.quorum.clock.deadline_ns.?, next.quorum.clock.deadline_ns.?);
             has_cancellation = has_cancellation or next.quorum.cancellation.ptr != null or next.fence.admission_cancellation.ptr != null;
@@ -3959,6 +3961,7 @@ test "QuePaxa coalesces passive cancellation and preserves the earliest deadline
     var first_cancelled = std.atomic.Value(bool).init(false);
     var follower_cancelled = std.atomic.Value(bool).init(false);
     const first: QueuedRows = .{
+        .required_protocol = row_protocol,
         .req = .{ .deletes = &.{"a"}, .sync_level = .write },
         .fence = fence,
         .deadline = 60,
@@ -3966,6 +3969,7 @@ test "QuePaxa coalesces passive cancellation and preserves the earliest deadline
     };
     var follower: WriteQueue.Waiter = .{ .work = first };
     follower.work.req.deletes = &.{"b"};
+    follower.work.required_protocol = row_protocol + 1;
     follower.work.deadline = 40;
     follower.work.quorum.clock.deadline_ns = 30;
     follower.work.quorum.cancellation = .none;
@@ -3973,6 +3977,7 @@ test "QuePaxa coalesces passive cancellation and preserves the earliest deadline
     var batch = RowBatch.init(first);
     try std.testing.expect(batch.tryAppend(&follower));
     const work = batch.combined();
+    try std.testing.expectEqual(row_protocol + 1, work.required_protocol);
     try std.testing.expectEqual(@as(u64, 40), work.deadline);
     try std.testing.expectEqual(@as(?u64, 30), work.quorum.clock.deadline_ns);
     try std.testing.expectEqual(@as(usize, 2), work.req.deletes.len);
@@ -4180,15 +4185,7 @@ fn requiredBatchProtocol(a: std.mem.Allocator, req: types.BatchRequest) !u16 {
     ).?;
 }
 
-// Catalogs without DAG activation can also introduce new storage formats.
-// Recompute their floor after queueing, just as we do at routed admission.
-fn queuedWriteProtocol(a: std.mem.Allocator, req: types.BatchRequest) !u16 {
-    if (ownedControlNamespace(req) != null or req.resolver_review != null or req.leann_record != null or req.graph_endpoint_cleanup or req.transaction != null or req.relational_topology != null or req.relational_generation_gc != null or req.relational_index_owner_control != null)
-        return writeProtocol(req, try requiredBatchProtocol(a, req));
-    return writeProtocol(req, 0);
-}
-
-test "OCR recovery catalog keeps the same decoder floor in the QuePaxa write queue" {
+test "OCR recovery catalog sets the QuePaxa decoder floor without DAG activation" {
     const req: types.BatchRequest = .{ .artifact_catalog = .{
         .namespace = @splat(1),
         .catalogs = .{},
@@ -4197,7 +4194,6 @@ test "OCR recovery catalog keeps the same decoder floor in the QuePaxa write que
     const a = std.testing.allocator;
     try std.testing.expect(!isDagActivationCommand(req));
     try std.testing.expectEqual(protocol.batch_ocr_recovery_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
-    try std.testing.expectEqual(protocol.batch_ocr_recovery_protocol_version, try queuedWriteProtocol(a, req));
 }
 
 fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {
