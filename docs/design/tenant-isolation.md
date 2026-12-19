@@ -451,6 +451,40 @@ legacy source, resumed the sealed plan and confirmed that a direct write
 was denied. VOPR replayed all 24 modeled orderings of the two worker
 attempts, cancellation and cutover followed by recovery.
 
+At [372a79bf57](https://github.com/antflydb/antfly/commit/372a79bf574187fc109de6fd3d1307e9f9c808fc)
+the same six-process configuration ran with six clients on one host.
+Setting `ANTFLY_TENANT_CLUSTER_DURATION_SECONDS=240` produced one complete
+pair of passes over 10,000 tenants in 269.5 seconds of measured time.
+The mounted suite and a separate local cluster test shared the host for
+part of the run. All 30,000 responses contained the expected tenant row.
+
+| Workload | Reads | Retries | Reads/s | Overall p99 | p99 excluding `t0` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Uniform | 10,000 | 0 | 110.0 | 123.2 ms | 123.2 ms |
+| Skewed | 20,000 | 0 | 112.0 | 121.1 ms | 123.0 ms |
+
+The skewed pass interleaved an extra `t0` request with each ordinary read.
+The ratio of skewed to uniform p99 for the other 9,999 tenants was 0.998.
+This single pair of passes provides a local comparison. It cannot predict
+production throughput, behavior under saturation or host failure.
+
+The write tests verified a 129-row insert across two change records,
+redacted delete keys, authorized and undeclared join inputs, index refresh
+and replica progress without status calls. One case restarted the submitting
+metadata process, observed a later delete reach the replica, canceled the
+continuous job and transferred writes. A second credential with an explicit
+replication grant could read but could not advance the pinned replica.
+VOPR replayed 120 orderings of the competing operations and recovery.
+
+All five mounted cases passed. The SDK probe migrated a visible record
+under existing RLS, refused to seal a filtered absence, rejected an
+occupied destination and kept an existing migration checkpoint intact.
+The knowledge tests withdrew 257 of 10,000 contributions in 2.93 seconds.
+The live case searched 10,000 contributions from 100 primary records in
+3.89 seconds before and after an ACL and revision change. The external
+authority case exercised two batches, concurrent withdrawal, inconsistent
+upstream revisions and service outage.
+
 ## Design references
 
 - [PostgreSQL row security](https://www.postgresql.org/docs/current/ddl-rowsecurity.html)
