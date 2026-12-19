@@ -28,6 +28,10 @@ func TestTenantWork(t *testing.T) {
 		{"SUBMIT TENANT JOB", "docs", "job", `{"id":"one","status":"pending","rows_affected":0}`},
 		{"TENANT JOB STATUS", "docs", "job", `{"id":"one","status":"completed","rows_affected":2}`},
 		{"CANCEL TENANT JOB", "docs", "job", `{"id":"other","status":"canceled","rows_affected":0}`},
+		{"SUBMIT TENANT JOB", "docs", "job", `{"id":"join","task":"sql","status":"pending","rows_affected":0}`},
+		{"SUBMIT TENANT JOB", "docs", "job", `{"id":"index","task":"index","status":"pending","rows_affected":0}`},
+		{"SUBMIT TENANT JOB", "replica", "job", `{"id":"follow","task":"replicate","status":"pending","rows_affected":0}`},
+		{"CANCEL TENANT JOB", "replica", "job", `{"id":"follow","task":"replicate","status":"canceled","rows_affected":8192}`},
 		{"SYNC TENANT REPLICA", "replica", "replica", `{"status":"caught_up","sequence":1,"head":1,"rows_affected":1}`},
 		{"CUTOVER TENANT REPLICA", "replica", "replica", `{"status":"replaying","sequence":1,"head":2,"rows_affected":1}`},
 		{"CUTOVER TENANT REPLICA", "replica", "replica", `{"status":"cutover","sequence":2,"head":2,"rows_affected":1}`},
@@ -71,6 +75,30 @@ func TestTenantWork(t *testing.T) {
 	}
 	if _, err := c.CancelTenantSQLJob(ctx, "docs", "one"); err == nil {
 		t.Fatal("wrong job accepted")
+	}
+	for _, req := range []TenantJobRequest{
+		{ID: "bad", Task: "sync", Source: "docs"}, {ID: "bad", Task: "index"}, {ID: "bad", Task: "index", Keys: []string{"same", "same"}}, {ID: "bad", Task: "replicate", Statement: "DELETE FROM docs", Source: "s"},
+		{ID: "bad", Statement: "DELETE FROM docs", ReadTables: []string{"a", "a"}},
+	} {
+		if _, err := c.SubmitTenantJob(ctx, "docs", req); err == nil {
+			t.Fatalf("accepted %#v", req)
+		}
+	}
+	for _, req := range []TenantJobRequest{
+		{ID: "join", Task: "sql", Statement: "UPDATE docs SET label=s.label FROM s WHERE docs._id=s._id", ReadTables: []string{"s"}},
+		{ID: "index", Task: "index", Keys: []string{"t/YQ/Yg"}},
+		{ID: "follow", Task: "replicate", Source: "docs"},
+	} {
+		table := "docs"
+		if req.Source != "" {
+			table = "replica"
+		}
+		if j, err := c.SubmitTenantJob(ctx, table, req); err != nil || j.Task != req.Task {
+			t.Fatal(j, err)
+		}
+	}
+	if j, err := c.CancelTenantSQLJob(ctx, "replica", "follow"); err != nil || j.RowsAffected != 8192 {
+		t.Fatal(j, err)
 	}
 	if p, err := c.SyncTenantReplica(ctx, "docs", "replica"); err != nil || p.Status != "caught_up" {
 		t.Fatal(p, err)

@@ -273,7 +273,9 @@ def _install_tenant_policy(c, admin, table_id, column="tenant_id", table="tenant
     return pin
 
 
-def _install_document_cluster(c, n, *, documents=False, indexed_writes=False):
+def _install_document_cluster(
+    c, n, *, documents=False, indexed_writes=False, delegated=False
+):
     column = "account" if documents else "tenant_id"
     schema = {
         "storage_mode": "document",
@@ -338,6 +340,8 @@ def _install_document_cluster(c, n, *, documents=False, indexed_writes=False):
                 c, admin, c.table_ids["tenant_copy"], column, "tenant_copy"
             )
             tables.append({**pin, **target, "replica_source": pin["table_id"]})
+            if delegated:
+                tables[-1]["replica_principal"] = "basic:profile-writer"
     config = json.loads(c.config_path.read_text())
     config["enable_auth"] = True
     config["tenant_isolation"] = {
@@ -393,41 +397,54 @@ def test_tenant_pgwire_delivery(tenant_cluster):
     c.assert_processes_alive()
 
 
-def test_tenant_document_write_delivery(tenant_cluster):
+@pytest.mark.parametrize("delegated", [False, True])
+def test_tenant_document_write_delivery(tenant_cluster, delegated):
     c = tenant_cluster
-    endpoints = _install_document_cluster(c, 3, documents=True, indexed_writes=True)
+    endpoints = _install_document_cluster(
+        c, 3, documents=True, indexed_writes=True, delegated=delegated
+    )
     base = endpoints[0]
     password = secrets.token_urlsafe(24)
     with requests.Session() as admin:
         admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
-        response = admin.post(
-            c.metadata_admin_urls[0] + "/auth/v1/users/profile-writer",
-            json={
-                "password": password,
-                "metadata": {"tenant_id": "t0", "auth_revision": 1},
-                "initial_policies": [
-                    {"resource": table, "resource_type": "table", "type": op}
-                    for table in ("tenant_docs", "tenant_copy")
-                    for op in ("read", "write")
-                ],
-            },
-            timeout=15,
-        )
-        assert response.status_code == 201, (response.status_code, response.text[:150])
-        grant = f"v1/{_encode(b't0')}/{_encode(b'basic:profile-writer')}"
-        _seed_cluster_docs_when_writable(
-            c,
-            admin,
-            "tenant_grants",
-            {
-                grant: {
-                    "enabled": True,
-                    "revision": 1,
-                    "audience_id": "red",
-                    "replicate": True,
-                }
-            },
-        )
+
+        def provision(name, replicate):
+            response = admin.post(
+                c.metadata_admin_urls[0] + "/auth/v1/users/" + name,
+                json={
+                    "password": password,
+                    "metadata": {"tenant_id": "t0", "auth_revision": 1},
+                    "initial_policies": [
+                        {"resource": table, "resource_type": "table", "type": op}
+                        for table in ("tenant_docs", "tenant_copy")
+                        for op in ("read", "write")
+                    ],
+                },
+                timeout=15,
+            )
+            assert response.status_code == 201, (
+                response.status_code,
+                response.text[:150],
+            )
+            grant_key = f"v1/{_encode(b't0')}/{_encode(('basic:' + name).encode())}"
+            _seed_cluster_docs_when_writable(
+                c,
+                admin,
+                "tenant_grants",
+                {
+                    grant_key: {
+                        "enabled": True,
+                        "revision": 1,
+                        "audience_id": "red",
+                        "replicate": replicate,
+                    }
+                },
+            )
+            return grant_key
+
+        grant = provision("profile-writer", not delegated)
+        if delegated:
+            provision("profile-other", True)
 
     def write(statement, params):
         response = requests.post(
@@ -511,10 +528,10 @@ def test_tenant_document_write_delivery(tenant_cluster):
         original
     ]
 
-    def sql(statement, params, expected=200):
+    def sql(statement, params, expected=200, user="profile-writer"):
         response = requests.post(
             base + "/sql",
-            auth=("profile-writer", password),
+            auth=(user, password),
             json={"statement": statement, "parameters": params},
             timeout=30,
         )
@@ -557,6 +574,15 @@ def test_tenant_document_write_delivery(tenant_cluster):
         403,
     )
     sql("SYNC TENANT REPLICA $1 ON $2", [{"source": "tenant_copy"}, "tenant_copy"], 403)
+    if delegated:
+        # A wider grant on the same tenant cannot override a configured pin.
+        assert sql("SELECT label FROM tenant_docs", [], user="profile-other")["rows"]
+        sql(
+            "SYNC TENANT REPLICA $1 ON $2",
+            [{"source": "tenant_docs"}, "tenant_copy"],
+            403,
+            user="profile-other",
+        )
     assert advance()["status"] == "copying"
     job_id = {"id": "change-labels"}
     task = {
@@ -566,14 +592,14 @@ def test_tenant_document_write_delivery(tenant_cluster):
     }
     assert work("SUBMIT TENANT JOB", task)["status"] == "pending"
 
-    def done():
+    def done(job=job_id, expected="completed", table="tenant_docs"):
         # The worker can occupy the sole tenant admission slot.
         response = requests.post(
             base + "/sql",
             auth=("profile-writer", password),
             json={
                 "statement": "TENANT JOB STATUS $1 ON $2",
-                "parameters": [job_id, "tenant_docs"],
+                "parameters": [job, table],
             },
             timeout=20,
         )
@@ -581,8 +607,8 @@ def test_tenant_document_write_delivery(tenant_cluster):
             return None
         assert response.status_code == 200, response.text[:250]
         status = json.loads(response.json()["rows"][0][0])
-        assert status["status"] in ("pending", "completed"), status
-        return status if status["status"] == "completed" else None
+        assert status["status"] in ("pending", expected), status
+        return status if status["status"] == expected else None
 
     assert wait_until(done, timeout_s=45)["rows_affected"] == 1
     sql("SUBMIT TENANT JOB $1 ON $2", [task, "tenant_docs"], 409)
@@ -594,15 +620,125 @@ def test_tenant_document_write_delivery(tenant_cluster):
     else:
         raise AssertionError("replication failed to catch up")
     assert rows("tenant_copy") == rows("tenant_docs")
-    joined = sql(
-        "UPDATE tenant_docs AS d SET label = upper(s.label) FROM tenant_copy AS s WHERE d._id=s._id AND s.label='b' RETURNING d.label",
-        [],
+
+    def submit(name, spec, table="tenant_docs"):
+        job = {"id": name}
+        assert work("SUBMIT TENANT JOB", {**job, **spec}, table)["status"] == "pending"
+        return job
+
+    if not delegated:
+
+        def changes(options):
+            return work("POLL TENANT CHANGES", options)
+
+        start = changes({})["cursor"]
+        values = ",".join(
+            f"('t/{_encode(b't0')}/{_encode(f'bulk{i}'.encode())}', 't0', 'bulk', '[1,0]')"
+            for i in range(129)
+        )
+        result = sql(
+            "INSERT INTO tenant_docs (_id,account,label,embedding) VALUES " + values, []
+        )
+        assert result["rows_affected"] == 129
+        inserted = changes({"after": start, "limit": 2})
+        assert inserted["cursor"] == start + 2
+        assert [len(event["keys"]) for event in inserted["events"]] == [128, 1]
+        assert (
+            len({key for event in inserted["events"] for key in event["keys"]}) == 129
+        )
+        assert (
+            sql("DELETE FROM tenant_docs WHERE label='bulk'", [])["rows_affected"]
+            == 129
+        )
+        removed = changes({"after": inserted["cursor"], "limit": 2})
+        assert removed["cursor"] == start + 4
+        assert all(
+            event["invalidate"] and not event["keys"] for event in removed["events"]
+        )
+
+    refresh = submit("refresh", {"task": "index", "keys": [original]})
+    assert wait_until(lambda: done(refresh), timeout_s=45)["rows_affected"] == 1
+    statement = "UPDATE tenant_docs AS d SET label = upper(s.label) FROM tenant_copy AS s WHERE d._id=s._id AND s.label='a'"
+    missing = submit("undeclared", {"statement": statement})
+    assert (
+        wait_until(lambda: done(missing, "failed"), timeout_s=45)["rows_affected"] == 0
     )
-    assert joined["rows"] == [["B"]]
-    assert advance()["status"] == "caught_up"
-    assert rows("tenant_copy") == rows("tenant_docs")
-    write("DELETE FROM tenant_docs WHERE _id=$1", [key])
-    assert advance(True)["status"] == "cutover"
+    assert rows("tenant_docs") == [["T0"], ["a"], ["b"]]
+    joined = submit("joined", {"statement": statement, "read_tables": ["tenant_copy"]})
+    assert wait_until(lambda: done(joined), timeout_s=45)["rows_affected"] == 1
+    assert sql(
+        statement.replace("'a'", "'b'") + " RETURNING d.label",
+        [],
+    )["rows"] == [["B"]]
+
+    def replica_job(task):
+        return submit(task, {"task": task, "source": "tenant_docs"}, "tenant_copy")
+
+    def copied(expected):
+        # Observe only the target. Job status could itself schedule a retry.
+        response = requests.post(
+            base + "/sql",
+            auth=("profile-writer", password),
+            json={"statement": "SELECT label FROM tenant_copy"},
+            timeout=20,
+        )
+        if response.status_code in (429, 503):
+            return False
+        assert response.status_code == 200, response.text[:250]
+        return sorted(response.json()["rows"]) == expected
+
+    once = replica_job("sync")
+    assert wait_until(lambda: copied([["A"], ["B"], ["T0"]]), timeout_s=60), [
+        line for line in c.debug_logs().splitlines() if "tenant job" in line
+    ][-6:]
+    assert (
+        wait_until(lambda: done(once, table="tenant_copy"), timeout_s=45)[
+            "rows_affected"
+        ]
+        >= 2
+    )
+    follow = replica_job("replicate")
+    if delegated:
+        # No status call or client resubmission after losing the submitting process.
+        _stop(c, True, 0)
+        c.restart_crashed_node(metadata=True, index=0)
+        assert c.metadata_stable_leader_id(timeout_s=30)
+        assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+        assert wait_until(lambda: copied([["A"], ["B"], ["T0"]]), timeout_s=45)
+
+    def retry_busy(statement, data, table):
+        response = requests.post(
+            base + "/sql",
+            auth=("profile-writer", password),
+            json={
+                "statement": statement,
+                "parameters": data if table is None else [data, table],
+            },
+            timeout=20,
+        )
+        if response.status_code in (429, 409):
+            return None
+        assert response.status_code == 200, response.text[:250]
+        return response.json()
+
+    assert (
+        wait_until(
+            lambda: retry_busy("DELETE FROM tenant_docs WHERE _id=$1", [key], None),
+            timeout_s=45,
+        )["rows_affected"]
+        == 1
+    )
+    assert wait_until(lambda: copied([["B"], ["T0"]]), timeout_s=60)
+    canceled = wait_until(
+        lambda: retry_busy("CANCEL TENANT JOB $1 ON $2", follow, "tenant_copy"),
+        timeout_s=45,
+    )
+    assert json.loads(canceled["rows"][0][0])["status"] == "canceled"
+    handoff = replica_job("cutover")
+    assert (
+        wait_until(lambda: done(handoff, table="tenant_copy"), timeout_s=45)["task"]
+        == "cutover"
+    )
     assert advance(True)["status"] == "cutover"
     assert rows("tenant_copy") == [["B"], ["T0"]]
     sql("DELETE FROM tenant_docs WHERE _id=$1", [original], 403)
@@ -610,7 +746,7 @@ def test_tenant_document_write_delivery(tenant_cluster):
     assert rows("tenant_copy") == [["B"]]
     assert rows("tenant_docs") == [["B"], ["T0"]]
     # A replacement grant with the same auth_revision cannot resume the
-    # old job or inspect replica progress without replication authority.
+    # old job. Only the operator pin can still authorize the replica.
     with requests.Session() as admin:
         admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         _seed_cluster_docs_when_writable(
@@ -620,7 +756,14 @@ def test_tenant_document_write_delivery(tenant_cluster):
             {grant: {"enabled": True, "revision": 1, "audience_id": "red"}},
         )
     sql("TENANT JOB STATUS $1 ON $2", [job_id, "tenant_docs"], 403)
-    sql("SYNC TENANT REPLICA $1 ON $2", [{"source": "tenant_docs"}, "tenant_copy"], 403)
+    if delegated:
+        assert advance()["status"] == "cutover"
+    else:
+        sql(
+            "SYNC TENANT REPLICA $1 ON $2",
+            [{"source": "tenant_docs"}, "tenant_copy"],
+            403,
+        )
     assert rows("tenant_copy") == [["B"]]
     c.assert_processes_alive()
 
@@ -773,8 +916,15 @@ def test_capacity_objectives_check_each_endpoint_and_pass():
         "qps": 90,
         "retries": 1,
         "per_endpoint_p99_ms": [30, 80],
+        "other_p99_ratio": 1.25,
     }
     qualify([sample, hot], min_qps=90, max_p99_ms=80, max_retries=1)
+    qualify([sample, hot], max_other_p99_ratio=1.25)
+    for ratio in (None, 1.26, float("nan")):
+        with pytest.raises(RuntimeError, match="other tenants"):
+            qualify(
+                [sample, {**hot, "other_p99_ratio": ratio}], max_other_p99_ratio=1.25
+            )
     with pytest.raises(RuntimeError, match="endpoint 1"):
         qualify([sample, hot], max_p99_ms=75)
     with pytest.raises(RuntimeError, match="reads/s"):
@@ -792,9 +942,19 @@ def test_tenant_cluster_capacity(tenant_cluster):
     n = int(os.environ["ANTFLY_TENANT_CLUSTER_SCALE"])
     assert 3 <= n <= 10000
     endpoints = _install_document_cluster(c, n)
-    report = measure(endpoints, n, 6, lambda tenant: _headers(tenant, "tenant_docs"))
-    assert [run["reads"] for run in report] == [n, 2 * n]
+    duration = float(os.getenv("ANTFLY_TENANT_CLUSTER_DURATION_SECONDS", "0"))
+    report = measure(
+        endpoints,
+        n,
+        6,
+        lambda tenant: _headers(tenant, "tenant_docs"),
+        duration_seconds=duration,
+    )
+    assert len(report) >= 2 and len(report) % 2 == 0
+    assert [run["reads"] for run in report] == [n, 2 * n] * (len(report) // 2)
     for run in report:
+        assert run["other_reads"] == n - 1
+        assert run["other_p99_ms"] > 0 and run["other_p99_ratio"] > 0
         assert sum(run["per_endpoint"]) == run["reads"]
         assert len(run["per_endpoint_p99_ms"]) == len(endpoints)
     c.assert_processes_alive()

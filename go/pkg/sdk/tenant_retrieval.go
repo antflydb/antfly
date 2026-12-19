@@ -186,19 +186,26 @@ func (c *AntflyClient) SearchTenantDocuments(ctx context.Context, table string, 
 	return c.searchTenant(ctx, "SEARCH TENANT DOCUMENTS $1 ON $2", table, search)
 }
 
-// IndexTenantDocuments backfills the tenant postings for one page of
-// existing physical keys. Check the mutation outcome before continuing.
-// A pending commit or a lost reply must be reconciled, never blindly replayed.
-func (c *AntflyClient) IndexTenantDocuments(ctx context.Context, table string, keys []string) (SQLMutationOutcome, error) {
+func validateTenantIndexPage(table string, keys []string) error {
 	if !tenantIdentifier.MatchString(table) || len(keys) < 1 || len(keys) > 128 {
-		return "", errors.New("invalid tenant index page")
+		return errors.New("invalid tenant index page")
 	}
 	seen := make(map[string]bool, len(keys))
 	for _, key := range keys {
 		if len(key) == 0 || len(key) > 1024 || seen[key] || !utf8.ValidString(key) {
-			return "", errors.New("invalid tenant index key")
+			return errors.New("invalid tenant index key")
 		}
 		seen[key] = true
+	}
+	return nil
+}
+
+// IndexTenantDocuments backfills the tenant postings for one page of
+// existing physical keys. Check the mutation outcome before continuing.
+// A pending commit or a lost reply must be reconciled, never blindly replayed.
+func (c *AntflyClient) IndexTenantDocuments(ctx context.Context, table string, keys []string) (SQLMutationOutcome, error) {
+	if err := validateTenantIndexPage(table, keys); err != nil {
+		return "", err
 	}
 	page, err := json.Marshal(struct {
 		Keys []string `json:"keys"`

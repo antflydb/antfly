@@ -17,7 +17,7 @@
 //! is the last consumed sequence, so its successor must still exist.
 const std = @import("std");
 const S = []const u8;
-const slots = 256;
+pub const slots = 256;
 
 pub const Head = struct {
     sequence: u64 = 0,

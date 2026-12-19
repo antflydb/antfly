@@ -522,6 +522,22 @@ const GrantCampaign = struct {
         self.grants_id = (try fixture.waitServingSchema(ctx, "tenant_grants", 0)).table_id;
         if (@import("antfly_platform").env.getenv("ANTFLY_TENANT_SDK_PROBE") != null) {
             try Campaign.seed(ctx, "migration_docs", grant_schema, &.{.{ .key = "legacy", .value = grant }});
+            const lifecycle = @import("sql_policy_lifecycle_integration_test.zig");
+            const protected_schema = try std.json.parseFromSliceLeaky(Json, a,
+                \\{"storage_mode":"document","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"enabled":{"type":"boolean"},"label":{"type":"string"}}}}}}
+            , .{});
+            const visible = try std.json.parseFromSliceLeaky(Json, a, "{\"enabled\":true,\"label\":\"red\"}", .{});
+            const hidden = try std.json.parseFromSliceLeaky(Json, a, "{\"enabled\":false,\"label\":\"blue\"}", .{});
+            // Migration checkpoints are unique per physical source.
+            inline for (.{ "protected_docs", "filtered_docs", "occupied_docs" }) |name| {
+                const item = if (comptime std.mem.eql(u8, name, "filtered_docs")) hidden else visible;
+                try Campaign.seed(ctx, name, protected_schema, &.{.{ .key = "legacy", .value = item }});
+                const protected = (try fixture.waitServingSchema(ctx, name, 0)).table_id;
+                try lifecycle.command(ctx, ctx.admin_headers, "CREATE POLICY legacy_app ON " ++ name ++ " AS PERMISSIVE FOR ALL TO PUBLIC USING (true) WITH CHECK (true)", null);
+                try lifecycle.command(ctx, ctx.admin_headers, "CREATE POLICY legacy_view ON " ++ name ++ " AS RESTRICTIVE FOR SELECT TO PUBLIC USING (label='red')", null);
+                try lifecycle.command(ctx, ctx.admin_headers, "ALTER TABLE " ++ name ++ " ENABLE ROW LEVEL SECURITY", null);
+                _ = try lifecycle.waitPublication(ctx, protected, .active, 0);
+            }
         }
         // Live knowledge authorities are deliberately outside the SQL
         // tenant allowlist. Only the pinned publication can reach them.
@@ -1006,8 +1022,20 @@ const DocumentsCampaign = struct {
         try lifecycle.command(ctx, ctx.admin_headers, "CREATE POLICY antfly_migration_read_only ON legacy_docs AS PERMISSIVE FOR SELECT TO PUBLIC USING (true)", null);
         try check(&admin, sql, inspection, 200, "staged");
         try lifecycle.command(ctx, ctx.admin_headers, "ALTER TABLE legacy_docs ENABLE ROW LEVEL SECURITY", null);
-        _ = try lifecycle.waitPublication(ctx, legacy, .active, 0);
+        var generation = try lifecycle.waitPublication(ctx, legacy, .active, 0);
         try check(&admin, sql, inspection, 200, "fenced");
+        // Activate an existing permissive writer, then fence it without
+        // changing the read policy. Wait for each owner generation.
+        for ([_]struct { stmt: []const u8, status: []const u8 }{
+            .{ .stmt = "CREATE POLICY legacy_app ON legacy_docs AS PERMISSIVE FOR ALL TO PUBLIC USING (true) WITH CHECK (true)", .status = "protected" },
+            .{ .stmt = "CREATE POLICY antfly_migration_stop_changes ON legacy_docs AS RESTRICTIVE FOR ALL TO PUBLIC USING (true) WITH CHECK (false)", .status = "changes_blocked" },
+            .{ .stmt = "CREATE POLICY antfly_migration_stop_delete ON legacy_docs AS RESTRICTIVE FOR DELETE TO PUBLIC USING (false)", .status = "fenced" },
+            .{ .stmt = "CREATE POLICY restrict_legacy ON legacy_docs AS RESTRICTIVE FOR SELECT TO PUBLIC USING (audience_id='red')", .status = "filtered_fenced" },
+        }) |step| {
+            try lifecycle.command(ctx, ctx.admin_headers, step.stmt, null);
+            generation = try lifecycle.waitPublication(ctx, legacy, .active, generation);
+            try check(&admin, sql, inspection, 200, step.status);
+        }
         for ([_][]const u8{
             \\{"inserts":{"one":{"enabled":false}},"sync_level":"write"}
             ,
@@ -1161,6 +1189,20 @@ const DocumentsCampaign = struct {
         try check(&writer, sql,
             \\{"statement":"UPDATE tenant_docs SET tenant_id='beta' WHERE label = 'visible' RETURNING label"}
         , 403, null);
+        var many: std.ArrayList(u8) = .empty;
+        try many.appendSlice(a, "INSERT INTO tenant_docs (_id,tenant_id,label,embedding) VALUES ");
+        for (0..129) |i| {
+            if (i != 0) try many.append(a, ',');
+            try many.print(a, "('t/YWxwaGE/many{d}','alpha','many','[1,0]')", .{i});
+        }
+        try many.appendSlice(a, " RETURNING label");
+        try check(&writer, sql, try std.json.Stringify.valueAlloc(a, .{ .statement = many.items }, .{}), 200, "\"rows_affected\":129");
+        try check(&writer, sql,
+            \\{"statement":"UPDATE tenant_docs SET label='changed' WHERE label='many' RETURNING label"}
+        , 200, "\"rows_affected\":129");
+        try check(&writer, sql,
+            \\{"statement":"DELETE FROM tenant_docs WHERE label='changed' RETURNING _id"}
+        , 200, "\"rows_affected\":129");
         const submit =
             \\{"statement":"SUBMIT TENANT JOB $1 ON $2","parameters":[{"id":"campaign","statement":"UPDATE tenant_docs SET label=upper(label) WHERE label=$1","parameters":["missing"]},"tenant_docs"]}
         ;

@@ -52,16 +52,17 @@ const State = struct {
         if (action == .admin or !std.mem.eql(u8, name.database orelse "default", "default") or
             !std.mem.eql(u8, name.namespace orelse "public", "public")) return error.Forbidden;
         if (!std.mem.eql(u8, name.table, self.route.table)) {
-            // Delegated jobs have exactly one admitted table. Foreground
-            // joins can read additional managed documents under their own
-            // proofs. Pin each source stream before opening any cursor.
-            if (action != .read or self.route.attempt != null) return error.Forbidden;
+            // Pin managed join sources before opening a cursor. Delegated
+            // work may use only identities captured at submission.
+            if (action != .read) return error.Forbidden;
+            if (self.route.attempt) |attempt| try attempt.source(name.table, null);
             const http = @import("../../http_server.zig");
             if (!try http.tablePermissionCurrentlyAllowed(self.access.caller, name.table, .read)) return error.Forbidden;
             const a = self.access.a;
             const resolved = try self.adapter.resolveMany(a, &.{.{ .database = "default", .namespace = "public", .table = name.table }}, .read);
             self.access.caller = self.adapter.identity.* orelse return error.Forbidden;
             if (resolved.len != 1 or resolved[0].storage_mode != .document or resolved[0].read_authority != null or resolved[0].id == self.access.table.id) return error.Forbidden;
+            if (self.route.attempt) |attempt| try attempt.source(name.table, resolved[0].id);
             var src = self.access;
             src.table = resolved[0];
             src.entry = try src.server.tenantProfile().?.lookup(src.table.id);
@@ -99,7 +100,7 @@ const State = struct {
     fn publish(ptr: *anyopaque, a: A, _: A, table: catalog.Table, input: []const catalog.Mutation) !catalog.MutationOutcome {
         const self = from(ptr);
         const x = self.access;
-        if (self.committed != null or table.id != x.table.id or input.len > 128) return error.Forbidden;
+        if (self.committed != null or table.id != x.table.id or input.len > docs.sql_mutation_limit) return error.Forbidden;
         const predicates = try a.alloc(local.storage_db_types.TransactionVersionPredicate, input.len);
         var data: docs.Batch = .{};
         var deletes: std.ArrayList(S) = .empty;
@@ -141,7 +142,7 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     defer adapter.releaseExecutionOwners();
     var state = State{ .access = x, .cuts = cuts, .adapter = adapter, .native = adapter.backend(), .route = req, .stream = try docs.Stream.open(x) };
     const backend: catalog.Backend = .{ .ptr = &state, .vtable = &State.callbacks, .execution_io = state.native.execution_io, .supports_native_relation_lifetimes = state.native.supports_native_relation_lifetimes };
-    var result = try local.sql_runtime.execute(x.a, backend, req.program.?, req.params, .{ .mutation_rows = 128, .result_rows = 128, .scan_rows = 65536 });
+    var result = try local.sql_runtime.execute(x.a, backend, req.program.?, req.params, .{ .mutation_rows = docs.sql_mutation_limit, .result_rows = docs.sql_mutation_limit, .scan_rows = 65536 });
     defer result.deinit();
     const out = result.output;
     var response = state.committed orelse docs.Response{ .body = "" };
@@ -150,9 +151,10 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         if (state.committed == null) {
             var tx = try docs.Control.init(x);
             try tx.pin(x.a, state.stream);
-            try attempt.done(x, &tx, 0);
+            for (state.sources.values()) |src| try tx.pin(x.a, src);
+            try attempt.done(state.access, &tx, 0);
             try cuts.validate(adapter);
-            try tx.commit(x, state.stream);
+            try tx.commit(state.access, state.stream);
         }
         return response;
     }

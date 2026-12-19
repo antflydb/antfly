@@ -60,12 +60,14 @@ def signed_headers(tenant, table, issuer, secret):
     return {"X-Antfly-Trusted-Principal": payload + "." + encode(signature)}
 
 
-def measure(endpoints, tenants, clients, headers, rounds=1):
+def measure(endpoints, tenants, clients, headers, rounds=1, *, duration_seconds=0):
     if (
         not endpoints
         or tenants < max(3, len(endpoints))
         or not len(endpoints) <= clients <= 128
         or rounds < 1
+        or not math.isfinite(duration_seconds)
+        or duration_seconds < 0
     ):
         raise ValueError("invalid workload shape")
     statement = "SELECT tenant_id, label FROM tenant_docs ORDER BY cosine_similarity(embedding::jsonb, '[1,0]') DESC LIMIT 2"
@@ -105,10 +107,14 @@ def measure(endpoints, tenants, clients, headers, rounds=1):
             session.trust_env = False
             read(session, index, "t0")
             read(session, index, "ungranted", True)
-    for turn in range(rounds):
+    turn = 0
+    deadline = time.monotonic() + duration_seconds
+    while turn < rounds or time.monotonic() < deadline:
         for hot in (False, True):
 
             def worker(slot, hot=hot, turn=turn):
+                # Keep latency for ordinary tenants separate from the repeated
+                # tenant. Combined percentiles can hide a noisy neighbor.
                 times = [[] for _ in endpoints]
                 retries = 0
                 with requests.Session() as session:
@@ -118,7 +124,7 @@ def measure(endpoints, tenants, clients, headers, rounds=1):
                         index = (offset + int(hot) + turn) % len(endpoints)
                         for tenant in [f"t{i}", "t0"] if hot else [f"t{i}"]:
                             latency, count = read(session, index, tenant)
-                            times[index].append(latency)
+                            times[index].append((latency, tenant == "t0"))
                             retries += count
                 return times, retries
 
@@ -127,12 +133,22 @@ def measure(endpoints, tenants, clients, headers, rounds=1):
                 batches = list(pool.map(worker, range(clients)))
             elapsed = time.monotonic() - start
             by_endpoint = [
-                sorted(t for batch, _ in batches for t in batch[i])
+                sorted(t for batch, _ in batches for t, _ in batch[i])
                 for i in range(len(endpoints))
             ]
             times = sorted(t for part in by_endpoint for t in part)
-            if len(times) != tenants * (2 if hot else 1):
+            others = sorted(
+                t
+                for batch, _ in batches
+                for endpoint in batch
+                for t, is_t0 in endpoint
+                if not is_t0
+            )
+            if len(others) != tenants - 1 or len(times) != tenants * (2 if hot else 1):
                 raise RuntimeError("partial workload")
+            other_p99 = others[len(others) * 99 // 100]
+            if not hot:
+                baseline = other_p99
             report.append(
                 {
                     "round": turn,
@@ -140,6 +156,9 @@ def measure(endpoints, tenants, clients, headers, rounds=1):
                     "tenants": tenants,
                     "clients": clients,
                     "reads": len(times),
+                    "other_reads": len(others),
+                    "other_p99_ms": other_p99,
+                    "other_p99_ratio": other_p99 / baseline if baseline else None,
                     "per_endpoint": [len(part) for part in by_endpoint],
                     "per_endpoint_p99_ms": [
                         part[len(part) * 99 // 100] for part in by_endpoint
@@ -151,10 +170,13 @@ def measure(endpoints, tenants, clients, headers, rounds=1):
                 }
             )
             print("tenant_capacity", json.dumps(report[-1]), flush=True)
+        turn += 1
     return report
 
 
-def qualify(report, *, min_qps=None, max_p99_ms=None, max_retries=None):
+def qualify(
+    report, *, min_qps=None, max_p99_ms=None, max_retries=None, max_other_p99_ratio=None
+):
     """Check every pass and endpoint against operator-supplied objectives."""
     failures = []
     for run in report:
@@ -163,6 +185,12 @@ def qualify(report, *, min_qps=None, max_p99_ms=None, max_retries=None):
             failures.append(f"{label} below {min_qps} reads/s")
         if max_retries is not None and run["retries"] > max_retries:
             failures.append(f"{label} exceeded {max_retries} retries")
+        if max_other_p99_ratio is not None and run["hot"]:
+            ratio = run["other_p99_ratio"]
+            if ratio is None or not math.isfinite(ratio) or ratio > max_other_p99_ratio:
+                failures.append(
+                    f"{label} other tenants missed p99 ratio {max_other_p99_ratio}"
+                )
         if max_p99_ms is not None:
             for index, latency in enumerate(run["per_endpoint_p99_ms"]):
                 if latency > max_p99_ms:
@@ -225,12 +253,25 @@ def main():
     parser.add_argument("--clients", type=int, default=6)
     parser.add_argument("--tenants", type=int, default=10000)
     parser.add_argument("--rounds", type=int, default=1)
+    parser.add_argument(
+        "--duration-seconds",
+        type=float,
+        default=0,
+        help="minimum measured duration, finishing the last round",
+    )
+    parser.add_argument(
+        "--max-other-p99-ratio",
+        type=float,
+        help="maximum p99 latency ratio under skew for tenants other than t0",
+    )
     parser.add_argument("--issuer", default="tenant-e2e")
     parser.add_argument("--min-qps", type=float)
     parser.add_argument("--max-p99-ms", type=float)
     parser.add_argument("--max-retries", type=int)
     args = parser.parse_args()
-    for threshold in (args.min_qps, args.max_p99_ms):
+    if not math.isfinite(args.duration_seconds) or args.duration_seconds < 0:
+        parser.error("duration must be finite and nonnegative")
+    for threshold in (args.min_qps, args.max_p99_ms, args.max_other_p99_ratio):
         if threshold is not None and (not math.isfinite(threshold) or threshold <= 0):
             parser.error("throughput and latency targets must be finite and positive")
     if args.max_retries is not None and args.max_retries < 0:
@@ -271,12 +312,14 @@ def main():
         args.clients,
         lambda tenant: signed_headers(tenant, "tenant_docs", args.issuer, secret),
         args.rounds,
+        duration_seconds=args.duration_seconds,
     )
     qualify(
         report,
         min_qps=args.min_qps,
         max_p99_ms=args.max_p99_ms,
         max_retries=args.max_retries,
+        max_other_p99_ratio=args.max_other_p99_ratio,
     )
 
 

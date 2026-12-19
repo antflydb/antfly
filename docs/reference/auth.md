@@ -501,8 +501,8 @@ before continuing. Never replay a confirmed commit.
 Enable `sql_set_writes` alongside `sql_writes` for set operations. This
 allows multi-row VALUES, INSERT SELECT, UPDATE FROM, DELETE USING,
 expressions and RETURNING under the same tenant checks. A missing WHERE
-can change every visible row. Each statement can change up to 128 rows,
-return up to 128 rows and scan up to 65,536 rows within its memory budget.
+can change every visible row. Each statement can change up to 4,096 rows,
+return up to 4,096 rows and scan up to 65,536 rows within its memory budget.
 The target and up to eight additional document inputs must be configured
 for managed writes. Each input needs separate read permission. Concurrent
 managed changes to an input in this tenant can cause HTTP 409. Use
@@ -526,7 +526,10 @@ Polls require read access and an active grant on a table configured for
 document writes. Keep each cursor with its tenant, table and credential.
 Events contain currently readable keys. Fetch their new images. On
 `invalidate: true` or HTTP 409, restart from a fresh head and rescan.
-By default the stream retains the last 256 batches per tenant and table.
+By default the stream retains the last 256 events per tenant and table.
+One SQL commit can produce several consecutive events of up to 128 keys
+each. Apply all events through the new head before considering a mirror
+current.
 Add `durable_changes` to the table configuration alongside `document_writes`
 to retain subsequent records by sequence. Upgrade every node first and
 keep this enabled once activated. Budget for ongoing storage growth.
@@ -549,26 +552,44 @@ by refreshing your local view. Grant replacement starts a new checkpoint.
 
 ### Running a tenant SQL job
 
-Set `server_jobs`, `durable_changes`, `sql_set_writes`, `sql_writes`,
-`document_writes` and `document_api` on the table. Use an unfiltered local
-writer with a private grant. Submit a single-table mutation and keep its
-ID. The statement can use up to 32 KiB and the whole HTTP request up to
-64 KiB. Use 1–64 letters, digits, underscores or hyphens for the ID.
+Set `server_jobs`, `durable_changes`, `document_writes` and `document_api`
+on the target. Use an unfiltered local writer with a private grant.
+SQL jobs also require `sql_set_writes` and `sql_writes`. Submit one
+mutation and keep its ID. The statement can use up to 32 KiB and the
+whole HTTP request up to 64 KiB. Use 1–64 letters, digits, underscores or
+hyphens for the ID. Declare up to eight additional managed inputs in
+`read_tables`. Each needs read permission at submission and execution.
+An omitted task defaults to `sql`.
 
 ```json
-{"statement":"SUBMIT TENANT JOB $1 ON $2","parameters":[{"id":"labels_7","statement":"UPDATE documents SET label=upper(label) WHERE label=$1","parameters":["green"]},"documents"]}
+{"statement":"SUBMIT TENANT JOB $1 ON $2","parameters":[{"id":"labels_7","statement":"UPDATE documents AS d SET label=s.label FROM staging AS s WHERE d._id=s._id","read_tables":["staging"]},"documents"]}
 ```
+
+Use the same command with these arguments for other tasks.
+
+| Task | First parameter | Target and effect |
+| --- | --- | --- |
+| Index | `{"id":"backfill_7","task":"index","keys":["t/YWxwaGE/YQ"]}` | Reindex 1–128 current documents on a table configured with `search_index`. |
+| Sync | `{"id":"copy_7","task":"sync","source":"documents"}` | Copy and replay to the observed source head on the configured replica. |
+| Replicate | `{"id":"follow_7","task":"replicate","source":"documents"}` | Keep following the source until cancellation or handoff. |
+| Cutover | `{"id":"switch_7","task":"cutover","source":"documents"}` | Catch up and permanently transfer tenant writes to the replica. |
 
 Use `TENANT JOB STATUS $1 ON $2` or `CANCEL TENANT JOB $1 ON $2` with
 `[{"id":"labels_7"},"documents"]`. The first SQL cell contains JSON with
-`id`, `status` and `rows_affected`. The Go equivalents are
-`SubmitTenantSQLJob`, `TenantSQLJobStatus` and `CancelTenantSQLJob`.
-Poll pending work after an interruption. A completed job and its document
-changes commit together. Cancellation can lose to completion. Reusing the
-ID under the same grant returns HTTP 409. A failed job needs a new ID.
-Only the original credential and grant incarnation can check the job.
-Jobs retain SQL and parameters in the private grants table. Avoid
-embedding secrets. Operators own cleanup after the retry window.
+`id`, `task`, `status` and `rows_affected`. In Go use `SubmitTenantJob`
+with `sdk.TenantJobRequest`, `TenantSQLJobStatus` and `CancelTenantSQLJob`.
+`SubmitTenantSQLJob` is a shortcut for single-table statements.
+
+Threaded servers rediscover pending work after restart. Status can also
+request another attempt, including for jobs created before queue support.
+Upgrade all ingresses before enabling new job types. SQL and index jobs
+commit changes and completion together. For replica tasks each step
+persists its checkpoint and cumulative count. Canceling stops future work
+and leaves earlier steps intact. Cancellation can lose to completion.
+Reusing the ID under the same grant returns HTTP 409. A failed job needs
+a new ID. Only the original credential and grant incarnation can check the
+job. Jobs retain their input in the private grants table. Avoid embedding
+secrets. Operators own cleanup after the retry window.
 
 ### Replicating one tenant
 
@@ -580,7 +601,11 @@ copy. Both tables need the restrictive tenant boundary and a permissive
 PUBLIC SELECT policy with `USING (true)`. Additional restrictive read
 policies prevent replication. Use a dedicated, unfiltered local credential
 with read and write access to both tables. Give only that credential
-`"replicate":true` in its private grant. Prevent DDL, restores and
+`"replicate":true` in its private grant. Alternatively, pin its exact
+`replica_principal` on the destination, for example `"basic:copy-worker"`
+or `"api-key:<key-id>"`. With this setting only that credential can advance
+or cut over the replica. Its ordinary tenant grant must still be active.
+Prevent DDL, restores and
 out-of-band writes while the replica is active.
 
 ```json
@@ -1097,7 +1122,7 @@ Shared index statistics and timing isolation remain unqualified.
 | MCP, agents and serverless | No end-to-end tenant qualification. Keep these paths inaccessible to untrusted tenants until the applicable credential, query and mutation cases are tested. |
 | Embedded and Lite | The host owns the files, configuration and signing material. Only trusted application code may access that boundary. |
 | Cursor and change delivery | Document key pagination and ring or durable document changes recheck permission on each request. General CDC and retained server cursors remain closed. |
-| Exports, backup and jobs | Use the SDK consumer or opt-in single-table SQL jobs. Keep exports, backups and other jobs operator-only. These paths still require authorization on retries and delivery. |
+| Exports, backup and jobs | Use the SDK consumer or opt-in SQL, index and replica jobs. Keep exports, backups and other jobs operator-only. These paths still require authorization on retries and delivery. |
 
 ### Key layout and source knowledge
 
@@ -1228,23 +1253,32 @@ restrict source changes to assigned keys. Optionally run
 `migration.Reconcile(ctx, start, limit)` on copied ranges of up to 128
 assignments to catch up.
 
-For a dedicated private document source with no policies or prior RLS
-publication, replace `Seal` with `migration.FenceAndSeal(ctx)`.
-This makes the **entire source table** read-only, including unassigned
-keys. The SDK stages `antfly_migration_read_only` for SELECT, enables
-row security and waits for owner publication. It then reconciles and
-seals. A local global administrator without a tenant can inspect
-`migration.SourceFence(ctx)` or run `SHOW TENANT MIGRATION FENCE $1 ON $2`
-with the decimal table ID as a string and the table name. States are
-`unprotected`, `staged`, `installing` and `fenced`. Retry an interrupted
-pass with the same plan. The source remains read-only after publication,
-including when the final pass fails. Keep restores, TTL expiry, background
-mutations and concurrent DDL off this source. The SDK verifies the active
-policy before and after each page of source reads. The target and checkpoint
-keep their transaction guards.
+For a private document source, `migration.FenceAndSeal(ctx)` makes the
+**entire source table** read-only, including unassigned keys.
 
-For an existing policy set, stop and drain direct writers,
-then replace `Seal` in the example with `ReconcileAndSeal(ctx)`. Keep
+- On a plain table the SDK stages `antfly_migration_read_only` for SELECT
+  and enables row security.
+- On a table with active RLS it adds restrictive PUBLIC policies named
+  `antfly_migration_stop_changes` and `antfly_migration_stop_delete`. It
+  preserves existing read restrictions. Use `Begin` then `FenceAndSeal`
+  directly when the source already has RLS. If any assignment is missing
+  and unrestricted reads cannot be proven, the pass stops without sealing.
+  Check the manifest and the migration principal's visibility before retrying.
+
+The SDK waits for owner publication before reconciliation. A local global
+administrator without a tenant can inspect `migration.SourceFence(ctx)`
+or run `SHOW TENANT MIGRATION FENCE $1 ON $2` with the decimal table ID
+as a string and the table name. States include `unprotected`, `staged`,
+`protected`, `changes_blocked`, `installing`, `fenced` and `filtered_fenced`.
+Only the final two establish a complete write fence. Deletes can still
+succeed at `changes_blocked`. Retry an interrupted pass with the same plan.
+Published policies remain in force even when the final pass fails.
+Keep restores, TTL expiry, background mutations and concurrent DDL off
+this source. The SDK verifies the fence before and after each page. The
+target and checkpoint keep their transaction guards.
+
+If using an external write fence and the full source accepts transaction
+predicates, drain writers and use `ReconcileAndSeal(ctx)`. Keep
 the source fenced while it rechecks the entire manifest and through the
 traffic switch. An interrupted pass can restart from the beginning.
 Check `Progress` after any uncertain commit. Use offline backfill when
@@ -1304,8 +1338,9 @@ Run `zig test pkg/antfly-embedded/src/sql/tenant_resolution.zig` from
 `zig/` for the spelling and permission tests. The `db-index-race-vopr-test`
 target replays all six orderings of a read and a revoke/restore sequence
 and all six orderings of a worker acknowledgment, retry and grant replacement.
-The write handoff model replays all 24 orderings of two competing job
-attempts, cancellation and cutover, followed by recovery.
+The write handoff model replays all 120 orderings of two competing job
+attempts, cancellation, replacement of a joined input and cutover,
+followed by recovery.
 
 To test failover locally, build `antfly` and run the following from `zig/`.
 
@@ -1330,9 +1365,11 @@ The pgwire case reuses a prepared SELECT before and after revocation. The
 write case uses one API server for SQL mutations, another for job delivery
 and a third for acknowledgment. It checks image freshness, delete redaction
 and remote indexed queries over both new and backfilled documents.
-It also copies one key per page, changes the source with a server job,
-runs a joined UPDATE, replays a deletion and checks write access on both
-sides of a repeated cutover.
+It also exercises joined jobs with and without declared inputs, index
+jobs, multi-event SQL commits and replica progress without client status
+requests. The pinned credential case restarts the submitting metadata
+process and checks continued replication before canceling it. Both
+authorization modes check write access on each side of a repeated cutover.
 
 #### Replicated tenant capacity
 
@@ -1346,6 +1383,9 @@ table IDs and policy generation.
 ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_TENANT_CLUSTER_SCALE=10000 \
   uv run --project e2e/antfly pytest -q -s e2e/antfly/test_tenant_failover.py -k cluster_capacity
 ```
+
+Set `ANTFLY_TENANT_CLUSTER_DURATION_SECONDS` for a longer local run.
+The driver always completes both passes in the final round.
 
 For a multi-host test, prepare an isolated benchmark deployment using
 the same schema and policy as `test_tenant_cluster_capacity`. Give
@@ -1400,6 +1440,12 @@ order and then again in reverse order, interleaving one extra hot read
 per tenant on the second pass. Every result must contain exactly its own
 row. The JSON reports list endpoint counts, throughput, p50, p95, p99
 and retry counts. Latency includes retries on HTTP 429 and 503.
+Use `--duration-seconds` to repeat complete rounds until both the minimum
+duration and `--rounds` are satisfied. To assess contention, `other_p99_ms`
+excludes every read of the hot tenant `t0` from both passes. The skewed
+pass reports `other_p99_ratio` relative to its own round's uniform baseline.
+Use `--max-other-p99-ratio` to bound the slowdown. A value of 1.25 allows
+up to a 25% increase in p99 for the other tenants.
 Supply `--min-qps` and `--max-retries` to set a minimum total throughput
 and a retry budget for each pass. Set `--max-p99-ms` to check every
 endpoint independently in each pass. A missed target fails the run

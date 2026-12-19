@@ -111,6 +111,8 @@ pub const Profile = struct {
         sql_set_writes: bool = false,
         server_jobs: bool = false,
         replica_source: ?u64 = null,
+        /// A local credential selected by the operator for this source/destination pair.
+        replica_principal: ?[]const u8 = null,
         durable_changes: bool = false,
         search_index: bool = false,
         /// Only the fixed, grant-bound retrieval projection can read this
@@ -146,7 +148,11 @@ pub const Profile = struct {
             if (entry.shared_reference and (entry.follow_policy or entry.document_api)) return error.InvalidConfig;
             if (entry.document_api and (!entry.tenant_keys or entry.audience_scoped)) return error.InvalidConfig;
             if (entry.sql_set_writes and !entry.sql_writes) return error.InvalidConfig;
-            if (entry.server_jobs and (!entry.sql_set_writes or !entry.durable_changes)) return error.InvalidConfig;
+            if (entry.server_jobs and !entry.durable_changes) return error.InvalidConfig;
+            if (entry.replica_principal) |principal| {
+                if (entry.replica_source == null or principal.len > 256 or std.mem.indexOfScalar(u8, principal, 0) != null) return error.InvalidConfig;
+                if (!((std.mem.startsWith(u8, principal, "basic:") and principal.len > 6) or (std.mem.startsWith(u8, principal, "api-key:") and principal.len > 8))) return error.InvalidConfig;
+            }
             if (entry.replica_source) |source| {
                 const origin = self.lookup(source) catch return error.InvalidConfig;
                 if (source == entry.table_id or !entry.durable_changes or !origin.durable_changes or origin.replica_source != null or
@@ -166,16 +172,24 @@ pub const Profile = struct {
         const owned = try a.dupe(Table, self.tables);
         errdefer a.free(owned);
         var copied: usize = 0;
-        errdefer for (owned[0..copied]) |item| a.free(item.tenant_column);
+        errdefer freeStrings(owned[0..copied], a);
         for (owned) |*item| {
             item.tenant_column = try a.dupe(u8, item.tenant_column);
+            errdefer a.free(item.tenant_column);
+            if (item.replica_principal) |principal| item.replica_principal = try a.dupe(u8, principal);
             copied += 1;
         }
         self.tables = owned;
     }
 
+    fn freeStrings(tables: []const Table, a: Allocator) void {
+        for (tables) |item| {
+            a.free(item.tenant_column);
+            if (item.replica_principal) |principal| a.free(principal);
+        }
+    }
     pub fn freeTables(self: Profile, a: Allocator) void {
-        for (self.tables) |item| a.free(item.tenant_column);
+        freeStrings(self.tables, a);
         a.free(self.tables);
     }
 
@@ -373,5 +387,31 @@ test "following validated publications still pins the floor and isolates documen
     try std.testing.expectEqualStrings("org_id", copy.tables[0].tenant_column);
     tables[0].tenant_column = "org_id";
     tables[0].audience_scoped = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+}
+
+test "replica delegation is exact, owned and restricted to managed targets" {
+    const from: Profile.Table = .{ .table_id = 7, .policy_generation = 4, .catalog_epoch = 8, .document_api = true, .document_writes = true, .durable_changes = true, .tenant_keys = true };
+    var tables = [_]Profile.Table{ from, from };
+    const target = &tables[1];
+    target.table_id = 8;
+    target.server_jobs = true;
+    target.replica_principal = "basic:writer";
+    var profile: Profile = .{ .tables = &tables, .grants_table_id = 11 };
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    target.replica_source = 7;
+    try profile.validate();
+    var copy = profile;
+    try copy.cloneTables(std.testing.allocator);
+    defer copy.freeTables(std.testing.allocator);
+    try std.testing.expectEqualStrings("basic:writer", copy.tables[1].replica_principal.?);
+    try std.testing.expect(copy.tables[1].replica_principal.?.ptr != target.replica_principal.?.ptr);
+    for ([_][]const u8{ "basic:", "api-key:", "trusted:writer", "basic:w\x00" }) |bad| {
+        target.replica_principal = bad;
+        try std.testing.expectError(error.InvalidConfig, profile.validate());
+    }
+    target.replica_principal = "api-key:key";
+    try profile.validate();
+    target.durable_changes = false;
     try std.testing.expectError(error.InvalidConfig, profile.validate());
 }

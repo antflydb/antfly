@@ -4569,6 +4569,7 @@ pub const ApiHttpServer = struct {
     connections_cache: connections_api.Cache = .{ .alloc = undefined },
     local_resource_manager: resource_manager_mod.ResourceManager,
     tenant_admission: common_config.TenantAdmission = .{},
+    tenant_jobs: @import("sql/execution/tenant_jobs.zig").Recovery = .{},
     shared_resource_manager: ?*resource_manager_mod.ResourceManager,
     query_embedding_cache: query_embedding_cache.QueryEmbeddingCache,
     /// Shared immutable SQL plan cache. Plans contain no catalog, auth, or
@@ -6589,6 +6590,10 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn runSessionMaintenanceOnce(self: *ApiHttpServer) !void {
+        if (self.mutationBackgroundExecutionPermitted()) self.tenant_jobs.step(self) catch |err| switch (err) {
+            error.TableNotFound, error.ReadUnavailable, error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable => {},
+            else => std.log.warn("tenant job recovery deferred err={s}", .{@errorName(err)}),
+        };
         const protocol = @import("../metadata/topology_protocol.zig");
         if (protocol.current_version >= protocol.sql_subscription_apply_version and self.cfg.deployment_mode != .standalone and self.permitPublicationCoordinator()) {
             const io = self.embedding_provider_runtime.io;

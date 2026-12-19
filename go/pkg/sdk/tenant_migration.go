@@ -35,8 +35,8 @@ import (
 // TenantMigrationPlan covers a complete, immutable assignment of legacy
 // document keys to tenant-local keys. Reserve keys for new writes in advance.
 // Keep the source, empty target and tenant_grants private, prohibit concurrent
-// DDL. Route writers through this migration or drain direct writers before
-// ReconcileAndSeal and keep them fenced through cutover.
+// DDL. Use FenceAndSeal to freeze a dedicated source or drain direct writers
+// before ReconcileAndSeal and keep them fenced through cutover.
 type TenantMigrationPlan struct {
 	Source        string
 	SourceID      uint64
@@ -408,8 +408,9 @@ func (m *TenantMigration) Seal(ctx context.Context) (TenantMigrationProgress, er
 	return m.commit(ctx, tx, s, map[string]BatchRequest{})
 }
 
-// SourceFence returns the publication state for a dedicated, previously
-// unprotected document source. Other policy sets are never accepted.
+// SourceFence returns the verified publication state for a private source.
+// A filtered fence permits migration of visible images only. A missing
+// image in this state stops reconciliation, including any deletion.
 func (m *TenantMigration) SourceFence(ctx context.Context) (string, error) {
 	id, _ := json.Marshal(strconv.FormatUint(m.spec.SourceID, 10))
 	name, _ := json.Marshal(m.spec.Source)
@@ -422,7 +423,7 @@ func (m *TenantMigration) SourceFence(ctx context.Context) (string, error) {
 		return "", errors.New("invalid source fence result")
 	}
 	switch status {
-	case "unprotected", "staged", "installing", "fenced":
+	case "unprotected", "staged", "protected", "changes_blocked", "installing", "fenced", "filtered_fenced":
 		return status, nil
 	default:
 		return "", errors.New("unknown source fence state")
@@ -430,7 +431,8 @@ func (m *TenantMigration) SourceFence(ctx context.Context) (string, error) {
 }
 
 // FenceAndSeal makes the *entire* source read-only, including keys outside
-// the manifest. Use a dedicated private table with no existing policies.
+// the manifest. Existing active policies stay in place. On a protected
+// source, Begin can be followed immediately by FenceAndSeal.
 // Keep the manifest complete, the target private and concurrent DDL disabled.
 // The policy remains installed after errors. Retry with the same plan to
 // resume an interrupted publication or restart the final reconciliation.
@@ -439,9 +441,6 @@ func (m *TenantMigration) FenceAndSeal(ctx context.Context) (TenantMigrationProg
 	if err != nil {
 		return s, err
 	}
-	if s.Next != len(m.rows) {
-		return s, errors.New("finish copying before fencing the source")
-	}
 	source := `"` + m.spec.Source + `"`
 	for {
 		status, err := m.SourceFence(ctx)
@@ -449,7 +448,7 @@ func (m *TenantMigration) FenceAndSeal(ctx context.Context) (TenantMigrationProg
 			return s, err
 		}
 		if s.Sealed {
-			if status != "fenced" {
+			if status != "fenced" && status != "filtered_fenced" {
 				return s, errors.New("sealed migration has no verified source fence")
 			}
 			return s, nil
@@ -460,6 +459,10 @@ func (m *TenantMigration) FenceAndSeal(ctx context.Context) (TenantMigrationProg
 			ddl = "CREATE POLICY antfly_migration_read_only ON " + source + " AS PERMISSIVE FOR SELECT TO PUBLIC USING (true)"
 		case "staged":
 			ddl = "ALTER TABLE " + source + " ENABLE ROW LEVEL SECURITY"
+		case "protected":
+			ddl = "CREATE POLICY antfly_migration_stop_changes ON " + source + " AS RESTRICTIVE FOR ALL TO PUBLIC USING (true) WITH CHECK (false)"
+		case "changes_blocked":
+			ddl = "CREATE POLICY antfly_migration_stop_delete ON " + source + " AS RESTRICTIVE FOR DELETE TO PUBLIC USING (false)"
 		case "installing":
 			select {
 			case <-ctx.Done():
@@ -467,19 +470,19 @@ func (m *TenantMigration) FenceAndSeal(ctx context.Context) (TenantMigrationProg
 			case <-time.After(100 * time.Millisecond):
 			}
 			continue
-		case "fenced":
+		case "fenced", "filtered_fenced":
 			for start := 0; start < len(m.rows); start += 128 {
 				if start != 0 {
 					current, err := m.SourceFence(ctx)
 					if err != nil {
 						return s, err
 					}
-					if current != "fenced" {
+					if current != status {
 						return s, errors.New("source fence changed")
 					}
 				}
 				end := min(start+128, len(m.rows))
-				s, err = m.reconcile(ctx, start, end, end == len(m.rows), true)
+				s, err = m.reconcile(ctx, start, end, end == len(m.rows), status)
 				if err != nil {
 					return s, err
 				}
@@ -502,7 +505,7 @@ func (m *TenantMigration) FenceAndSeal(ctx context.Context) (TenantMigrationProg
 func (m *TenantMigration) ReconcileAndSeal(ctx context.Context) (TenantMigrationProgress, error) {
 	for start := 0; ; start += 128 {
 		end := min(start+128, len(m.rows))
-		s, err := m.reconcile(ctx, start, end, end == len(m.rows), false)
+		s, err := m.reconcile(ctx, start, end, end == len(m.rows), "")
 		if err != nil || s.Sealed {
 			return s, err
 		}
@@ -516,10 +519,11 @@ func (m *TenantMigration) Reconcile(ctx context.Context, start, limit int) (Tena
 	if start < 0 || start >= len(m.rows) || limit < 1 || limit > 128 {
 		return TenantMigrationProgress{}, errors.New("invalid reconciliation range")
 	}
-	return m.reconcile(ctx, start, min(start+limit, len(m.rows)), false, false)
+	return m.reconcile(ctx, start, min(start+limit, len(m.rows)), false, "")
 }
 
-func (m *TenantMigration) reconcile(ctx context.Context, start, end int, seal, fenced bool) (TenantMigrationProgress, error) {
+func (m *TenantMigration) reconcile(ctx context.Context, start, end int, seal bool, fence string) (TenantMigrationProgress, error) {
+	fenced := fence == "fenced" || fence == "filtered_fenced"
 	tx := m.client.NewTransaction()
 	s, err := m.state(ctx, tx)
 	if err != nil {
@@ -528,10 +532,10 @@ func (m *TenantMigration) reconcile(ctx context.Context, start, end int, seal, f
 	if s.Sealed {
 		return s, errors.New("migration already sealed")
 	}
-	if end > s.Next {
+	if start > s.Next || (!fenced && end > s.Next) {
 		return TenantMigrationProgress{}, errors.New("range has not been copied")
 	}
-	// The SELECT-only owner rejects even a predicate-only participant
+	// The read-only owner rejects even a predicate-only participant
 	// in a public write transaction. In this mode the published policy
 	// freezes the source. Keep destination and checkpoint predicates in
 	// the commit and verify the freeze on both sides of the reads.
@@ -540,14 +544,20 @@ func (m *TenantMigration) reconcile(ctx context.Context, start, end int, seal, f
 		observations = nil
 	}
 	next := BatchRequest{Inserts: map[string]any{}, SyncLevel: SyncLevelWrite}
-	for _, row := range m.rows[start:end] {
+	for offset, row := range m.rows[start:end] {
 		source, err := m.read(ctx, observations, m.spec.Source, row.key)
 		if err != nil {
 			return TenantMigrationProgress{}, err
 		}
+		if source == nil && fence == "filtered_fenced" {
+			return s, errors.New("filtered source cannot prove a missing migration image")
+		}
 		target, err := m.read(ctx, tx, m.spec.Target, row.dest)
 		if err != nil {
 			return TenantMigrationProgress{}, err
+		}
+		if start+offset >= s.Next && target != nil {
+			return s, errors.New("uncopied migration key already exists at destination")
 		}
 		if source == nil {
 			if target != nil {
@@ -572,10 +582,11 @@ func (m *TenantMigration) reconcile(ctx context.Context, start, end int, seal, f
 		if err != nil {
 			return s, err
 		}
-		if status != "fenced" {
+		if status != fence {
 			return s, errors.New("source fence changed during reconciliation")
 		}
 	}
+	s.Next = max(s.Next, end)
 	s.Sealed = seal
 	return m.commit(ctx, tx, s, writes)
 }

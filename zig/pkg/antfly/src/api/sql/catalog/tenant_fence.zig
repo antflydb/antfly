@@ -13,9 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Inspect a dedicated plain migration source. The SDK stages a single
-//! permissive SELECT policy. With RLS active every mutation is default-deny.
-//! Reject any other policy, including one that could hide a source row.
+//! Verify the installed policy generation before claiming a migration fence.
+//! Never replace the read policy of a protected source. If the operator's
+//! view might be partial, a missing key cannot authorize a tombstone.
 const std = @import("std");
 const local = @import("antfly_local_sources");
 const policies = local.system_catalog_policies;
@@ -24,10 +24,16 @@ const domain = local.system_catalog_domain;
 const S = []const u8;
 
 pub fn unconditional(p: ?policies.Predicate) bool {
+    return constant(p, true);
+}
+fn constant(p: ?policies.Predicate, expected: bool) bool {
     const value = p orelse return false;
     if (value.instructions.len != 1 or value.root != 0) return false;
     const op = value.instructions[0].operation;
-    return op == .literal and op.literal == .bool and op.literal.bool;
+    return op == .literal and op.literal == .bool and op.literal.bool == expected;
+}
+fn public(record: policies.Record) bool {
+    return record.roles.len == 1 and std.mem.eql(u8, record.roles[0], "PUBLIC");
 }
 fn exact(record: policies.Record) bool {
     return record.permissive and record.commands.select and !record.commands.insert and !record.commands.update and !record.commands.delete and
@@ -57,15 +63,15 @@ pub fn inspect(a: std.mem.Allocator, server: *http.ApiHttpServer, who: http.Auth
     if (schema.storage_mode != .document) return error.Forbidden;
     const state = try std.json.parseFromSliceLeaky(domain.State, a, try server.source.systemCatalog(a, ctx, .snapshot), .{});
     if (state.revision != resolved.revision) return error.CatalogGenerationChanged;
-    var policy: ?policies.Record = null;
+    var definitions: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+    var staged = false;
     for (state.policies) |record| {
         if (record.table_id != id) continue;
-        if (policy != null or !exact(record)) return error.Forbidden;
-        policy = record;
+        try definitions.putNoClobber(a, record.id, record.generation);
+        if (exact(record)) staged = true;
     }
     for (state.policy_publications) |pub_state| {
         if (pub_state.table_id != id) continue;
-        const record = policy orelse return error.Forbidden;
         switch (pub_state.phase) {
             .pending_install, .serving_install => return "installing",
             .active => {},
@@ -73,9 +79,34 @@ pub fn inspect(a: std.mem.Allocator, server: *http.ApiHttpServer, who: http.Auth
         }
         const serving = try server.source.systemCatalog(a, ctx, .{ .policy_snapshot = .{ .table_id = id, .principal = who.username, .database = "default" } });
         const snap = try std.json.parseFromSliceLeaky(policies.Snapshot, a, serving, .{});
-        if (snap.table_id != id or snap.schema_version != schema.schema_version or snap.policy_generation != pub_state.generation or snap.catalog_epoch != pub_state.catalog_epoch or
-            snap.records.len != 1 or snap.records[0].id != record.id or snap.records[0].generation != record.generation or !exact(snap.records[0])) return error.Forbidden;
-        return "fenced";
+        if (snap.table_id != id or snap.schema_version != schema.schema_version or snap.policy_generation != pub_state.generation or snap.catalog_epoch != pub_state.catalog_epoch or snap.records.len != definitions.count()) return error.Forbidden;
+        var full_read = false;
+        var filtered = (try http.resolveEffectiveRowFilterJson(a, who, table)) != null;
+        var stop_changes = false;
+        var stop_delete = false;
+        for (snap.records) |record| {
+            if (record.table_id != id or (definitions.fetchRemove(record.id) orelse return error.Forbidden).value != record.generation) return error.Forbidden;
+            if (record.commands.select) {
+                if (record.permissive and public(record) and unconditional(record.using)) full_read = true;
+                if (!record.permissive and !unconditional(record.using)) filtered = true;
+            }
+            if (std.ascii.eqlIgnoreCase(record.name, "antfly_migration_stop_changes")) {
+                if (record.permissive or !public(record) or !record.commands.insert or !record.commands.update or !constant(record.with_check, false)) return error.Forbidden;
+                stop_changes = true;
+            }
+            if (std.ascii.eqlIgnoreCase(record.name, "antfly_migration_stop_delete")) {
+                if (record.permissive or !public(record) or !record.commands.delete or !constant(record.using, false)) return error.Forbidden;
+                stop_delete = true;
+            }
+        }
+        if (!(staged and snap.records.len == 1)) {
+            if (!stop_changes) return "protected";
+            if (!stop_delete) return "changes_blocked";
+        }
+        return if (full_read and !filtered) "fenced" else "filtered_fenced";
     }
-    return if (policy == null) "unprotected" else "staged";
+    if (definitions.count() == 0) return "unprotected";
+    if (staged and definitions.count() == 1) return "staged";
+    // An unrelated unpublished policy set cannot be activated implicitly.
+    return error.Forbidden;
 }

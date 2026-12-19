@@ -119,8 +119,9 @@ fn replay(x: Access, origin: Stream, pos: *Position) ![]const S {
     return std.mem.concat(x.a, S, &.{ event.keys, event.deleted orelse &.{} });
 }
 
-fn sourceAccess(x: *Access, adapter: *Adapter, source: S, id: u64) !Access {
-    if (!x.grant.replicate or !try http.tablePermissionCurrentlyAllowed(x.caller, source, .read) or !try http.tablePermissionCurrentlyAllowed(x.caller, source, .write)) return error.Forbidden;
+pub fn sourceAccess(x: *Access, adapter: *Adapter, source: S, id: u64) !Access {
+    const delegated = if (x.entry.replica_principal) |principal| eq(principal, x.caller.credential_principal) else x.grant.replicate;
+    if (!delegated or !try http.tablePermissionCurrentlyAllowed(x.caller, source, .read) or !try http.tablePermissionCurrentlyAllowed(x.caller, source, .write)) return error.Forbidden;
     const tables = try adapter.resolveMany(x.a, &.{.{ .database = "default", .namespace = "public", .table = source }}, .read);
     // Resolution can install aliases and replace the permissions array.
     x.caller = adapter.identity.* orelse return error.Forbidden;
@@ -143,6 +144,7 @@ pub fn advance(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     if (input.limit == 0 or input.limit > 128) return error.InvalidQueryRequest;
     const source = try @import("../catalog/tenant_policy.zig").identifier(.{ .string = input.source });
     const src = try sourceAccess(&x, adapter, source, id);
+    if (req.attempt) |attempt| if (attempt.record.sources.len != 1 or attempt.record.sources[0] != id) return error.Forbidden;
     const origin = try Stream.open(src);
     const dest = try Stream.open(x);
     var tx = try Control.init(x);
@@ -151,6 +153,12 @@ pub fn advance(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     if (sealed) |row| {
         const handoff = try std.json.parseFromSliceLeaky(Handoff, a, row.json, .{});
         if (handoff.target != x.table.id) return error.Forbidden;
+        if (req.attempt) |attempt| {
+            try tx.observe(a, fence, row);
+            try attempt.done(x, &tx, 0);
+            try cuts.validate(adapter);
+            try tx.commit(x, dest);
+        }
         return .{ .body = try std.json.Stringify.valueAlloc(a, .{ .status = "cutover", .sequence = origin.state.sequence, .head = origin.state.sequence, .rows_affected = 0 }, .{}) };
     }
     try tx.observe(a, fence, null);
@@ -201,7 +209,9 @@ pub fn advance(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         try tx.pin(a, origin);
         try tx.put(a, fence, Handoff{ .target = x.table.id });
     }
-    if (handoff or prior == null or !std.meta.eql(previous, pos)) {
+    const finish_job = if (req.attempt) |attempt| caught_up and !attempt.continuous() else false;
+    if (finish_job or handoff or prior == null or !std.meta.eql(previous, pos)) {
+        if (req.attempt) |attempt| try attempt.advance(x, &tx, n, finish_job);
         try tx.put(a, key, pos);
         if (n == 0) {
             try tx.pin(a, dest);

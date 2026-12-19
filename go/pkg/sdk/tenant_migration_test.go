@@ -194,6 +194,54 @@ func testNativeTenantMigration(t *testing.T, ctx context.Context, c *AntflyClien
 	if row, err := c.LookupKey(ctx, spec.Target, fenced.rows[0].dest); err != nil || row["enabled"] != false || row["account"] != "alpha" {
 		t.Fatal(row, err)
 	}
+	// Existing RLS may hide a source key. The writer fence must leave that
+	// read filter intact, and its absence cannot authorize a deletion.
+	spec.Source = "protected_docs"
+	spec.SourceID = id(spec.Source)
+	spec.Owners = map[string]TenantMigrationOwner{"legacy": {"alpha", "protected"}}
+	protected := newPlan()
+	check(protected.Begin(ctx))
+	if state, err := protected.SourceFence(ctx); err != nil || state != "protected" {
+		t.Fatal(state, err)
+	}
+	if progress := check(protected.FenceAndSeal(ctx)); !progress.Sealed || progress.Next != 1 {
+		t.Fatal(progress)
+	}
+	if row, err := c.LookupKey(ctx, spec.Target, protected.rows[0].dest); err != nil || row["enabled"] != true || row["account"] != "alpha" {
+		t.Fatal(row, err)
+	}
+	if state, err := protected.SourceFence(ctx); err != nil || state != "filtered_fenced" {
+		t.Fatal(state, err)
+	}
+	spec.Owners = map[string]TenantMigrationOwner{"legacy": {"alpha", "hidden"}}
+	if _, err := newPlan().Begin(ctx); err == nil {
+		t.Fatal("replaced an existing source checkpoint")
+	}
+	spec.Source = "filtered_docs"
+	spec.SourceID = id(spec.Source)
+	filtered := newPlan()
+	check(filtered.Begin(ctx))
+	if _, err := filtered.FenceAndSeal(ctx); err == nil {
+		t.Fatal("accepted missing filtered image")
+	}
+	if progress := check(filtered.Progress(ctx)); progress.Sealed || progress.Next != 0 {
+		t.Fatal(progress)
+	}
+	if status, err := filtered.SourceFence(ctx); err != nil || status != "filtered_fenced" {
+		t.Fatal(status, err)
+	}
+	spec.Source = "occupied_docs"
+	spec.SourceID = id(spec.Source)
+	spec.Owners = map[string]TenantMigrationOwner{"legacy": {"alpha", "legacy"}}
+	collision := newPlan()
+	check(collision.Begin(ctx))
+	if _, err := collision.FenceAndSeal(ctx); err == nil || err.Error() != "uncopied migration key already exists at destination" {
+		t.Fatal("expected occupied destination", err)
+	}
+	if row, err := c.LookupKey(ctx, spec.Target, fenced.rows[0].dest); err != nil || row["enabled"] != false {
+		t.Fatal(row, err)
+	}
+	t.Log("tenant_migration protected source, filtered absence and occupied destination verified")
 	t.Log("tenant_migration write fence and sealed replay verified")
 	t.Log("tenant_migration checkpoint, replay, mirror, tombstones and stale-writer rejection verified")
 }
