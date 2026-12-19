@@ -190,6 +190,41 @@ def test_pending_rotation_observes_rows_and_replay_without_resubmitting():
     assert (api.writes, api.lookups, api.checks) == (1, 3, 2)
 
 
+def retirement_counts(events):
+    commits = {key for key, event in events if event == "commit"}
+    retired = {key for key, event in events if event == "retire"}
+    return len(commits), len(commits - retired)
+
+
+def test_retirement_requires_matching_final_ack():
+    events = [("a", "commit"), ("a", "seal"), ("b", "retire"), ("b", "retire")]
+    assert retirement_counts(events) == (1, 1)
+    assert retirement_counts(events + [("a", "retire")]) == (1, 0)
+
+
+def require_retirement(api, expected):
+    # Read the local qualification log incrementally. debug_logs() only
+    # returns its tail, so long ingestion runs could otherwise lose commits.
+    pattern = re.compile(rb"statement_terminal id=([a-f0-9]{32}) event=(commit|retire)")
+    deadline = time.monotonic() + 90
+    events = set()
+    remaining = b""
+    with api._server.data_log_path.open("rb") as stream:
+        while True:
+            lines = (remaining + stream.read()).split(b"\n")
+            remaining = lines.pop()
+            for line in lines:
+                if match := pattern.search(line):
+                    events.add((match[1], match[2].decode("ascii")))
+            count, pending = retirement_counts(events)
+            if count == expected and not pending:
+                print(f"hourly retired={count} pending=0", flush=True)
+                return
+            if count > expected or time.monotonic() >= deadline:
+                pytest.fail(f"expected={expected} commits={count} pending={pending}")
+            time.sleep(0.25)
+
+
 def histogram_errors(key, buckets, expected):
     if sum(b["doc_count"] for b in buckets) != sum(expected.values()):
         yield f"{key}_wrong_mass"
@@ -915,6 +950,15 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             )
             assert successful(outcome), outcome
             assert reopened == final_cut, (reopened, final_cut)
+
+    if qualified and os.getenv("ANTFLY_HOURLY_RETIREMENT") == "1":
+        assert mode in {
+            "distributed",
+            "distributed_fallback",
+            "tagged",
+            "restart_indexed",
+        }
+        require_retirement(api, (n + 4999) // 5000 + rounds)
 
     if qualified and mode == "restart_indexed":
         # Create a combination no coordinator has queried. The single-key

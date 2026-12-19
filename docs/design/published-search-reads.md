@@ -53,6 +53,22 @@ cannot qualify this gate.
 
 ## Release evidence and remaining cases
 
+- December 18, main `dcaef4a96b` plus the qualification trace. Set
+  `ANTFLY_HOURLY_RETIREMENT=1` with the activated fixture. Select
+  `-k 'restart_indexed or tagged-960-16 or distributed_fallback'` to
+  check 9, 11 and 21 coordinator decisions respectively. All retired.
+  Repeat with `-k distributed-120000`, 120 rotations and forced scans.
+  All 144 commits (24 seed and 120 writes) matched a final coordinator
+  acknowledgment after participant retirement. All 278 reads passed,
+  including 17 exact scans overlapping up to nine commits. Read p99 was
+  6201 ms and batch p99 1484 ms. Twenty-four unavailable recovery reads
+  did not prevent retirement in this run. Six Python controls passed.
+  Count only confirmed coordinator events, never proposals or seals.
+  Qualification uses disposable single-table processes and correlates
+  digests of storage binding and transaction ID. This proves delivery
+  through retirement, not eventual physical purge or crash recovery
+  between prepare and delivery.
+
 - December 18, main with bounded coordinator observation. Same 120-write
   forced-scan procedure below. All 245 reads passed in 90.052 s (2.72/s,
   read p99 6243 ms and batch p99 1094 ms). Sixteen exact scans overlapped
