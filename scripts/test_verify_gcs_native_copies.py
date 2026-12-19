@@ -18,11 +18,14 @@ import hashlib
 import io
 import json
 import zipfile
+from datetime import UTC, datetime, timedelta
 from urllib.parse import unquote
 
 import pytest
 
 import verify_gcs_native_copies as native
+import verify_gcs_retirement as gcs
+import verify_key_retirement_evidence as evidence
 from recovery import spool
 
 
@@ -273,6 +276,7 @@ def test_native_copies(tmp_path, monkeypatch, capsys, fault):
             and report["objects_without_kms_key"] == 2
         )
         assert calls == list(pins)
+        verify_fleet_receipt(tmp_path, inventory, plan, out, root, pins, get, meta)
 
 
 @pytest.mark.parametrize(
@@ -351,3 +355,87 @@ def test_spool_checks_length_before_open(tmp_path, chunks):
         with spool.encrypted_spool(tmp_path, 2, chunks):
             pytest.fail("incomplete or oversized input was exposed")
     assert not list(tmp_path.iterdir())
+
+
+def verify_fleet_receipt(tmp_path, inventory, plan, out, root, pins, get, meta):
+    """Feed the real byte-check report and provider audit into a fleet decision."""
+
+    def listing(path, params):
+        if path == root:
+            return get(path, params)
+        if path == "/storage/v1/b" or "softDeleted" in params:
+            return {}
+        assert path == root + "/o" and params["versions"] == "true"
+        return {"items": [meta(name) for name in pins]}
+
+    def save(name, value):
+        raw = json.dumps(value).encode()
+        (tmp_path / name).write_bytes(raw)
+        return digest(raw)
+
+    scope = dict(
+        bucket=plan["bucket"], project_number=plan["project_number"], prefix="orgs/"
+    )
+    provider = dict(
+        version=1,
+        **scope,
+        copies=[
+            dict(name=name, generation=item["generation"], state="live")
+            for name, item in pins.items()
+        ],
+    )
+    target = plan["objects"]["manifest.json"]["kms_key_name"]
+    observed = json.loads(out)["started_at"]
+    audit = dict(
+        audit=evidence.GCS,
+        **scope,
+        retiring_keys=[target],
+        incomplete_reasons=[],
+        started_at=observed,
+        completed_at=observed,
+        inventory_sha256=save("objects.json", provider),
+    )
+    audit["status"] = gcs.audit(listing, provider, [target], audit)
+    save("provider.json", audit)
+    (tmp_path / "copies.json").write_bytes(out.encode())
+    pin = dict(
+        inventory=inventory.name,
+        inventory_sha256=digest(inventory.read_bytes()),
+        report="copies.json",
+        report_sha256=digest(out.encode()),
+    )
+    entry = dict(
+        id="managed",
+        audit=evidence.GCS,
+        scope=scope,
+        inventory="objects.json",
+        inventory_sha256=audit["inventory_sha256"],
+        report="provider.json",
+        retiring_keys=[target],
+        retiring_archive_ciphers=[],
+        native_copy_checks=[pin],
+    )
+    now = datetime.now(UTC)
+    fleet = dict(
+        version=3,
+        not_before=observed,
+        valid_until=(now + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        fleet_retiring_keys=[target],
+        scopes=[entry],
+    )
+    save("fleet.json", fleet)
+    result = evidence.reconcile(
+        tmp_path / "fleet.json", lambda: now, dependency_manifest=True
+    )
+    assert result["status"] == evidence.DEPENDENCY, result
+    assert result["scopes"][0]["native_copy_checks"]["native_objects"] == 2
+    assert result["fleet"]["keys"][0]["dependencies"][0]["name"].endswith(
+        "/manifest.json"
+    )
+    fleet["fleet_retiring_archive_ciphers"] = ["aes256-gcm"]
+    save("fleet.json", fleet)
+    incomplete = evidence.reconcile(
+        tmp_path / "fleet.json", lambda: now, dependency_manifest=True
+    )
+    assert incomplete["status"] == evidence.UNVERIFIED
+    assert len(incomplete["fleet"]["archive_ciphers"][0]["unresolved"]) == len(pins)

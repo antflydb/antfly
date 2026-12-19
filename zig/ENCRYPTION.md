@@ -13167,6 +13167,15 @@ Lite inspection for each requested Lite recovery. It also rejects conflicting
 owners for the same physical directory store ID across retained copies
 and voter inventories, including copies with rewrapped keys.
 
+GCS provider scopes in versions 3–8 can [pin native object and ZIP
+checks](../docs/reference/backup-preflight.md#pin-native-gcs-copies-in-a-retirement-plan).
+The manifest links verified digests to individual live generations.
+A failed comparison blocks clearance and preserves known storage-key
+dependencies. Overlapping comparisons must agree on the source backup
+ID for a ZIP generation and the digest of each shared generation.
+Local tests used simulated GCS responses and an actual ZIP containing
+two native files. The comparison supplies no restore or cipher clearance.
+
 For dedicated portable AFE prefixes, version 3 through 8 fleet plans can
 pin a restore report for every GCS generation. Reconciliation checks
 provider metadata, the known document digest and the authenticated

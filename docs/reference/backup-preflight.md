@@ -1385,6 +1385,43 @@ soft-deleted generations separately. Restore the native repository into an
 isolated cluster with the intended recovery keys and verify known records
 before treating the backup as recoverable.
 
+### Pin native GCS copies in a retirement plan
+
+For a version 3–8 fleet plan, use a GCS provider scope whose prefix covers
+both `backups/` and `downloads/` under the instance. Run the generation
+audit first, then the byte comparison above. Add a `native_copy_checks`
+list to that scope. Pin one inventory and successful report per selected
+backup, using SHA-256 of the exact files and paths relative to the plan.
+
+```json
+{
+  "native_copy_checks": [
+    {
+      "inventory": "native-pins.json",
+      "inventory_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "report": "native-check.json",
+      "report_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ]
+}
+```
+
+The [fleet verifier](../../scripts/verify_key_retirement_evidence.py) checks
+bucket creation time and metageneration, project number, and each live
+object's generation, metageneration, size and Cloud KMS key. It rejects
+extra live files under a selected backup prefix. Other records in the
+scope still participate in key retirement. Include them in the list to
+check their bytes too. Refresh any comparison report that predates the
+provider audit or lacks the bucket creation time or scratch cipher.
+
+The scope result counts selected backups, native objects and ZIPs.
+With `--dependency-manifest`, each matching live resource has a
+`native_copy` entry with its kind, SHA-256, size and report digest.
+Noncurrent and soft-deleted generations keep their own dependencies.
+The scope remains `provider_only`. A native copy check cannot clear
+application ciphers, supply a restore receipt or satisfy a rolling
+recovery gate. Use separate scopes for portable `archive_recoveries`.
+
 ## Report version 1
 
 - `report_version` and `inspector_version` identify the contract and analysis.

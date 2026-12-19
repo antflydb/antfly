@@ -238,6 +238,11 @@ def verify(plan, get, media, scratch):
         ) as file:
             check_zip(file, plan["objects"])
     require(inventory() == before)
+    return copy_summary(plan, before["timeCreated"], before["metageneration"])
+
+
+def copy_summary(plan, created, metageneration):
+    """Receipt fields independently reproducible from the inventory and bucket audit."""
     pins = [*plan["objects"].values(), plan["zip"]]
     return {
         "native_objects": len(plan["objects"]),
@@ -245,7 +250,9 @@ def verify(plan, get, media, scratch):
         "zip_bytes": plan["zip"]["size_bytes"],
         "scratch_cipher": "AES-256-GCM",
         "zip_generation": plan["zip"]["generation"],
-        "bucket_metageneration": before["metageneration"],
+        "bucket_created_at": created,
+        "bucket_metageneration": metageneration,
+        "credential_source": "google_application_default",
         "objects_with_kms_key": sum(pin["kms_key_name"] is not None for pin in pins),
         "objects_without_kms_key": sum(pin["kms_key_name"] is None for pin in pins),
     }

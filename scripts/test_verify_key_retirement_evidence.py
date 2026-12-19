@@ -9024,3 +9024,270 @@ def test_fleet_cipher_index_keeps_directory_aggregates_separate():
             ("xchacha20-poly1305", [0, 1], False),
         ]
     ]
+
+
+@pytest.fixture
+def native_gcs_fleet(inventories, tmp_path):
+    plan, reports, write, now = inventories
+    entry = next(s for s in plan["scopes"] if s["audit"] == evidence.GCS)
+    audit = reports["gcs"]
+    key = audit["retiring_keys"][0]
+    entry["scope"]["prefix"] = audit["prefix"] = "orgs/"
+    audit.update(bucket_created_at="2026-03-01T00:00:00Z", bucket_metageneration="3")
+    native = dict(
+        version=1,
+        project_number="123",
+        bucket="test",
+        organization_id="11111111-1111-4111-8111-111111111111",
+        instance_id="22222222-2222-4222-8222-222222222222",
+        record_id="33333333-3333-4333-8333-333333333333",
+        backup_id="example-backup",
+        objects={
+            "manifest.json": dict(
+                generation="1",
+                metageneration="2",
+                size_bytes=124,
+                sha256="aa" * 32,
+                kms_key_name=None,
+            )
+        },
+        zip=dict(
+            generation="2",
+            metageneration="1",
+            size_bytes=256,
+            sha256="bb" * 32,
+            kms_key_name=key + "/cryptoKeyVersions/2",
+        ),
+    )
+    base = f"orgs/{native['organization_id']}/instances/{native['instance_id']}/"
+    prefix = base + "backups/" + native["record_id"] + "/"
+    bundle = base + "downloads/" + native["record_id"] + ".zip"
+    audit["copies"] = [
+        dict(
+            name=prefix + "manifest.json",
+            state="live",
+            generation="1",
+            metageneration="2",
+            size_bytes=124,
+            kms_key_name=None,
+            required_retiring_keys=[],
+            unresolved_retiring_keys=[],
+        ),
+        dict(
+            name=bundle,
+            state="live",
+            generation="2",
+            metageneration="1",
+            size_bytes=256,
+            kms_key_name=native["zip"]["kms_key_name"],
+            required_retiring_keys=[key],
+            unresolved_retiring_keys=[],
+        ),
+    ]
+    audit["status"] = evidence.DEPENDENCY
+    check = dict(
+        audit="gcs-native-copies",
+        status="verified",
+        started_at=audit["completed_at"],
+        completed_at=audit["completed_at"],
+        credential_source="google_application_default",
+        scratch_cipher="AES-256-GCM",
+        bucket_created_at=audit["bucket_created_at"],
+        bucket_metageneration="3",
+        native_objects=1,
+        native_bytes=124,
+        zip_bytes=256,
+        zip_generation="2",
+        objects_with_kms_key=1,
+        objects_without_kms_key=1,
+    )
+    pin = dict(inventory="native-inventory.json", report="native-copy.json")
+    entry["native_copy_checks"] = [pin]
+
+    def save(name, document):
+        raw = json.dumps(document).encode()
+        (tmp_path / name).write_bytes(raw)
+        return hashlib.sha256(raw).hexdigest()
+
+    def prepare():
+        copies = [
+            {k: row[k] for k in ("name", "generation", "state")}
+            for row in audit["copies"]
+        ]
+        audit["inventory_sha256"] = entry["inventory_sha256"] = save(
+            entry["inventory"], dict(version=1, **entry["scope"], copies=copies)
+        )
+        check["inventory_sha256"] = pin["inventory_sha256"] = save(
+            pin["inventory"], native
+        )
+        pin["report_sha256"] = save(pin["report"], check)
+        return write()
+
+    return entry, audit, native, check, prepare, now
+
+
+def test_gcs_native_binding_keeps_historical_versions_separate(native_gcs_fleet):
+    entry, audit, _, _, prepare, now = native_gcs_fleet
+    audit["copies"].append(dict(audit["copies"][1], generation="1", state="noncurrent"))
+    result = evidence.reconcile(prepare(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.DEPENDENCY, result["scopes"]
+    scope = next(row for row in result["scopes"] if row["id"] == "gcs")
+    assert scope["native_copy_checks"] == dict(
+        backups=1, native_objects=1, zip_objects=1
+    )
+    manifest = next(
+        row for row in result["dependency_manifest"]["scopes"] if row["id"] == "gcs"
+    )
+    assert manifest["provider_only"]
+    rows = [row for row in manifest["resources"] if "name" in row["resource"]]
+    assert [row.get("native_copy", {}).get("kind") for row in rows] == [
+        "object",
+        "zip",
+        None,
+    ]
+    assert (
+        rows[1]["native_copy"]["report_sha256"]
+        == entry["native_copy_checks"][0]["report_sha256"]
+    )
+    key = next(
+        row
+        for row in result["fleet"]["keys"]
+        if row["key"] == audit["retiring_keys"][0]
+    )
+    assert {row["generation"] for row in key["dependencies"]} == {"1", "2"}
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "old_receipt",
+        "foreign_bucket",
+        "bucket_recreated",
+        "bucket_revision",
+        "missing_scratch",
+        "unverified",
+        "size",
+        "generation",
+        "metadata",
+        "storage_key",
+        "extra",
+        "historical",
+        "duplicate",
+        "wrong_count",
+        "inventory_digest",
+        "report_digest",
+    ],
+)
+def test_native_copy_mismatch_preserves_known_cloud_key(
+    native_gcs_fleet, tmp_path, fault
+):
+    entry, audit, native, check, prepare, now = native_gcs_fleet
+    if fault == "old_receipt":
+        check["started_at"] = "2020-01-01T00:00:00Z"
+    elif fault == "foreign_bucket":
+        native["bucket"] = "other"
+    elif fault == "bucket_recreated":
+        check["bucket_created_at"] = "2020-01-01T00:00:00Z"
+    elif fault == "bucket_revision":
+        check["bucket_metageneration"] = "4"
+    elif fault == "missing_scratch":
+        del check["scratch_cipher"]
+    elif fault == "unverified":
+        check["status"] = "unverified"
+    elif fault == "size":
+        audit["copies"][1]["size_bytes"] += 1
+    elif fault == "generation":
+        audit["copies"][1]["generation"] = "5"
+    elif fault == "metadata":
+        audit["copies"][0]["metageneration"] = "4"
+    elif fault == "storage_key":
+        native["zip"]["kms_key_name"] = (
+            audit["retiring_keys"][0] + "/cryptoKeyVersions/8"
+        )
+    elif fault == "extra":
+        row = audit["copies"][0]
+        audit["copies"].append(
+            dict(row, name=row["name"].replace("manifest.json", "objects/extra"))
+        )
+    elif fault == "historical":
+        audit["copies"][0]["state"] = "noncurrent"
+    elif fault == "duplicate":
+        entry["native_copy_checks"] *= 2
+    elif fault == "wrong_count":
+        check["native_objects"] = True
+    path = prepare()
+    if fault in ("inventory_digest", "report_digest"):
+        name = entry["native_copy_checks"][0][fault.removesuffix("_digest")]
+        with (tmp_path / name).open("ab") as f:
+            f.write(b" ")
+    result = evidence.reconcile(path, lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in result
+    key = next(
+        row
+        for row in result["fleet"]["keys"]
+        if row["key"] == audit["retiring_keys"][0]
+    )
+    assert key["dependencies"][0]["name"] == audit["copies"][1]["name"]
+
+
+@pytest.mark.parametrize("changed", [None, "backup_id", "sha256"])
+def test_overlapping_native_gcs_comparisons_must_agree(
+    native_gcs_fleet, tmp_path, changed
+):
+    entry, audit, native, check, prepare, now = native_gcs_fleet
+    path = prepare()
+    plan = json.loads(path.read_bytes())
+    overlap = deepcopy(entry)
+    overlap.update(id="all", report="all.json", inventory="all-inventory.json")
+    overlap["scope"]["prefix"] = ""
+    plan["scopes"].append(overlap)
+
+    def save(name, data):
+        raw = json.dumps(data).encode()
+        (tmp_path / name).write_bytes(raw)
+        return hashlib.sha256(raw).hexdigest()
+
+    generations = json.loads((tmp_path / entry["inventory"]).read_bytes())
+    generations["prefix"] = ""
+    overlap["inventory_sha256"] = save(overlap["inventory"], generations)
+    save(
+        overlap["report"],
+        dict(audit, prefix="", inventory_sha256=overlap["inventory_sha256"]),
+    )
+    if changed == "backup_id":
+        native["backup_id"] = "another-backup"
+    elif changed == "sha256":
+        native["objects"]["manifest.json"]["sha256"] = "fe" * 32
+    pin = overlap["native_copy_checks"][0]
+    pin.update(inventory="second-native.json", report="second-receipt.json")
+    pin["inventory_sha256"] = save(pin["inventory"], native)
+    pin["report_sha256"] = save(
+        pin["report"], dict(check, inventory_sha256=pin["inventory_sha256"])
+    )
+    path.write_text(json.dumps(plan))
+    result = evidence.reconcile(path, lambda: now)
+    assert result["status"] == (evidence.UNVERIFIED if changed else evidence.DEPENDENCY)
+    assert set(result["fleet"]["unverified_scopes"]) == (
+        {"all", "gcs"} if changed else set()
+    )
+
+
+def test_native_gcs_recheck_rejects_replaced_receipt(
+    native_gcs_fleet, tmp_path, monkeypatch
+):
+    entry, _, _, _, prepare, now = native_gcs_fleet
+    path = prepare()
+    receipt = tmp_path / entry["native_copy_checks"][0]["report"]
+    original = evidence.fleet_status
+
+    def replace(*args):
+        result = original(*args)
+        replacement = tmp_path / "updated.json"
+        replacement.write_bytes(receipt.read_bytes())
+        replacement.replace(receipt)
+        return result
+
+    monkeypatch.setattr(evidence, "fleet_status", replace)
+    with pytest.raises(ValueError, match="evidence changed"):
+        evidence.reconcile(path, lambda: now, dependency_manifest=True)

@@ -55,6 +55,7 @@ from bisect import bisect_left, bisect_right
 from datetime import UTC, datetime
 from pathlib import Path
 
+from recovery import gcs_native
 from recovery.standby import validate_pin as validate_standby_pin, verify_standby
 from recovery.archives import (
     archive_bindings,
@@ -316,6 +317,17 @@ def read_plan(raw, base):
                 if not string_set(entry["retiring_archive_keys"]):
                     raise ValueError("expected GCS archive wrapping keys")
             read_archive_pins(entry, base)
+        if "native_copy_checks" in entry:
+            if (
+                plan["version"] < 3
+                or entry.get("audit") != GCS
+                or "archive_recoveries" in entry
+            ):
+                raise ValueError(
+                    "native copy checks require a separate GCS provider scope"
+                )
+            expected = required | {"native_copy_checks"}
+            gcs_native.validate_pins(entry["native_copy_checks"], base)
         if (
             plan["version"] >= 3
             and entry.get("audit") == LOCAL
@@ -2561,6 +2573,19 @@ def reconcile(
                     match_gcs_archives if entry["audit"] == GCS else match_s3_archives
                 )
                 match(entry, report, fleet, sources, result, verification_time())
+            if "native_copy_checks" in entry:
+                # A failed byte check blocks clearance but cannot erase a
+                # provider key dependency already observed in this audit.
+                try:
+                    result["native_copy_checks"] = gcs_native.match_copies(
+                        entry["native_copy_checks"],
+                        report,
+                        fleet,
+                        sources,
+                        verification_time(),
+                    )
+                except (OSError, ValueError, TypeError, KeyError) as error:
+                    result.update(status=UNVERIFIED, reason=str(error))
             reports[identity] = (entry, report, fleet)
             observed[identity] = sources
         except (OSError, ValueError, TypeError, KeyError, VerificationError) as error:
@@ -2571,7 +2596,9 @@ def reconcile(
                 continue
         except OSError:
             pass
-        if "archive_recoveries" in reports[identity][0]:
+        if {"archive_recoveries", "native_copy_checks"}.intersection(
+            reports[identity][0]
+        ):
             reason = "cloud audit, inventory or recovery report changed"
         elif len(sources) > 2:
             reason = (
