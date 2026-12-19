@@ -22,12 +22,12 @@ import http.client
 import json
 import re
 import subprocess
-import tempfile
 import uuid
 import zipfile
 from pathlib import Path
 from urllib.parse import quote
 
+from recovery.spool import encrypted_spool
 from verify_gcs_retirement import (
     KMS_KEY,
     NUMBER,
@@ -130,17 +130,21 @@ def verify_metadata(row, bucket, name, pin):
     )
 
 
-def check_bytes(reader, pin, output=None):
+def checked_chunks(reader, pin):
     digest = hashlib.sha256()
     remaining = pin["size_bytes"]
     while remaining:
         chunk = reader.read(min(remaining, 1024 * 1024))
         require(chunk and len(chunk) <= remaining)
         digest.update(chunk)
-        if output is not None:
-            require(output.write(chunk) == len(chunk))
+        yield chunk
         remaining -= len(chunk)
     require(not reader.read(1) and digest.hexdigest() == pin["sha256"])
+
+
+def check_bytes(reader, pin):
+    for _ in checked_chunks(reader, pin):
+        pass
 
 
 def check_zip(file, objects):
@@ -214,28 +218,32 @@ def verify(plan, get, media, scratch):
         require(download["metadata"]["backup_source_sha256"] == fingerprint)
         return settings
 
-    def read(name, pin, output=None):
+    def download(name, pin):
         selector = {
             "alt": "media",
             "generation": pin["generation"],
             "ifGenerationMatch": pin["generation"],
             "ifMetagenerationMatch": pin["metageneration"],
         }
-        with media(object_path(name), selector) as reader:
-            check_bytes(reader, pin, output)
+        return media(object_path(name), selector)
 
     before = inventory()
     for name, pin in plan["objects"].items():
-        read(prefix + name, pin)
-    with tempfile.TemporaryFile(dir=scratch) as file:
-        read(bundle, plan["zip"], file)
-        check_zip(file, plan["objects"])
+        with download(prefix + name, pin) as reader:
+            check_bytes(reader, pin)
+    pin = plan["zip"]
+    with download(bundle, pin) as reader:
+        with encrypted_spool(
+            scratch, pin["size_bytes"], checked_chunks(reader, pin)
+        ) as file:
+            check_zip(file, plan["objects"])
     require(inventory() == before)
     pins = [*plan["objects"].values(), plan["zip"]]
     return {
         "native_objects": len(plan["objects"]),
         "native_bytes": sum(pin["size_bytes"] for pin in plan["objects"].values()),
         "zip_bytes": plan["zip"]["size_bytes"],
+        "scratch_cipher": "AES-256-GCM",
         "zip_generation": plan["zip"]["generation"],
         "bucket_metageneration": before["metageneration"],
         "objects_with_kms_key": sum(pin["kms_key_name"] is not None for pin in pins),
@@ -273,6 +281,7 @@ def main(argv=None):
             result, inventory_sha256=hashlib.sha256(raw).hexdigest(), status="verified"
         )
     except (
+        ImportError,
         ValueError,
         TypeError,
         KeyError,

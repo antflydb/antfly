@@ -12850,6 +12850,18 @@ ZIP, and GCS soft deletion can retain them beyond application expiration.
 Record both copies, including retained object generations, in the recovery
 inventory. Run the [native copy and ZIP check](../docs/reference/backup-preflight.md#verify-a-colony-native-backup-and-its-downloadable-zip)
 against the retained inventory before an isolated native restore.
+The [recovery spool](../scripts/recovery/spool.py) protects the local ZIP
+scratch file with independently authenticated blocks under a per-download
+key. Only a complete download matching the pinned length and SHA-256
+reaches the ZIP parser. The spool cannot be resumed after process exit.
+Local [native-copy tests](../scripts/test_verify_gcs_native_copies.py)
+checked raw scratch bytes, seeks across block boundaries, reordered and
+truncated blocks, and failure without the encryption library. A synthetic
+single-member ZIP stream on macOS ARM64 recorded process peak RSS of
+37.3 MiB after 16 MiB of payload and 43.3 MiB after 256 MiB in the same
+process. This includes the local producer and a two-chunk queue. ZIP
+directory memory still depends on the number and length of file names.
+
 If the deployment promises
 confidentiality after download, require Antfly archive encryption for the
 downloadable payload and demonstrate a restore independently of the bucket.

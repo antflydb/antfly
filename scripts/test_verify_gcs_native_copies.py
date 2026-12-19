@@ -23,6 +23,7 @@ from urllib.parse import unquote
 import pytest
 
 import verify_gcs_native_copies as native
+from recovery import spool
 
 
 def digest(data):
@@ -106,6 +107,8 @@ def fixture(fault):
         "fingerprint",
         "record",
         "wrong_zip",
+        "damaged_scratch",
+        "missing_crypto",
         "missing_entry",
         "changed_entry",
         "compressed",
@@ -217,6 +220,29 @@ def test_native_copies(tmp_path, monkeypatch, capsys, fault):
             value = bytes(len(value))
         return io.BytesIO(value)
 
+    if fault == "missing_crypto":
+        import sys
+
+        monkeypatch.setitem(
+            sys.modules, "cryptography.hazmat.primitives.ciphers.aead", None
+        )
+    if fault in (None, "damaged_scratch"):
+        original = spool.tempfile.TemporaryFile
+        scratch = original(dir=tmp_path)
+        monkeypatch.setattr(spool.tempfile, "TemporaryFile", lambda **kwargs: scratch)
+        check = native.check_zip
+
+        def inspect_scratch(reader, objects):
+            scratch.seek(0)
+            sealed = scratch.read()
+            assert len(sealed) > len(data[download])
+            assert b"private content" not in sealed and b"manifest.json" not in sealed
+            if fault == "damaged_scratch":
+                scratch.truncate(len(sealed) - 1)
+            return check(reader, objects)
+
+        monkeypatch.setattr(native, "check_zip", inspect_scratch)
+
     monkeypatch.setattr(native, "gcs_access_token", lambda: "fixture")
     monkeypatch.setattr(native, "gcs_client", lambda token: get)
     monkeypatch.setattr(native, "gcs_response", media)
@@ -225,6 +251,8 @@ def test_native_copies(tmp_path, monkeypatch, capsys, fault):
     status = native.main(
         ["--inventory", str(inventory), "--scratch-dir", str(tmp_path)]
     )
+    if fault in (None, "damaged_scratch"):
+        assert scratch.closed
     out = capsys.readouterr().out
     assert all(
         v not in out
@@ -238,6 +266,7 @@ def test_native_copies(tmp_path, monkeypatch, capsys, fault):
     else:
         assert status == 0 and report["status"] == "verified"
         assert report["inventory_sha256"] == digest(inventory.read_bytes())
+        assert report["scratch_cipher"] == "AES-256-GCM"
         assert report["native_objects"] == 2
         assert (
             report["objects_with_kms_key"] == 1
@@ -254,3 +283,71 @@ def test_reject_noncanonical_members(name):
     plan["objects"][name] = plan["objects"].pop("manifest.json")
     with pytest.raises(ValueError):
         native.layout(plan)
+
+
+def test_spool_seeks_without_plaintext_scratch(tmp_path, monkeypatch):
+    files = []
+    original = spool.tempfile.TemporaryFile
+
+    def capture(**kwargs):
+        file = original(**kwargs)
+        files.append(file)
+        return file
+
+    monkeypatch.setattr(spool.tempfile, "TemporaryFile", capture)
+    marker = b"private manifest and tenant records"
+    content = (marker * (spool.BLOCK // len(marker) + 1))[: spool.BLOCK]
+    data = content * 2 + marker
+    ciphertexts = []
+    for chunks in ([data], [data[:1], data[1:-3], data[-3:]]):
+        with spool.encrypted_spool(tmp_path, len(data), chunks) as reader:
+            file = files[-1]
+            file.seek(0)
+            sealed = file.read()
+            assert len(sealed) == len(data) + 3 * spool.TAG
+            assert marker not in sealed
+            assert (
+                sealed[: spool.BLOCK]
+                != sealed[spool.BLOCK + spool.TAG : 2 * spool.BLOCK + spool.TAG]
+            )
+            ciphertexts.append(sealed)
+            reader.seek(-len(marker), io.SEEK_END)
+            assert reader.read() == marker
+            reader.seek(spool.BLOCK - 5)
+            assert reader.read(12) == data[spool.BLOCK - 5 : spool.BLOCK + 7]
+            reader.seek(0)
+            assert reader.read() == data
+            assert not reader.writable()
+        assert reader.closed and file.closed
+    assert ciphertexts[0] != ciphertexts[1]
+
+
+@pytest.mark.parametrize("damage", ["changed", "reordered", "truncated"])
+def test_spool_rejects_damaged_scratch_before_delivery(tmp_path, monkeypatch, damage):
+    original = spool.tempfile.TemporaryFile
+    scratch = original(dir=tmp_path)
+    monkeypatch.setattr(spool.tempfile, "TemporaryFile", lambda **kwargs: scratch)
+    with spool.encrypted_spool(
+        tmp_path, 2 * spool.BLOCK, [b"x" * (2 * spool.BLOCK)]
+    ) as reader:
+        if damage == "truncated":
+            scratch.truncate(spool.BLOCK)
+        else:
+            scratch.seek(spool.BLOCK + spool.TAG if damage == "reordered" else 0)
+            block = bytearray(scratch.read(spool.BLOCK + spool.TAG))
+            if damage == "changed":
+                block[-1] ^= 1
+            scratch.seek(0)
+            scratch.write(block)
+            scratch.flush()
+        with pytest.raises(ValueError, match="recovery spool"):
+            reader.read(1)
+    assert scratch.closed
+
+
+@pytest.mark.parametrize("chunks", [[b"x"], [b"xyz"], [b"xy", b"z"]])
+def test_spool_checks_length_before_open(tmp_path, chunks):
+    with pytest.raises(ValueError, match="recovery download"):
+        with spool.encrypted_spool(tmp_path, 2, chunks):
+            pytest.fail("incomplete or oversized input was exposed")
+    assert not list(tmp_path.iterdir())

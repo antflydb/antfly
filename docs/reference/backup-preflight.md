@@ -1323,8 +1323,17 @@ evidence with the plan.
 
 Run the read-only check under the isolated recovery workload using Google
 Application Default Credentials. Supply an independently recorded inventory
-from retention time. Use private encrypted scratch with room for the entire
-ZIP. The verifier streams native files and reads the ZIP without extracting it.
+from retention time. Install the Python `cryptography` package in the
+recovery environment. Use private encrypted scratch with room for the ZIP
+plus 16 bytes per 1 MiB block, including the last partial block.
+
+The verifier streams native files. It encrypts the downloaded ZIP in a
+temporary file with a fresh AES-256-GCM key held in process memory. The
+reader verifies each block before passing it to the ZIP parser and keeps
+one decrypted block for repeated seeks. The parser still needs memory for
+the ZIP directory. The check never extracts members to disk. A successful
+report identifies the temporary file's cipher in `scratch_cipher`. This
+field says nothing about encryption of the downloadable ZIP itself.
 
 ```sh
 python3 scripts/verify_gcs_native_copies.py --inventory "$NATIVE_INVENTORY" \
