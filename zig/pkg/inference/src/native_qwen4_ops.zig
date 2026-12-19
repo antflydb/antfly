@@ -180,7 +180,7 @@ fn findGguf(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![]u
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     if (args.len < 2) {
-        std.debug.print("usage: qwen4-ops <model dir> <prompt> [--backend native|metal|cuda] [--max-tokens N]\n", .{});
+        std.debug.print("usage: qwen4-ops <model dir> <prompt> [--backend native|metal|cuda] [--max-tokens N] [--no-warmup 1]\n", .{});
         return error.InvalidArguments;
     }
     const dir = args[0];
@@ -190,6 +190,13 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     // `--one-step N`: run only the first N prompt tokens (with
     // ANTFLY_QWEN4_OPS_TRACE=1, to compare backends stage by stage).
     var one_step: usize = 0;
+    // A lazy-weight backend (cuda, and metal's own lazy store) uploads each
+    // tensor the first time a forward pass touches it. Left alone, that
+    // one-time residency cost lands inside the first prompt token's step and
+    // dominates `prefill_s` (measured 102s of mostly weight upload for a
+    // 30-token CUDA prompt). `--no-warmup` restores the old, unwarmed timing
+    // for comparison.
+    var warmup = true;
     var i: usize = 2;
     while (i + 1 < args.len) : (i += 2) {
         if (std.mem.eql(u8, args[i], "--backend")) {
@@ -198,6 +205,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             one_step = try std.fmt.parseInt(usize, args[i + 1], 10);
         } else if (std.mem.eql(u8, args[i], "--max-tokens")) {
             max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10);
+        } else if (std.mem.eql(u8, args[i], "--no-warmup")) {
+            warmup = (try std.fmt.parseInt(u8, args[i + 1], 10)) == 0;
         } else return error.InvalidArguments;
     }
     const gguf_path = try findGguf(allocator, io, dir);
@@ -235,6 +244,29 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     defer seq.deinit(cb);
 
     const now = @import("antfly_platform").time.monotonicNs;
+    const warmup_started = now();
+    if (warmup and prompt_ids.len > 0) {
+        // Every layer's weights are touched on any forward pass regardless of
+        // the token or the experts it routes to (the packed MoE tensor is
+        // fetched whole; routing only picks rows within it). One throwaway
+        // step on an unrelated one-token sequence forces every lazy weight
+        // to materialize/upload now, so that cost lands here instead of
+        // inside the timed prefill below.
+        var warm_seq = qwen4.Sequence.init(cb, allocator, 1) catch |err| {
+            std.log.err("qwen4 ops: warmup sequence failed: {s}", .{@errorName(err)});
+            return err;
+        };
+        defer warm_seq.deinit(cb);
+        warm_seq.packed_experts = seq.packed_experts;
+        warm_seq.frames = false;
+        warm_seq.device_routes = seq.device_routes;
+        const warm_logits = qwen4.step(cb, allocator, &constants, &warm_seq, prompt_ids[0]) catch |err| {
+            std.log.err("qwen4 ops: warmup step failed: {s}", .{@errorName(err)});
+            return err;
+        };
+        cb.free(warm_logits);
+    }
+    const warmup_ns = now() - warmup_started;
     const started = now();
     var next: u32 = 0;
     for (prompt_ids[0..if (one_step != 0) @min(one_step, prompt_ids.len) else prompt_ids.len]) |id| {
@@ -255,9 +287,10 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         next = try qwen4.greedy(cb, allocator, logits);
     }
     const decode_ns = now() - prefilled;
-    std.debug.print("qwen4-ops: backend={s} prompt_tokens={d} prefill_s={d:.2} decode_tok_per_s={d:.3}\nids:", .{
+    std.debug.print("qwen4-ops: backend={s} prompt_tokens={d} warmup_s={d:.2} prefill_s={d:.2} decode_tok_per_s={d:.3}\nids:", .{
         @tagName(backend),
         prompt_ids.len,
+        @as(f64, @floatFromInt(warmup_ns)) / 1e9,
         @as(f64, @floatFromInt(prefill_ns)) / 1e9,
         @as(f64, @floatFromInt(out.items.len)) / (@as(f64, @floatFromInt(decode_ns)) / 1e9),
     });
