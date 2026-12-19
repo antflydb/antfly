@@ -831,6 +831,36 @@ def test_cluster_seed_stops_when_server_exits(monkeypatch):
     assert len(calls) == 1
 
 
+def test_read_committed_document_retries_expired_read_index(monkeypatch):
+    replies = iter(
+        [
+            SimpleNamespace(status_code=504, text="request deadline exceeded"),
+            SimpleNamespace(status_code=404),
+        ]
+    )
+
+    def request(method, path):
+        assert (method, path) == ("GET", "/documents/key?consistency=read_index")
+        return next(replies)
+
+    monkeypatch.setattr(helpers.time, "sleep", lambda _: None)
+    api = SimpleNamespace(_request=request)
+    assert helpers.read_committed_document(api, "/documents/key", 404) is None
+    assert next(replies, None) is None
+
+
+@pytest.mark.parametrize("status", [200, 404, 504])
+def test_read_committed_document_preserves_unexpected_response(status):
+    def request(method, path):
+        return SimpleNamespace(status_code=status, text="unexpected")
+
+    api = SimpleNamespace(_request=request)
+    with pytest.raises(AssertionError, match=f"HTTP {status} unexpected"):
+        helpers.read_committed_document(
+            api, "/documents/key", 404 if status == 200 else 200
+        )
+
+
 def test_wait_until_retries_structured_retryable_service_unavailable():
     calls = 0
 

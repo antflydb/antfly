@@ -354,12 +354,18 @@ def execute_distributed_sql(
 
 def read_committed_document(api, path, expected_status=200):
     # A cold process can serve catalog requests before its shard has a
-    # quorum read proof. Never retry an incorrect value or a missing row.
+    # quorum read proof. An expired read returned no observation. Never
+    # retry an incorrect value or a missing row.
     def read():
         response = api._request("GET", path + "?consistency=read_index")
-        if response.status_code == 503:
+        if response.status_code == 503 or (
+            response.status_code == 504
+            and response.text.strip() == "request deadline exceeded"
+        ):
             return None
-        assert response.status_code == expected_status, response.text
+        assert response.status_code == expected_status, (
+            f"{path}: HTTP {response.status_code} {response.text}"
+        )
         return response
 
     response = wait_until(
