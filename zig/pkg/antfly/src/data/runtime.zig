@@ -10872,6 +10872,16 @@ pub const DataServer = struct {
         work: ShardWork,
         deadline_ns: u64,
 
+        fn validLocator(ref: txn.ParticipantRef) bool {
+            return (ref.restore_staging_scope == null) == (ref.restore_staging_plan_id == null);
+        }
+
+        fn requireSamePlan(coordinator: txn.ParticipantRef, target: txn.ParticipantRef) !void {
+            if (!validLocator(coordinator) or !validLocator(target) or
+                !std.meta.eql(coordinator.restore_staging_plan_id, target.restore_staging_plan_id))
+                return error.InvalidParticipant;
+        }
+
         fn maySchedule(ptr: *anyopaque, participant: []const u8) bool {
             const server: *DataServer = @ptrCast(@alignCast(ptr));
             if (server.background_jobs_shutdown.load(.acquire)) return false;
@@ -10881,7 +10891,7 @@ pub const DataServer = struct {
             return switch (if (server.quepaxa_shards) |host| host.route(owner.group_id) else .raft) {
                 .raft => server.write_source.storageOwnerOwnsTransactionRecovery(participant),
                 .unavailable => false,
-                .mounted => owner.restore_staging_scope == null,
+                .mounted => validLocator(owner),
             };
         }
 
@@ -10894,7 +10904,7 @@ pub const DataServer = struct {
                 .raft => .{ .raft = server.acquireLocalRaftWork(coordinator.group_id) catch return null },
                 .unavailable => return null,
                 .mounted => |mounted| value: {
-                    if (coordinator.group_id != group or coordinator.restore_staging_scope != null)
+                    if (coordinator.group_id != group or !validLocator(coordinator))
                         return error.InvalidParticipant;
                     const token = server.availableShardWork(mounted, group) catch |err| switch (err) {
                         error.NotLeader => return null,
@@ -10942,6 +10952,12 @@ pub const DataServer = struct {
                     var arena = std.heap.ArenaAllocator.init(server.alloc);
                     defer arena.deinit();
                     const alloc = arena.allocator();
+                    if (coordinator.restore_staging_scope != null) {
+                        return server.submitQuePaxaScopedRestoreOwned(mounted, alloc, token.group, coordinator.table_name, scoped_request, .{
+                            .deadline_ns = self.deadline_ns,
+                            .cancellation = cancellation,
+                        }, token);
+                    }
                     const catalog = server.write_source.catalog;
                     var budget = catalog.budget(null);
                     budget.deadline_ns = budget.deadlineFrom(.{ .deadline_ns = self.deadline_ns });
@@ -11013,6 +11029,7 @@ pub const DataServer = struct {
                 },
                 .quepaxa => |value| value,
             };
+            try requireSamePlan(coordinator, ref);
             const host = server.quepaxa_shards orelse return error.NotLeader;
             const mounted = switch (host.route(token.group)) {
                 .mounted => |value| value,
@@ -11025,6 +11042,23 @@ pub const DataServer = struct {
             };
             const held = try mounted.acquireWork(token.group, cancellation.token());
             if (!held.equals(token)) return error.ShardWorkChanged;
+            // Validation targets may still be hidden from the public
+            // routing catalog. Resolve against the exact Plan on a mounted
+            // participant, retaining the authenticated service fallback
+            // for participants outside this voter set.
+            if (ref.restore_staging_scope != null) switch (host.route(ref.group_id)) {
+                .mounted => |target| {
+                    var scoped = decision;
+                    scoped.restore_staging_scope = ref.restore_staging_scope;
+                    scoped.restore_staging_plan_id = ref.restore_staging_plan_id;
+                    return server.submitQuePaxaScopedRestore(target, server.alloc, ref.group_id, ref.table_name, scoped, .{
+                        .deadline_ns = self.deadline_ns,
+                        .cancellation = cancellation.token(),
+                    });
+                },
+                .unavailable => return error.GroupLeaderUnavailable,
+                .raft => {},
+            };
             var worker = server.write_source.hosted_transaction_worker orelse return error.NotLeader;
             worker.recovery_deadline_ns = self.deadline_ns;
             try worker.deliverRecoveryDecision(server.alloc, ref.group_id, ref.table_name, .{
@@ -18622,6 +18656,10 @@ pub const DataServer = struct {
     }
 
     fn submitQuePaxaScopedRestore(self: *DataServer, mounted: *@import("quepaxa_table.zig").TableHost, alloc: std.mem.Allocator, group: u64, table: []const u8, batch: antfly.db.types.BatchRequest, context: antfly.public_api.operation.RequestContext) !void {
+        return self.submitQuePaxaScopedRestoreOwned(mounted, alloc, group, table, batch, context, null);
+    }
+
+    fn submitQuePaxaScopedRestoreOwned(self: *DataServer, mounted: *@import("quepaxa_table.zig").TableHost, alloc: std.mem.Allocator, group: u64, table: []const u8, batch: antfly.db.types.BatchRequest, context: antfly.public_api.operation.RequestContext, recovery_work: ?@import("quepaxa_table.zig").WorkToken) !void {
         const plan_id = batch.restore_staging_plan_id orelse return error.RestoreStagingScopeChanged;
         const scope = batch.restore_staging_scope orelse return error.RestoreStagingScopeChanged;
         const use = antfly.public_api.ProvisionedKernelOwnerSource.restoreDescriptorUseForBatch(batch);
@@ -18636,7 +18674,7 @@ pub const DataServer = struct {
             if (batch.relational_topology != null and (progress == null or progress.?.state != .activating))
                 return error.RestoreStagingScopeChanged;
             const prefix = try mounted.restore(alloc, group, table, null, owner.view(), context);
-            _ = mounted.restore(alloc, group, table, .{ .predecessor = prefix, .batch = batch }, owner.view(), context) catch |err| switch (err) {
+            _ = mounted.restore(alloc, group, table, .{ .predecessor = prefix, .batch = batch, .recovery_work = recovery_work }, owner.view(), context) catch |err| switch (err) {
                 error.RestoreStagingProgressChanged => if (attempt + 1 < retries) continue else return err,
                 else => return err,
             };
@@ -68622,6 +68660,20 @@ fn implementationTests() type {
             try std.testing.expectError(error.GroupLeaderUnavailable, planned.requireCurrent(null));
             try std.testing.expectError(error.GroupLeaderUnavailable, planned.requireCurrent(.{ .term = 5, .replica_epoch = 6 }));
             try std.testing.expectError(error.GroupLeaderUnavailable, planned.requireCurrent(.{ .term = 4, .replica_epoch = 7 }));
+        }
+
+        test "quepaxa transaction recovery requires exact restore participant plan locators" {
+            const Recovery = DataServer.TransactionRecoveryScope;
+            const source: Recovery.txn.ParticipantRef = .{ .group_id = 7, .table_name = "child", .restore_staging_scope = @splat(1), .restore_staging_plan_id = @splat(2) };
+            var target: Recovery.txn.ParticipantRef = .{ .group_id = 8, .table_name = "parent", .restore_staging_scope = @splat(3), .restore_staging_plan_id = @splat(2) };
+            try Recovery.requireSamePlan(source, target);
+            target.restore_staging_plan_id = @splat(4);
+            try std.testing.expectError(error.InvalidParticipant, Recovery.requireSamePlan(source, target));
+            target.restore_staging_plan_id = null;
+            try std.testing.expectError(error.InvalidParticipant, Recovery.requireSamePlan(source, target));
+            target.restore_staging_scope = null;
+            try std.testing.expectError(error.InvalidParticipant, Recovery.requireSamePlan(source, target));
+            try Recovery.requireSamePlan(target, target);
         }
 
         test "raft transaction recovery rejects stale work after replica replacement" {

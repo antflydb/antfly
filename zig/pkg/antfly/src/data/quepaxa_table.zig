@@ -143,7 +143,7 @@ pub const RestoreBinding = struct {
         return .{ .reservation = self.reservation, .scope_digest = self.scope_digest, .target = self.target };
     }
 
-    fn requireValidationTransaction(req: types.BatchRequest, txn: types.TransactionMutation) !types.BatchRequest {
+    fn requireValidationTransaction(req: types.BatchRequest, txn: types.TransactionMutation, recovery: bool) !types.BatchRequest {
         const allowed: types.TransactionMutation = switch (txn) {
             .begin => |begin| .{ .begin = .{
                 .txn_id = begin.txn_id,
@@ -166,7 +166,8 @@ pub const RestoreBinding = struct {
             } },
             .acknowledge => |ack| .{ .acknowledge = .{ .txn_id = ack.txn_id, .participant = ack.participant } },
             .acknowledge_many => |ack| .{ .acknowledge_many = .{ .txn_id = ack.txn_id, .participants = ack.participants } },
-            .publish_completion, .cleanup => return error.InvalidRestoreStagingCommand,
+            .cleanup => |cleanup| if (recovery) .{ .cleanup = cleanup } else return error.InvalidRestoreStagingCommand,
+            .publish_completion => return error.InvalidRestoreStagingCommand,
         };
         if (!std.meta.eql(txn, allowed)) return error.InvalidRestoreStagingCommand;
         var admitted = req;
@@ -184,10 +185,10 @@ pub const RestoreBinding = struct {
         return admitted;
     }
 
-    fn requireBatch(self: RestoreBinding, req: types.BatchRequest) !types.BatchRequest {
+    fn requireBatch(self: RestoreBinding, req: types.BatchRequest, recovery: bool) !types.BatchRequest {
         if (!std.meta.eql(req.restore_staging_scope, @as(?[32]u8, self.scope_digest)) or
             !std.meta.eql(req.restore_staging_plan_id, @as(?[16]u8, self.reservation.plan_id))) return error.RestoreStagingScopeChanged;
-        if (req.transaction) |txn| return requireValidationTransaction(req, txn);
+        if (req.transaction) |txn| return requireValidationTransaction(req, txn, recovery);
         if (req.sync_level != .write) return error.InvalidRestoreStagingCommand;
         if (req.relational_topology) |command| {
             const install = command.generation_handoff_install orelse return error.InvalidRestoreStagingCommand;
@@ -248,6 +249,7 @@ pub const RestoreBinding = struct {
 };
 
 pub const RestoreMutation = struct {
+    recovery_work: ?WorkToken = null,
     batch: types.BatchRequest,
     predecessor: u64,
 };
@@ -1929,7 +1931,18 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             var quorum = self.workWait(context.cancellation);
             quorum.clock.deadline_ns = @min(quorum.clock.deadline_ns.?, quorum.clock.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }) orelse std.math.maxInt(u64));
             const change = mutation orelse return quorum.run(.admission, Peer.readBarrier, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds });
-            const admitted = try binding.requireBatch(change.batch);
+            if (change.recovery_work) |token| {
+                // Check the assignment at exactly the prefix used for the
+                // conditional proposal. A concurrent transfer consumes that
+                // slot and forces a fresh observation before publication.
+                switch (change.batch.transaction orelse return error.InvalidRestoreStagingCommand) {
+                    .resolve, .acknowledge, .acknowledge_many, .cleanup => {},
+                    else => return error.InvalidRestoreStagingCommand,
+                }
+                const authorized = try quorum.run(.admission, ownedPredecessor, .{ self, token, random });
+                if (authorized != change.predecessor) return error.RestoreStagingProgressChanged;
+            }
+            const admitted = try binding.requireBatch(change.batch, change.recovery_work != null);
             if (try runtime.DataServer.requiredRaftBatchProtocolVersion(a, admitted) > restore_protocol)
                 return error.UnsupportedRaftBatchProtocolVersion;
             const now: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.peer.io).nanoseconds));

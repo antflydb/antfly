@@ -445,7 +445,7 @@ test "QuePaxa orders scoped restore controls through a linked owner" {
     altered.restore_binding.?.scope_digest[0] ^= 1;
     try std.testing.expect(try altered.applicationId() != try binding.applicationId());
 
-    const cfg = Log.Config{ .group = 77, .epoch = 1, .node = 1, .members = .{1}, .application = try binding.applicationId() };
+    const cfg = Log.Config{ .group = 77, .epoch = 1, .node = 1, .members = .{1}, .ordered_membership = true, .incarnation = binding.metadata_incarnation, .application = try binding.applicationId() };
     const descriptor: @import("storage/kernel_owner_descriptor.zig").Descriptor = .{
         .lsm_root_generation = @import("api/table_reads.zig").backend_current_root_generation,
         .identity = .{ .table_id = 7, .shard_id = 77, .range_id = 77 },
@@ -543,16 +543,23 @@ test "QuePaxa orders scoped restore controls through a linked owner" {
             var abort_validation = validation_begin;
             abort_validation.sync_level = .propose;
             abort_validation.transaction = .{ .resolve = .{ .txn_id = @splat(17), .status = .aborted, .commit_version = 0 } };
-            const resolved = try table_host.restore(a, cfg.group, binding.table, .{ .batch = abort_validation, .predecessor = validation_index }, descriptor, .{});
-            try std.testing.expectEqual(5, resolved);
+            const paused = try table_host.claimWork(cfg.group, 0, .none);
+            const current = try table_host.claimWork(cfg.group, paused.generation, .none);
+            const prefix = try table_host.restore(a, cfg.group, binding.table, null, descriptor, .{});
+            try std.testing.expectEqual(validation_index + 2, prefix);
+            try std.testing.expectError(error.ShardWorkChanged, table_host.restore(a, cfg.group, binding.table, .{ .batch = abort_validation, .predecessor = prefix, .recovery_work = paused }, descriptor, .{}));
+            try std.testing.expectError(error.RestoreStagingProgressChanged, table_host.restore(a, cfg.group, binding.table, .{ .batch = abort_validation, .predecessor = validation_index, .recovery_work = current }, descriptor, .{}));
+            try std.testing.expectError(error.InvalidRestoreStagingCommand, table_host.restore(a, cfg.group, binding.table, .{ .batch = validation_begin, .predecessor = prefix, .recovery_work = current }, descriptor, .{}));
+            const resolved = try table_host.restore(a, cfg.group, binding.table, .{ .batch = abort_validation, .predecessor = prefix, .recovery_work = current }, descriptor, .{});
+            try std.testing.expectEqual(7, resolved);
 
             var cancel = begin;
             cancel.restore_staging = .{ .finish = .{ .scope = scope.digest(), .phase = .canceled } };
             try std.testing.expectError(error.RestoreStagingProgressChanged, table_host.restore(a, cfg.group, binding.table, .{ .batch = cancel, .predecessor = 0 }, descriptor, .{}));
-            try std.testing.expectEqual(6, try table_host.restore(a, cfg.group, binding.table, .{ .batch = cancel, .predecessor = resolved }, descriptor, .{}));
+            try std.testing.expectEqual(8, try table_host.restore(a, cfg.group, binding.table, .{ .batch = cancel, .predecessor = resolved }, descriptor, .{}));
         }
-        try std.testing.expectEqual(6, try sink.appliedIndex(cfg.group));
-        try std.testing.expectEqual(6, try table_host.restore(a, cfg.group, binding.table, null, descriptor, .{}));
+        try std.testing.expectEqual(8, try sink.appliedIndex(cfg.group));
+        try std.testing.expectEqual(8, try table_host.restore(a, cfg.group, binding.table, null, descriptor, .{}));
         local_descriptor.restore_cancel_recovery = true;
         const status = try bound.owner.restoreOwnerControl(a, cfg.group, binding.table, local_descriptor, .{ .scope = scope, .action = .status }, null, .{}, .{});
         try std.testing.expectEqual(.canceled, status.phase);
