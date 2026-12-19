@@ -24779,6 +24779,25 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
     };
 }
 
+// Recovery is optional and its call has already consumed a region. Replaying
+// the document on a provider timeout would repeat primary OCR and can race a
+// still-running alternate read. Owner deadlines and cancellation still yield.
+fn recoveryInvocationFailure(
+    runtime: *EnrichmentRuntime,
+    scoped: asset_producer_mod.Producer,
+    fingerprint: u64,
+    err: anyerror,
+    retryable: bool,
+    retry_after_ms: ?u64,
+) !RegionRecoveryOutcome {
+    try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
+    const cause = assetProviderFailure(runtime, scoped, err);
+    if (cause == error.Timeout) return .{ .failed = cause };
+    if (!retryable and !isEnrichmentControlError(cause) and cause != error.ProviderInvocationCanceled and enrichmentErrorDisposition(cause) != .fatal_worker) return .{ .failed = cause };
+    if (readerHasRetryAfter(cause)) noteExtractionRetry(runtime, fingerprint, .ocr, cause, retry_after_ms);
+    return cause;
+}
+
 fn produceRuntimeOcrCrop(
     runtime: *EnrichmentRuntime,
     producer: asset_producer_mod.Producer,
@@ -25071,17 +25090,11 @@ fn recoverTruncatedPdfPage(
         retry_after_ms = null;
         calls.* += 1;
         const result = produceRuntimeOcrCrop(runtime, scoped, invocation_alloc, req, if (borrowed) &raster[0] else null) catch |err| {
-            if (readerHasRetryAfter(err)) noteExtractionRetry(runtime, policy.retry_fingerprint, .ocr, err, retry_after_ms);
-            return invocation.mapError(err);
+            return recoveryInvocationFailure(runtime, scoped, policy.retry_fingerprint, invocation.mapError(err), true, retry_after_ms);
         };
         const value = switch (result) {
             .value => |v| v,
-            .item_error => |e| {
-                const cause = assetProviderFailure(runtime, scoped, e.cause);
-                if (!e.retryable and !isEnrichmentControlError(cause) and cause != error.ProviderInvocationCanceled and enrichmentErrorDisposition(cause) != .fatal_worker) return .{ .failed = cause };
-                if (readerHasRetryAfter(cause)) noteExtractionRetry(runtime, policy.retry_fingerprint, .ocr, cause, e.retry_after_ms orelse retry_after_ms);
-                return cause;
-            },
+            .item_error => |e| return recoveryInvocationFailure(runtime, scoped, policy.retry_fingerprint, e.cause, e.retryable, e.retry_after_ms orelse retry_after_ms),
         };
         defer invocation_alloc.free(value);
         const response_alloc = if (full_page) alloc else work;
@@ -45974,7 +45987,7 @@ fn testInvocationMemoryForRequests(
     };
 }
 
-test "encoded recovery crop honors a singleton-only reader route" {
+test "PDF evidence encoded recovery crop honors a singleton-only reader route" {
     const Reader = struct {
         fn single(_: *anyopaque, a: Allocator, req: asset_producer_mod.Request) ![]u8 {
             try std.testing.expectEqualStrings("crop", req.media[0].bytes);
@@ -46019,6 +46032,17 @@ test "encoded recovery crop honors a singleton-only reader route" {
     }, null);
     defer std.testing.allocator.free(result.value);
     try std.testing.expectEqualStrings("recognized", result.value);
+
+    for ([_]bool{ true, false }) |retryable| {
+        const outcome = try recoveryInvocationFailure(&runtime, producer, 0, error.Timeout, retryable, null);
+        try std.testing.expectEqual(error.Timeout, outcome.failed);
+    }
+    try std.testing.expectError(error.InferenceCapacityUnavailable, recoveryInvocationFailure(&runtime, producer, 0, error.InferenceCapacityUnavailable, true, 1000));
+    try std.testing.expectError(error.OutOfMemory, recoveryInvocationFailure(&runtime, producer, 0, error.OutOfMemory, false, null));
+    const expired = producer.withInvocationContext(.{ .deadline_ns = 0 });
+    try std.testing.expectError(error.EnrichmentWaitTimeout, recoveryInvocationFailure(&runtime, expired, 0, error.Timeout, true, null));
+    runtime.shutdown_requested.store(true, .release);
+    try std.testing.expectError(error.EnrichmentRetryAborted, recoveryInvocationFailure(&runtime, producer, 0, error.Timeout, true, null));
 }
 
 test "document extraction generated OCR rejects malformed envelopes before apply" {
