@@ -1335,8 +1335,12 @@ plus 16 bytes per 1 MiB block, including the last partial block.
 The verifier streams native files. It encrypts the downloaded ZIP in a
 temporary file with a fresh AES-256-GCM key held in process memory. The
 reader verifies each block before passing it to the ZIP parser and keeps
-one decrypted block for repeated seeks. The parser still needs memory for
-the ZIP directory. The check never extracts members to disk. A successful
+one decrypted block for repeated seeks. Aligned 1 MiB chunks go directly
+to the cipher. Only fragmented blocks need assembly. The parser still
+holds the ZIP directory in memory. Since each uncompressed payload must
+appear once, the verifier bounds individual reads by the larger of 1 MiB
+and the pinned ZIP size minus the sum of pinned payload sizes. The check
+never extracts members to disk. A successful
 report identifies the temporary file's cipher in `scratch_cipher`. This
 field says nothing about encryption of the downloadable ZIP itself.
 

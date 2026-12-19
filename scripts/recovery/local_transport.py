@@ -73,6 +73,15 @@ SERVER = {
         ),
     },
 }
+SIGNED_SERVER = {
+    **SERVER,
+    "test_hosted_backup_signers": {
+        "test_hosted_native_backup_round_trips_with_two_signatures": (
+            "data",
+            "metadata",
+        ),
+    },
+}
 ARCHIVE = {
     "test_kms_encryption": {
         "test_packaged_kms_strict_pq_archive_cold_recovery": ("strict_pq",),
@@ -139,7 +148,7 @@ def run_suite(directory, matrix, env):
         return verify_results(report, matrix)
 
 
-def qualify(binary, released, proxy, released_sha256):
+def qualify(binary, released, proxy, released_sha256, *, openssl_library=None):
     tools = {
         "antfly": binary.resolve(),
         "released": released.resolve(),
@@ -150,7 +159,18 @@ def qualify(binary, released, proxy, released_sha256):
     env = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith(("ANTFLY_", "AWS_", "MINIO_", "OBJECTSTORE_", "PYTEST_"))
+        if not key.startswith(
+            (
+                "ANTFLY_",
+                "AWS_",
+                "MINIO_",
+                "OBJECTSTORE_",
+                "PYTEST_",
+                "GOOGLE_",
+                "CLOUDSDK_",
+                "GCS_",
+            )
+        )
     }
     for name, setting in (
         ("haproxy", "ANTFLY_HAPROXY"),
@@ -175,6 +195,11 @@ def qualify(binary, released, proxy, released_sha256):
         ANTFLY_S3_TEST_TLS_PROXY=str(tools["proxy"]),
         ANTFLY_KMS_TEST_TLS_PROXY=str(tools["proxy"]),
     )
+    server_matrix = SERVER
+    if openssl_library is not None:
+        tools["libcrypto"] = openssl_library.resolve(strict=True)
+        env["ANTFLY_PQ_OPENSSL_LIBRARY"] = str(tools["libcrypto"])
+        server_matrix = SIGNED_SERVER
     builds = {name: fingerprint(path) for name, path in tools.items()}
     if builds["antfly"][1] == builds["released"][1]:
         raise ValueError("released writer is a copy of the candidate")
@@ -182,7 +207,7 @@ def qualify(binary, released, proxy, released_sha256):
         raise ValueError("released writer does not match the pinned SHA-256")
     started = datetime.now(UTC)
     # These projects have different conftest modules and must run separately.
-    cases = run_suite(E2E, SERVER, env) + run_suite(EMBEDDED, ARCHIVE, env)
+    cases = run_suite(E2E, server_matrix, env) + run_suite(EMBEDDED, ARCHIVE, env)
     for name, path in tools.items():
         if file_generation(path.stat()) != builds[name][0]:
             raise ValueError(f"executable changed during qualification: {name}")
@@ -206,9 +231,20 @@ def main():
         required=True,
         help="Trusted digest of the extracted plaintext writer",
     )
+    parser.add_argument(
+        "--openssl-library",
+        type=Path,
+        help="Require both signed native recovery cases using this OpenSSL 3.5+ libcrypto",
+    )
     args = parser.parse_args()
     try:
-        report = qualify(args.binary, args.released, args.proxy, args.released_sha256)
+        report = qualify(
+            args.binary,
+            args.released,
+            args.proxy,
+            args.released_sha256,
+            openssl_library=args.openssl_library,
+        )
     except (OSError, ValueError, ET.ParseError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Local qualification failed: {exc}\n")
     print(json.dumps(report, indent=2))

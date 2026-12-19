@@ -42,6 +42,34 @@ from test_backup_restore import (
 )
 
 
+def _tls_handshake(openssl, ca_cert, port, protocol, group, request="", sigalgs=None):
+    return subprocess.run(
+        [
+            openssl,
+            "s_client",
+            "-brief",
+            "-tls1_3",
+            "-ign_eof",
+            "-connect",
+            f"127.0.0.1:{port}",
+            "-alpn",
+            protocol,
+            "-groups",
+            group,
+            "-verify_return_error",
+            "-verify_hostname",
+            "localhost",
+            "-CAfile",
+            str(ca_cert),
+            *(["-sigalgs", sigalgs] if sigalgs else []),
+        ],
+        input=request,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+
 def _require_tls_support(openssl, group, pq_certificate):
     groups = subprocess.run(
         [openssl, "list", "-tls1_3", "-tls-groups"],
@@ -225,35 +253,10 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
                 for port in (http, pg):
                     assert harness.wait_for_listener(f"tcp://127.0.0.1:{port}")
 
-                def handshake(port, protocol, group, request="", sigalgs=None):
-                    return subprocess.run(
-                        [
-                            openssl,
-                            "s_client",
-                            "-brief",
-                            "-tls1_3",
-                            "-ign_eof",
-                            "-connect",
-                            f"127.0.0.1:{port}",
-                            "-alpn",
-                            protocol,
-                            "-groups",
-                            group,
-                            "-verify_return_error",
-                            "-verify_hostname",
-                            "localhost",
-                            "-CAfile",
-                            str(ca_cert),
-                            *(["-sigalgs", sigalgs] if sigalgs else []),
-                        ],
-                        input=request,
-                        capture_output=True,
-                        text=True,
-                        timeout=10,
-                    )
-
                 path = urlparse(server.api_url).path + "/status"
-                response = handshake(
+                response = _tls_handshake(
+                    openssl,
+                    ca_cert,
                     http,
                     "http/1.1",
                     group,
@@ -339,12 +342,19 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
                     disallowed.append("X25519MLKEM768")
                 for port, protocol in ((http, "http/1.1"), (pg, "postgresql")):
                     for offered_group in disallowed:
-                        rejected = handshake(port, protocol, offered_group)
+                        rejected = _tls_handshake(
+                            openssl, ca_cert, port, protocol, offered_group
+                        )
                         assert rejected.returncode != 0
                         assert "handshake failure" in rejected.stderr, rejected.stderr
                     if pq_certificate:
-                        rejected = handshake(
-                            port, protocol, group, sigalgs="rsa_pss_rsae_sha256"
+                        rejected = _tls_handshake(
+                            openssl,
+                            ca_cert,
+                            port,
+                            protocol,
+                            group,
+                            sigalgs="rsa_pss_rsae_sha256",
                         )
                         assert rejected.returncode != 0
                         assert "handshake failure" in rejected.stderr, rejected.stderr
@@ -1471,7 +1481,73 @@ def _local_tls_process(haproxy, config, env, log, ports, *, previous=None):
                     process.kill()
 
 
+def _require_relay_sessions(log, start, *, accepted):
+    # Each HAProxy process has its own log. Count only fresh connections,
+    # requiring both TLS legs from the very same session on each channel.
+    def observed():
+        with log.open("rb") as stream:
+            stream.seek(start)
+            rows = stream.read().decode().splitlines()
+        channels = set()
+        for line in rows:
+            fields = line.split()
+            if len(fields) != 11 or fields[0] != "relay":
+                continue
+            (
+                _,
+                frontend,
+                channel,
+                tls,
+                group,
+                upstream_tls,
+                upstream_group,
+                sent,
+                _,
+                cipher,
+                upstream_cipher,
+            ) = fields
+            if (
+                channel not in ("api", "pgwire")
+                or frontend != channel + "~"
+                or tls != "TLSv1.3"
+            ):
+                continue
+            assert (
+                group.upper() == "SECP384R1MLKEM1024"
+                and cipher == "TLS_AES_256_GCM_SHA384"
+            ), line
+            if accepted:
+                if int(sent) == 0:
+                    continue
+                assert (
+                    upstream_tls == tls
+                    and upstream_group.upper() == group.upper()
+                    and upstream_cipher == cipher
+                ), line
+            else:
+                assert sent == "0", line
+            channels.add(channel)
+        return channels == {"api", "pgwire"}
+
+    assert wait_until(observed, timeout_s=4, interval_s=0.1), log.read_text()
+
+
+def _check_relay_minimums(openssl, ca, api, pg):
+    for port, protocol in ((api, "http/1.1"), (pg, "postgresql")):
+        for group, signature in (
+            ("X25519", None),
+            ("X25519MLKEM768", None),
+            ("SecP384r1MLKEM1024", "rsa_pss_rsae_sha256"),
+        ):
+            rejected = _tls_handshake(
+                openssl, ca, port, protocol, group, sigalgs=signature
+            )
+            assert rejected.returncode != 0
+            assert "handshake failure" in rejected.stderr, rejected.stderr
+
+
 def _check_relay_clients(binary, psql, client, pg_env, ca, accepted, log):
+    start = log.stat().st_size
     for command, env in (
         (
             [binary, "sql", "--statement", "SELECT 4242"],
@@ -1491,6 +1567,8 @@ def _check_relay_clients(binary, psql, client, pg_env, ca, accepted, log):
             log.read_text(),
         )
         assert ("4242" in result.stdout) == accepted
+    if accepted:
+        _require_relay_sessions(log, start, accepted=True)
 
 
 @contextmanager
@@ -1661,41 +1739,10 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path):
                     binary, psql, client, pg_env, edge_ca, accepted, log
                 )
 
-                def observed():
-                    lines = log.read_text().splitlines()
-                    for name in ("api", "pgwire"):
-                        # HAProxy reports uppercase or OpenSSL mixed-case
-                        # group names depending on the library version.
-                        matching = [
-                            fields
-                            for line in lines
-                            if len(fields := line.split()) == 11
-                            and fields[:4] == ["relay", f"{name}~", name, "TLSv1.3"]
-                            and fields[4].upper() == group.upper()
-                        ]
-                        if not matching:
-                            return False
-                        cipher = "TLS_AES_256_GCM_SHA384"
-                        if any(fields[9] != cipher for fields in matching):
-                            return False
-                        if accepted:
-                            if not any(
-                                fields[5] == "TLSv1.3"
-                                and fields[6].upper() == group.upper()
-                                and int(fields[7]) > 0
-                                and fields[10] == cipher
-                                for fields in matching
-                            ):
-                                return False
-                        elif not all(fields[7] == "0" for fields in matching):
-                            return False
-                    return True
-
-                assert wait_until(observed, timeout_s=4, interval_s=0.1), (
-                    case,
-                    log.read_text(),
-                )
+                if not accepted:
+                    _require_relay_sessions(log, 0, accepted=False)
                 if case == "valid":
+                    _check_relay_minimums(openssl, edge_ca, api, pg)
                     rotation = tmp_path / "edge-rotation"
                     rotation.mkdir()
                     next_ca, _, next_pem = _tls_certificate(
@@ -1768,6 +1815,7 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path):
                             _check_relay_clients(
                                 binary, psql, client, pg_env, edge_ca, False, new_log
                             )
+                            _check_relay_minimums(openssl, next_ca, api, pg)
                             assert relay.poll() is None
                             query()
                         assert relay.wait(timeout=10) == 0

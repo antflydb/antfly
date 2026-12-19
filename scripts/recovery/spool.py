@@ -90,9 +90,28 @@ def _seal(file, cipher, size, aad, chunks):
     pending = bytearray()
     received = 0
     index = 0
+
+    def write_block(data):
+        nonlocal index
+        sealed = cipher.encrypt(_nonce(index), data, aad)
+        if file.write(sealed) != len(sealed):
+            raise OSError("short recovery spool write")
+        index += 1
+
     for chunk in chunks:
         if len(chunk) > size - received:
             raise ValueError("oversized recovery download")
+        # The provider normally supplies one complete block. Seal immutable
+        # bytes directly without duplicating them through the assembly buffer.
+        if (
+            not pending
+            and isinstance(chunk, bytes)
+            and chunk
+            and len(chunk) == min(BLOCK, size - received)
+        ):
+            write_block(chunk)
+            received += len(chunk)
+            continue
         view = memoryview(chunk)
         while view:
             count = min(len(view), BLOCK - len(pending))
@@ -100,10 +119,7 @@ def _seal(file, cipher, size, aad, chunks):
             view = view[count:]
             received += count
             if len(pending) == BLOCK or received == size:
-                sealed = cipher.encrypt(_nonce(index), bytes(pending), aad)
-                if file.write(sealed) != len(sealed):
-                    raise OSError("short recovery spool write")
-                index += 1
+                write_block(bytes(pending))
                 pending.clear()
     if received != size:
         raise ValueError("incomplete recovery download")

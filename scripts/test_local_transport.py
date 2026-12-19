@@ -34,7 +34,11 @@ def results(path, names):
 
 def test_exact_inventory(tmp_path):
     path = tmp_path / "report.xml"
-    for matrix, size in ((local.SERVER, 29), (local.ARCHIVE, 1)):
+    for matrix, size in (
+        (local.SERVER, 29),
+        (local.SIGNED_SERVER, 31),
+        (local.ARCHIVE, 1),
+    ):
         names = sorted(local.expected_cases(matrix))
         assert len(names) == size
         results(path, reversed(names))
@@ -80,6 +84,9 @@ def tools(tmp_path, monkeypatch):
 def test_isolated_projects_and_local_identities(tools, monkeypatch):
     for key in (
         "AWS_PROFILE",
+        "ANTFLY_PQ_OPENSSL_LIBRARY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "CLOUDSDK_AUTH_ACCESS_TOKEN",
         "ANTFLY_KMS_TEST_TLS_CERT",
         "PYTEST_ADDOPTS",
         "ANTFLY_TOKEN",
@@ -91,6 +98,9 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch):
         assert env["NO_PROXY"] == env["no_proxy"] == "localhost,127.0.0.1,::1"
         assert not {
             "AWS_PROFILE",
+            "ANTFLY_PQ_OPENSSL_LIBRARY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "CLOUDSDK_AUTH_ACCESS_TOKEN",
             "ANTFLY_KMS_TEST_TLS_CERT",
             "PYTEST_ADDOPTS",
             "ANTFLY_TOKEN",
@@ -136,3 +146,33 @@ def test_build_replaced_during_run(tools, monkeypatch):
     monkeypatch.setattr(local, "run_suite", run)
     with pytest.raises(ValueError, match="changed during"):
         local.qualify(*tools)
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_signed_matrix_requires_both_coordinators_and_stable_libcrypto(
+    tools, monkeypatch, tmp_path, replace
+):
+    library = tmp_path / "libcrypto"
+    library.write_bytes(b"local library")
+
+    def run(directory, matrix, env):
+        assert env["ANTFLY_PQ_OPENSSL_LIBRARY"] == str(library.resolve())
+        if directory == local.E2E:
+            assert matrix is local.SIGNED_SERVER
+            if replace:
+                library.write_bytes(b"other")
+        return sorted(local.expected_cases(matrix))
+
+    monkeypatch.setattr(local, "run_suite", run)
+    if replace:
+        with pytest.raises(ValueError, match="changed during qualification"):
+            local.qualify(*tools, openssl_library=library)
+        return
+    report = local.qualify(*tools, openssl_library=library)
+    assert report["sha256"]["libcrypto"] == hashlib.sha256(b"local library").hexdigest()
+    assert len(report["passed"]) == 32
+    for coordinator in ("data", "metadata"):
+        assert (
+            f"test_hosted_backup_signers.py::test_hosted_native_backup_round_trips_with_two_signatures[{coordinator}]"
+            in report["passed"]
+        )

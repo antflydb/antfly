@@ -73,6 +73,22 @@ def lite_report():
         binary_sha256="ab" * 32,
         file_protection=file,
         archive=archive,
+        original_archive=dict(
+            archive,
+            wrapping_key_id="original",
+            stream_id="f" * 32,
+            sha256="1" * 64,
+            key_dependency=dict(
+                archive["key_dependency"], key_reference="original", member="f" * 32
+            ),
+        ),
+        rejections={
+            "old_key_on_successor": "Unavailable",
+            "new_key_on_original": "Unavailable",
+            "torn_successor": "EndOfStream",
+            "archive_key_on_destination": "Unavailable",
+            "no_destination_key": "LiteFileKeyRequired",
+        },
         archive_sha256=archive["sha256"],
         document_sha256="e" * 64,
         lite_restore=dict(
@@ -89,6 +105,13 @@ def lite_report():
         (None, "audit", None),
         (None, "audit", "unknown"),
         (None, "archive_sha256", "1" * 64),
+        (None, "original_archive", {}),
+        (None, "rejections", {}),
+        ("rejections", "no_destination_key", "FileNotFound"),
+        ("rejections", "torn_successor", "Unavailable"),
+        ("original_archive", "sha256", "b" * 64),
+        ("original_archive", "key_dependency", {}),
+        ("original_archive", "wrapping_key_id", "replacement"),
         ("lite_restore", "file_key_required", 1),
         ("lite_restore", "file_protection", {}),
         ("lite_restore", "document_sha256", "2" * 64),
@@ -103,6 +126,16 @@ def test_lite_requires_complete_recovery(section, field, value):
     row = lite_report()
     (row[section] if section else row)[field] = value
     with pytest.raises(ValueError):
+        qualify_report(row, None)
+
+
+def test_kind_lite_rewrap_does_not_prove_rekey():
+    row = lite_report()
+    original = row["original_archive"]
+    original["stream_id"] = original["key_dependency"]["member"] = row["archive"][
+        "stream_id"
+    ]
+    with pytest.raises(ValueError, match="inconsistent kind Lite"):
         qualify_report(row, None)
 
 

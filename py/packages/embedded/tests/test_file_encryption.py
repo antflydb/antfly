@@ -19,6 +19,7 @@ import json
 import multiprocessing
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 import time
@@ -324,7 +325,12 @@ def test_encrypted_multitable_archive_recovers_under_independent_keys(
         assert marker[:64].encode() not in dest.read_bytes()
 
 
-def test_encrypted_restore_reopens_mixed_size_rows_without_archive(require_native, tmp_path):
+@pytest.mark.parametrize("low_memory", [False, True], ids=["default", "low-memory"])
+def test_encrypted_restore_reopens_mixed_size_rows_without_archive(require_native, tmp_path, monkeypatch, low_memory):
+    if low_memory:
+        monkeypatch.setenv("ANTFLY_LITE_RESTORE_LOW_MEMORY", "1")
+    else:
+        monkeypatch.delenv("ANTFLY_LITE_RESTORE_LOW_MEMORY", raising=False)
     source, archive, target = (tmp_path / name for name in ("source.aflite", "backup.afe", "target.aflite"))
     writer, transfer, reader = (write_ring(tmp_path / name) for name in ("writer", "transfer", "reader"))
 
@@ -338,8 +344,22 @@ def test_encrypted_restore_reopens_mixed_size_rows_without_archive(require_nativ
         for i in range(7):
             db.batch_json({"inserts": {f"row-{i}": document(i)}})
         db.backup_to_file(archive, keyring=transfer)
+    # Fail during a later authenticated frame after staging the first 4 MiB
+    # value. Retry on the same owner so stale batch state cannot hide.
+    damaged = tmp_path / "damaged.afe"
+    shutil.copyfile(archive, damaged)
+    with damaged.open("r+b") as stream:
+        stream.seek(6 * 1024 * 1024)
+        (byte,) = stream.read(1)
+        stream.seek(-1, os.SEEK_CUR)
+        stream.write(bytes([byte ^ 1]))
     with af.create(target, file_keyring=reader) as db:
+        before = target.read_bytes()
+        with pytest.raises(af.errors.InvalidArgumentError):
+            db.import_encrypted_file(damaged, keyring=transfer)
+        assert target.read_bytes() == before
         db.import_encrypted_file(archive, keyring=transfer)
+    damaged.unlink()
     archive.unlink()
     transfer.unlink()
     with af.open_readonly(target, file_keyring=reader) as db:

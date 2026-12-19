@@ -1629,6 +1629,15 @@ in place, the reader wipes the populated part of the previous allocation
 before releasing it. Allocation can temporarily include both buffers.
 Custom quota and fault-injection allocators are preserved.
 
+For restores using the C allocator, the reader wipes and retains at most
+one final value buffer of at least 1 MiB after a staging batch. It can
+reuse that buffer for the immediately following record in the same image
+if the value length matches and the key is at most 4 KiB. Otherwise it
+releases the buffer before reading the key. A different value length
+still grows incrementally. The reader wipes a partial refill on error.
+This limits repeated allocations for equal-sized rows. A single large
+value must still fit in memory.
+
 A fixed-buffer regression reads two 1,300,000-byte values in successive
 batches with 4 KiB beyond one value for bookkeeping. Another case supplies
 a 1 GiB length but ends the authenticated input early. It fails within a
@@ -1669,6 +1678,25 @@ and 14.12 s. All 32 restores passed cold reopen without native errors or
 worker retries. Elapsed times varied widely on this shared host. The
 experiment showed no memory advantage, so the reader retains the 1 MiB
 staging threshold and commits a large value before reading the next.
+
+The buffer reuse comparison used the same encrypted APFS setup and
+three alternating pairs per archive with `compare --trials 3 --cold-reopen`.
+Both stripped ReleaseFast libraries targeted baseline macOS arm64. All
+12 restores verified on cold reopen without native errors or worker
+retries. Medians cover restore through close, excluding verification.
+
+| Value size | Archive SHA-256 prefix | SDK | Peak RSS | CPU | Minor faults | Elapsed |
+|---|---|---|---:|---:|---:|---:|
+| 16 MiB | `c3e2d0b4bdb2` | Previous `36d1ed223d49` | 332.1 MiB | 1.82 s | 65,256 | 18.42 s |
+| 16 MiB | `c3e2d0b4bdb2` | Reuse `2cd09c179df9` | 331.9 MiB | 1.81 s | 65,184 | 11.50 s |
+| 4 MiB | `57fd66a2f7da` | Previous `36d1ed223d49` | 248.7 MiB | 1.57 s | 63,043 | 14.16 s |
+| 4 MiB | `57fd66a2f7da` | Reuse `2cd09c179df9` | 249.1 MiB | 1.57 s | 63,069 | 15.04 s |
+
+Median major faults were 15 throughout. The reader test confirms reuse,
+but these workloads show no material reduction in process peak RSS, CPU
+or page faults. Elapsed time moved in opposite directions on a shared
+host with concurrent activity. An isolated run and a separate indexed
+workload are needed before drawing throughput conclusions.
 
 ### Document cursor memory during primary restore
 
@@ -2750,6 +2778,16 @@ enforcement, and operational signer rotation still require qualification.
 
 #### Deployment qualification
 
+The extended local run passed all 32 cases on macOS arm64 with stripped
+Debug CLI `24e714692540`, released v0.3.10 writer `158465942293`,
+HAProxy 3.5.0 and OpenSSL 3.5.9. Supplying `--openssl-library` pinned
+libcrypto `e33ec992b3bb` and added cold restores of dual-signed native
+data and metadata backups. The runner verified 31 server cases and one
+isolated embedded case. The HTTP and pgwire relay checks required fresh
+handshake evidence on both sides of the proxy through process replacement.
+These results cover local fixtures. Hosted endpoints, identities and
+intermediate TLS termination points still need separate qualification.
+
 The [packaged qualification runner](e2e/antfly/README.md#packaged-transport-and-recovery-qualification)
 checked all 30 required local cases in one run on macOS arm64. The
 candidate was stripped Debug CLI `56f5d3de6c19`. The plaintext lake
@@ -3117,7 +3155,11 @@ pgwire session could still query over the draining relay after new
 connections had switched. Once the session closed, the original relay
 exited and both clients queried through the replacement again. Removing a CA from a new connection's trust
 bundle does not end established sessions. Track session drain separately
-before retiring an issuer. Deployed routes still need independent evidence.
+before retiring an issuer. The drill requires fresh API and pgwire log
+records from each process for every successful client pair. It checks the
+group and cipher on both legs of the same connection and offers classical
+and ML-KEM-768 controls to both the original and replacement listeners.
+Deployed routes still need independent evidence.
 
 The [local S3 test](e2e/antfly/test_local_s3_transport.py) uses
 MinIO and the AWS CLI on PATH with disposable credentials. Point
@@ -12614,8 +12656,21 @@ in a second pod. A third pod restores the rekeyed archive from a read-only
 mount onto a fresh PVC. The final pod mounts only the destination PVC and
 file key. It verifies a known document and checks the entire closed file.
 The [drill library](../scripts/recovery/drills.py) uses the same document
-identity and digest check on kind, GCS and S3. The kind report now hashes
-the complete canonical JSON source for `document_sha256`. Older kind reports
+identity and digest check on kind, GCS and S3. Keyless Lite status must
+exit with code 1, emit no data and report `LiteFileKeyRequired`. A missing
+file, unrelated error or failed process cannot establish key enforcement.
+
+The kind Lite receipt includes both authenticated archive descriptors
+and records five rejection checks. Offline replay requires different
+stream IDs and ciphertext digests. It checks both directions of the key
+swap, rejection of a torn successor archive and rejection of the wrong
+or missing destination key. Regenerate older kind Lite receipts that
+lack these fields. Linux arm64 binary `9dfb7c70c826` passed the expanded
+drill and offline receipt replay in a disposable single-node kind cluster.
+This exercises pod and volume replacement on one host.
+
+The kind report hashes the complete canonical JSON source for
+`document_sha256`. Older kind reports
 hashed only the marker string. The local packaged CLI test removes the
 source file and writer key before restoring with independent archive and
 destination keyrings. This exercises the cloud restore path after download.
@@ -13190,6 +13245,16 @@ dependencies. Overlapping comparisons must agree on the source backup
 ID for a ZIP generation and the digest of each shared generation.
 Local tests used simulated GCS responses and an actual ZIP containing
 two native files. The comparison supplies no restore or cipher clearance.
+
+For aligned 1 MiB downloads the encrypted ZIP spool passes each complete
+immutable block directly to AES-GCM. Six alternating pairs on macOS arm64
+sealed 128 such blocks plus a four-byte tail using the same preallocated
+input, then read back and compared each block. With Python 3.12 and
+`cryptography` 51.0.1, median peak Python allocation measured by
+`tracemalloc` during sealing fell from 4,200,375 to 1,054,835 bytes.
+This excludes preallocated input, native allocations and ZIP parsing.
+The directory read limit is derived from the pinned uncompressed payload
+sizes and ZIP length.
 
 When a native member matches independently authenticated archive bytes,
 the verifier tracks the known application keys on both the live object

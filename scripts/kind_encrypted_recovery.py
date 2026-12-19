@@ -27,9 +27,10 @@ from recovery.drills import (
     lite_archive_evidence,
     lite_restore_evidence,
     verify_lite_document,
+    verify_denial_diagnostic,
 )
 from recovery.key_dependency import EnvelopeDependency
-from recovery.kind import main
+from recovery.kind import LITE_REJECTIONS, main
 
 
 def require(condition, message):
@@ -106,18 +107,32 @@ def drill(kubeconfig, cluster, image):
     def run(role, *args):
         return kubectl("exec", role, "--", "antfly", *args)
 
-    def denied(role, *args):
-        # Require a successful kubectl exec even for negative CLI checks.
-        kubectl(
-            "exec",
-            role,
-            "--",
-            "sh",
-            "-ec",
-            'if antfly "$@" >/dev/null 2>&1; then exit 1; else test "$?" -lt 126; fi',
-            "sh",
-            *args,
+    rejections = {}
+
+    def denied(role, control, *args):
+        # kubectl must succeed independently. Only an Antfly exit code of
+        # one with the expected diagnostic counts as a negative control.
+        result = subprocess.run(
+            [
+                *kube,
+                "exec",
+                role,
+                "--",
+                "sh",
+                "-ec",
+                'if antfly "$@"; then exit 1; else test "$?" -eq 1; fi',
+                "sh",
+                *args,
+            ],
+            capture_output=True,
+            check=True,
+            timeout=210,
         )
+        reason = LITE_REJECTIONS[control]
+        verify_denial_diagnostic(
+            result.stdout, result.stderr, "lite" if args[0] == "lite" else "cli", reason
+        )
+        rejections[control] = reason
 
     def key(name):
         return "/keys/" + name + "/ring"
@@ -220,6 +235,7 @@ def drill(kubeconfig, cluster, image):
         )
         denied(
             "rotate",
+            "old_key_on_successor",
             "--no-agent",
             "backup",
             "verify",
@@ -271,8 +287,11 @@ def drill(kubeconfig, cluster, image):
             "sh",
             rotated,
         )
-        for invalid in (original, "torn.afe"):
-            denied("restore", *restore_args(invalid))
+        for invalid, control in (
+            (original, "new_key_on_original"),
+            ("torn.afe", "torn_successor"),
+        ):
+            denied("restore", control, *restore_args(invalid))
             kubectl("exec", "restore", "--", "test", "!", "-e", target)
             require(
                 not kubectl("exec", "restore", "--", "ls", "-A", "staging"),
@@ -281,7 +300,13 @@ def drill(kubeconfig, cluster, image):
         run("restore", *restore_args(rotated))
         kubectl("exec", "restore", "--", "rmdir", "staging")
         denied(
-            "restore", "lite", "--file-keyring", key("replacement"), "status", target
+            "restore",
+            "archive_key_on_destination",
+            "lite",
+            "--file-keyring",
+            key("replacement"),
+            "status",
+            target,
         )
         kubectl("delete", "pod", "restore", "--wait=true")
         kubectl("delete", "secret", "replacement")
@@ -289,7 +314,7 @@ def drill(kubeconfig, cluster, image):
             start("reader", {"recovered": False}, ["destination"]) == binary,
             "binary changed",
         )
-        denied("reader", "lite", "status", target)
+        denied("reader", "no_destination_key", "lite", "status", target)
         digest = document_digest({"value": marker})
         verify_lite_document(
             run("reader", *dest, "lookup", target, "--key", "record", "--readonly"),
@@ -319,6 +344,8 @@ def drill(kubeconfig, cluster, image):
             **lite_restore_evidence(lite_archive_evidence(after), protection, digest),
             file_protection=protection,
             audit="kind-lite-recovery",
+            original_archive=lite_archive_evidence(before),
+            rejections=rejections,
             status="verified",
             binary_sha256=binary,
             archive_sha256=after["sha256"],

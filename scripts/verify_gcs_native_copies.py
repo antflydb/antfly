@@ -27,7 +27,7 @@ import zipfile
 from pathlib import Path
 from urllib.parse import quote
 
-from recovery.spool import encrypted_spool
+from recovery.spool import BLOCK, encrypted_spool
 from verify_gcs_retirement import (
     KMS_KEY,
     NUMBER,
@@ -134,7 +134,7 @@ def checked_chunks(reader, pin):
     digest = hashlib.sha256()
     remaining = pin["size_bytes"]
     while remaining:
-        chunk = reader.read(min(remaining, 1024 * 1024))
+        chunk = reader.read(min(remaining, BLOCK))
         require(chunk and len(chunk) <= remaining)
         digest.update(chunk)
         yield chunk
@@ -147,9 +147,33 @@ def check_bytes(reader, pin):
         pass
 
 
+class _PinnedZipReader:
+    """Bound the ZIP parser's directory allocation before it reads any members."""
+
+    def __init__(self, file, objects):
+        self.seek = file.seek
+        self.tell = file.tell
+        self.seekable = file.seekable
+        self._file = file
+        self._size = file.seek(0, 2)
+        # JobsAF stores each pinned payload verbatim exactly once. Only
+        # the remaining bytes can belong to headers and the directory.
+        overhead = self._size - sum(obj["size_bytes"] for obj in objects.values())
+        require(overhead > 0)
+        self._limit = max(BLOCK, overhead)
+        file.seek(0)
+
+    def read(self, size=-1):
+        # zipfile also reads the tail using a negative size for the EOCD.
+        count = self._size - self.tell() if size < 0 else size
+        require(0 <= count <= self._limit)
+        return self._file.read(count)
+
+
 def check_zip(file, objects):
-    # JobsAF writes uncompressed entries. Never extract provider-controlled paths.
-    with zipfile.ZipFile(file) as archive:
+    # Never extract provider-controlled paths. The parser reads the entire
+    # central directory before returning any entry for validation.
+    with zipfile.ZipFile(_PinnedZipReader(file, objects)) as archive:
         pending = dict(objects)
         for entry in archive.infolist():
             require(entry.orig_filename == entry.filename and entry.filename in pending)

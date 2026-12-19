@@ -520,6 +520,8 @@ const StreamEntries = struct {
     alloc: std.mem.Allocator,
     batch: std.ArrayList(store_mod.KVPair) = .empty,
     previous_key: []u8 = &.{},
+    reuse_large_values: bool = false,
+    spare: ?[]u8 = null,
 
     lite_store: ?*@import("../storage/lite/docstore.zig").Store = null,
     key_prefix: []const u8 = "",
@@ -540,14 +542,35 @@ const StreamEntries = struct {
 
     fn deinit(self: *StreamEntries) void {
         self.releaseBatch();
+        self.dropSpare();
         self.discard(self.previous_key);
         self.batch.deinit(self.alloc);
+    }
+
+    fn dropSpare(self: *StreamEntries) void {
+        if (self.spare) |buffer| self.alloc.free(buffer);
+        self.spare = null;
+    }
+
+    fn readValue(self: *StreamEntries, len: usize) ![]u8 {
+        const buffer = self.spare orelse return self.source.readOwned(self.alloc, len);
+        std.debug.assert(buffer.len == len);
+        self.spare = null;
+        errdefer self.discard(buffer);
+        try self.source.readAll(buffer, true);
+        return buffer;
     }
 
     pub fn releaseBatch(self: *StreamEntries) void {
         // Keep the final key to validate ordering across write batches.
         for (self.batch.items, 0..) |kv, i| {
-            self.discard(kv.value);
+            // A value at least as large as the staging budget ends its
+            // batch. Wipe it before retaining it for the next record only.
+            if (self.reuse_large_values and kv.value.len >= 1024 * 1024 and i + 1 == self.batch.items.len) {
+                std.debug.assert(self.spare == null);
+                self.spare = @constCast(kv.value);
+                std.crypto.secureZero(u8, self.spare.?);
+            } else self.discard(kv.value);
             if (i + 1 < self.batch.items.len) self.discard(kv.key) else {
                 self.discard(self.previous_key);
                 self.previous_key = @constCast(kv.key);
@@ -558,13 +581,19 @@ const StreamEntries = struct {
 
     pub fn next(self: *StreamEntries) !?store_mod.KVPair {
         const k = try self.source.int(u32);
-        if (k == 0) return null;
+        if (k == 0) {
+            self.dropSpare();
+            return null;
+        }
         const v = std.math.cast(usize, try self.source.int(u64)) orelse return error.InvalidBackupRequest;
+        // Release before reading a different size or an oversized key.
+        // A new length must still earn its allocation frame by frame.
+        if (self.spare) |buffer| if (buffer.len != v or k > 4096) self.dropSpare();
         const key = try self.source.readOwned(self.alloc, k);
         errdefer self.discard(key);
         const previous = if (self.batch.getLastOrNull()) |kv| kv.key else self.previous_key;
         if (!imageKey(key) or std.mem.order(u8, previous, key) != .lt) return error.InvalidBackupRequest;
-        const value = try self.source.readOwned(self.alloc, v);
+        const value = try self.readValue(v);
         errdefer self.discard(value);
         const entry: store_mod.KVPair = .{ .key = key, .value = value };
         try self.batch.append(self.alloc, entry);
@@ -744,7 +773,11 @@ pub fn stageStream(archive: *StreamArchive, alloc: std.mem.Allocator, backend: ?
         // Frame-spanning values are disposable after each staging batch.
         // Keep their large allocations out of the libc heap used by the
         // long-lived database. Preserve custom allocator limits and faults.
-        var reader: StreamEntries = .{ .source = archive, .alloc = lite_restore.unpublishedRuntimeAllocator(alloc) };
+        var reader: StreamEntries = .{
+            .source = archive,
+            .alloc = lite_restore.unpublishedRuntimeAllocator(alloc),
+            .reuse_large_values = @import("builtin").link_libc and alloc.vtable == std.heap.c_allocator.vtable,
+        };
         defer reader.deinit();
         const image = archive.images[ordinal];
         if (backend) |lite| {
@@ -956,6 +989,7 @@ test "streamed embedded archive verifies both footers and key ordering across re
         var fixed = std.heap.FixedBufferAllocator.init(limit);
         var reader: StreamEntries = .{ .source = &archive, .alloc = if (case == .valid or case == .truncated_value) fixed.allocator() else a };
         defer reader.deinit();
+        reader.reuse_large_values = true;
         try reader.batch.ensureTotalCapacity(reader.alloc, 1);
         try std.testing.expect(!archive.authenticated);
         if (case == .truncated_value) {
@@ -968,12 +1002,18 @@ test "streamed embedded archive verifies both footers and key ordering across re
         const first = (try reader.next()).?;
         try std.testing.expectEqual(value_len, first.value.len);
         reader.releaseBatch();
+        if (case == .valid) {
+            try std.testing.expect(reader.spare.?.ptr == first.value.ptr);
+            try std.testing.expect(std.mem.allEqual(u8, reader.spare.?, 0));
+        }
         if (case == .unordered) {
             try std.testing.expectError(error.InvalidBackupRequest, reader.next());
             try std.testing.expect(!archive.authenticated);
             continue;
         }
         const second = (try reader.next()).?;
+        if (case == .valid) try std.testing.expect(first.value.ptr == second.value.ptr);
+        try std.testing.expect(reader.spare == null);
         try std.testing.expectEqual(@as(u8, 'b'), second.key[1]);
         try std.testing.expect(std.mem.allEqual(u8, second.value, 'x'));
         try std.testing.expect(try reader.next() == null);

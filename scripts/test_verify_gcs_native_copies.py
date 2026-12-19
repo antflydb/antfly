@@ -532,3 +532,53 @@ def verify_signed_publication(fleet_path, repository, staged):
             fixture(None, rows, staged["backup_id"]),
             signed=(staged, local_plan),
         )
+
+
+def test_directory_reads_are_bounded_by_pinned_non_payload_bytes():
+    plan, _, download, data, _ = fixture(None)
+    raw = data[download]
+
+    class Tracked(io.BytesIO):
+        def read(self, size=-1):
+            assert 0 <= size <= spool.BLOCK
+            return super().read(size)
+
+    native.check_zip(Tracked(raw), plan["objects"])
+    stream = Tracked(raw)
+    view = native._PinnedZipReader(stream, plan["objects"])
+    with pytest.raises(ValueError):
+        view.read(spool.BLOCK + 1)
+    with pytest.raises(ValueError):
+        view.read()
+    assert stream.tell() == 0
+    view.seek(-22, io.SEEK_END)
+    assert view.read() == raw[-22:]
+    with pytest.raises(ValueError):
+        native.check_zip(Tracked(raw[:100]), plan["objects"])
+
+
+def test_large_zip_directory_with_many_small_pinned_members():
+    # Directory space is independent of payload block size. Exercise a
+    # valid directory larger than one block without a large data fixture.
+    rows = {f"{i:04}/" + "a" * 500: b"x" for i in range(2100)}
+    plan, _, download, data, _ = fixture(None, rows)
+    native.check_zip(io.BytesIO(data[download]), plan["objects"])
+
+
+def test_aligned_download_blocks_pass_directly_to_cipher():
+    first = b"a" * spool.BLOCK
+    last = b"final"
+    recorded = []
+
+    class Cipher:
+        def encrypt(self, nonce, data, aad):
+            recorded.append((nonce, data))
+            return data + bytes(spool.TAG)
+
+    output = io.BytesIO()
+    chunks = [first, b"x", b"y" * (spool.BLOCK - 1), b"", last]
+    spool._seal(output, Cipher(), sum(map(len, chunks)), b"test", chunks)
+    assert [nonce for nonce, _ in recorded] == [spool._nonce(i) for i in range(3)]
+    assert recorded[0][1] is first
+    assert recorded[1][1] == b"x" + b"y" * (spool.BLOCK - 1)
+    assert recorded[2][1] is last

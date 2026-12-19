@@ -165,6 +165,10 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
                     (
                         "restore_seconds",
                         "restore_cpu_seconds",
+                        "restore_user_seconds",
+                        "restore_system_seconds",
+                        "restore_minor_faults",
+                        "restore_major_faults",
                         "peak_through_import_bytes",
                         "peak_through_verification_bytes",
                         "peak_rss_bytes",
@@ -196,6 +200,8 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
     ]
     assert result["median"]["baseline"]["peak_rss_bytes"] == 2.5
     for metrics in result["median"].values():
+        assert metrics["restore_minor_faults"] == 2.5
+        assert metrics["restore_major_faults"] == 2.5
         assert metrics["stage_primary_ns"] == 1
         assert metrics["peak_through_primary_bytes"] == 9
         assert metrics["staged_primary_file_bytes"] == 4096
@@ -590,3 +596,48 @@ def test_invalid_allocator_sample(phase, mode):
         parse_profile(
             profile().replace(f"phase={phase} ", f"phase={phase} low_memory={mode} ")
         )
+
+
+def test_restore_counts_page_faults_and_cpu_through_close_only(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    import embedded_archive_restore as bench
+
+    (tmp_path / "fixture.json").write_text("{}")
+    (tmp_path / "backup.afe").write_bytes(b"fixture")
+    usage = SimpleNamespace(ru_utime=100, ru_stime=200, ru_minflt=300, ru_majflt=400)
+
+    class Database:
+        def __enter__(self):
+            usage.ru_minflt += 10
+            return self
+
+        def import_encrypted_file(self, *args, **kwargs):
+            usage.ru_utime += 2
+            usage.ru_minflt += 50
+
+        def __exit__(self, *args):
+            usage.ru_stime += 1
+            usage.ru_majflt += 3
+
+    def create(path, **kwargs):
+        path.touch()
+        return Database()
+
+    def verify(*args):
+        usage.ru_minflt += 1000
+        usage.ru_majflt += 1000
+        return {}
+
+    monkeypatch.setitem(sys.modules, "antfly_embedded", SimpleNamespace(create=create))
+    monkeypatch.setattr(bench, "verify_restored", verify)
+    monkeypatch.setattr(bench, "peak_rss_bytes", lambda: 1)
+    monkeypatch.setattr(
+        bench.resource, "getrusage", lambda who: SimpleNamespace(**vars(usage))
+    )
+    result = bench.restore(tmp_path)
+    assert result["restore_user_seconds"] == 2
+    assert result["restore_system_seconds"] == 1
+    assert result["restore_minor_faults"] == 60
+    assert result["restore_major_faults"] == 3

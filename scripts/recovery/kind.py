@@ -232,18 +232,37 @@ def _count(row, field, expected):
         raise ValueError(f"unexpected kind {field}")
 
 
+LITE_REJECTIONS = {
+    "old_key_on_successor": "Unavailable",
+    "new_key_on_original": "Unavailable",
+    "torn_successor": "EndOfStream",
+    "archive_key_on_destination": "Unavailable",
+    "no_destination_key": "LiteFileKeyRequired",
+}
+
+
 def _verify_lite(report):
     archive = report["archive"]
     file = report["file_protection"]
     restore = report["lite_restore"]
-    EnvelopeDependency.read(archive, "afe", required=True)
+    original = report["original_archive"]
+    for stream, key in ((original, "original"), (archive, "replacement")):
+        EnvelopeDependency.read(stream, "afe", required=True)
+        binary_digest(stream["sha256"])
+        if (
+            stream["payload_format"] not in PLAIN_AFE_PAYLOADS
+            or archive_ciphers(stream) is None
+            or type(stream["size_bytes"]) is not int
+            or stream["size_bytes"] <= 0
+            or stream["wrapping_key_id"] != key
+        ):
+            raise ValueError("invalid kind archive rotation input")
     EnvelopeDependency.read(file, "aflite", required=True)
     if (
-        archive["payload_format"] not in PLAIN_AFE_PAYLOADS
-        or archive_ciphers(archive) is None
-        or type(archive["size_bytes"]) is not int
-        or archive["size_bytes"] <= 0
-        or archive["wrapping_key_id"] != "replacement"
+        report["rejections"] != LITE_REJECTIONS
+        or original["stream_id"] == archive["stream_id"]
+        or original["sha256"] == archive["sha256"]
+        or original["payload_format"] != archive["payload_format"]
         or binary_digest(archive["sha256"]) != report["archive_sha256"]
         or not valid_lite_recovery(file)
         or file["documents"] != 1

@@ -308,17 +308,24 @@ The candidate defaults to `zig/zig-out/bin/antfly`. Use `--binary` or
 `--proxy` to select other builds.
 
 ```sh
-uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport \
+PYTHONPATH="$PWD/py/packages/embedded/src" uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport \
+  --openssl-library "$ANTFLY_PQ_OPENSSL_LIBRARY" \
   --released "$RELEASED_CLI" --released-sha256 "$RELEASED_CLI_SHA256" \
   > zig/zig-out/local-recovery.json
 ```
 
-The runner selects all 15 transport cases below, six cache key rotations,
-eight lake cold recovery cases including a released plaintext upgrade,
-and one packaged archive restore. It launches the embedded tests separately
-and uses fresh local identities. It rejects skipped, repeated, missing and
+Set `ANTFLY_PQ_OPENSSL_LIBRARY` to the absolute path of the OpenSSL 3.5+
+libcrypto matching `ANTFLY_PQ_OPENSSL`. The runner selects all 15 transport
+cases below, six cache key rotations, eight lake cold recovery cases
+including a released plaintext upgrade, one packaged archive restore
+and two signed native recovery cases. Each signed case runs a cold restore
+and reconciles the published generation with simulated GCS and ZIP copies.
+The runner launches the embedded tests separately and uses fresh local
+identities. It rejects skipped, repeated, missing and
 unexpected cases. Accept the report only when the command exits successfully.
-The JSON lists the 30 passed cases, UTC timestamps and executable digests.
+The JSON lists 32 passed cases, UTC timestamps and the executable and
+libcrypto digests. Omitting `--openssl-library` selects the original 30
+cases and omits signed native recovery from the reported coverage.
 This is unsigned local test evidence. It cannot satisfy a deployment inventory
 or authenticate the release digest supplied by the caller.
 

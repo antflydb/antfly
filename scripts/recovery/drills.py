@@ -135,13 +135,27 @@ def restore_lite_document(
     )
 
 
+def verify_denial_diagnostic(stdout, stderr, command, reason):
+    """Accept only the requested Antfly failure, without exposing process output."""
+    lines = stderr.splitlines()
+    if (
+        stdout
+        or not lines
+        or not lines[-1].startswith(f"antfly {command}: ".encode())
+        or not lines[-1].endswith(f" (error.{reason})".encode())
+    ):
+        raise VerificationError("missing expected recovery rejection diagnostic")
+
+
 def check_lite_document(
     antfly, destination, file_keyring, document_key, document_sha256
 ):
-    if not antfly("lite", "status", destination).returncode:
-        raise VerificationError(
-            "restored Lite database opened without its file keyring"
-        )
+    denied = antfly("lite", "status", destination)
+    if denied.returncode != 1:
+        raise VerificationError("unverified Lite rejection without its file keyring")
+    verify_denial_diagnostic(
+        denied.stdout, denied.stderr, "lite", "LiteFileKeyRequired"
+    )
     found = antfly(
         "lite",
         "--file-keyring",

@@ -221,3 +221,31 @@ def test_native_recovery_requires_pinned_cold_observations(
         assert [item["source"]["ref"] for item in copies] == ["portable", "one"]
         assert copies[1]["recovered_at"] == report["recovered_at"]
     assert recovered == ["portable"]
+
+
+@pytest.mark.parametrize(
+    "code,stdout,diagnostic",
+    [
+        (0, b"", b""),
+        (1, b"", b""),
+        (1, b"", b"antfly lite: missing (error.FileNotFound)"),
+        (1, b"", b"antfly cli: failed (error.LiteFileKeyRequired)"),
+        (1, b"unexpected output", b"antfly lite: failed (error.LiteFileKeyRequired)"),
+        (1, b"", b"antfly lite: failed (error.LiteFileKeyRequired)\nother error"),
+        (2, b"", b"antfly lite: failed (error.LiteFileKeyRequired)"),
+        (-9, b"", b"antfly lite: failed (error.LiteFileKeyRequired)"),
+    ],
+)
+def test_unrelated_status_failure_cannot_prove_file_key_required(
+    code, stdout, diagnostic
+):
+    from subprocess import CompletedProcess
+
+    def run(*args):
+        assert args == ("lite", "status", "target")
+        return CompletedProcess(args, code, stdout, diagnostic)
+
+    with pytest.raises(local.VerificationError) as error:
+        local.check_lite_document(run, "target", "ring", "record", "digest")
+    assert "unexpected output" not in str(error.value)
+    assert "FileNotFound" not in str(error.value)

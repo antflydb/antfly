@@ -325,6 +325,7 @@ def restore(root, destination=None, file_keyring=None):
     recovery = file_keyring or root / "restore-key.json"
     with restore_directory(root, destination) as tmp:
         path = tmp / "target.aflite"
+        usage_start = resource.getrusage(resource.RUSAGE_SELF)
         cpu_start = time.process_time()
         start = time.monotonic()
         with af.create(path, file_keyring=recovery) as db:
@@ -336,6 +337,9 @@ def restore(root, destination=None, file_keyring=None):
             import_peak = peak_rss_bytes()
         closed = time.monotonic()
         cpu_seconds = time.process_time() - cpu_start
+        # Sample before verification touches the source documents or indexes.
+        # RSS alone cannot show repeated allocation and release of fresh pages.
+        usage_end = resource.getrusage(resource.RUSAGE_SELF)
         peak = peak_rss_bytes()
         verification = verify_restored(path, recovery, info)
         return {
@@ -344,6 +348,10 @@ def restore(root, destination=None, file_keyring=None):
             "archive_bytes": archive.stat().st_size,
             "restore_seconds": closed - start,
             "restore_cpu_seconds": cpu_seconds,
+            "restore_user_seconds": usage_end.ru_utime - usage_start.ru_utime,
+            "restore_system_seconds": usage_end.ru_stime - usage_start.ru_stime,
+            "restore_minor_faults": usage_end.ru_minflt - usage_start.ru_minflt,
+            "restore_major_faults": usage_end.ru_majflt - usage_start.ru_majflt,
             "archive_restore_bytes_per_second": archive.stat().st_size
             / (closed - start),
             "create_seconds": ready - start,
@@ -646,6 +654,10 @@ def compare(
                 for key in (
                     "restore_seconds",
                     "restore_cpu_seconds",
+                    "restore_user_seconds",
+                    "restore_system_seconds",
+                    "restore_minor_faults",
+                    "restore_major_faults",
                     "peak_through_import_bytes",
                     "stage_primary_ns",
                     "peak_through_primary_bytes",
