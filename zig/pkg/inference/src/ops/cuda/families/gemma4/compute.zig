@@ -1421,6 +1421,11 @@ pub fn loadA4bResidentFromHostStore(
     });
     self.gemma4.a4b_runtime = runtime;
     runtime_live = false;
+    // Prompt rows of the resident model take the vendor GEMM on a
+    // dequantized BF16 copy of each Q4_0 projection (GB10, 3,617 tokens:
+    // 5.1 against 2.9 s; a 291-token image prompt: 393 against 187 ms).
+    if (residentA4bHd72VisionDefaults(self) and platform.env.getenv("ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL") == null)
+        self.tuned_route_gates.q4_0_cublas_prefill = true;
 }
 
 fn cudaMtpVerifyDeviceResultEnabled() bool {
