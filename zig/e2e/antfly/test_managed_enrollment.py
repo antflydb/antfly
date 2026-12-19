@@ -6722,7 +6722,10 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchone()
 
-        def check_distinct():
+        def read_once(query):
+            return query()
+
+        def check_distinct(read_mixed=read_once):
             # With decryption authorized, both the native and managed
             # columns participate in standard SQL ambiguity checks.
             for query in (ambiguous_key, ambiguous_private):
@@ -6752,10 +6755,10 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 ("z-upper", rows[0][2], rows[0][2], rows[-1][2]),
             ]
             assert conditional_fallback() == (2,)
-            assert mixed_fallback() == [(9, label_marker), (11, b"unrelated")]
+            assert read_mixed(mixed_fallback) == [(9, label_marker), (11, b"unrelated")]
             assert conditional_unreachable() == [(True,), (True,)]
             assert conditional_aggregate() == (13, 1)
-            assert mixed_conditional() == [(11, None), (9, 13)]
+            assert read_mixed(mixed_conditional) == [(11, None), (9, 13)]
             assert projected_truth_tests() == [
                 (True, False, False, True, False, True),
                 (False, True, False, True, True, False),
@@ -6769,7 +6772,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 (42, True),
             ]
             assert boolean_join_filter() == [("0-lower",), ("z-upper",)]
-            assert mixed_boolean_filter() == [(9,)]
+            assert read_mixed(mixed_boolean_filter) == [(9,)]
             assert boolean_count() == (2,)
             assert outer_residual() == [
                 ("0-lower", 13),
@@ -6779,7 +6782,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert full_residual() == expected_full
             assert both_residual() == [("0-lower",), ("z-upper",)]
             assert branch_residual() == [("0-lower",), ("z-upper",)]
-            assert mixed_residual() == [(11,)]
+            assert read_mixed(mixed_residual) == [(11,)]
             assert reads.execute(
                 "SELECT visits FROM range_labels WHERE notes = %s "
                 "ORDER BY visits LIMIT 1 OFFSET 1",
@@ -6798,7 +6801,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert grouped_predicate() == [(13,), (15,)]
             assert distinct_predicate() == [("0-lower",), ("z-upper",)]
             assert ordered_predicate() == [("z-upper",), ("0-lower",)]
-            assert mixed_predicate_order() == [(11,), (9,)]
+            assert read_mixed(mixed_predicate_order) == [(11,), (9,)]
             assert shadowed_order() == [(9,), (15,), (13,), (42,)]
             assert distinct_count() == (3,)
             assert distinct_joined() == [("0-lower",), ("z-upper",)]
@@ -6912,11 +6915,13 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 ).fetchall()
             )
 
-        def check_mixed_outer(extra_keys=()):
+        def check_mixed_outer(extra_keys=(), read_mixed=read_once):
             unmatched = [("0-lower", None), ("y-duplicate", None), ("z-upper", None)]
             unmatched.extend((key, None) for key in extra_keys)
-            assert mixed_outer() == sorted([*unmatched, ("label-only", 9)])
-            assert mixed_outer(10) == sorted([*unmatched, ("label-only", None)])
+            assert read_mixed(mixed_outer) == sorted([*unmatched, ("label-only", 9)])
+            assert read_mixed(lambda: mixed_outer(10)) == sorted(
+                [*unmatched, ("label-only", None)]
+            )
 
         def mixed_key_rows(composite=False):
             extra = " AND l.visits = n.score" if composite else ""
@@ -7717,6 +7722,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                     f"{time.monotonic() - started:.1f}s, diagnostics={sorted(failures)}"
                 )
                 raise last_error
+            if attempts > 1:
+                print(f"Post-election read {query.__name__} took {attempts} attempts")
             return result
 
         assert read_after_election(mixed_rows) == expected_mixed
@@ -7725,8 +7732,10 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         change_grant(f"GRANT {role_names[4]} TO {reader[0]}")
         assert matched_ids() == expected_matches
         assert label_pairs() == expected_pairs
-        check_distinct()
-        check_mixed_outer(extra_keys if wide_join else ())
+        check_distinct(read_mixed=read_after_election)
+        check_mixed_outer(
+            extra_keys if wide_join else (), read_mixed=read_after_election
+        )
         if wide_join:
             assert wide_outer() == expected_outer
             assert sorted(wide_groups()) == expected_groups

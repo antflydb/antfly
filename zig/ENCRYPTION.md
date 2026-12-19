@@ -6695,6 +6695,16 @@ These runs do not establish the original endpoint error or resolve the
 two earlier write acknowledgement failures. One reported a committed
 mutation with no acknowledgement and the other an unknown outcome.
 
+Stripped Debug CLI `e1c781b1e8f9` repeated the 512-row drill. One run
+returned a retryable snapshot error in `mixed_fallback` after the
+election. The fixture now applies the same 30-second retry window to
+each subsequent mixed-storage read in the projection and outer join
+checks. It retries only complete reads with an explicit retryable
+diagnostic. Writes and permission-denial assertions stay outside this
+loop. A fresh run passed in 906 seconds, including the 30 MiB result,
+spill cleanup and revocation checks. No read required a second attempt
+on that run. It does not establish why the earlier snapshot failed.
+
 Stripped Debug CLI `cc4c2f26818b` passed the prepared six-process test
 on encrypted APFS, including 256 additional 60 KiB values on each side.
 The test observed spill, checked cleanup, grouped by a comparison of
