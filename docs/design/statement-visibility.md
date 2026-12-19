@@ -1291,6 +1291,26 @@ checkpoint position. Profile 9 also restores the raw source range on
 rollback. Check every applying replica again before any transition.
 Only the qualification build advertises this capability.
 
+Profile 11 carries PREPARE, START and source acknowledgment in ordered
+close entries. They leave the native document range intact. Admission
+samples the data prefix before asking the metadata leader to check the
+active receipt, phase, attempt, parent, daughter and split key digest.
+A live owner with no unresolved debt must match the raw position. The
+permit covers exactly one next log slot. A competing write, configuration
+change or leader transfer requires a new sample. Ordinary BEGIN also
+samples its slot before checking transition admission, and a vote requires
+that participant's BEGIN. No raw FINALIZE command can publish a child.
+
+Replay isolates each source action inside a batched Raft delivery. START
+requires the prepared identity. A nonzero acknowledgment must name a
+real delta entry because writes to the retained half leave holes in the
+Raft positions. Only an acknowledgment at the current delta head can seal.
+After a transactional delete, a follower may reach START without having
+rebuilt its document projection. The native owner can then repair the
+whole original range at the matching effect position while preserving
+the narrowed routing range and delta log. The root marker stays absent
+until the last repair page commits.
+
 The metadata leader requests `restore_and_retire` so an older owner
 cannot acknowledge by releasing the seal alone. The source pairs the
 ordered release or unsealed close with the exact transition, attempt,

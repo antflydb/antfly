@@ -11825,6 +11825,43 @@ pub const MetadataHttpService = struct {
         return .{ .prior = prior, .generation = generation };
     }
 
+    /// Sample authority only after the caller has fixed its next Raft
+    /// position. An intervening retirement consumes that position first
+    /// or explicitly orders itself after the source action.
+    pub fn statementSourceGrant(self: *MetadataHttpService, a: std.mem.Allocator, term: u64, input: @import("http_routes.zig").StatementPreparationRequest, context: api_operation.RequestContext) !@import("http_routes.zig").StatementSourceGrant {
+        try input.validate();
+        const step = input.source_step orelse return error.InvalidTableTransitionFence;
+        const source = input.split_receiver orelse return error.InvalidTableTransitionFence;
+        const request = try context.platformDeadline();
+        try request.ensureActive();
+        if (!metadata_api.statement_split_decoder_ready or request.deadline_ns == null) return error.InvalidTableTransitionFence;
+        if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
+        try self.ensureLinearizableReadWithContext(request);
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        const group = self.metadata_group_id;
+        const budget = @import("../api/table_catalog.zig").RoutingBudget{ .deadline_ns = request.deadline_ns, .cancellation = request.cancellation };
+        const incarnation = (try store.statementProtocol(group, budget)).incarnation orelse return error.MissingMetadataIncarnation;
+        const row = try store.nextActiveSplitTransition(a, group, step.transition - 1) orelse return error.InvalidTableTransitionFence;
+        if (row.transition_id != step.transition or row.attempt_epoch != step.attempt or row.source_group_id != source or
+            row.destination_group_id != step.destination or row.table_contract.table_id != input.table or
+            !std.mem.eql(u8, row.table_contract.table_name, input.name) or row.rollback_reason != null or
+            !std.meta.eql(step.boundary, @TypeOf(step).keyDigest(row.split_key orelse return error.InvalidTableTransitionFence)))
+            return error.InvalidTableTransitionFence;
+        const permitted = switch (step.kind) {
+            .prepare => row.phase == .prepare,
+            .start => row.phase == .prepare or row.phase == .bootstrap_peer,
+            .acknowledge => row.phase == .bootstrap_peer or row.phase == .replay_deltas,
+        };
+        if (!permitted) return error.InvalidTableTransitionFence;
+        const fence = try store.getTableTransitionFence(group, input.table);
+        var check = try metadata_storage.raft_apply_store.statementSplitRowCheck(a, input.digest, fence.generation, row);
+        check.require_unfrozen = true;
+        if (!check.active or !try store.statementSplitMatches(group, check, budget)) return error.InvalidTableTransitionFence;
+        if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
+        try request.ensureActive();
+        return .{ .metadata_group = group, .incarnation = incarnation, .record = check.record, .generation = check.generation, .source = source, .step = step, .activation = input.digest };
+    }
+
     /// Read-only authority for a single rollback barrier. The data leader
     /// captures its exact prefix before this call. Never cache the result.
     pub fn statementParentGrant(self: *MetadataHttpService, a: std.mem.Allocator, term: u64, table: u64, name: []const u8, receiver: u64, expected: [32]u8, retire: bool, context: api_operation.RequestContext) !TimelineActivation.Split.ParentGrant {
@@ -23566,14 +23603,27 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         // blocks new transaction rosters until durable retirement.
         try std.testing.expect(!(try svc.decisionAdmission(admission, .{})).stable);
         step.generation += 1;
+        const routes_test = @import("http_routes.zig");
+        var ask = routes_test.StatementPreparationRequest{ .table = 99, .name = "docs", .split_receiver = owner.group, .digest = step.activation, .source_step = .{ .transition = 7, .attempt = 1, .destination = 101, .boundary = routes_test.StatementSourceStep.keyDigest(step.record.split_key.?), .kind = .prepare } };
+        const grant_alloc = recovery.allocator();
+        const prepare_grant = try svc.statementSourceGrant(grant_alloc, decision_term, ask, request);
+        try std.testing.expectEqual(step.generation, prepare_grant.generation);
+        ask.source_step.?.boundary[0] ^= 1;
+        try std.testing.expectError(error.InvalidTableTransitionFence, svc.statementSourceGrant(grant_alloc, decision_term, ask, request));
+        ask.source_step.?.boundary[0] ^= 1;
+        ask.source_step.?.kind = .acknowledge;
+        try std.testing.expectError(error.InvalidTableTransitionFence, svc.statementSourceGrant(grant_alloc, decision_term, ask, request));
         step.previous = .prepare;
         step.record.phase = .bootstrap_peer;
         try svc.advanceStatementSplit(decision_term, step, request);
+        _ = try svc.statementSourceGrant(grant_alloc, decision_term, ask, request);
+        try std.testing.expectError(error.NotLeader, svc.statementSourceGrant(grant_alloc, decision_term + 1, ask, request));
         step.record.phase = .rolling_back;
         try std.testing.expectError(error.InvalidTableTransitionFence, svc.advanceStatementSplit(decision_term, step, request));
         step.previous = .bootstrap_peer;
         try svc.advanceStatementSplit(decision_term, step, request);
         try std.testing.expect(!(try svc.decisionAdmission(admission, .{})).stable);
+        try std.testing.expectError(error.InvalidTableTransitionFence, svc.statementSourceGrant(grant_alloc, decision_term, ask, request));
         const rolling = step.record;
         // The parent grant uses this projected row to reconstruct the
         // exact Raft record digest. Exercise NUL and non-UTF-8 keys.

@@ -482,6 +482,22 @@ pub const MetadataHttpClient = struct {
 
     /// The caller owns decision bytes allocated by self.alloc. Accept
     /// only the exact committed cut and its matching frozen parent.
+    pub fn fetchStatementSource(self: *MetadataHttpClient, base_uri: []const u8, input: routes.StatementPreparationRequest, budget: RequestBudget) !routes.StatementSourceGrant {
+        if (self.internal_service == null) return error.Unauthorized;
+        try ensureRoutingBudget(budget);
+        try input.validate();
+        const step = input.source_step orelse return error.InvalidTableTransitionFence;
+        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{});
+        defer self.alloc.free(body);
+        var reply = try self.fetchCatalogReadAt(routes.StatementSourceGrant, base_uri, .POST, routes.Routes.internal_statement_preparation, body, budget);
+        defer reply.deinit();
+        const grant = reply.value;
+        if (grant.source != input.split_receiver.? or !std.meta.eql(grant.step, step) or
+            !std.meta.eql(grant.activation, input.digest)) return error.InvalidTableTransitionFence;
+        try ensureRoutingBudget(budget);
+        return grant;
+    }
+
     pub fn fetchStatementParent(self: *MetadataHttpClient, a: std.mem.Allocator, base_uri: []const u8, table: u64, name: []const u8, group: u64, digest: [32]u8, retire: bool, budget: RequestBudget) !@import("storage/statement_activation.zig").Split.ParentGrant {
         const Freeze = @import("storage/statement_activation.zig").Split.Freeze;
         if (self.internal_service == null) return error.Unauthorized;

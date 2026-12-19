@@ -83,11 +83,18 @@ validation as separate gates.
 - [x] Restore original raw bounds on ordered source retirement. At
   `39a2e17a8f`, `zig build antfly-data-storage-test -Dstrip=true -j1`
   passed 137 checks. Admission and runtime protocol preflight passed 15.
-- [x] Check main profile 10 cancellation. The frontier, worker and
+- [x] Check main profile 10 cancellation at `43be7ba2c3`. Both compiled
+  owner tests passed. The frontier, worker and
   runtime preflight suites passed 26 tests. The worker lost a reply,
   released the delivery buffer and rebuilt the round from the active
   row. The 137 storage tests covered a PREPARE snapshot before START,
   stale ACK cleanup, delayed PREPARE after cancellation and restore.
+- [ ] Qualify profile 11 split source controls. Require the metadata
+  leader to refuse stale steps and the data leader to bind one next slot.
+  Replay a combined suffix, reject sparse ACK holes and repair a stale
+  follower after START without widening its routing boundary. Before
+  automatic admission, exercise destination copy and freeze selection
+  under traffic and rollback on failed drain.
 - [ ] Qualify rollback before freeze. Require cold owner discovery,
   refusal of stale terms and remounted signers, replay after cancellation
   before PREPARE and a restorable snapshot before START. Exercise an

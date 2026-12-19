@@ -870,14 +870,18 @@ pub const RaftApplyStore = struct {
     // or accept ordinary data through this preflight.
     fn checkHandoffAtPrefix(prefix: StatementPrefix, a: std.mem.Allocator, entry: replication_apply.DecodedCommittedEntry) !void {
         const action = @import("../statement_entry.zig").sealAction(entry.data);
-        const rollback = @import("../statement_entry.zig").sourceRollback(entry.data);
-        if (!rollback and action == null and !statement_control.changesRoute(entry.data)) return error.InvalidTimelineRecord;
+        const source_control = @import("../statement_entry.zig").sourceControl(entry.data);
+        if (!source_control and action == null and !statement_control.changesRoute(entry.data)) return error.InvalidTimelineRecord;
         const decoded = try describeDecodedEntries(prefix, a, &.{entry}, entry.index - 1, true, null);
         defer freeEntryMetadata(a, decoded);
-        if (rollback) {
+        if (source_control) {
             const effect = decoded.statement_effect orelse return error.InvalidTimelinePosition;
             if (effect.index != entry.index or effect.term != entry.term or decoded.statement_seal != null or
-                decoded.operations.len != 1 or decoded.operations[0] != .rollback_split) return error.InvalidTimelineRecord;
+                decoded.operations.len != 1) return error.InvalidTimelineRecord;
+            switch (decoded.operations[0]) {
+                .rollback_split, .prepare_split, .start_split, .acknowledge_split => {},
+                else => return error.InvalidTimelineRecord,
+            }
             return;
         }
         if (action) |requested| {
@@ -2592,8 +2596,8 @@ pub const RaftApplyStore = struct {
             for (decoded_entries, 0..) |entry, i| {
                 const ordered = @import("../statement_entry.zig");
                 if (i == start) continue;
-                const after_rollback = decoded_entries[i - 1].entry_type == .normal and ordered.sourceRollback(decoded_entries[i - 1].data);
-                if (!after_rollback and (entry.entry_type != .normal or (ordered.sealAction(entry.data) != .freeze and !ordered.sourceRollback(entry.data)))) continue;
+                const after_control = decoded_entries[i - 1].entry_type == .normal and ordered.sourceControl(decoded_entries[i - 1].data);
+                if (!after_control and (entry.entry_type != .normal or (ordered.sealAction(entry.data) != .freeze and !ordered.sourceControl(entry.data)))) continue;
                 const part = decoded_entries[start..i];
                 const encoded = try replication_apply.encodeDecodedEntries(self.alloc, part);
                 defer self.alloc.free(encoded);
@@ -3145,15 +3149,11 @@ pub const RaftApplyStore = struct {
                         const target = try record.forEntry(owner.group, .{ .term = entry.term, .index = entry.index });
                         var stamped = try @import("../statement_entry.zig").decode(alloc, target, entry.data);
                         defer stamped.deinit(alloc);
-                        if (stamped.rollback) |rollback| {
-                            if (!std.meta.eql(rollback.prior, record.logical_digest)) return error.InvalidTimelineOwner;
+                        if (stamped.source) |step| {
+                            if (!std.meta.eql(step.prior, record.logical_digest)) return error.InvalidTimelineOwner;
                             if (operations.items.len != 0 or invalidate_projection) return error.SplitSourceProjectionNotReady;
-                            // The first delivery restores the original range. After
-                            // an election a repeated barrier must prove that this
-                            // exact attempt already rolled back before signing.
-                            try shard_state_store.checkStatementRollback(owner.store, alloc, owner.group, rollback, record.bounds, stamped.seal != null);
                             try operations.ensureUnusedCapacity(alloc, 1);
-                            operations.appendAssumeCapacity(.{ .rollback_split = .{ .transition_id = rollback.transition, .attempt_epoch = rollback.attempt, .new_shard_id = rollback.destination, .allow_unprepared = rollback.allow_unprepared, .statement_cancel = rollback.allow_unprepared, .split_key = try alloc.dupe(u8, rollback.boundary) } });
+                            operations.appendAssumeCapacity(try shard_state_store.statementSourceOperation(owner.store, alloc, owner.group, step, record.bounds, stamped.seal != null));
                         }
                         if (stamped.seal) |cmd| {
                             if (!std.meta.eql(cmd.prior_cut, record.logical_digest) or !std.meta.eql(cmd.seal.bounds, record.bounds))
@@ -4318,7 +4318,7 @@ pub fn checkStatementRetirement(store: *docstore.DocStore, route: *const @import
     };
     const inner = try cmd.encode(a, route.target());
     defer a.free(inner);
-    const rollback = ordered.SourceRollback{ .transition = request.ack.transition_id, .attempt = request.ack.attempt_epoch, .destination = request.ack.destination_group_id, .prior = request.prior_cut, .boundary = "doc:m" };
+    const rollback = ordered.SourceControl{ .transition = request.ack.transition_id, .attempt = request.ack.attempt_epoch, .destination = request.ack.destination_group_id, .prior = request.prior_cut, .boundary = "doc:m" };
     const bytes = try rollback.encode(a, inner);
     defer a.free(bytes);
     const entry = replication_apply.DecodedCommittedEntry{ .term = 3, .index = 32, .entry_type = .normal, .data = bytes };
@@ -4673,13 +4673,103 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
             try txn.commit();
         }
         try std.testing.expectError(error.IncompatibleTimeline, reopened.reconcileGroupSnapshotFromAuthoritativeStoreAtRootIncarnation(alloc, 91, after, binding.root + 1, full, native, 1, 1));
-        try std.testing.expect(try reopened.reconcileGroupSnapshotFromAuthoritativeStoreAtRootIncarnation(alloc, 91, after, binding.root, full, native, 1, 1));
-        const restored = try reopened.groupState(alloc, 91);
+        // A cold snapshot imports authoritative rows, so it already
+        // excludes the delete. The running raw follower has not repaired.
+        try replica.installSnapshotWithNativeSource(alloc, 91, 35, compacted, native);
+        const restored_after = (try replica.latestBatchForTransition(91)).?;
+        try std.testing.expect(try replica.reconcileGroupSnapshotFromAuthoritativeStoreAtRootIncarnation(alloc, 91, restored_after, binding.root, full, native, 1, 1));
+        const restored = try replica.groupState(alloc, 91);
         defer shard_state_store.freeGroupStateEntries(alloc, restored);
         try std.testing.expectEqual(0, restored.len);
-        try replica.installSnapshotWithNativeSource(alloc, 91, 35, compacted, native);
-        const replica_after = (try replica.latestBatchForTransition(91)).?;
-        try std.testing.expect(try replica.reconcileGroupSnapshotFromAuthoritativeStoreAtRootIncarnation(alloc, 91, replica_after, binding.root, full, native, 1, 1));
+        const stale_rows = try reopened.groupState(alloc, 91);
+        defer shard_state_store.freeGroupStateEntries(alloc, stale_rows);
+        try std.testing.expectEqual(1, stale_rows.len);
+
+        const source_floor = blk: {
+            var reader = try native.beginReadTxn();
+            defer reader.abort();
+            break :blk (try receipts.visibility.Progress.load(&reader, history)).closed;
+        };
+        const source_close = try ordered.encode(alloc, target, .{ .close = source_floor }, null);
+        defer alloc.free(source_close);
+        // Source steps, like seals, must see the exact preceding raw
+        // prefix even if Raft delivers the entire suffix together.
+        var control = ordered.SourceControl{ .transition = 77, .attempt = 1, .destination = 92, .prior = route.logical_digest, .boundary = "doc:m\x00\xff", .kind = .prepare };
+        const begin_copy = try control.encode(alloc, source_close);
+        defer alloc.free(begin_copy);
+        try reopened.checkStatementHandoff(alloc, 91, 3, 36, begin_copy);
+        control.kind = .start;
+        const start_copy = try control.encode(alloc, source_close);
+        defer alloc.free(start_copy);
+        try std.testing.expectError(error.ConflictingSplitTransition, reopened.checkStatementHandoff(alloc, 91, 3, 36, start_copy));
+        control.kind = .acknowledge;
+        control.sequence = 0;
+        const confirm_copy = try control.encode(alloc, source_close);
+        defer alloc.free(confirm_copy);
+        const steps = try replication_apply.encodeCommittedEntries(alloc, &.{
+            .{ .term = 3, .index = 36, .entry_type = .normal, .data = begin_copy },
+            .{ .term = 3, .index = 37, .entry_type = .normal, .data = start_copy },
+            .{ .term = 3, .index = 38, .entry_type = .normal, .data = confirm_copy },
+        });
+        defer alloc.free(steps);
+        try reopened.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = 38, .entries_bytes = steps });
+        const raw_after = (try reopened.latestBatchForTransition(91)).?;
+        try std.testing.expectError(error.SplitSourceProjectionNotReady, reopened.reconcileGroupSnapshotFromAuthoritativeStoreAtRootIncarnation(alloc, 91, raw_after, binding.root, full, native, 1, 1));
+        for (36..39) |n| {
+            var txn = try native.beginWriteTxn();
+            errdefer txn.abort();
+            _ = try receipts.stageVisibility(&txn, .{ .owner = history, .term = 3, .index = n, .predecessor = if (n == 36) 34 else n - 1 }, .{ .close = source_floor });
+            try txn.commit();
+        }
+        try std.testing.expect(try reopened.reconcileGroupSnapshotFromAuthoritativeStoreAtRootIncarnation(alloc, 91, raw_after, binding.root, full, native, 1, 1));
+        const repaired_rows = try reopened.groupState(alloc, 91);
+        defer shard_state_store.freeGroupStateEntries(alloc, repaired_rows);
+        try std.testing.expectEqual(0, repaired_rows.len);
+        const narrowed = try reopened.currentRange(alloc, 91);
+        defer range_state.freeRange(alloc, narrowed);
+        try std.testing.expectEqualStrings(control.boundary, narrowed.end);
+        const acked = (try reopened.currentSplitAcknowledgement(alloc, 91)).?;
+        try std.testing.expectEqual(control.transition, acked.transition_id);
+        var right_rows = rows;
+        right_rows.writes = &.{.{ .key = "doc:z", .value = "{}" }};
+        right_rows.deletes = &.{};
+        right_rows.timestamp_ns = 21;
+        const rhs = try ordered.encode(alloc, target, .{ .rows = .{ .lineage = lineage, .physical = 21 } }, right_rows);
+        defer alloc.free(rhs);
+        right_rows.writes = &.{};
+        right_rows.deletes = &.{"doc:z"};
+        right_rows.timestamp_ns = 22;
+        const remove_rhs = try ordered.encode(alloc, target, .{ .rows = .{ .lineage = lineage, .physical = 22 } }, right_rows);
+        defer alloc.free(remove_rhs);
+        const sparse = try replication_apply.encodeCommittedEntries(alloc, &.{
+            .{ .term = 3, .index = 39, .entry_type = .normal, .data = rhs },
+            .{ .term = 3, .index = 40, .entry_type = .normal, .data = source_close },
+            .{ .term = 3, .index = 41, .entry_type = .normal, .data = remove_rhs },
+        });
+        defer alloc.free(sparse);
+        try reopened.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = 41, .entries_bytes = sparse });
+        try std.testing.expectEqual(@as(u64, 41), try reopened.currentSplitDeltaSequence(alloc, 91));
+        for ([_]u64{ 39, 40, 41 }) |through| {
+            control.sequence = through;
+            const ack_step = try control.encode(alloc, source_close);
+            defer alloc.free(ack_step);
+            const outcome = reopened.checkStatementHandoff(alloc, 91, 3, 42, ack_step);
+            if (through == 40) try std.testing.expectError(error.InvalidSplitDeltaSequence, outcome) else try outcome;
+        }
+        control.sequence = 42;
+        const ahead = try control.encode(alloc, source_close);
+        defer alloc.free(ahead);
+        try std.testing.expectError(error.InvalidSplitDeltaSequence, reopened.checkStatementHandoff(alloc, 91, 3, 42, ahead));
+        control.sequence = null;
+        control.kind = .rollback;
+        const cancel_copy = try control.encode(alloc, source_close);
+        defer alloc.free(cancel_copy);
+        try reopened.checkStatementHandoff(alloc, 91, 3, 42, cancel_copy);
+        const cancel_batch = try replication_apply.encodeCommittedEntries(alloc, &.{.{ .term = 3, .index = 42, .entry_type = .normal, .data = cancel_copy }});
+        defer alloc.free(cancel_batch);
+        try reopened.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = 42, .entries_bytes = cancel_batch });
+        try std.testing.expect(try reopened.currentSplitAcknowledgement(alloc, 91) == null);
+        try std.testing.expectError(error.ConflictingSplitTransition, reopened.checkStatementHandoff(alloc, 91, 3, 43, begin_copy));
     }
 }
 

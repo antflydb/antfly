@@ -1978,15 +1978,63 @@ pub fn splitSealTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group
     return splitSealForRouteTxn(txn, alloc, group, &route.value, request);
 }
 
-pub fn checkStatementRollback(store: *docstore.DocStore, alloc: std.mem.Allocator, group: u64, rollback: @import("../statement_entry.zig").SourceRollback, bounds: [32]u8, sealed: bool) !void {
+/// Fold a source transition at the exact raw prefix shared by the
+/// proposing owner and replay. No legacy FINALIZE can enter this path.
+/// The ordered close advances the effect cursor without changing rows.
+pub fn statementSourceOperation(store: *docstore.DocStore, alloc: std.mem.Allocator, group: u64, step: @import("../statement_entry.zig").SourceControl, bounds: [32]u8, sealed: bool) !DataOperation {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
+    const a = arena.allocator();
     var read = try store.beginReadTxn();
     defer read.abort();
-    try checkStatementRollbackTxn(&read, arena.allocator(), group, rollback, bounds, sealed);
+    if (step.kind == .rollback) {
+        try checkStatementRollbackTxn(&read, a, group, step, bounds, sealed);
+    } else {
+        if (sealed or step.allow_unprepared) return error.InvalidTimelineRecord;
+        const routed = try currentRangeTxn(&read, a, group);
+        const state = if (read.get(try groupSplitStateKeyAlloc(a, group))) |bytes| try decodeSplitStateAlloc(a, bytes) else |err| switch (err) {
+            error.NotFound => null,
+            else => return err,
+        };
+        const original = try snapshotDocumentRange(group, routed, state);
+        const digest = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest;
+        if (!std.meta.eql(digest(original.start, original.end), bounds)) return error.InvalidTimelineOwner;
+        if (read.get(try groupSplitTerminalKeyAlloc(a, group))) |bytes| {
+            const terminal = try decodeSplitTerminalAlloc(a, bytes);
+            if (terminal.attempt_epoch >= step.attempt) return error.ConflictingSplitTransition;
+        } else |err| if (err != error.NotFound) return err;
+        if (step.kind == .prepare) {
+            if (state != null) return error.ConflictingSplitTransition;
+            try shard_mod.validatePrepareSplit(routed, null, step.boundary);
+        } else {
+            const active = state orelse return error.ConflictingSplitTransition;
+            try validateSplitIdentity(active, step.transition, step.attempt, step.destination, step.boundary);
+            if (step.kind == .acknowledge) {
+                if (active.phase != .splitting) return error.SplitInProgress;
+                const high = try read.get(try groupSplitDeltaSeqKeyAlloc(a, group));
+                const through = step.sequence orelse return error.InvalidSplitDeltaSequence;
+                if (high.len != 8 or through > std.mem.readInt(u64, high[0..8], .little)) return error.InvalidSplitDeltaSequence;
+                // Delta keys are sparse Raft positions. A high watermark
+                // alone cannot prove that the requested cursor exists.
+                if (through != 0) _ = read.get(try groupSplitDeltaKeyAlloc(a, group, through)) catch |err| switch (err) {
+                    error.NotFound => return error.InvalidSplitDeltaSequence,
+                    else => return err,
+                };
+                return .{ .acknowledge_split = .{ .transition_id = step.transition, .attempt_epoch = step.attempt, .destination_group_id = step.destination, .delta_sequence = through } };
+            }
+            if (active.phase != .prepare) return error.ConflictingSplitTransition;
+        }
+    }
+    const change = SplitTransition{ .transition_id = step.transition, .attempt_epoch = step.attempt, .new_shard_id = step.destination, .allow_unprepared = step.allow_unprepared, .statement_cancel = step.allow_unprepared, .split_key = try alloc.dupe(u8, step.boundary) };
+    return switch (step.kind) {
+        .prepare => .{ .prepare_split = change },
+        .start => .{ .start_split = change },
+        .rollback => .{ .rollback_split = change },
+        .acknowledge => unreachable,
+    };
 }
 
-fn checkStatementRollbackTxn(tx: *docstore.DocStore.Txn, a: std.mem.Allocator, group: u64, rollback: @import("../statement_entry.zig").SourceRollback, bounds: [32]u8, sealed: bool) !void {
+fn checkStatementRollbackTxn(tx: *docstore.DocStore.Txn, a: std.mem.Allocator, group: u64, rollback: @import("../statement_entry.zig").SourceControl, bounds: [32]u8, sealed: bool) !void {
     const routed = try currentRangeTxn(tx, a, group);
     const key = try groupSplitStateKeyAlloc(a, group);
     const active = if (tx.get(key)) |bytes| try decodeSplitStateAlloc(a, bytes) else |err| switch (err) {
@@ -2975,8 +3023,16 @@ pub fn reconcileAuthoritativeGroupDocumentsTxn(
         // Rebuild only after the native receipt and owner have been verified.
         // No handoff may observe the intermediate pages.
         if (try currentSplitState(projected, alloc, group_id)) |state| {
-            freeSplitState(alloc, state);
-            return error.SplitSourceProjectionNotReady;
+            defer freeSplitState(alloc, state);
+            // A follower can receive PREPARE and START immediately
+            // after a COMMIT that invalidated its projection. The
+            // authoritative owner still covers the original bounds.
+            // Restore documents only, preserving routing, ACK and WAL.
+            const routed = try currentRange(projected, alloc, group_id);
+            defer range_state.freeRange(alloc, routed);
+            const original = try snapshotDocumentRange(group_id, routed, state);
+            if (!std.mem.eql(u8, original.start, byte_range.start) or
+                !std.mem.eql(u8, original.end, byte_range.end)) return error.SplitSourceProjectionNotReady;
         }
         const logical_prefix = try groupDocumentPrefixAlloc(alloc, group_id);
         defer alloc.free(logical_prefix);
@@ -5831,7 +5887,7 @@ test "shard state snapshot recovers the installed statement route after owner re
                 var probe = std.heap.ArenaAllocator.init(a);
                 defer probe.deinit();
                 const scratch = probe.allocator();
-                const abort_id = @import("../statement_entry.zig").SourceRollback{ .transition = 7001, .attempt = 1, .destination = 92, .prior = request.prior_cut, .boundary = "doc:m" };
+                const abort_id = @import("../statement_entry.zig").SourceControl{ .transition = 7001, .attempt = 1, .destination = 92, .prior = request.prior_cut, .boundary = "doc:m" };
                 {
                     var tx = try aborted.beginWriteTxn();
                     defer tx.abort();

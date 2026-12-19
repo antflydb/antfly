@@ -128,7 +128,7 @@ pub fn checkAuthorized(alloc: std.mem.Allocator, observed: Observation, context:
     for (context.retained_entries[lower..]) |entry| {
         if (entry.entry_type != .normal) {
             pending_configuration = true;
-        } else if (@import("statement_entry.zig").sealAction(entry.data) != null or @import("statement_entry.zig").sourceRollback(entry.data)) {
+        } else if (@import("statement_entry.zig").sealAction(entry.data) != null or @import("statement_entry.zig").sourceControl(entry.data)) {
             changing_seal = true;
         } else if (drains(entry.data)) {
             draining = true;
@@ -185,7 +185,7 @@ pub fn checkAuthorized(alloc: std.mem.Allocator, observed: Observation, context:
         } else if (observed.installed()) {
             if (context.origin != .local or uncertain or pending_configuration or fenced) return error.MembershipChangeFenced;
             const action = @import("statement_entry.zig").sealAction(entry.data);
-            if (action != null or @import("statement_entry.zig").sourceRollback(entry.data)) {
+            if (action != null or @import("statement_entry.zig").sourceControl(entry.data)) {
                 if (observed.isSealed() != (action == .release) or lower != context.retained_entries.len)
                     return error.MembershipChangeFenced;
                 if (comptime @hasField(raft.ProposalAdmission.Context, "request_id")) {
@@ -288,6 +288,21 @@ test "statement successor protocol preflight requires a dedicated local permit a
     try std.testing.expect(try needsObservation(std.testing.failing_allocator, context.proposed_entries));
     const old = Observation{ .applied_index = 3, .statement_head = .{ .position = .{ .term = 1, .index = 3 }, .seal = .{ .plan = @splat(1), .bounds = @splat(2) } }, .statement_target = @as([32]u8, @splat(1)) };
     const fresh = Observation{ .applied_index = 3 };
+    {
+        var unsealed = old;
+        unsealed.statement_head.?.seal = null;
+        const step = raft.Entry{ .index = 4, .data = @constCast("{\"statement_source_step\":{}}") };
+        var round = context;
+        round.proposed_entries = &.{step};
+        try checkAuthorized(a, unsealed, round, step.data, null);
+        try std.testing.expectError(error.MembershipChangeFenced, checkAuthorized(a, old, round, step.data, null));
+        try std.testing.expectError(error.MembershipChangeFenced, checkAuthorized(a, fresh, round, step.data, null));
+        try std.testing.expectError(error.MembershipChangeFenced, checkAuthorized(a, unsealed, round, null, null));
+        round.retained_entries = &.{step};
+        try std.testing.expectError(error.MembershipChangeFenced, checkAuthorized(a, unsealed, round, step.data, null));
+        round.retained_entries = &.{.{ .index = 4, .data = @constCast("") }};
+        try std.testing.expectError(error.MembershipChangeFenced, checkAuthorized(a, unsealed, round, step.data, null));
+    }
     for ([_]Observation{ old, fresh }, [_]Successor{ .retained, .destination }) |obs, kind| {
         try checkAuthorized(a, obs, context, bytes, kind);
         try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(a, obs, context, bytes));

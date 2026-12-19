@@ -80,21 +80,26 @@ const ReleaseWire = struct { statement_release: Wire };
 // A retiring source restores its original raw range in the same batch
 // as the native release (or an ordered close if it never sealed). Keep
 // legacy bytes unchanged, including the projection used by admissionDigest.
-pub const SourceRollback = struct {
+pub const SourceControl = struct {
     transition: u64,
     attempt: u64,
     destination: u64,
     prior: [32]u8,
     boundary: []const u8,
+    kind: enum { rollback, prepare, start, acknowledge } = .rollback,
+    sequence: ?u64 = null,
     allow_unprepared: bool = false,
 
-    const Envelope = struct { identity: SourceRollback, command: []const u8 };
+    const Envelope = struct { identity: SourceControl, command: []const u8 };
     const Sealed = struct { statement_rollback_release: Envelope };
+    const Forward = struct { statement_source_step: Envelope };
     const Open = struct { statement_rollback_close: Envelope };
 
-    pub fn encode(self: SourceRollback, a: std.mem.Allocator, command: []const u8) ![]u8 {
+    pub fn encode(self: SourceControl, a: std.mem.Allocator, command: []const u8) ![]u8 {
         const wrapper = Envelope{ .identity = self, .command = command };
-        const bytes = if (sealAction(command) == .release)
+        const bytes = if (self.kind != .rollback)
+            try std.json.Stringify.valueAlloc(a, Forward{ .statement_source_step = wrapper }, .{})
+        else if (sealAction(command) == .release)
             try std.json.Stringify.valueAlloc(a, Sealed{ .statement_rollback_release = wrapper }, .{})
         else
             try std.json.Stringify.valueAlloc(a, Open{ .statement_rollback_close = wrapper }, .{});
@@ -103,9 +108,11 @@ pub const SourceRollback = struct {
         return bytes;
     }
 
-    fn unpack(self: SourceRollback, a: std.mem.Allocator, target: Target, command: []const u8, sealed: bool) !Owned {
+    fn unpack(self: SourceControl, a: std.mem.Allocator, target: Target, command: []const u8, sealed: bool) !Owned {
         if (self.transition == 0 or self.attempt == 0 or self.destination == 0 or self.destination == target.fence.route.group_id or
             self.boundary.len == 0 or std.mem.allEqual(u8, &self.prior, 0)) return error.InvalidTimelineRecord;
+        if ((self.kind == .acknowledge) != (self.sequence != null) or
+            (self.kind != .rollback and (sealed or self.allow_unprepared))) return error.InvalidTimelineRecord;
         // Decode exactly one inner command. Never recurse through wrappers.
         var owned = try decodeCommand(a, target, command);
         errdefer owned.deinit(a);
@@ -119,13 +126,17 @@ pub const SourceRollback = struct {
         } else if ((try Stamp.decode(&owned.stamp, target.fence)) != .close) return error.InvalidTimelineRecord;
         var identity = self;
         identity.boundary = try a.dupe(u8, self.boundary);
-        owned.rollback = identity;
+        owned.source = identity;
         return owned;
     }
 };
 
-pub fn sourceRollback(data: []const u8) bool {
-    return std.mem.startsWith(u8, data, "{\"statement_rollback_release\":") or
+pub fn sourceStep(data: []const u8) bool {
+    return std.mem.startsWith(u8, data, "{\"statement_source_step\":");
+}
+
+pub fn sourceControl(data: []const u8) bool {
+    return sourceStep(data) or std.mem.startsWith(u8, data, "{\"statement_rollback_release\":") or
         std.mem.startsWith(u8, data, "{\"statement_rollback_close\":");
 }
 
@@ -641,7 +652,7 @@ pub fn applySeal(a: std.mem.Allocator, db: anytype, fence: *const Fence, receipt
 }
 
 pub const Owned = struct {
-    rollback: ?SourceRollback = null,
+    source: ?SourceControl = null,
     seal: ?SealCommand = null,
     seal_body: ?[]u8 = null,
     participant_body: ?[]u8 = null,
@@ -650,7 +661,7 @@ pub const Owned = struct {
     rows: ?batch.OwnedBatchRequest,
 
     pub fn deinit(self: *Owned, a: std.mem.Allocator) void {
-        if (self.rollback) |rollback| a.free(rollback.boundary);
+        if (self.source) |control| a.free(control.boundary);
         if (self.seal_body) |body| a.free(body);
         if (self.participant_body) |body| a.free(body);
         if (self.rows) |*r| r.deinit(a);
@@ -1134,7 +1145,7 @@ pub fn encode(a: std.mem.Allocator, target: Target, payload: Stamp.Payload, inco
 /// decoder still verifies every field and the independent binding.
 /// Noncanonical forms are rejected by the legacy envelope parser.
 pub fn looksLikeEntry(data: []const u8) bool {
-    if (sourceRollback(data) or sealAction(data) != null) return true;
+    if (sourceControl(data) or sealAction(data) != null) return true;
     const prefix = "{\"table\":\"";
     if (!std.mem.startsWith(u8, data, prefix)) return false;
     // At most six encoded bytes per byte of a validated table name.
@@ -1151,15 +1162,19 @@ pub fn looksLikeEntry(data: []const u8) bool {
 }
 
 pub fn decode(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned {
-    if (!sourceRollback(bytes)) return decodeCommand(a, target, bytes);
+    if (!sourceControl(bytes)) return decodeCommand(a, target, bytes);
     if (bytes.len > max_bytes) return error.InvalidReplicatedBatch;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const sealed = sealAction(bytes) == .release;
-    const envelope = if (sealed)
-        (try std.json.parseFromSliceLeaky(SourceRollback.Sealed, arena.allocator(), bytes, .{})).statement_rollback_release
+    const step = sourceStep(bytes);
+    const envelope = if (step)
+        (try std.json.parseFromSliceLeaky(SourceControl.Forward, arena.allocator(), bytes, .{})).statement_source_step
+    else if (sealed)
+        (try std.json.parseFromSliceLeaky(SourceControl.Sealed, arena.allocator(), bytes, .{})).statement_rollback_release
     else
-        (try std.json.parseFromSliceLeaky(SourceRollback.Open, arena.allocator(), bytes, .{})).statement_rollback_close;
+        (try std.json.parseFromSliceLeaky(SourceControl.Open, arena.allocator(), bytes, .{})).statement_rollback_close;
+    if (step != (envelope.identity.kind != .rollback)) return error.InvalidTimelineRecord;
     return envelope.identity.unpack(a, target, envelope.command, sealed);
 }
 

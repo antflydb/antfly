@@ -15,14 +15,46 @@
 
 const std = @import("std");
 
+/// The caller already has the exact split key. Only its digest crosses
+/// the control RPC so arbitrary binary keys cannot inflate the request.
+pub const StatementSourceStep = struct {
+    transition: u64,
+    attempt: u64,
+    destination: u64,
+    boundary: [32]u8,
+    kind: enum { prepare, start, acknowledge },
+
+    pub fn keyDigest(key: []const u8) [32]u8 {
+        var out: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(key, &out, .{});
+        return out;
+    }
+};
+
+pub const StatementSourceGrant = struct {
+    metadata_group: u64,
+    incarnation: [32]u8,
+    record: [32]u8,
+    generation: u64,
+    source: u64,
+    step: StatementSourceStep,
+    activation: [32]u8,
+};
+
 pub const StatementPreparationRequest = struct {
     table: u64,
     name: []const u8,
     digest: [32]u8,
     split_receiver: ?u64 = null,
     parent: ?enum { freeze, retire } = null,
+    source_step: ?StatementSourceStep = null,
 
     pub fn validate(self: @This()) !void {
+        if (self.source_step) |step| {
+            if (self.parent != null or self.split_receiver == null or self.split_receiver == step.destination or
+                step.transition == 0 or step.attempt == 0 or step.destination == 0 or std.mem.allEqual(u8, &self.digest, 0))
+                return error.InvalidTableTransitionFence;
+        }
         if (self.split_receiver == 0 or (self.parent != null and
             (self.split_receiver == null or std.mem.allEqual(u8, &self.digest, 0)))) return error.InvalidTableTransitionFence;
         if (self.table == 0 or self.name.len == 0 or self.name.len > 1024 or
