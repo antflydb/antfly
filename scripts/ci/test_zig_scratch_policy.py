@@ -649,6 +649,27 @@ class HybridProofPolicy(unittest.TestCase):
             ],
         )
 
+    def test_public_verifier_recovery_shares_the_read_only_merge(self):
+        source = (ROOT / "antfly/src/metadata/verifier_archive.zig").read_text()
+        preview = function_flow(source, "verify")
+        publish = function_flow(source, "run")
+        reader = function_flow(source, "process")
+        merge = function_flow(source, "transform")
+        self.assertIn("DigestWriter", preview)
+        self.assertIn("process(", preview)
+        self.assertLess(publish.index("process("), publish.index(".renamePreserve("))
+        self.assertIn("transform(", reader)
+        for step in (preview, reader, merge):
+            for mutation in ("createFile", "deleteFile", "rename", "writeFile"):
+                self.assertNotIn("." + mutation + "(", step)
+        # Public bytes must pass the normal enrollment binding, and neither
+        # path may infer authority from an active store or an activation row.
+        self.assertIn("hybrid.enrolledKey(", function_flow(source, "consume"))
+        self.assertNotIn("loadStoreHeaderTxn(", merge)
+        self.assertNotIn(
+            "native_restore_pq_required_suffix", function_flow(source, "parent")
+        )
+
     def test_retained_proofs_authenticate_the_original_enrollment(self):
         root = ROOT / "antfly/src/metadata"
         shared = function_flow(

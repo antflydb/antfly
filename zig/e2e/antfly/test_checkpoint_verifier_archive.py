@@ -59,7 +59,7 @@ def storage(tmp_path):
     if not Path(binary).is_file():
         pytest.skip("Set ANTFLY_BIN to a built Antfly server")
 
-    def run(checkpoint, output, digest, *, archive=None, reject=False):
+    def run(checkpoint, output, digest, *, archive=None, reject=False, pq_verifiers=0):
         action = (
             "archive-checkpoint-verifiers"
             if archive is None
@@ -69,6 +69,27 @@ def storage(tmp_path):
         if archive is not None:
             args.append(archive)
         before = output.read_bytes() if output.exists() else None
+        preview = None
+        if archive is not None and before is None:
+            files = set(tmp_path.iterdir())
+            check = subprocess.run(
+                [
+                    binary,
+                    "storage",
+                    "verify-checkpoint-verifiers",
+                    checkpoint,
+                    archive,
+                    digest,
+                ],
+                capture_output=True,
+                timeout=20,
+            )
+            assert set(tmp_path.iterdir()) == files
+            if reject:
+                assert check.returncode > 0, check.stdout
+            else:
+                assert check.returncode == 0, check.stderr
+                preview = json.loads(check.stdout)
         result = subprocess.run(
             [*args, output, digest], capture_output=True, timeout=20
         )
@@ -82,6 +103,8 @@ def storage(tmp_path):
             return
         assert result.returncode == 0, result.stderr.decode(errors="replace")
         report = json.loads(result.stdout)
+        if preview is not None:
+            assert preview == report
         assert report["version"] == 1
         assert report["checkpoint_sha256"] == digest
         assert (
@@ -89,7 +112,7 @@ def storage(tmp_path):
         )
         assert report["size_bytes"] == output.stat().st_size
         assert report["enrollments"] == 2
-        assert report["pq_verifiers"] == 0
+        assert report["pq_verifiers"] == pq_verifiers
         if os.name == "posix":
             assert output.stat().st_mode & 0o077 == 0
         return report
@@ -163,3 +186,65 @@ def test_checkpoint_verifier_archive_requires_original_digest(storage, tmp_path)
     archive.write_bytes(saved)
     assert storage(damaged, output, pin, archive=archive)["restored_rows"] == 1
     assert output.read_bytes() == original
+
+
+def _hybrid_rows():
+    address, encoded = _enrollment(100)
+    # The archive checks the binding of encoded public bytes, without signing.
+    public = hashlib.shake_256(b"fixture verifier").digest(2592)
+    fingerprint = hashlib.sha256(b"antfly/root-key/v2/ml-dsa-87" + public).digest()
+    identity = json.loads(encoded)
+    identity["pq_key_id"] = list(fingerprint)
+    return (
+        (address, json.dumps(identity, separators=(",", ":")).encode()),
+        (address + b":mldsa87", public),
+        (address + b":native-restore-mldsa87", fingerprint),
+    )
+
+
+def test_checkpoint_verifier_archive_preserves_activation_boundary(storage, tmp_path):
+    identity, verifier, marker = _hybrid_rows()
+    original = _checkpoint([_enrollment(99), identity, verifier, marker])
+    pin = hashlib.sha256(original).hexdigest()
+    source = tmp_path / "checkpoint"
+    archive = tmp_path / "archive"
+    output = tmp_path / "recovered"
+    source.write_bytes(original)
+    storage(source, archive, pin, pq_verifiers=1)
+    saved = archive.read_bytes()
+    assert marker[0] not in saved
+
+    source.write_bytes(_checkpoint([]))
+    storage(source, output, pin, archive=archive, reject=True)
+    # Even an injected marker that would reproduce the exact pinned digest
+    # cannot confer activation authority on a public verifier archive.
+    archive.write_bytes(saved + _checkpoint([marker])[8:])
+    storage(source, output, pin, archive=archive, reject=True)
+    archive.write_bytes(saved)
+    source.write_bytes(_checkpoint([marker]))
+    report = storage(source, output, pin, archive=archive, pq_verifiers=1)
+    assert report["restored_rows"] == 3
+    assert output.read_bytes() == original
+
+
+def test_checkpoint_verifier_archive_rejects_invalid_pairs(storage, tmp_path):
+    classical = _enrollment(99)
+    identity, verifier, _ = _hybrid_rows()
+    key, public = verifier
+    source = tmp_path / "checkpoint"
+    output = tmp_path / "archive"
+    for rows in (
+        [classical, classical],
+        [classical, (identity[0], classical[1])],
+        [classical, verifier],
+        [classical, _enrollment(100), verifier],
+        [classical, identity],
+        [classical, identity, _enrollment(101)],
+        [classical, identity, (key, public[:-1])],
+        [classical, identity, (key, bytes([public[0] ^ 1]) + public[1:])],
+        [classical, identity, verifier, verifier],
+    ):
+        # Supply the correct digest so the failure must come from row validation.
+        data = _checkpoint(rows)
+        source.write_bytes(data)
+        storage(source, output, hashlib.sha256(data).hexdigest(), reject=True)

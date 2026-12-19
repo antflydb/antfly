@@ -11701,6 +11701,8 @@ from both artifacts. The raw checkpoint contains sensitive metadata.
 ```sh
 antfly storage archive-checkpoint-verifiers \
   metadata.checkpoint roots.afver "$TRUSTED_CHECKPOINT_SHA256"
+antfly storage verify-checkpoint-verifiers \
+  incomplete.checkpoint roots.afver "$TRUSTED_CHECKPOINT_SHA256"
 antfly storage restore-checkpoint-verifiers \
   incomplete.checkpoint roots.afver recovered.checkpoint "$TRUSTED_CHECKPOINT_SHA256"
 ```
@@ -11714,6 +11716,15 @@ Keep one archive per retained checkpoint. The command reports the input
 checkpoint digest, output digest, byte length, enrollment and verifier
 counts, and number of rows restored. It rejects an empty enrollment set.
 
+Use `verify-checkpoint-verifiers` for a read-only recovery drill. It runs
+the restore merge into a streaming SHA-256 digest and creates no output
+file. Its JSON describes the checkpoint that restore would write.
+`restored_rows` counts missing records that the archive supplies. On an
+intact checkpoint the command still checks every enrollment against the
+archive. On an incomplete checkpoint, a successful verification proves
+that the reconstructed bytes match the independent digest. It does not
+test whether a standby can import that checkpoint.
+
 Recovery merges missing enrollment rows into a fresh file. Existing
 enrollments must agree byte for byte. The command publishes only if the
 result matches the trusted digest, leaves existing destinations alone
@@ -11723,6 +11734,18 @@ verify the complete seed and enforce its protocol floors. Lost policy
 markers, unrelated damage, a missing original digest or missing private
 signing keys require a separate recovery source. This format applies
 only to the metadata checkpoint inside a seed.
+
+The [standby promotion drills](e2e/antfly/test_standby.py) take the
+checkpoint digest from `standalone_metadata.sha256` in the trusted
+capture's `content/TOPOLOGY.json`. They reconstruct
+`content/standalone-metadata.bin` in a separate copy after removing
+public enrollments. They publish with the original manifest and capture
+receipt, restore, repeat activation, start live replication and promote.
+The vector case uses classical enrollment. The artifact case enrolls an
+ML-DSA-87 verifier before capture. Both exercise source authorization
+after promotion. Both drills and the four offline archive tests passed on
+stripped Debug CLI `e2c68c56b6b5` on macOS arm64. Never obtain the trusted
+digest from the damaged copy.
 
 The [PostgreSQL recovery tests](e2e/antfly/test_pgwire_replication.py)
 exercise a populated table through `ALTER COLUMN ... SET NOT NULL`.

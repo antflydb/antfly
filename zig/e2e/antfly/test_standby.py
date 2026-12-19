@@ -21,6 +21,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import struct
@@ -2398,7 +2399,97 @@ def _setup_context_standby(cluster, monkeypatch, echo_generator):
     return api
 
 
-def _seed_context_standby(cluster, monkeypatch, api, projection):
+def _enroll_standby_verifier(primary, api):
+    # Standalone has no separate metadata listener. Obtain the public
+    # incarnation from this stopped single-root test fixture.
+    assert primary.proc is None
+    incarnations = {
+        match.decode()
+        for path in (primary.node_root / "metadata").rglob("*.tbl")
+        for match in re.findall(
+            rb'"metadata_incarnation":"([a-f0-9]{32})","node_id":1,"store_id":1,',
+            path.read_bytes(),
+        )
+    }
+    (incarnation,) = incarnations
+    proof = json.loads(
+        subprocess.check_output(
+            [
+                primary.binary,
+                "internal",
+                "store-root",
+                "prepare-pq-enrollment",
+                "--replica-root-dir",
+                str(primary.node_root / "replicas"),
+                "--metadata-incarnation",
+                incarnation,
+                "--node-id",
+                "1",
+                "--store-id",
+                "1",
+            ],
+            timeout=15,
+        )
+    )
+    assert proof["identity"]["pq_key_id"]
+    primary.start(standalone_setup=True)
+    assert _wait_for_admin_auth(api.auth_url)
+    assert api.post("/store-roots/enroll", proof) == proof["identity"]
+    primary.stop()
+
+
+def _recover_captured_verifiers(cluster, capture, hybrid):
+    """Reassemble a seed using only the original manifest and public archive."""
+    root = Path(capture["content_root"])
+    artifact = json.loads((root / "TOPOLOGY.json").read_text())["standalone_metadata"]
+    assert artifact["path"] == "standalone-metadata.bin"
+    pin = artifact["sha256"]
+    checkpoint = root / artifact["path"]
+    archive = cluster.root / "public.afver"
+    incomplete = cluster.root / "incomplete.bin"
+    storage = [cluster.primary.binary, "storage"]
+
+    def invoke(action, *args):
+        return json.loads(
+            subprocess.check_output([*storage, action, *args, pin], timeout=30)
+        )
+
+    saved = invoke("archive-checkpoint-verifiers", checkpoint, archive)
+    assert saved["enrollments"] > 0
+    assert saved["pq_verifiers"] == int(hybrid)
+    # Drop only the enrollment and public key frames, leaving policy and
+    # application rows untouched. Never edit the authoritative capture.
+    data = checkpoint.read_bytes()
+    stripped = bytearray(data[:8])
+    offset = 8
+    removed = 0
+    while offset < len(data):
+        k, v = struct.unpack_from("<IQ", data, offset)
+        end = offset + 12 + k + v
+        assert end <= len(data)
+        key = data[offset + 12 : offset + 12 + k]
+        if b":store-root-enrollment:" in key and (
+            key.count(b":") == 4 or key.endswith(b":mldsa87")
+        ):
+            removed += 1
+        else:
+            stripped.extend(data[offset:end])
+        offset = end
+    assert removed == saved["enrollments"] + saved["pq_verifiers"]
+    incomplete.write_bytes(stripped)
+    destination = cluster.root / "recovered-content"
+    shutil.copytree(root, destination, ignore=shutil.ignore_patterns(artifact["path"]))
+    output = destination / artifact["path"]
+    preview = invoke("verify-checkpoint-verifiers", incomplete, archive)
+    assert not output.exists()
+    repaired = invoke("restore-checkpoint-verifiers", incomplete, archive, output)
+    assert preview == repaired
+    assert repaired["restored_rows"] == removed
+    assert output.read_bytes() == data
+    return {**capture, "content_root": str(destination)}
+
+
+def _seed_context_standby(cluster, monkeypatch, api, projection, *, hybrid=False):
     # Revoke after a successful read. Both the seed and subsequent replay
     # must respect this user's remaining output-only permission.
     _create_user(api, "revoked", [("inputs", "read"), ("outputs", "read")])
@@ -2415,6 +2506,8 @@ def _seed_context_standby(cluster, monkeypatch, api, projection):
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     cluster.primary.stop()
     monkeypatch.delenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD")
+    if hybrid:
+        _enroll_standby_verifier(cluster.primary, api)
     cluster.configure_table_identity(shard_id=0, table_id=0)
     cluster.primary.start()
     assert _wait_for_admin_auth(api.auth_url)
@@ -2430,6 +2523,7 @@ def _seed_context_standby(cluster, monkeypatch, api, projection):
         "/base-backups/capture",
         {"slot_name": "standby-a", "generation": generation, **binding},
     )
+    capture = _recover_captured_verifiers(cluster, capture, hybrid)
     _start_captured_standby(cluster, capture, generation, binding)
 
 
@@ -2896,7 +2990,7 @@ def test_standby_promotion_preserves_artifact_source_access(
             assert projection(client, key) == {"body": key}
 
     publish(documents[:1], replicated=False)
-    _seed_context_standby(cluster, monkeypatch, api, projection)
+    _seed_context_standby(cluster, monkeypatch, api, projection, hybrid=True)
     publish(documents[1:], replicated=True)
     accepted = {key: projection(api, key) for key in documents}
     _as(api, "filtered", "filtered")

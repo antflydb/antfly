@@ -79862,7 +79862,9 @@ test "managed table file journal fences metadata voters, encrypted placements, s
         _ = try restored.writeHotStandbyCheckpointTxn(std.testing.io, incomplete_path, &txn);
     }
     try std.testing.expectError(error.InvalidVerifierArchive, archive.run(a, std.testing.io, incomplete_path, verifier_path, repaired_path, valid.sha256));
+    const dry_run = try archive.verify(a, std.testing.io, incomplete_path, verifier_path, retained.sha256);
     const repaired = try archive.run(a, std.testing.io, incomplete_path, verifier_path, repaired_path, retained.sha256);
+    try std.testing.expectEqualDeep(dry_run, repaired);
     try std.testing.expectEqual(@as(u64, 2), repaired.restored_rows);
     try std.testing.expectEqual(retained.size_bytes, repaired.size_bytes);
     try std.testing.expectEqual(std.fmt.bytesToHex(retained.sha256, .lower), repaired.output_sha256);

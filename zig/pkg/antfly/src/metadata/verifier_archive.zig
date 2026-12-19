@@ -104,7 +104,7 @@ const PublicRows = struct {
     }
 };
 
-fn transform(a: std.mem.Allocator, input: *std.Io.Reader, archive: ?*std.Io.Reader, writer: *checkpoint.CheckpointWriter, expected: [32]u8) !Report {
+fn transform(a: std.mem.Allocator, input: *std.Io.Reader, archive: ?*std.Io.Reader, writer: anytype, expected: [32]u8) !Report {
     var report = Report{ .checkpoint_sha256 = std.fmt.bytesToHex(expected, .lower), .output_sha256 = undefined, .size_bytes = 0 };
     var hash = Sha256.init(.{});
     const header = (try input.takeArray(8)).*;
@@ -175,12 +175,44 @@ fn transform(a: std.mem.Allocator, input: *std.Io.Reader, archive: ?*std.Io.Read
     return report;
 }
 
-pub fn run(a: std.mem.Allocator, io: std.Io, path: []const u8, sidecar: ?[]const u8, output: []const u8, expected: [32]u8) !Report {
+// Exercise the restore merge without staging a second plaintext copy.
+const DigestWriter = struct {
+    hash: Sha256 = .init(.{}),
+    size: u64 = 0,
+
+    fn write(self: *@This(), bytes: []const u8) !void {
+        self.size = try std.math.add(u64, self.size, bytes.len);
+        self.hash.update(bytes);
+    }
+
+    fn finish(self: *@This()) !checkpoint.CheckpointArtifact {
+        return .{ .size_bytes = self.size, .sha256 = self.hash.finalResult() };
+    }
+};
+
+pub fn verify(a: std.mem.Allocator, io: std.Io, path: []const u8, sidecar: []const u8, expected: [32]u8) !Report {
+    var writer: DigestWriter = .{};
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&writer));
+    return process(a, io, path, sidecar, &writer, expected);
+}
+
+fn process(a: std.mem.Allocator, io: std.Io, path: []const u8, sidecar: ?[]const u8, writer: anytype, expected: [32]u8) !Report {
     const dir = std.Io.Dir.cwd();
     const file = try dir.openFile(io, path, .{});
     defer file.close(io);
     const archive = if (sidecar) |name| try dir.openFile(io, name, .{}) else null;
     defer if (archive) |source| source.close(io);
+    var buf: [64 * 1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
+    var archive_buf: [8192]u8 = undefined;
+    defer std.crypto.secureZero(u8, &archive_buf);
+    var reader = file.reader(io, &buf);
+    var saved = if (archive) |source| source.reader(io, &archive_buf) else null;
+    return transform(a, &reader.interface, if (saved) |*src| &src.interface else null, writer, expected);
+}
+
+pub fn run(a: std.mem.Allocator, io: std.Io, path: []const u8, sidecar: ?[]const u8, output: []const u8, expected: [32]u8) !Report {
+    const dir = std.Io.Dir.cwd();
     var nonce: [16]u8 = undefined;
     try io.randomSecure(&nonce);
     const tmp = try std.fmt.allocPrint(a, "{s}.partial-{x}", .{ output, nonce });
@@ -189,14 +221,9 @@ pub fn run(a: std.mem.Allocator, io: std.Io, path: []const u8, sidecar: ?[]const
     errdefer dir.deleteFile(io, tmp) catch {};
     const report = blk: {
         defer destination.close(io);
-        var buf: [64 * 1024]u8 = undefined;
-        defer std.crypto.secureZero(u8, &buf);
-        var archive_buf: [8192]u8 = undefined;
-        var reader = file.reader(io, &buf);
-        var saved = if (archive) |source| source.reader(io, &archive_buf) else null;
         var writer: checkpoint.CheckpointWriter = .{ .file = destination, .io = io };
         defer std.crypto.secureZero(u8, &writer.buffer);
-        break :blk try transform(a, &reader.interface, if (saved) |*src| &src.interface else null, &writer, expected);
+        break :blk try process(a, io, path, sidecar, &writer, expected);
     };
     try std.Io.Dir.renamePreserve(dir, tmp, dir, output, io);
     try fs_paths.syncDirPortable(io, std.fs.path.dirname(output) orelse ".");

@@ -126,14 +126,19 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         return;
     }
     const restore_verifiers = std.mem.eql(u8, kind, "restore-checkpoint-verifiers");
-    if (restore_verifiers or std.mem.eql(u8, kind, "archive-checkpoint-verifiers")) {
+    const verify_verifiers = std.mem.eql(u8, kind, "verify-checkpoint-verifiers");
+    if (restore_verifiers or verify_verifiers or std.mem.eql(u8, kind, "archive-checkpoint-verifiers")) {
         const input = iterator.next() orelse return error.InvalidArguments;
-        const archive = if (restore_verifiers) iterator.next() orelse return error.InvalidArguments else null;
-        const output = iterator.next() orelse return error.InvalidArguments;
+        const archive = if (restore_verifiers or verify_verifiers) iterator.next() orelse return error.InvalidArguments else null;
+        const output = if (verify_verifiers) null else iterator.next() orelse return error.InvalidArguments;
         const digest = iterator.next() orelse return error.InvalidArguments;
         if (iterator.next() != null) return error.InvalidArguments;
         const expected = @import("../metadata/store_root_enrollment.zig").decodeHex(32, digest) catch return error.InvalidArguments;
-        const report = try @import("../metadata/verifier_archive.zig").run(init.gpa, init.io, input, archive, output, expected);
+        const verifiers = @import("../metadata/verifier_archive.zig");
+        const report = if (output) |dest|
+            try verifiers.run(init.gpa, init.io, input, archive, dest, expected)
+        else
+            try verifiers.verify(init.gpa, init.io, input, archive.?, expected);
         const json = try std.json.Stringify.valueAlloc(init.gpa, report, .{});
         defer init.gpa.free(json);
         return printVerification(init.io, json);
@@ -904,6 +909,7 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-raft-physical-generation <generation> <directory-keyring> <field-keyring> <transfer-keyring> [--audit-wal-ciphers] [--audit-manifest-ciphers] [--audit-run-ciphers] [--max-input-bytes N] < descriptor.json\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-cohort-snapshot <snapshot> <owner> <keyring> <transfer-keyring> <group> <term> <index> <donor> <cohort-hex> <scope-hex> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage archive-checkpoint-verifiers <metadata-checkpoint> <archive-out> <trusted-checkpoint-sha256>\n", .{});
+    std.debug.print("Usage: antfly storage verify-checkpoint-verifiers <checkpoint> <archive> <trusted-checkpoint-sha256>\n", .{});
     std.debug.print("Usage: antfly storage restore-checkpoint-verifiers <incomplete-checkpoint> <archive> <checkpoint-out> <trusted-checkpoint-sha256>\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-key <retained-directory.key> <owner-id> <keyring> [--table-id N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-checkpoint <sealed-primary-directory> <owner-id> <keyring> [--max-input-bytes N]\n", .{});
