@@ -5173,6 +5173,11 @@ pub const CudaCompute = struct {
     rms_q8_ring_next: usize = 0,
     rms_q8_ring_serial: u64 = 0,
     rms_q8_ring_generations: [rms_q8_ring_slots]u64 = @splat(0),
+    /// A single retained q8_1 copy of `gate*up`'s gated-activation output,
+    /// reused by the next layer's SiLU-multiply (sequential, single-stream
+    /// decode: the FFN-down read always precedes the next write).
+    activation_mul_q8_mirror: buffer_mod.DeviceBuffer = .{},
+    activation_mul_q8_mirror_unavailable: bool = false,
     decoder_runtime_next_dynamic_slot: usize = 1,
     decoder_runtime_family_state: CudaDecoderRuntimeFamilyState = .{},
     mapped_bf16_funding: ?readonly_bank.Funding = null,
@@ -7426,6 +7431,7 @@ pub const CudaCompute = struct {
     fn deinitUsing(self: *CudaCompute, current: CacheCleanup, require_owner_empty: bool) void {
         @import("plan_frame.zig").deinit(self);
         if (self.rms_q8_ring.ptr != 0) releaseDeviceBuffer(self, &self.rms_q8_ring);
+        if (self.activation_mul_q8_mirror.ptr != 0) releaseDeviceBuffer(self, &self.activation_mul_q8_mirror);
         var step_weights = self.gated_delta_step_weights.valueIterator();
         while (step_weights.next()) |weight| releaseDeviceBuffer(self, weight);
         self.gated_delta_step_weights.deinit(self.allocator);
@@ -21179,6 +21185,18 @@ fn borrowRmsQ8Mirror(self: ?*const CudaCompute, tensor: *const CudaTensor, rows:
     }
 }
 
+/// Like `borrowRmsQ8Mirror`, for a mirror the generic
+/// `antfly_quantize_gated_f32_q8_1_rows` kernel wrote (any 32-aligned width,
+/// not just the fused RMS producer's fixed widths): a single retained slot,
+/// so `q8_1_mirror_generation` stays 0 and skips the RMS ring check.
+fn borrowGenericQ8Mirror(tensor: *const CudaTensor, rows: usize, in_dim: usize) ?buffer_mod.DeviceBuffer {
+    if (rows != 1 or in_dim % 32 != 0 or tensor.elem_count != in_dim or
+        tensor.buffer.len < in_dim * @sizeOf(f32) or tensor.dtype != .f32 or tensor.quant_type != null) return null;
+    if (!tensor.q8_1_mirror_valid or tensor.q8_1_mirror.ptr == 0 or tensor.q8_1_mirror.len < in_dim / 32 * 36 or
+        tensor.q8_1_mirror_generation != 0) return null;
+    return tensor.q8_1_mirror;
+}
+
 fn invalidateRmsQ8Mirror(tensor: *CudaTensor) void {
     tensor.q8_1_mirror_valid = false;
     tensor.gliner_norm_generation = null;
@@ -21326,6 +21344,33 @@ test "CUDA RMS Q8 mirror views follow owner validity and preserve allocation acc
     const borrowed = borrowedSlotTensor(&owner);
     try std.testing.expectEqual(@as(u64, 0), borrowed.q8_1_mirror.ptr);
     try std.testing.expect(!borrowed.owns_q8_1_mirror and !borrowed.q8_1_mirror_valid);
+}
+
+test "CUDA generic Q8 mirror accepts any 32-aligned width but defers ring-owned generations" {
+    // 3072 (a Qwen3 FFN intermediate size) is outside rmsQ8MirrorWidth's
+    // fixed list, so only the generic quantize-gated-rows producer (not the
+    // fused RMS producer) can serve this width.
+    var shape = [_]i64{ 1, 3072 };
+    var tensor = CudaTensor{
+        .buffer = .{ .ptr = 0x30000, .len = 3072 * @sizeOf(f32) },
+        .dtype = .f32,
+        .shape = &shape,
+        .elem_count = 3072,
+        .q8_1_mirror = .{ .ptr = 0x40000, .len = (3072 / 32) * 36 },
+        .q8_1_mirror_valid = true,
+        .q8_1_mirror_generation = 0,
+    };
+    try std.testing.expectEqual(tensor.q8_1_mirror.ptr, borrowGenericQ8Mirror(&tensor, 1, 3072).?.ptr);
+    try std.testing.expect(borrowGenericQ8Mirror(&tensor, 2, 3072) == null);
+    try std.testing.expect(borrowGenericQ8Mirror(&tensor, 1, 3071) == null);
+    try std.testing.expect(borrowRmsQ8Mirror(null, &tensor, 1, 3072) == null);
+    // A ring-owned mirror (nonzero generation) is the fused RMS producer's;
+    // the generic borrow must not reinterpret it without ring validation.
+    tensor.q8_1_mirror_generation = 7;
+    try std.testing.expect(borrowGenericQ8Mirror(&tensor, 1, 3072) == null);
+    tensor.q8_1_mirror_generation = 0;
+    tensor.q8_1_mirror_valid = false;
+    try std.testing.expect(borrowGenericQ8Mirror(&tensor, 1, 3072) == null);
 }
 
 fn sourceReductionThreadsPerSm(ctx: *const context_mod.CudaContext) !u32 {
@@ -29755,7 +29800,7 @@ fn kQuantQ8_1Available(self: *const CudaCompute, rows: usize, in_dim: usize) boo
 fn launchKQuantQ8_1Row(self: *CudaCompute, q6: bool, dst: buffer_mod.DeviceBuffer, input_tensor: *const CudaTensor, weight: buffer_mod.DeviceBuffer, in_dim: usize, out_dim: usize) !bool {
     if (in_dim % 256 != 0 or !cudaKQuantQ8_1Enabled() or self.kernels.q4_k_q8_1_gemv == null) return false;
     const input = input_tensor.buffer;
-    if (borrowRmsQ8Mirror(self, input_tensor, 1, in_dim)) |mirror| {
+    if (borrowRmsQ8Mirror(self, input_tensor, 1, in_dim) orelse borrowGenericQ8Mirror(input_tensor, 1, in_dim)) |mirror| {
         self.kernels.launchKQuantQ8_1Gemv(&self.ctx, q6, dst, mirror, weight, .{}, 1, 0, in_dim, out_dim, out_dim, 0, 1) catch |err| switch (err) {
             error.CudaKernelUnavailable, error.InvalidCudaState => return false,
             else => return err,
@@ -30360,6 +30405,39 @@ fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsReque
     return output.intoTensor();
 }
 
+/// A one-row SwiGLU output that also carries a q8_1 copy lets the next
+/// single-row Q4_K/Q6_K linear (FFN down; `linearNoBiasForQ4Route`'s
+/// no-mirror branch) take `antfly_q4_k_q8_1_gemv`/`antfly_q6_k_q8_1_gemv`
+/// instead of the F32 tile4 kernel, at the cost of one extra quantize launch
+/// (`antfly_quantize_gated_f32_q8_1_rows`). Default on;
+/// ANTFLY_INFERENCE_CUDA_ACTIVATION_MULTIPLY_Q8_1=0 keeps the separate
+/// activation-multiply with no mirror.
+fn cudaActivationMultiplyQ8MirrorEnabled() bool {
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_ACTIVATION_MULTIPLY_Q8_1", true);
+}
+
+fn tryActivationMultiplyQ8Mirror(self: *CudaCompute, tensor: *CudaTensor, gate: buffer_mod.DeviceBuffer, up: buffer_mod.DeviceBuffer, in_dim: usize, activation: u32) void {
+    if (!cudaActivationMultiplyQ8MirrorEnabled() or in_dim % 32 != 0 or self.kernels.quantize_gated_f32_q8_1_rows == null or
+        self.activation_mul_q8_mirror_unavailable) return;
+    const bytes = (in_dim / 32) * 36;
+    if (self.activation_mul_q8_mirror.len < bytes) {
+        if (self.activation_mul_q8_mirror.ptr != 0) releaseDeviceBuffer(self, &self.activation_mul_q8_mirror);
+        self.activation_mul_q8_mirror = allocRetainedDeviceBuffer(self, bytes) catch |err| switch (err) {
+            error.CudaGraphCaptureUnsafeTempAlloc => {
+                self.activation_mul_q8_mirror_unavailable = true;
+                return;
+            },
+            else => return,
+        };
+    }
+    const mirror = self.activation_mul_q8_mirror.borrowRange(0, bytes) catch return;
+    self.kernels.launchQuantizeGatedF32Q8_1Rows(&self.ctx, mirror, gate, up, 1, in_dim, @intCast(activation)) catch return;
+    tensor.q8_1_mirror = mirror;
+    tensor.q8_1_mirror_valid = true;
+    tensor.q8_1_mirror_generation = 0;
+    tensor.owns_q8_1_mirror = false;
+}
+
 fn activationMultiply(ctx: *anyopaque, gate: CT, up: CT, activation: ops.DecoderRuntimeActivationKind) anyerror!?CT {
     // The fused kernel only implements activation IDs 0..5. Let callers use
     // resident exact GELU plus multiplication instead of treating ID 17 as ReLU².
@@ -30379,7 +30457,9 @@ fn activationMultiply(ctx: *anyopaque, gate: CT, up: CT, activation: ops.Decoder
     try self.kernels.launchActivationMultiplyF32(&self.ctx, output.buffer, gate_tensor.buffer, up_tensor.buffer, gate_tensor.elem_count, @backingInt(activation));
     self.stats.launch_elementwise += 1;
     self.stats.activation_multiply_fused += 1;
-    return output.intoTensor();
+    const result = output.intoTensor();
+    if (act_rows == 1) tryActivationMultiplyQ8Mirror(self, tensorFromCt(result), gate_tensor.buffer, up_tensor.buffer, gate_tensor.elem_count, @backingInt(activation));
+    return result;
 }
 
 fn activationMultiplySliceLastDim(ctx: *anyopaque, gate: CT, source: CT, start: usize, stop: usize, activation: ops.DecoderRuntimeActivationKind) anyerror!?CT {
