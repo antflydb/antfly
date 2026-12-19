@@ -720,6 +720,34 @@ retain their original classification. The observer treats availability
 errors as gaps, never as successful checks or proof of a physical outage.
 The deployment operator controls the fault and verifies placement.
 
+### Leader routing and resumable recovery
+
+At [`ba532fb251`](https://github.com/antflydb/antfly/commit/ba532fb2519762c53e557a8f5a85b5c920d52fff),
+four fresh loopback clusters each lost the metadata leader and document
+leader together after all three ingress endpoints had passed both probes.
+The largest observed interval between successful read and denial pairs
+on a surviving endpoint was 6.19 seconds. All three endpoints passed both
+probes again within 1.40 seconds of the restart signal on each run.
+The fixture used a 45-second maximum peer gap and a 100-second overall
+timeout. These observations include polling and scheduling delays.
+
+The restore replay uses the production checkpoint validator across 120
+orderings of a page submission, duplicate submission, replaced grant,
+intervening write and conflicting archive. The live Go probe exports 130
+documents, applies a worker transform, updates 129 documents in a split
+commit, deletes one document and inserts another. It discards the local
+offset after the first restore page. A different archive is rejected.
+Resumption inserts the remaining 129 rows, verifies duplicate delivery
+and compares every restored document against the incremental archive.
+
+All 14 local end-to-end cases passed with Wasmtime, pgwire and the Go
+SDK enabled. The capacity fixture in that suite used 100 tenants. The
+five mounted SQL cases passed, including the filtered-source migration
+denial and live upstream revocation during delivery. With 10,000
+contributions the SDK withdrew 257 in 2.92 seconds. Exact search over
+10,000 contributions from 100 live records took 4.24 seconds before
+the ACL and record revision changes and 3.71 seconds after them.
+
 ## Design references
 
 - [PostgreSQL row security](https://www.postgresql.org/docs/current/ddl-rowsecurity.html)
