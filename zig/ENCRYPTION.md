@@ -6228,9 +6228,17 @@ and its dependency report, and reverse impact reported incomplete results.
 The graph case checked direct inputs. [Context source authorization tests](e2e/antfly/test_context_sources_auth.py)
 
 Cohort portable backups can carry output-bound artifact lineage as
-passive records. This requires AFB reader 12. Managed restore processes
-those records in bounded pages after artifact, audience and primary row
-import. It requires data Raft protocol 114 and standby journal reader 57.
+passive records. This requires AFB reader 12. Before replaying primary
+rows, managed restore checks the sources in those records against the
+archive’s recorded memberships. This bounded pass uses the artifact
+cursor and includes producers absent from both catalogs. It can restrict
+access even when the plan has no destination mapping. Independent import
+also checks each lineage batch before discarding the records. A membership
+from an earlier archive cannot satisfy the current archive’s requirements.
+
+After artifact, audience and primary row import, managed restore processes
+eligible records in bounded pages to rebuild lineage. This requires data
+Raft protocol 114 and standby journal reader 57.
 The ordered journal retains the Raft receipt for both the audience and
 lineage pages.
 The verified cohort plan rebinds eligible stored source declarations by
@@ -6352,8 +6360,8 @@ the normal archive and destination identity checks. The unresolved
 entry survives later publications. Coordinate metadata
 protocol 282, data Raft protocol 104 and standby mutation format 35
 before starting these restores. Rebuilding and qualifying derived data
-from older archives remains open when both catalogs and all retained
-dependency records omit a producer, or when source evidence for an
+from older archives remains open when both catalogs, retained dependency
+records and archived lineage omit a producer, or when evidence for an
 earlier version was pruned before audience recording began.
 
 Ordered publication promotes the durable dependency intent for a

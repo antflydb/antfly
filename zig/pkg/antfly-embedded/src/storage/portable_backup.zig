@@ -4078,10 +4078,10 @@ fn validateAndImportPortableStagingAfterHeader(
             .chunk_batch => if (opts.import_derived_indexes) try importMappedArtifactBatch(alloc, store, block.payload, .chunk_batch),
             .artifact_batch => if (opts.import_derived_indexes) try importMappedArtifactBatch(alloc, store, block.payload, .artifact_batch),
             .artifact_lineage_batch => {
-                // An independent restore has no admitted destination map.
-                // Validation can read the archive, but no staged proof is
-                // installed by this path.
+                // Independent restore can use lineage to restrict access,
+                // never to grant it or install a live publication.
                 try validateArchivedLineageBatch(alloc, block.payload, &archive);
+                if (opts.cohort == null) try fenceArchivedLineageBatch(alloc, store, block.payload, archive.audience_archive_scope orelse return error.InvalidBackupManifest, opts.cancellation);
             },
             .resolution_batch => if (opts.import_derived_indexes) try importMappedArtifactBatch(alloc, store, block.payload, .resolution_batch),
             .embedding_batch => if (opts.import_derived_indexes) try importVectorBatch(.embedding_batch, alloc, store, block.payload, opts.embedding_source_fields),
@@ -4257,11 +4257,6 @@ pub fn fenceHistoricalContextAudiences(
 }
 
 pub fn fenceObservedContextAudiences(alloc: Allocator, store: *DocStore, producers: *context_dependency.RestoredProducers, cancellation: @import("antfly_cancellation").CancellationToken) !void {
-    if (producers.expected.count() != 0) {
-        var read = try store.beginReadTxn();
-        defer read.abort();
-        try producers.checkHistory(&read);
-    }
     try fenceRestoredAudiences(alloc, store, producers.names.keys(), producers, cancellation);
 }
 
@@ -4273,7 +4268,7 @@ pub fn fenceMissingRestoredContextAudiences(alloc: Allocator, store: *DocStore, 
     return fenceRestoredAudiences(alloc, store, declared, null, cancellation);
 }
 
-fn fenceRestoredAudiences(alloc: Allocator, store: *DocStore, declared: []const []const u8, observed: ?*const context_dependency.RestoredProducers, cancellation: @import("antfly_cancellation").CancellationToken) !void {
+fn fenceRestoredAudiences(alloc: Allocator, store: *DocStore, declared: []const []const u8, observed: ?*context_dependency.RestoredProducers, cancellation: @import("antfly_cancellation").CancellationToken) !void {
     const stored = stored: {
         var read = try store.beginReadTxn();
         defer read.abort();
@@ -4297,8 +4292,19 @@ fn fenceRestoredAudiences(alloc: Allocator, store: *DocStore, declared: []const 
         const first = try cursor.seekAtOrAfter(&.{internal_keys.user_namespace}) orelse return;
         if (first.key.len == 0 or first.key[0] != internal_keys.user_namespace) return;
     }
+    try writeMissingAudiences(alloc, store, names.keys(), observed, cancellation);
+}
+
+fn writeMissingAudiences(alloc: Allocator, store: *DocStore, names: []const []const u8, observed: ?*context_dependency.RestoredProducers, cancellation: @import("antfly_cancellation").CancellationToken) !void {
+    if (observed) |producers| {
+        if (producers.expected.count() != 0) {
+            var read = try store.beginReadTxn();
+            defer read.abort();
+            try producers.checkHistory(&read);
+        }
+    }
     // Limit each primary transaction to 16 MiB even at the largest key size.
-    var pages = std.mem.window([]const u8, names.keys(), 16, 16);
+    var pages = std.mem.window([]const u8, names, 16, 16);
     while (pages.next()) |page| {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
@@ -5070,6 +5076,26 @@ fn validateArchivedLineageBatch(alloc: Allocator, payload: []const u8, archive: 
     while (try reader.next()) |entry| try context_dependency.validateArchivedLineageEntry(alloc, entry.key, entry.value);
 }
 
+/// AFB2 metadata precedes row replay. Inspect each validated lineage block
+/// before discarding it, even for producers absent from the stored catalog.
+/// A missing source is never inferred from a different archive generation.
+fn fenceArchivedLineageBatch(alloc: Allocator, store: *DocStore, payload: []const u8, digest: [32]u8, cancellation: @import("antfly_cancellation").CancellationToken) !void {
+    var reader = try archivedLineageReader(payload);
+    var observed: context_dependency.RestoredProducers = .{};
+    defer observed.deinit(alloc);
+    while (try reader.next()) |entry| {
+        try cancellation.check();
+        if (!try observed.observeArchived(alloc, entry.key)) {
+            try writeMissingAudiences(alloc, store, observed.names.keys(), &observed, cancellation);
+            observed.deinit(alloc);
+            observed = .{};
+            if (!try observed.observeArchived(alloc, entry.key)) return error.TransactionTooLarge;
+        }
+        try observed.recordHistory(alloc, entry.value, .{ .archive = digest });
+    }
+    try writeMissingAudiences(alloc, store, observed.names.keys(), &observed, cancellation);
+}
+
 fn validateSourceArtifactBatch(alloc: Allocator, payload: []const u8, archive: *PortableArchiveValidation, store: ?*DocStore) !void {
     if (archive.source_copy == null or !archive.saw_source_copy) return error.SourceCopyRestoreUnsupported;
     var reader = try @import("db/source_artifact_batch.zig").Reader.init(payload);
@@ -5226,6 +5252,31 @@ test "portable lineage blocks require reader support and decode to passive archi
     try std.testing.expectEqualStrings(manifest, entries[0].value);
     try std.testing.expect(isPortableStoreKey(entries[0].key));
     try std.testing.expect(!internal_keys.isRestoreArtifactKey(entries[0].key));
+
+    // Only the matching manifest scope supplies membership evidence. Lineage
+    // stays passive even if the original source is covered.
+    const raw = context_dependency.publication_audience_prefix ++ "summary\x00\x00srv:10";
+    const marker = context_dependency.publication_audience_prefix ++ "summary\x00\x00" ++ context_dependency.missing_restored_audience;
+    for ([_]u8{ 0, 1, 2 }) |generation| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var store = try openTestStore(alloc, &tmp);
+        defer store.close();
+        if (generation != 0) {
+            const membership = try context_dependency.rebindPublicationAudienceToArchive(alloc, raw, @splat(generation));
+            defer alloc.free(membership);
+            try store.put(membership, "");
+        }
+        try fenceArchivedLineageBatch(alloc, &store, payload, @splat(1), .none);
+        try std.testing.expectError(error.NotFound, store.get(alloc, key));
+        if (generation == 1) {
+            try std.testing.expectError(error.NotFound, store.get(alloc, marker));
+        } else {
+            const value = try store.get(alloc, marker);
+            defer alloc.free(value);
+            try std.testing.expectEqualStrings("", value);
+        }
+    }
 }
 
 test "portable merge source copy preserves recorded context audiences" {

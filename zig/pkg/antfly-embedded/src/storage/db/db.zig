@@ -53654,7 +53654,8 @@ pub const DB = struct {
             const continuation = if (projections) &next.projection_cursor else &next.artifact_cursor;
             const audience = @import("enrichment/context_dependency_store.zig");
             const audience_prefix = &audience.publication_audience_prefix;
-            // This synthetic band sorts after both physical artifact bands.
+            const archived_prefix = &audience.archived_lineage_prefix;
+            // The catalog audit sorts after user, membership and lineage keys.
             // Inspect only declared producer names, never the corpus again.
             const audit_prefix = "\xffrestore-context:";
             const first_artifact_page = !projections and continuation.*.len == 0;
@@ -53718,7 +53719,12 @@ pub const DB = struct {
                 } } } };
             }
             const audience_pass = !projections and std.mem.startsWith(u8, continuation.*, audience_prefix);
-            var archive_scope = if (audience_pass) try @import("../portable_backup.zig").restoredAudienceArchiveScope(owned, source.core.store, scope.digest()) else null;
+            // Archived manifests can name a missing source even when neither
+            // catalog still names the producer. Check before replaying rows,
+            // independently of eligibility to rebuild output-bound lineage.
+            const archived_pass = !projections and std.mem.startsWith(u8, continuation.*, archived_prefix);
+            const active_prefix: []const u8 = if (audience_pass) audience_prefix else if (archived_pass) archived_prefix else &.{internal_keys.user_namespace};
+            var archive_scope = if (audience_pass or archived_pass) try portable_backup.restoredAudienceArchiveScope(owned, source.core.store, scope.digest()) else null;
             // Skipped records retain only one continuation and one record's
             // scratch data, never one allocation per scan step in the page.
             var continuation_buffer: std.ArrayList(u8) = .empty;
@@ -53727,14 +53733,14 @@ pub const DB = struct {
             defer record_arena.deinit();
             var artifact_entry = try artifacts_cursor.seekAtOrAfter(if (continuation.*.len == 0) &.{internal_keys.user_namespace} else continuation.*);
             if (artifact_entry) |row| if (std.mem.eql(u8, row.key, continuation.*) and
-                !(audience_pass and continuation.*.len == audience_prefix.len))
+                !((audience_pass or archived_pass) and continuation.*.len == active_prefix.len))
             {
                 artifact_entry = try artifacts_cursor.next();
             };
             var artifacts: std.ArrayList(staging.Artifact) = .empty;
             var artifact_bytes: usize = 0;
             var examined_artifacts: usize = 0;
-            var checked_archive_scope = audience_pass;
+            var checked_archive_scope = audience_pass or archived_pass;
             var observed: audience.RestoredProducers = .{};
             defer observed.deinit(alloc);
             var emitted_fence = false;
@@ -53748,7 +53754,7 @@ pub const DB = struct {
                 _ = record_arena.reset(.retain_capacity);
                 const scratch = record_arena.allocator();
                 if (cancellation.isCancelled()) return error.Canceled;
-                if (if (audience_pass) !std.mem.startsWith(u8, row.key, audience_prefix) else row.key.len == 0 or row.key[0] != internal_keys.user_namespace) {
+                if (!std.mem.startsWith(u8, row.key, active_prefix)) {
                     artifact_entry = null;
                     break;
                 }
@@ -53825,12 +53831,22 @@ pub const DB = struct {
                     // distinct name once per page without disturbing the scan.
                     // On overflow leave the dependency key for the next page.
                     const before = observed.names.count();
-                    if (!try observed.observe(alloc, row.key)) break;
+                    const consumed = if (archived_pass)
+                        try observed.observeArchived(alloc, row.key)
+                    else
+                        try observed.observe(alloc, row.key);
+                    if (!consumed) break;
                     if (observed.history != null and !checked_archive_scope) {
                         archive_scope = try portable_backup.restoredAudienceArchiveScope(owned, source.core.store, scope.digest());
                         checked_archive_scope = true;
                     }
-                    try observed.recordHistory(alloc, row.value, if (archive_scope) |digest| .{ .archive = digest } else .original);
+                    if (archived_pass and archive_scope == null) {
+                        // Passive archive evidence has no local identity.
+                        // Raw IDs in a different cut cannot qualify it.
+                        observed.names.values()[observed.history.?] = true;
+                    } else {
+                        try observed.recordHistory(alloc, row.value, if (archive_scope) |digest| .{ .archive = digest } else .original);
+                    }
                     if (try observed.observeFenceAlloc(scratch, &read, before)) |key| {
                         if (artifacts.items.len != 0 and artifact_bytes + key.len > staging.snapshot_page_target_bytes) break;
                         try artifacts.append(owned, .{ .key = try owned.dupe(u8, key), .value = "" });
@@ -53858,9 +53874,13 @@ pub const DB = struct {
                 }
                 artifacts.shrinkRetainingCapacity(unique);
             }
-            const source_has_audience = if (!projections and !audience_pass and (first_artifact_page or artifact_entry == null)) has: {
+            const source_has_audience = if (!projections and !audience_pass and !archived_pass and (first_artifact_page or artifact_entry == null)) has: {
                 const first = try artifacts_cursor.seekAtOrAfter(audience_prefix);
                 break :has first != null and std.mem.startsWith(u8, first.?.key, audience_prefix);
+            } else false;
+            const check_archived = if (!projections and !archived_pass and !source_has_audience and artifact_entry == null) has: {
+                const first = try artifacts_cursor.seekAtOrAfter(archived_prefix);
+                break :has first != null and std.mem.startsWith(u8, first.?.key, archived_prefix);
             } else false;
             if (artifact_entry == null) {
                 if (!projections and !first_artifact_page and !has_context_producers) {
@@ -53880,6 +53900,8 @@ pub const DB = struct {
                     next.phase = .imported;
                 } else if (source_has_audience) {
                     continuation.* = audience_prefix;
+                } else if (check_archived) {
+                    continuation.* = archived_prefix;
                 } else if (has_context_producers) {
                     continuation.* = audit_prefix;
                 } else next.artifacts_complete = true;
@@ -53894,9 +53916,9 @@ pub const DB = struct {
                 .scope = scope.digest(),
                 .timestamps = &.{},
                 .artifact_page = !projections,
-                .artifact_audience_page = emitted_fence or audience_pass or source_has_audience,
+                .artifact_audience_page = emitted_fence or audience_pass or source_has_audience or archived_pass or check_archived,
                 .artifact_owner_audience_page = audience_pass or source_has_audience,
-                .artifact_missing_audience_page = emitted_fence or (!projections and has_context_producers and (first_artifact_page or std.mem.eql(u8, continuation.*, audit_prefix))),
+                .artifact_missing_audience_page = emitted_fence or archived_pass or check_archived or (!projections and has_context_producers and (first_artifact_page or std.mem.eql(u8, continuation.*, audit_prefix))),
                 .projection_page = projections,
                 .artifacts = artifacts.items,
             } } } };
@@ -182655,6 +182677,15 @@ test "db restore staged pages preserve publication audiences across bounded page
         }
         try source.core.store.put(archived_key, manifest);
         try source.core.store.put(tampered_key, manifest);
+        // Only the archived manifest survived for these producers.
+        for ([_][]const u8{ "orphan", "archive_partial" }) |name| {
+            const key = try audience.archivedLineageKeyAlloc(a, "doc", name);
+            defer a.free(key);
+            try source.core.store.put(key, manifest);
+        }
+        const archived_partial = try audience.rebindPublicationAudienceToArchive(a, audience.publication_audience_prefix ++ "archive_partial\x00\x00srv:7", scope.source_artifact_digest);
+        defer a.free(archived_partial);
+        try source.core.store.put(archived_partial, "");
 
         // The owner has complete evidence. The other two producers left
         // both catalogs with missing or partial membership records.
@@ -182698,6 +182729,32 @@ test "db restore staged pages preserve publication audiences across bounded page
     readonly.open_mode = .query_readonly;
     var source = try DB.open(a, source_dir.path(), readonly);
     defer source.close();
+    {
+        // An independent plan has no access to this decoder's verified cut.
+        // The original owner ID exists in raw form but cannot qualify passive
+        // archive evidence. Check the marker before applying the first row.
+        var independent_dir = try TestDirectory.init("audience-independent-target");
+        defer independent_dir.cleanup();
+        var independent = try DB.open(a, independent_dir.path(), target_options);
+        defer independent.close();
+        var detached = scope;
+        detached.audience_bindings = &.{};
+        detached.plan_id = @splat(6);
+        try independent.reserveRestoreStaging(a, detached.plan_id, detached.plan_digest, detached.target_namespace);
+        try independent.beginRestoreStaging(a, detached);
+        for (0..40) |_| {
+            var page = try independent.prepareRestoreStagingPage(a, detached, &source, 1, .none);
+            defer page.deinit();
+            const request = page.batch orelse return error.TestUnexpectedResult;
+            if (request.writes.len != 0) {
+                const marker = try independent.core.store.get(a, audience.publication_audience_prefix ++ "own\x00\x00" ++ audience.missing_restored_audience);
+                defer a.free(marker);
+                try std.testing.expectEqualStrings("", marker);
+                break;
+            }
+            try independent.batch(request);
+        } else return error.TestUnexpectedResult;
+    }
     var target = try DB.open(a, target_dir.path(), target_options);
     defer target.close();
     for ([_][]const u8{ "legacy", "legacy_second", "own", "tampered" }) |name| {
@@ -182716,6 +182773,7 @@ test "db restore staged pages preserve publication audiences across bounded page
     var audience_pages: usize = 0;
     var policy_pages: usize = 0;
     var lineage_pages: usize = 0;
+    var rebuilt_entries: usize = 0;
     for (0..40) |i| {
         var prepared = try target.prepareRestoreStagingPage(a, scope, &source, 1, .none);
         defer prepared.deinit();
@@ -182748,6 +182806,7 @@ test "db restore staged pages preserve publication audiences across bounded page
         }
         if (decoded.req.restore_staging.?.carriesArtifactLineage()) {
             lineage_pages += 1;
+            rebuilt_entries += decoded.req.restore_staging.?.import_page.artifacts.len;
             const bytes = try replication_effects_mod.encodeBatchMutationRequestAlloc(a, decoded.req);
             defer a.free(bytes);
             var record = begin_record;
@@ -182765,7 +182824,8 @@ test "db restore staged pages preserve publication audiences across bounded page
     } else return error.TestUnexpectedResult;
     try std.testing.expect(audience_pages >= 3);
     try std.testing.expect(policy_pages >= 3);
-    try std.testing.expectEqual(@as(usize, 2), lineage_pages);
+    try std.testing.expectEqual(@as(usize, 4), lineage_pages);
+    try std.testing.expectEqual(@as(usize, 2), rebuilt_entries);
     try std.testing.expectError(error.NotFound, target.core.store.get(a, archived_key));
     try std.testing.expectError(error.NotFound, target.core.store.get(a, tampered_key));
     var restored = (try target.readContextArtifactPublication(a, "doc", "own")) orelse return error.TestUnexpectedResult;
@@ -182788,9 +182848,13 @@ test "db restore staged pages preserve publication audiences across bounded page
     try target.core.store.put(audience.publication_audience_prefix ++ "legacy\x00\x00srv:20", "");
     try target.core.store.put(audience.publication_audience_prefix ++ "retired\x00\x00srv:20", "");
     try target.core.store.put(audience.publication_audience_prefix ++ "partial\x00\x00srv:20", "");
+    try target.core.store.put(audience.publication_audience_prefix ++ "orphan\x00\x00srv:20", "");
+    try target.core.store.put(audience.publication_audience_prefix ++ "archive_partial\x00\x00srv:20", "");
     var snapshot = try target.core.store.beginReadTxn();
     defer snapshot.abort();
     var source_reader: audience.TxnReader(@TypeOf(snapshot)) = .{ .txn = &snapshot };
+    try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"orphan"}, &.{"srv:20"}));
+    try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"archive_partial"}, &.{ "srv:20", "srv:30" }));
     try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"partial"}, &.{ "srv:20", "srv:30" }));
     try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"retired"}, &.{"srv:20"}));
     try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"summary"}, &.{ "srv:20", "srv:7" }));

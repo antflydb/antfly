@@ -2842,15 +2842,30 @@ pub const RestoredProducers = struct {
         const escaped = std.mem.indexOfScalar(u8, body, 0) != null;
         const name = if (escaped) (try decodeComponentAlloc(alloc, key, start) orelse return error.InvalidDependencyState).bytes else body;
         defer if (escaped) alloc.free(name);
+        return self.observeName(alloc, name, suffix != 0);
+    }
+
+    /// Portable decoders retain output-bound manifests in a separate
+    /// namespace. A declaration is unnecessary to establish restrictions.
+    pub fn observeArchived(self: *RestoredProducers, alloc: Allocator, key: []const u8) !bool {
+        self.history = null;
+        if (self.name_bytes > self.page_bytes) return false;
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const archived = try parseArchivedLineageKey(scratch.allocator(), key);
+        return self.observeName(alloc, archived.artifact, true);
+    }
+
+    fn observeName(self: *RestoredProducers, alloc: Allocator, name: []const u8, has_history: bool) !bool {
         if (self.names.getIndex(name)) |index| {
-            if (suffix != 0) self.history = index;
+            if (has_history) self.history = index;
             return true;
         }
         if (self.names.count() != 0 and self.name_bytes + name.len + 64 > self.page_bytes) return false;
         const owned = try alloc.dupe(u8, name);
         errdefer alloc.free(owned);
         try self.names.putNoClobber(alloc, owned, false);
-        if (suffix != 0) self.history = self.names.count() - 1;
+        if (has_history) self.history = self.names.count() - 1;
         self.name_bytes += owned.len + 64;
         return true;
     }
