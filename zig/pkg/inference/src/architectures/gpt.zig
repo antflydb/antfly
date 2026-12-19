@@ -17574,3 +17574,114 @@ test "gated delta step carries conv and recurrent state across chunks exactly" {
     try Run.chunks(&cb, a, &.{ 5, 1, 1, 1 }, inputs, &stepped);
     try std.testing.expectEqualSlices(f32, &whole, &stepped);
 }
+
+test "gated delta step with tiled heads and sigmoid gate carries state across chunks exactly" {
+    // Qwen4's recurrent layers use head_map=.tiled (value head h reads key
+    // head h % key_heads, so value_heads is a multiple of key_heads, unlike
+    // the .grouped default) and gate=.sigmoid (not .silu). Neither is
+    // exercised by the test above; repeat its exact chunking-equivalence
+    // check under Qwen4's actual configuration before qwen4_ops.zig's
+    // multi-row prefill relies on it.
+    const a = std.testing.allocator;
+    var store = native_compute_mod.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    defer deinitDenseTestWeightStore(a, &store);
+    var compute = native_compute_mod.NativeCompute.init(a, &store, null);
+    defer compute.deinit();
+    const cb = ComputeBackend{ .ptr = &compute, .vtable = &native_compute_mod.vtable_impl };
+    const kh = 4;
+    const vh = 8;
+    const dk = 8;
+    const dv = 8;
+    const kernel = 4;
+    const rows = 8;
+    const conv_dim = kh * dk * 2 + vh * dv;
+    const value_dim = vh * dv;
+    var prng = std.Random.DefaultPrng.init(0x9a7ed2026);
+    const random = prng.random();
+    const fill = struct {
+        fn f(r: std.Random, buf: []f32, scale: f32) void {
+            for (buf) |*v| v.* = (r.float(f32) * 2 - 1) * scale;
+        }
+    }.f;
+    var mixed: [rows * conv_dim]f32 = undefined;
+    var z: [rows * value_dim]f32 = undefined;
+    var beta: [rows * vh]f32 = undefined;
+    var a_proj: [rows * vh]f32 = undefined;
+    var conv_w: [conv_dim * kernel]f32 = undefined;
+    var a_log: [vh]f32 = undefined;
+    var dt_bias: [vh]f32 = undefined;
+    var norm_w: [dv]f32 = undefined;
+    fill(random, &mixed, 1);
+    fill(random, &z, 1);
+    fill(random, &beta, 1);
+    fill(random, &a_proj, 1);
+    fill(random, &conv_w, 0.5);
+    fill(random, &a_log, 0.5);
+    fill(random, &dt_bias, 0.5);
+    fill(random, &norm_w, 1);
+    const Run = struct {
+        fn chunks(backend: *const ComputeBackend, allocator: std.mem.Allocator, sizes: []const usize, inputs: anytype, out: []f32) !void {
+            const zero_conv = @as([conv_dim * kernel]f32, @splat(0));
+            const zero_rec = @as([vh * dk * dv]f32, @splat(0));
+            const conv_states = [_]CT{ try backend.fromFloat32Shape(&zero_conv, &.{ conv_dim, kernel }), try backend.fromFloat32Shape(&zero_conv, &.{ conv_dim, kernel }) };
+            defer for (conv_states) |state| backend.free(state);
+            const rec_states = [_]CT{ try backend.fromFloat32Shape(&zero_rec, &.{ vh, dk * dv }), try backend.fromFloat32Shape(&zero_rec, &.{ vh, dk * dv }) };
+            defer for (rec_states) |state| backend.free(state);
+            var parity: usize = 0;
+            const conv_weight = try backend.fromFloat32Shape(inputs.conv_w, &.{ conv_dim, kernel });
+            defer backend.free(conv_weight);
+            const a_log_t = try backend.fromFloat32Shape(inputs.a_log, &.{vh});
+            defer backend.free(a_log_t);
+            const dt_t = try backend.fromFloat32Shape(inputs.dt_bias, &.{vh});
+            defer backend.free(dt_t);
+            const norm_t = try backend.fromFloat32Shape(inputs.norm_w, &.{dv});
+            defer backend.free(norm_t);
+            var at: usize = 0;
+            for (sizes) |n| {
+                const mixed_t = try backend.fromFloat32Shape(inputs.mixed[at * conv_dim ..][0 .. n * conv_dim], &.{ @intCast(n), conv_dim });
+                defer backend.free(mixed_t);
+                const z_t = try backend.fromFloat32Shape(inputs.z[at * value_dim ..][0 .. n * value_dim], &.{ @intCast(n), value_dim });
+                defer backend.free(z_t);
+                const beta_t = try backend.fromFloat32Shape(inputs.beta[at * vh ..][0 .. n * vh], &.{ @intCast(n), vh });
+                defer backend.free(beta_t);
+                const a_t = try backend.fromFloat32Shape(inputs.a_proj[at * vh ..][0 .. n * vh], &.{ @intCast(n), vh });
+                defer backend.free(a_t);
+                const core = (try backend.gatedDeltaStep(&.{
+                    .mixed = mixed_t,
+                    .z = z_t,
+                    .beta = beta_t,
+                    .a = a_t,
+                    .conv_weight = conv_weight,
+                    .a_log = a_log_t,
+                    .dt_bias = dt_t,
+                    .norm_weight = norm_t,
+                    .conv_in = conv_states[parity],
+                    .conv_out = conv_states[1 - parity],
+                    .recurrent_in = rec_states[parity],
+                    .recurrent_out = rec_states[1 - parity],
+                    .rows = n,
+                    .key_heads = kh,
+                    .value_heads = vh,
+                    .key_head_dim = dk,
+                    .value_head_dim = dv,
+                    .kernel = kernel,
+                    .eps = 1e-6,
+                    .head_map = .tiled,
+                    .gate = .sigmoid,
+                })) orelse return error.TestUnexpectedResult;
+                defer backend.free(core);
+                const values = try backend.toFloat32(core, allocator);
+                defer allocator.free(values);
+                @memcpy(out[at * value_dim ..][0 .. n * value_dim], values);
+                at += n;
+                parity = 1 - parity;
+            }
+        }
+    };
+    const inputs = .{ .mixed = &mixed, .z = &z, .beta = &beta, .a_proj = &a_proj, .conv_w = &conv_w, .a_log = &a_log, .dt_bias = &dt_bias, .norm_w = &norm_w };
+    var whole: [rows * value_dim]f32 = undefined;
+    var stepped: [rows * value_dim]f32 = undefined;
+    try Run.chunks(&cb, a, &.{rows}, inputs, &whole);
+    try Run.chunks(&cb, a, &.{ 5, 1, 1, 1 }, inputs, &stepped);
+    try std.testing.expectEqualSlices(f32, &whole, &stepped);
+}
