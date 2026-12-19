@@ -47,8 +47,10 @@ pub const Config = struct {
     batch_size: u32 = 8,
     learning_rate: f64 = 0.0001,
     capture_trajectory: bool = false,
+    qat: ?@import("qat.zig").GraphSchedule = null,
 
     fn validate(self: Config) !void {
+        if (self.qat != null and self.method == .qlora) return error.UnsupportedQatRecipe;
         const rate: f32 = @floatCast(self.learning_rate);
         if (self.epochs == 0 or self.batch_size == 0 or !std.math.isFinite(rate) or rate <= 0 or self.output_dir.len == 0) return error.InvalidGlideTrainingConfig;
         if (self.method != .readout and (self.rank == 0 or !std.math.isFinite(self.alpha) or self.alpha <= 0)) return error.InvalidGlideAdapterConfig;
@@ -283,14 +285,21 @@ fn evaluate(head: *const glide.Head, dataset: Dataset) !Metrics {
     return total;
 }
 
-fn update(a: A, cb: *ops.ComputeBackend, trainer: *controller.Trainer, hidden: []const f32, labels: []const Label, head: *const glide.Head, capture: ?[]const u8) !f64 {
+fn update(a: A, cb: *ops.ComputeBackend, trainer: *controller.Trainer, hidden: []const f32, labels: []const Label, head: *const glide.Head, capture: ?[]const u8, simulate: ?@import("qat.zig").Format) !f64 {
     const rows: i32 = @intCast(labels.len);
     const width: i32 = @intCast(head.hidden_size);
     const slot = &trainer.owner.regular_params.items[0];
     const options: i32 = @intCast(slot.weights.len / head.hidden_size);
     const x = try cb.residentTrainingPrimitive(&.{ .upload_f32 = .{ .values = hidden, .shape = &.{ rows, width } } }, .{});
     defer cb.free(x);
-    const logits = try cb.primDotGeneral(x, slot.device.?.weight, &.{ rows, width }, &.{ options, width }, &.{1}, &.{1}, &.{}, &.{});
+    const operand = if (simulate) |format| blk: {
+        const data = try cb.toFloat32(slot.device.?.weight, a);
+        defer a.free(data);
+        try format.simulate(data, .f32, null);
+        break :blk try cb.residentTrainingPrimitive(&.{ .upload_f32 = .{ .values = data, .shape = &.{ options, width } } }, .{});
+    } else slot.device.?.weight;
+    defer if (simulate != null) cb.free(operand);
+    const logits = try cb.primDotGeneral(x, operand, &.{ rows, width }, &.{ options, width }, &.{1}, &.{1}, &.{}, &.{});
     defer cb.free(logits);
     const values = try cb.toFloat32(logits, a);
     defer a.free(values);
@@ -329,9 +338,28 @@ fn update(a: A, cb: *ops.ComputeBackend, trainer: *controller.Trainer, hidden: [
     return m.nll;
 }
 
+fn simulatedReadout(a: A, master: []const f32, format: @import("qat.zig").Format) ![]f32 {
+    const values = try a.dupe(f32, master);
+    errdefer a.free(values);
+    try format.simulate(values, .f32, null);
+    return values;
+}
+
+test "QAT GLiDE readout baseline quantizes all rows without changing the master" {
+    var master: [64]f32 = undefined;
+    for (&master, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) / 37;
+    const original = master;
+    const values = try simulatedReadout(std.testing.allocator, &master, .q8_0);
+    defer std.testing.allocator.free(values);
+    try std.testing.expectEqualSlices(f32, &original, &master);
+    try std.testing.expect(!std.mem.eql(f32, master[0..32], values[0..32]));
+    try std.testing.expect(!std.mem.eql(f32, master[32..], values[32..]));
+}
+
 pub fn run(a: A, io: std.Io, cfg: Config) !void {
     if (!@import("build_options").enable_cuda) return error.CudaNotBuilt;
     try cfg.validate();
+    if (cfg.qat != null and cfg.target == .vision) try @import("glide_vision.zig").preflightQat(a, io, cfg);
     const world = try parallel.World.load();
     if (world.size > 1 and cfg.capture_trajectory) return error.DistributedTrajectoryUnsupported;
     if (cfg.batch_size % world.size != 0) return error.TrainingBatchNotDivisibleByWorldSize;
@@ -348,6 +376,13 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     var group = try parallel.Group.init(world, compute.ctx.stream);
     defer if (group) |*active| active.deinit();
     const collective: ?*parallel.Group = if (group) |*active| active else null;
+    if (collective) |active| {
+        const config = try std.json.Stringify.valueAlloc(a, cfg.qat, .{});
+        defer a.free(config);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(config, &digest, .{});
+        try active.agree(&compute.ctx, digest);
+    }
     const cwd = std.Io.Dir.cwd();
     const tokenizer_path = try std.fs.path.join(a, &.{ cfg.model_dir, "tokenizer.json" });
     defer a.free(tokenizer_path);
@@ -374,12 +409,21 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
 
     if (cfg.method != .readout) return @import("glide_adapters.zig").trainAdapters(a, io, local, collective, &cb, try factory.glideTailShape(session), head, train, eval);
     const features_end = if (trace_timing) platform.time.monotonicNs() else 0;
-    const initial_train = try globalMetrics(collective, &compute.ctx, try evaluate(head, train));
-    const initial_eval = try evaluate(head, eval);
     // With zero weight decay and fresh Adam moments, rows outside every
     // training example's option mask stay bit-identical to the checkpoint.
     // Keep one fixed prefix for the whole job so moment updates for previously
     // active rows still execute when a later batch offers fewer choices.
+    if (cfg.qat) |q| {
+        if (head.hidden_size % q.format.width() != 0) return error.InvalidQatShape;
+        try q.check(cfg.epochs * try std.math.divCeil(usize, train.labels.items.len, local.batch_size));
+    }
+    // Score PTQ and delayed QAT against the same deployment format as the export.
+    const baseline = if (cfg.qat) |q| try simulatedReadout(a, head.readout, q.format) else null;
+    defer if (baseline) |weights| a.free(weights);
+    var initial_head = head.*;
+    if (baseline) |weights| initial_head.readout = weights;
+    const initial_train = try globalMetrics(collective, &compute.ctx, try evaluate(&initial_head, train));
+    const initial_eval = try evaluate(&initial_head, eval);
     const active_options = train.optionCount();
     const active_weights = head.readout[0 .. active_options * head.hidden_size];
     const dims = [_]i32{ @intCast(active_options), @intCast(head.hidden_size) };
@@ -400,7 +444,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
         var i: usize = 0;
         while (i < train.labels.items.len) {
             const end = @min(i + local.batch_size, train.labels.items.len);
-            const loss = try update(a, &cb, &trainer, train.hidden.items[i * head.hidden_size .. end * head.hidden_size], train.labels.items[i..end], head, if (cfg.capture_trajectory) stage.path else null);
+            const loss = try update(a, &cb, &trainer, train.hidden.items[i * head.hidden_size .. end * head.hidden_size], train.labels.items[i..end], head, if (cfg.capture_trajectory) stage.path else null, if (cfg.qat) |q| (if (q.active(trainer.identity().optimizer_step)) q.format else null) else null);
             try losses.append(a, if (collective) |active| try active.meanLoss(&compute.ctx, loss) else loss);
             i = end;
         }
@@ -418,6 +462,13 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     const trained = try a.dupe(f32, head.readout);
     defer a.free(trained);
     @memcpy(trained[0..active_weights.len], trainer.owner.regular_params.items[0].weights);
+    if (cfg.qat != null) {
+        const master_path = try std.fs.path.join(a, &.{ stage.path, "readout_master.safetensors" });
+        defer a.free(master_path);
+        if (world.rank == 0) try checkpoint.save(a, master_path, &.{.{ .name = "weight", .shape = &.{ glide.max_options, head.hidden_size }, .data = trained }});
+        // The full readout is one deployment tensor, including unused rows.
+        try cfg.qat.?.format.simulate(trained, .f32, null);
+    }
     var result_head = head.*;
     result_head.readout = trained;
     const final_train = try globalMetrics(collective, &compute.ctx, try evaluate(&result_head, train));
@@ -448,7 +499,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
             .{ .name = "eval_single", .shape = &.{ single.labels.items.len, head.hidden_size }, .data = single.hidden.items },
         });
     }
-    const report = try std.json.Stringify.valueAlloc(a, .{ .backend = "cuda", .trainable = "readout.weight", .world_size = world.size, .training_metrics = "global", .backbone = head.config.backbone, .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .eval_feature_batch_ends = eval.batch_ends.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
+    const report = try std.json.Stringify.valueAlloc(a, .{ .backend = "cuda", .trainable = "readout.weight", .qat = cfg.qat, .qat_updates = if (cfg.qat) |q| q.count(losses.items.len) else 0, .world_size = world.size, .training_metrics = "global", .backbone = head.config.backbone, .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .eval_feature_batch_ends = eval.batch_ends.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
     defer a.free(report);
     const report_path = try std.fs.path.join(a, &.{ stage.path, "report.json" });
     defer a.free(report_path);

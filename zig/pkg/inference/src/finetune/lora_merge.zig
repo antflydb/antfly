@@ -114,6 +114,32 @@ fn verifyFrozen(original: []const u8, merged: []const u8, ranges: []Range) !usiz
     return bytes;
 }
 
+// Recompute from the validated immutable base and FP32 adapter. In
+// particular, never substitute an unverified neighboring projection file.
+fn mergeQatProjection(format: @import("qat_codec.zig").Format, io: std.Io, file: std.Io.File, base: *const st.MMapReader, spec: layout.AdapterProjection, rank: usize, scale: f32, af: []const u8, bf: []const u8) !Range {
+    const meta = base.header.tensors.get(spec.native) orelse return error.MissingWeight;
+    if (meta.dtype != .bf16 or meta.shape.len != 2 or meta.shape[0] < spec.output or meta.shape[1] != spec.input) return error.InvalidShape;
+    const values = try base.rawTensorBytes(spec.native);
+    const start: usize = @intCast(base.data_offset + meta.data_start);
+    const host = try a.alloc(u16, 512 * spec.input);
+    defer a.free(host);
+    var changed = false;
+    var row: usize = 0;
+    const rows = values.len / (2 * spec.input);
+    while (row < rows) {
+        const end = @min(rows, row + 512);
+        const begin = row * spec.input * 2;
+        const words = host[0 .. (end - row) * spec.input];
+        const original = values[begin .. end * spec.input * 2];
+        const b = bf[@min(spec.output, row) * rank * 4 .. @min(spec.output, end) * rank * 4];
+        try @import("qat_bf16.zig").merge(format, words, original, spec.input, rank, scale, std.mem.bytesAsSlice(f32, af), std.mem.bytesAsSlice(f32, b));
+        changed = changed or !std.mem.eql(u8, std.mem.sliceAsBytes(words), original);
+        try file.writePositionalAll(io, std.mem.sliceAsBytes(words), start + begin);
+        row = end;
+    }
+    return .{ .start = start, .end = start + values.len, .changed = changed };
+}
+
 fn mergeProjection(rt: anytype, io: std.Io, file: std.Io.File, base: *const st.MMapReader, spec: layout.AdapterProjection, rank: usize, scale: f32, af: []const u8, bf: []const u8) !Range {
     const meta = base.header.tensors.get(spec.native) orelse return error.MissingWeight;
     if (meta.dtype != .bf16 or meta.shape.len != 2 or meta.shape[0] < spec.output or meta.shape[1] != spec.input) return error.InvalidShape;
@@ -163,6 +189,77 @@ pub fn runCuda(io: std.Io, model: []const u8, adapter: []const u8, output: []con
     return runImpl(io, model, adapter, output, false, family, true);
 }
 
+const Schedule = @import("qat_codec.zig").Schedule;
+const Binding = struct {
+    base_checkpoint_blake3: ?[]const u8 = null,
+    qat: ?Schedule = null,
+    qat_expert: ?std.json.Value = null,
+
+    fn validate(self: Binding, require_hash: bool, package: bool, targets: usize) !void {
+        if (self.qat_expert != null) return error.PackedExpertRequiresOverlay;
+        if (self.qat != null) {
+            if (package) return error.QatRequiresMergedCheckpoint;
+            if (targets != layout.adapter_count) return error.InvalidAdapterConfig;
+        }
+        if ((require_hash or self.qat != null) and self.base_checkpoint_blake3 == null)
+            return error.MissingBaseCheckpointFingerprint;
+    }
+};
+
+// Quantization belongs to the adapter, independently of the merge backend.
+// Older Metal adapters can have neither a report nor a checkpoint digest.
+fn inklingBinding(io: std.Io, adapters: Dir, scratch: std.mem.Allocator) !Binding {
+    const path = adapters.realPathFileAlloc(io, "result.json", scratch) catch |err| switch (err) {
+        error.FileNotFound => {
+            try rejectOrphanOverlay(io, adapters);
+            return .{};
+        },
+        else => return err,
+    };
+    var report = try @import("../util/c_file.zig").MmapRegion.init(a, path);
+    defer report.deinit();
+    const binding = (try std.json.parseFromSlice(Binding, scratch, report.data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always })).value;
+    if (binding.qat == null) try rejectOrphanOverlay(io, adapters);
+    return binding;
+}
+
+fn rejectOrphanOverlay(io: std.Io, dir: Dir) !void {
+    dir.access(io, @import("qat_codec.zig").Overlay.path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    return error.MissingQatMetadata;
+}
+
+test "QAT Inkling merge requires metadata and rejects live packaging" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const legacy = try inklingBinding(io, tmp.dir, scratch);
+    try legacy.validate(false, true, 1);
+    try std.testing.expectError(error.MissingBaseCheckpointFingerprint, legacy.validate(true, false, 1));
+    try tmp.dir.createDir(io, "qat", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "qat/projections.gguf", .data = "" });
+    try std.testing.expectError(error.MissingQatMetadata, inklingBinding(io, tmp.dir, scratch));
+    try tmp.dir.writeFile(io, .{ .sub_path = "result.json", .data =
+        \\{"base_checkpoint_blake3":"hash","qat":{"format":"q8_0"}}
+    });
+    const binding = try inklingBinding(io, tmp.dir, scratch);
+    try std.testing.expectEqualStrings("hash", binding.base_checkpoint_blake3.?);
+    try binding.validate(false, false, layout.adapter_count);
+    try std.testing.expectError(error.QatRequiresMergedCheckpoint, binding.validate(false, true, layout.adapter_count));
+    try std.testing.expectError(error.InvalidAdapterConfig, binding.validate(false, false, 1));
+    try tmp.dir.writeFile(io, .{ .sub_path = "result.json", .data =
+        \\{"base_checkpoint_blake3":"hash","qat":{"format":"q4_k"},"qat_expert":{"layer":8,"id":92,"projection":"gate_up"}}
+    });
+    const expert = try inklingBinding(io, tmp.dir, scratch);
+    try std.testing.expectError(error.PackedExpertRequiresOverlay, expert.validate(true, false, layout.adapter_count + 1));
+    try std.testing.expectError(error.PackedExpertRequiresOverlay, expert.validate(false, true, layout.adapter_count + 1));
+}
+
 fn runImpl(io: std.Io, model: []const u8, adapter: []const u8, output: []const u8, package: bool, comptime family: Family, comptime use_cuda: bool) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -177,6 +274,10 @@ fn runImpl(io: std.Io, model: []const u8, adapter: []const u8, output: []const u
     const json = try adapters.readFileAlloc(io, "adapter_config.json", scratch, .limited(1024 * 1024));
     const Config = live_adapter.Config;
     const cfg = (try std.json.parseFromSlice(Config, scratch, json, .{})).value;
+    // Diagnose a packed-bank slice before ordinary PEFT validation rejects
+    // the extra target or any output checkpoint can be copied.
+    const inkling = if (family == .inkling2) try inklingBinding(io, adapters, scratch) else Binding{};
+    if (family == .inkling2) try inkling.validate(use_cuda, package, cfg.target_modules.len);
     try cfg.validate();
     const path = try adapters.realPathFileAlloc(io, "adapter_model.safetensors", scratch);
     var lora = try st.MMapReader.openFileAbsolute(a, path);
@@ -186,25 +287,21 @@ fn runImpl(io: std.Io, model: []const u8, adapter: []const u8, output: []const u
     var base = if (family == .inkling2) try ck.Checkpoint.open(a, model) else try qwen.Head.open(a, model);
     defer if (family == .inkling2) base.deinit() else base.shards.deinit();
     const shard = if (family == .inkling2) inkling_shard else base.shard;
+    var qat: ?@import("qat_codec.zig").Schedule = null;
     const base_reader = if (family == .inkling2) &base.reader else base.reader;
     if (family == .qwen4) {
         const report = try adapters.readFileAlloc(io, "result.json", scratch, .limited(1 << 20));
-        const binding = (try std.json.parseFromSlice(struct { base_head_sha256: []const u8 }, scratch, report, .{ .ignore_unknown_fields = true })).value;
+        const binding = (try std.json.parseFromSlice(struct { base_head_sha256: []const u8, qat: ?Schedule = null }, scratch, report, .{ .ignore_unknown_fields = true })).value;
         if (!std.mem.eql(u8, binding.base_head_sha256, &base.digest())) return error.BaseHeadMismatch;
+        qat = binding.qat;
+        if (qat == null) try rejectOrphanOverlay(io, adapters);
         if (cfg.r > qwen.spec.input or cfg.target_modules.len != 1 or !std.mem.eql(u8, cfg.target_modules[0], qwen.spec.module)) return error.InvalidAdapterConfig;
-    } else if (use_cuda) {
+    } else {
         const state = @import("inkling2_training_state.zig");
-        // Full runs include per-step losses and timings, so the report can be large.
-        const report_path = adapters.realPathFileAlloc(io, "result.json", scratch) catch |err| switch (err) {
-            error.FileNotFound => return error.MissingBaseCheckpointFingerprint,
-            else => return err,
-        };
-        var report = try @import("../util/c_file.zig").MmapRegion.init(a, report_path);
-        defer report.deinit();
-        const Binding = struct { base_checkpoint_blake3: ?[]const u8 = null };
-        const binding = (try std.json.parseFromSlice(Binding, scratch, report.data, .{ .ignore_unknown_fields = true })).value;
-        const expected = binding.base_checkpoint_blake3 orelse return error.MissingBaseCheckpointFingerprint;
-        if (!std.mem.eql(u8, expected, &state.checkpointHex(try state.checkpointHash(a, &base)))) return error.BaseCheckpointMismatch;
+        qat = inkling.qat;
+        if (inkling.base_checkpoint_blake3) |expected| {
+            if (!std.mem.eql(u8, expected, &state.checkpointHex(try state.checkpointHash(a, &base)))) return error.BaseCheckpointMismatch;
+        }
     }
     var dst = try cwd.openDir(io, stage.path, .{});
     defer dst.close(io);
@@ -234,11 +331,12 @@ fn runImpl(io: std.Io, model: []const u8, adapter: []const u8, output: []const u
         return stage.publish(output);
     }
     var gpu: cuda.Runtime = undefined;
-    if (use_cuda) try gpu.init();
-    defer if (use_cuda) gpu.deinit();
-    var provider = if (use_cuda) {} else try Provider.create();
-    defer if (!use_cuda) provider.deinitOwned();
-    const rt = if (use_cuda) &gpu else provider.raw_decode_runtime orelse return error.MetalUnavailable;
+    if (use_cuda and qat == null) try gpu.init();
+    defer if (use_cuda and qat == null) gpu.deinit();
+    var provider: ?Provider = if (use_cuda or qat != null) null else try Provider.create();
+    defer if (!use_cuda) {
+        if (provider) |*active| active.deinitOwned();
+    };
     const permissions = blk: {
         const copied = try dst.openFile(io, shard, .{});
         defer copied.close(io);
@@ -254,7 +352,8 @@ fn runImpl(io: std.Io, model: []const u8, adapter: []const u8, output: []const u
     for (0..if (family == .inkling2) layout.adapter_count else 1) |i| {
         const spec = if (family == .inkling2) try layout.adapterProjection(scratch, base.config.value.text_config, i) else qwen.spec;
         const pair = (try live_adapter.readPair(scratch, &lora, cfg, spec)) orelse continue;
-        ranges[merged] = try mergeProjection(rt, io, file, base_reader, spec, cfg.r, cfg.lora_alpha / @as(f32, @floatFromInt(cfg.r)), pair.a, pair.b);
+        const scale = cfg.lora_alpha / @as(f32, @floatFromInt(cfg.r));
+        ranges[merged] = if (qat != null) try mergeQatProjection(qat.?.format, io, file, base_reader, spec, cfg.r, scale, pair.a, pair.b) else try mergeProjection(if (use_cuda) &gpu else provider.?.raw_decode_runtime orelse return error.MetalUnavailable, io, file, base_reader, spec, cfg.r, scale, pair.a, pair.b);
         changed += @intFromBool(ranges[merged].changed);
         merged += 1;
     }
@@ -266,6 +365,7 @@ fn runImpl(io: std.Io, model: []const u8, adapter: []const u8, output: []const u
     defer merged_reader.deinit();
     const frozen_bytes = try verifyFrozen(base_reader.file_bytes, merged_reader.file_bytes, ranges[0..merged]);
     try dst.writeFile(io, .{ .sub_path = "merge-report.json", .data = try std.json.Stringify.valueAlloc(scratch, .{
+        .qat = qat,
         .projections = merged,
         .changed_projections = changed,
         .frozen_bytes_equal = true,

@@ -30,6 +30,19 @@ const Packed = @import("../ops/cuda/block_scaled_projection_training.zig");
 const Math = @import("../ops/cuda/softcapped_cross_entropy.zig").Module;
 const Buffer = buffer.DeviceBuffer;
 
+const lora = @import("../ops/cuda/linear_lora_f32.zig");
+
+pub const Projection = enum { gate_up, down };
+pub const ExpertAdapter = struct {
+    layer: *const moe.Layer,
+    id: u32,
+    projection: Projection,
+    rank: u32,
+    factors: lora.Factors,
+    gradients: lora.ParameterGradients,
+    merged: Buffer = .{},
+};
+
 const Temp = enum {
     logits,
     d_logits,
@@ -69,6 +82,10 @@ pub const Workspace = struct {
     backward_plan: regions.Program(regions.Expert),
     math: Math = .{},
     training_blas: ?*Cublas = null,
+    expert_adapter: ?ExpertAdapter = null,
+    // Backward route counts identify idle targets without copying activations.
+    expert_routes: [256]u32 = @splat(0),
+    factor_vjp: lora.MergedBackward = .{},
 
     pub fn init(ctx: *Context, text: checkpoint.TextConfig, rows: u32, format: routed.Format) !Workspace {
         const topk = text.num_experts_per_tok;
@@ -145,6 +162,7 @@ pub const Workspace = struct {
         self.packed_projection.deinit(self.ctx);
         self.operations.deinit(self.ctx);
         self.route_host.free(self.ctx);
+        self.factor_vjp.storage.free(self.ctx);
         self.storage.free(self.ctx);
     }
 
@@ -226,8 +244,8 @@ pub const Workspace = struct {
         return if (dy == null) .activated else .d_gate;
     }
 
-    fn expand(self: *Workspace, bank: routed.PackedWeights, g: Packed.Geometry, expert: u32, start: u32, count: u32, input: Temp, output: Temp, expansion: Temp) !Packed.Prepared {
-        return self.packed_projection.expand(self.ctx, .{
+    fn expand(self: *Workspace, bank: routed.PackedWeights, g: Packed.Geometry, expert: u32, start: u32, count: u32, input: Temp, output: Temp, expansion: Temp, adapter: ?ExpertAdapter) !Packed.Prepared {
+        var req = Packed.Request{
             .geometry = g,
             .weight = bank,
             .expert = expert,
@@ -236,7 +254,13 @@ pub const Workspace = struct {
             .output = try self.segment(output, start, count, @as(usize, g.out_dim) * 2),
             .expansion = self.get(expansion),
             .workspace = self.get(.blas),
-        }, .forward);
+        };
+        if (adapter) |active| {
+            _ = try buffer.validateRegion(active.merged, try g.expansionBytes(), 4);
+            req.expansion = active.merged;
+            return .{ .request = req, .direction = .forward };
+        }
+        return self.packed_projection.expand(self.ctx, req, .forward);
     }
 
     fn adjoint(self: *Workspace, blas: *Blas, projected: Packed.Expanded, start: u32, upstream: Temp, output: Temp) !void {
@@ -299,13 +323,35 @@ pub const Workspace = struct {
 
     // Both expanded banks are borrowed until the graph finishes this
     // group. The next expert can immediately reuse them on the same stream.
+    fn factorGradient(self: *Workspace, blas: *Blas, adapter: ExpertAdapter, r: Packed.Request, start: u32, temp: Temp) !void {
+        const g = r.geometry;
+        const shape = lora.Shape{ .input_width = g.in_dim, .output_width = g.out_dim, .rank = adapter.rank, .rows = r.rows };
+        if (self.factor_vjp.storage.ptr == 0) {
+            var capacity = shape;
+            // The router selects each expert at most once per token.
+            capacity.rows = self.rows;
+            self.factor_vjp = try lora.MergedBackward.init(self.ctx, capacity);
+        }
+        if (r.rows > self.rows) return error.InvalidShape;
+        const dy = try self.segment(temp, start, r.rows, @as(usize, g.out_dim) * 2);
+        try self.factor_vjp.run(self.ctx, blas, &self.math, r.workspace, shape, r.input, dy, adapter.factors, adapter.gradients);
+    }
+
     fn runExpert(self: *Workspace, plan: *const regions.Program(regions.Expert), blas: *Blas, layer: *const moe.Layer, id: u32, start: u32, count: u32) !void {
+        var gate_adapter: ?ExpertAdapter = null;
+        var down_adapter: ?ExpertAdapter = null;
+        if (self.expert_adapter) |active| {
+            if (active.layer == layer and active.id == id) switch (active.projection) {
+                .gate_up => gate_adapter = active,
+                .down => down_adapter = active,
+            };
+        }
         var gate: Packed.Prepared = undefined;
         var down: Packed.Prepared = undefined;
         for (plan.steps()) |step| switch (step.op) {
             .expand_block_scaled => switch (step.args[0]) {
-                .gate_bank => gate = try self.expand(layer.gate_up, self.gate, id, start, count, .expert_inputs, .gate_up, .router_or_gate),
-                .down_bank => down = try self.expand(layer.down, self.down, id, start, count, .activated, .projected, .expanded_down),
+                .gate_bank => gate = try self.expand(layer.gate_up, self.gate, id, start, count, .expert_inputs, .gate_up, .router_or_gate, gate_adapter),
+                .down_bank => down = try self.expand(layer.down, self.down, id, start, count, .activated, .projected, .expanded_down, down_adapter),
                 else => return error.InvalidTrainingGraph,
             },
             .project_bf16 => switch (step.args[1]) {
@@ -316,8 +362,14 @@ pub const Workspace = struct {
             .softcap_gate => _ = try self.activate(start, count, .gate_up, null),
             .softcap_gate_vjp => _ = try self.activate(start, count, .gate_up, .d_activated),
             .project_input_vjp => switch (step.args[1]) {
-                .gate => try self.adjoint(blas, gate.weight(), start, .d_gate, .d_expert),
-                .down => try self.adjoint(blas, down.weight(), start, .expert_upstream, .d_activated),
+                .gate => {
+                    if (gate_adapter) |active| try self.factorGradient(blas, active, gate.request, start, .d_gate);
+                    try self.adjoint(blas, gate.weight(), start, .d_gate, .d_expert);
+                },
+                .down => {
+                    if (down_adapter) |active| try self.factorGradient(blas, active, down.request, start, .expert_upstream);
+                    try self.adjoint(blas, down.weight(), start, .expert_upstream, .d_activated);
+                },
                 else => return error.InvalidTrainingGraph,
             },
             else => return error.InvalidTrainingGraph,
@@ -336,6 +388,11 @@ pub const Workspace = struct {
         }, .{ 2, 4, if (backward) 4 else 2, 16 }, 2);
         try self.selectTrainingRoutes(blas, layer, input);
         const starts = try self.sortRoutes();
+        if (backward) if (self.expert_adapter) |active| {
+            if (active.layer == layer) {
+                for (0..experts) |i| self.expert_routes[i] += starts[i + 1] - starts[i];
+            }
+        };
         try self.stageRoutes(input, upstream);
         for (0..experts) |expert| {
             const start = starts[expert];

@@ -108,6 +108,7 @@ pub const finetune = struct {
     pub const gliner2 = @import("finetune/gliner2.zig");
     pub const gliner2_boundary = @import("finetune/gliner2_boundary.zig");
     pub const gliner2_data = @import("finetune/gliner2_data.zig");
+    pub const gliner2_qat = @import("finetune/gliner2_qat.zig");
     pub const gliner2_run_validation = @import("finetune/gliner2_run_validation.zig");
     pub const entity_cleanup_data = @import("finetune/entity_cleanup_data.zig");
     pub const entity_cleanup_gliner_cache = @import("finetune/entity_cleanup_gliner_cache.zig");
@@ -119,6 +120,7 @@ pub const finetune = struct {
     pub const gemma4_multimodal_real_autodiff = @import("finetune/gemma4_multimodal_real_autodiff.zig");
     pub const text_encoder_boundary = @import("finetune/text_encoder_boundary.zig");
     pub const gliner2_real_autodiff = @import("finetune/gliner2_real_autodiff.zig");
+    pub const moe_qat = @import("finetune/moe_qat.zig");
     pub const real_autodiff_trainer = @import("finetune/real_autodiff_trainer.zig");
     pub const graph_weight_bridge = @import("finetune/graph_weight_bridge.zig");
     pub const graph_input_binder = @import("finetune/graph_input_binder.zig");
@@ -236,5 +238,24 @@ test "plan compute declarations" {
 }
 
 test {
+    _ = finetune.recipe;
+    _ = @import("finetune/qat.zig");
+    _ = @import("finetune/gliner/boundary_qat.zig");
+    _ = @import("finetune/qat_cuda_test.zig");
+    _ = @import("finetune/qat_codec.zig");
+    _ = @import("finetune/lora_merge.zig");
+    _ = finetune.glide_training;
+    _ = finetune.glide_merge;
+    _ = finetune.gliner2_qat;
+    _ = finetune.moe_qat;
+    _ = @import("finetune/inkling2_training_state.zig");
+    _ = @import("finetune/cuda_lora_checkpoint.zig");
+    _ = @import("finetune/glide_vision.zig");
+    _ = @import("finetune/test/bert_integration_test.zig");
+    _ = @import("finetune/test/qwen2_integration_test.zig");
+    _ = @import("finetune/test/deberta_integration_test.zig");
+    _ = @import("finetune/test/gliner2_integration_test.zig");
+    _ = @import("finetune/test/layoutlmv3_integration_test.zig");
+    _ = @import("finetune/test/fused_chunker_integration_test.zig");
     _ = execution;
 }

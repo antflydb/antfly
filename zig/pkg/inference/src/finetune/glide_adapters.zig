@@ -24,6 +24,7 @@ const seeded = @import("../graph/seeded_training.zig");
 const Input = @import("../graph/interpreter.zig").RuntimeInput;
 const controller = @import("seeded_gradient_trainer.zig");
 const checkpoint = @import("safetensors_checkpoint.zig");
+const qat = @import("qat.zig");
 const train = @import("glide_training.zig");
 const glide = @import("../models/glide.zig");
 const TailShape = @import("../architectures/session_factory.zig").GlideTailShape;
@@ -34,6 +35,10 @@ const CT = ops.CT;
 const ReductionDevice = @import("../ops/resident_program_ops.zig").CudaReduction.Device;
 
 const Tail = struct {
+    schedule: ?qat.GraphSchedule = null,
+    precision: qat.Precision = .f16,
+    alpha: f32 = 1,
+    rank: usize = 1,
     shape: TailShape,
     reduction: ReductionDevice,
     encoder: bool,
@@ -244,9 +249,26 @@ fn batch(a: A, cb: *ops.ComputeBackend, tail: Tail, plan: *BatchPlan, trainer: *
     defer cb.free(x);
     var inputs: std.ArrayList(Input) = .empty;
     defer inputs.deinit(a);
+    var simulated: [3]?CT = @splat(null);
+    defer for (simulated) |entry| {
+        if (entry) |v| cb.free(v);
+    };
+    if (tail.schedule) |q| if (!update or q.active(trainer.identity().optimizer_step)) {
+        for (tail.projections, 0..) |name, i| {
+            const dim = tail.dimensions(i);
+            const slots = trainer.owner.regular_params.items;
+            simulated[i] = try qat.mergedOperand(a, cb, tail.frozen.get(name).?, slots[2 * i].device.?.weight, slots[2 * i + 1].device.?.weight, .{ .name = name, .rows = dim[1], .cols = dim[0], .rank = tail.rank, .alpha = tail.alpha }, q.format, tail.precision, true);
+        }
+    };
     for (graph.parameters.items) |id| {
         const name = graph.parameterName(graph.node(id));
-        if (tail.frozen.get(name)) |v| try inputs.append(a, .{ .node_id = id, .value = v }) else if (std.mem.eql(u8, name, "residual")) try inputs.append(a, .{ .node_id = id, .value = x });
+        if (tail.frozen.get(name)) |v| {
+            var weight = v;
+            if (simulated[0] != null) for (tail.projections, 0..) |target, i| {
+                if (std.mem.eql(u8, target, name)) weight = simulated[i].?;
+            };
+            try inputs.append(a, .{ .node_id = id, .value = weight });
+        } else if (std.mem.eql(u8, name, "residual")) try inputs.append(a, .{ .node_id = id, .value = x });
     }
     const identity = trainer.identity();
     var digest = std.crypto.hash.sha2.Sha256.init(.{});
@@ -316,6 +338,14 @@ pub fn trainAdapters(a: A, io: std.Io, cfg: train.Config, collective: ?*@import(
     try compute.enableResidentTrainingMath();
     var tail = try Tail.init(tmp, cb, head, shape, @intCast(@max(training.optionCount(), eval.optionCount())), compute.training_math.?.reductionDevice());
     defer tail.deinit(cb);
+    if (cfg.qat) |q| {
+        if (shape.hidden % q.format.width() != 0 or shape.intermediate % q.format.width() != 0) return error.InvalidQatShape;
+        try q.check(cfg.epochs * try std.math.divCeil(usize, training.labels.items.len, cfg.batch_size));
+        tail.schedule = q;
+        tail.precision = if (compute.strict_f32_weights) .f32 else .f16;
+        tail.rank = cfg.rank;
+        tail.alpha = cfg.alpha;
+    }
     var plans = Plans.init(a);
     defer {
         var it = plans.valueIterator();
@@ -355,7 +385,7 @@ pub fn trainAdapters(a: A, io: std.Io, cfg: train.Config, collective: ?*@import(
     if (collective) |group| if (group.world.rank != 0) return;
     try saveSnapshot(a, cb, &trainer, stage.path, "adapter_model.safetensors", &.{});
     const final_eval = try epoch(a, cb, tail, cfg, &plans, &trainer, eval, temperature, null, null);
-    const report = try std.json.Stringify.valueAlloc(tmp, .{ .backend = "cuda", .method = cfg.method, .world_size = if (collective) |group| group.world.size else @as(usize, 1), .training_metrics = "global", .backbone = head.config.backbone, .target_weights = tail.projections, .rank = cfg.rank, .alpha = cfg.alpha, .projection_dtype = if (cfg.method == .lora and compute.strict_f32_weights) "f32" else "f16", .quantization = if (cfg.method == .qlora) "nf4-block64" else "none", .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
+    const report = try std.json.Stringify.valueAlloc(tmp, .{ .backend = "cuda", .method = cfg.method, .qat = cfg.qat, .qat_updates = if (cfg.qat) |q| q.count(losses.items.len) else 0, .world_size = if (collective) |group| group.world.size else @as(usize, 1), .training_metrics = "global", .backbone = head.config.backbone, .target_weights = tail.projections, .rank = cfg.rank, .alpha = cfg.alpha, .projection_dtype = if (cfg.method == .lora and compute.strict_f32_weights) "f32" else "f16", .quantization = if (cfg.method == .qlora) "nf4-block64" else "none", .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(tmp, &.{ stage.path, "report.json" }), .data = report });
     try stage.publish(cfg.output_dir);
     std.debug.print("GLiDE CUDA {s}, {d} updates, train NLL {d:.5} -> {d:.5}, eval NLL {d:.5} -> {d:.5}\n", .{ @tagName(cfg.method), losses.items.len, initial_train.nll, final_train.nll, initial_eval.nll, final_eval.nll });

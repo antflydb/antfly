@@ -101,6 +101,9 @@ pub const Trainer = struct {
     norm_plan: @import("../ops/cuda/training_math.zig").NormPlan = .{},
     optimizer: slots.Update,
     head: ?Buffer,
+    // For a merged BF16 operand dX is entirely the frozen-projection VJP.
+    // Preserve the rank activation and dA/dB for the identity STE.
+    merged_head: ?Buffer = null,
     hidden: u32,
     vocab: u32,
     rank: u32,
@@ -289,7 +292,7 @@ pub const Trainer = struct {
         const lowering = linear_lora.Lowering{ .ctx = self.ctx, .blas = self.blas, .workspace = self.workspace };
         const reg = std.EnumArray(regions.Readout, Buffer).init(.{
             .x = batch.f32,
-            .frozen = self.head orelse .{},
+            .frozen = self.merged_head orelse self.head orelse .{},
             .a = self.a.values,
             .b = self.b.values,
             .labels = batch.targets,
@@ -319,6 +322,10 @@ pub const Trainer = struct {
                     try self.blas.matmulBf16WeightF32Out(self.ctx, dst, batch.bf16, rhs, self.workspace, batch.rows, self.hidden, self.vocab),
                 .linear => {
                     const inner = step.dst == .rank;
+                    if (!inner and self.merged_head != null) {
+                        try self.loss.zeroF32(self.ctx, dst, try std.math.mul(u32, batch.rows, self.vocab));
+                        continue;
+                    }
                     try self.blas.matmulF32WeightF32OutWithWorkspace(self.ctx, dst, lhs, rhs, self.workspace, batch.rows, if (inner) self.hidden else self.rank, if (inner) self.rank else self.vocab);
                 },
                 .vocabulary_loss_vjp => loss = try self.readLoss(batch.rows, lhs, rhs, reg.get(step.args[2])),
@@ -329,12 +336,13 @@ pub const Trainer = struct {
                 },
                 .linear_input_vjp, .linear_weight_vjp => switch (step.dst) {
                     inline .dz, .db, .da, .dx => |name| {
+                        if (name == .dx and self.merged_head != null) continue;
                         const target = comptime std.meta.stringToEnum(graph.LowRank.Target, @tagName(name)).?;
                         try lowering.contract(target, rule.?.product(target), dst, lhs, rhs);
                     },
                     else => unreachable,
                 },
-                .accumulate => try self.loss.accumulateF32(self.ctx, lhs, rhs, count),
+                .accumulate => if (self.merged_head == null) try self.loss.accumulateF32(self.ctx, lhs, rhs, count),
                 else => unreachable,
             }
         }

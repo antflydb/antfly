@@ -76,13 +76,20 @@ pub fn forward(
     try require(buffers.output_bf16, try bytes(rows, output_dim, @sizeOf(u16)));
     try require(buffers.low_rank_bf16, try bytes(rows, rank, @sizeOf(u16)));
     try require(buffers.delta_bf16, try bytes(rows, output_dim, @sizeOf(u16)));
-    const base_weight = try compute.embeddingGemma2Bf16Weight(base_weight_name);
+    const base_weight = if (state.merged_weights) |merged| merged[adapter_index] else try compute.embeddingGemma2Bf16Weight(base_weight_name);
     try require(base_weight, try bytes(output_dim, input_dim, @sizeOf(u16)));
     const adapter = try state.adapterSlice(adapter_index);
     const lt = try compute.embeddingGemma2TrainingCublasLt();
     const ctx = compute.embeddingGemma2TrainingContext();
     try lt.matmulBf16WeightBf16Out(ctx, buffers.output_bf16, input_bf16, base_weight, buffers.workspace, rows, input_dim, output_dim);
     try lt.matmulBf16WeightBf16Out(ctx, buffers.low_rank_bf16, input_bf16, adapter.a_bf16, buffers.workspace, rows, input_dim, rank);
+    // The merged operand already includes B A. Keep Z for dB.
+    if (state.merged_weights != null) {
+        const module = try compute.encoderMultimodalModule();
+        module.noteCublasLtMatmul();
+        module.noteCublasLtMatmul();
+        return;
+    }
     try lt.matmulBf16WeightBf16Out(ctx, buffers.delta_bf16, buffers.low_rank_bf16, adapter.b_bf16, buffers.workspace, rows, rank, output_dim);
     const module = try compute.encoderMultimodalModule();
     const output_count = std.math.cast(u32, try elementCount(rows, output_dim)) orelse return error.InvalidEmbeddingGemma2Projection;
@@ -143,7 +150,7 @@ pub fn backward(
     const weight_grad_scratch = try weightGradScratch(buffers.workspace, adapter_elements);
     const adapter = try state.adapterSlice(adapter_index);
     const gradients = try state.gradientSlice(adapter_index, false);
-    const base_weight = try compute.embeddingGemma2Bf16Weight(base_weight_name);
+    const base_weight = if (state.merged_weights) |merged| merged[adapter_index] else try compute.embeddingGemma2Bf16Weight(base_weight_name);
     try require(base_weight, try bytes(output_dim, input_dim, @sizeOf(u16)));
     const module = try compute.encoderMultimodalModule();
     const ctx = compute.embeddingGemma2TrainingContext();
@@ -171,8 +178,9 @@ pub fn backward(
         .dy = buffers.dy_bf16,
         .dz = try buffers.low_rank_f32.borrowRange(0, low_rank_elements * 2),
         .weights = @as(?@TypeOf(gradients), gradients),
-        .dx = @as(?DeviceBuffer, base_dx_bf16),
+        .dx = if (state.merged_weights == null) @as(?DeviceBuffer, base_dx_bf16) else null,
     }, Bf16Products{ .compute = compute, .scratch = weight_grad_scratch, .workspace = buffers.workspace });
+    if (state.merged_weights != null) return;
     try module.launchBf16ToF32(ctx, buffers.low_rank_f32, base_dx_bf16, std.math.cast(u32, input_elements) orelse return error.InvalidEmbeddingGemma2Projection);
     try module.launchAccumulateBf16BoundaryF32(ctx, buffers.dx_f32, buffers.low_rank_f32, input_elements);
 }

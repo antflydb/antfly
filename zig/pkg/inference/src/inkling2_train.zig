@@ -48,6 +48,9 @@ const Options = struct {
     max_tokens: u32 = 2048,
     rate: f64 = 0.001,
     seed: u64 = 7,
+    qat: ?@import("finetune/qat_codec.zig").Schedule = null,
+    expert: ?full.ExpertTarget = null,
+    require_expert_activity: bool = false,
     save_state: bool = false,
     capture_trajectory: ?[]const u8 = null,
     resume_state: ?[]const u8 = null,
@@ -68,6 +71,15 @@ fn options(args: *std.process.Args.Iterator, model_dir: []const u8) !Options {
         .output_dir = args.next() orelse return error.InvalidArguments,
     };
     while (args.next()) |name| {
+        if (std.mem.eql(u8, name, "--ptq-q8-0") or std.mem.eql(u8, name, "--ptq-q4-k")) {
+            if (opts.qat != null) return error.InvalidArguments;
+            opts.qat = .{ .format = if (std.mem.eql(u8, name, "--ptq-q8-0")) .q8_0 else .q4_k, .mode = .ptq };
+            continue;
+        }
+        if (std.mem.eql(u8, name, "--require-expert-activity")) {
+            opts.require_expert_activity = true;
+            continue;
+        }
         if (std.mem.eql(u8, name, "--save-state")) {
             opts.save_state = true;
             continue;
@@ -81,7 +93,13 @@ fn options(args: *std.process.Args.Iterator, model_dir: []const u8) !Options {
             continue;
         }
         const value = args.next() orelse return error.InvalidArguments;
-        if (std.mem.eql(u8, name, "--eval-every")) {
+        if (std.mem.eql(u8, name, "--qat-expert")) {
+            if (opts.expert != null) return error.InvalidArguments;
+            opts.expert = try full.ExpertTarget.parse(value);
+        } else if (std.mem.eql(u8, name, "--qat-q8-0-start") or std.mem.eql(u8, name, "--qat-q4-k-start")) {
+            if (opts.qat != null) return error.InvalidArguments;
+            opts.qat = .{ .format = if (std.mem.eql(u8, name, "--qat-q8-0-start")) .q8_0 else .q4_k, .start_step = try std.fmt.parseInt(u32, value, 10) };
+        } else if (std.mem.eql(u8, name, "--eval-every")) {
             opts.controls.eval_every = try std.fmt.parseInt(u32, value, 10);
         } else if (std.mem.eql(u8, name, "--patience")) {
             opts.controls.patience = try std.fmt.parseInt(u32, value, 10);
@@ -129,6 +147,12 @@ fn options(args: *std.process.Args.Iterator, model_dir: []const u8) !Options {
         (opts.capture_trajectory != null and opts.dataset_format != .token_fixture) or
         (opts.dataset_format == .token_fixture and (opts.targets != .all or opts.steps < 2 or opts.resume_state != null)) or
         !training.validLearningRate(opts.rate)) return error.InvalidArguments;
+    if (opts.qat) |schedule| {
+        if (opts.targets != .all or opts.arithmetic != .fast) return error.UnsupportedQatTarget;
+        try schedule.check(opts.steps);
+    }
+    if (opts.require_expert_activity and opts.expert == null) return error.InvalidArguments;
+    if (opts.expert != null and (opts.qat == null or opts.qat.?.mode != .qat or opts.qat.?.start_step != 0 or opts.dataset_format != .chat)) return error.UnsupportedQatTarget;
     try opts.controls.validate(opts.steps, opts.evaluation != null);
     if (opts.scoring == .validation and opts.evaluation == null) return error.MissingEvaluationDataset;
     if ((opts.targets != .all or opts.dataset_format != .chat) and
@@ -345,6 +369,17 @@ fn trainingDigest(a: Allocator, opts: Options, source: *const checkpoint.Checkpo
     hash.update("fused-adamw-f32-v1");
     if (opts.arithmetic == .reference) hash.update("reference-adjoint-v5-bounded-gqa-clamp");
     state.hashInt(&hash, u32, trainer.head.max_rows);
+    if (opts.qat) |schedule| {
+        hash.update(if (schedule.format == .q8_0) "merged-bf16-q8_0-v1" else "merged-bf16-q4_k-v1");
+        hash.update(&.{@backingInt(schedule.mode)});
+        state.hashInt(&hash, u64, schedule.start_step);
+    }
+    if (opts.expert) |expert| {
+        hash.update("packed-expert-ste-v1");
+        state.hashInt(&hash, u32, expert.layer);
+        state.hashInt(&hash, u32, expert.id);
+        hash.update(@tagName(expert.projection));
+    }
     const device = trainer.model.ctx.info;
     state.hashInt(&hash, i32, device.driver_version);
     state.hashInt(&hash, i32, device.compute_major);
@@ -415,7 +450,7 @@ const Metrics = controls.Metrics;
 const Validation = struct { step: u32, nll: f64, improved: bool, bad_count: u32 };
 
 fn trainFull(fingerprint: ?[64]u8, a: Allocator, io: std.Io, opts: Options, model: *decoder.Decoder, source: *const checkpoint.Checkpoint, head: *training.Trainer, train: []const Example, eval: []const Example, qualification: ?*Qualification, base_hash: *?state.Hasher, startup: Phases) !void {
-    var trainer = try full.Trainer.initWithArithmetic(a, model, head, opts.seed, opts.arithmetic);
+    var trainer = try full.Trainer.initWithExpert(a, model, head, opts.seed, opts.arithmetic, opts.expert);
     defer trainer.deinit();
     var trace_output: ?std.Io.Dir = null;
     defer if (trace_output) |dir| dir.close(io);
@@ -436,7 +471,8 @@ fn trainFull(fingerprint: ?[64]u8, a: Allocator, io: std.Io, opts: Options, mode
     else
         null;
     var monitor = controls.Monitor.init(config);
-    const completed = if (opts.resume_state) |path| try state.restoreState(a, io, path, config, opts.steps, &trainer, digest.?, &monitor) else 0;
+    var activity: ?state.ExpertActivity = if (opts.expert != null) .{} else null;
+    const completed = if (opts.resume_state) |path| try state.restoreState(a, io, path, config, opts.steps, &trainer, digest.?, &monitor, &activity) else 0;
     if (head.group) |group| {
         var hash = state.Hasher.init(.{});
         hash.update(&digest.?);
@@ -445,6 +481,10 @@ fn trainFull(fingerprint: ?[64]u8, a: Allocator, io: std.Io, opts: Options, mode
         hash.update(std.mem.asBytes(&opts.steps));
         hash.update(&.{ @intFromBool(opts.distributed_eval), @backingInt(opts.scoring), @intFromBool(opts.more) });
         if (monitor.best_step != 0) hash.update(&monitor.snapshot());
+        if (activity) |stats| {
+            hash.update(&stats.snapshot());
+            hash.update(&.{@intFromBool(opts.require_expert_activity)});
+        }
         if (opts.distributed_eval and config.eval_every == 0) hashExamples(&hash, eval);
         var identity: state.Digest = undefined;
         hash.final(&identity);
@@ -456,8 +496,15 @@ fn trainFull(fingerprint: ?[64]u8, a: Allocator, io: std.Io, opts: Options, mode
     defer window.deinit(ctx);
     const metrics = try Metrics.open(a, io, opts.metrics_dir, world.rank);
     defer if (metrics.file) |file| file.close(io);
-    if (world.rank == 0) try std.Io.Dir.cwd().createDir(io, opts.output_dir, .default_dir);
+    var publication = if (world.rank == 0 and opts.qat != null) try checkpoint_io.QatOutput.init(a, io, opts.output_dir) else null;
+    defer if (publication) |*output| output.deinit();
+    const output_dir = if (publication) |output| output.stage.path else opts.output_dir;
+    if (world.rank == 0 and publication == null) try std.Io.Dir.cwd().createDir(io, output_dir, .default_dir);
     tick = now();
+    var quantized = if (opts.qat != null) try full.Quantized.init(arena.allocator(), &trainer, opts.qat.?) else null;
+    defer if (quantized) |*q| q.deinit(&trainer);
+    // Score the deployment objective, even while optimizer steps are still floating point.
+    if (quantized) |*q| try q.bind(&trainer, true);
     const initial = try score(&trainer, opts, train, eval);
     phases.initial_scoring = elapsed(tick);
     var validations: std.ArrayList(Validation) = .empty;
@@ -471,6 +518,7 @@ fn trainFull(fingerprint: ?[64]u8, a: Allocator, io: std.Io, opts: Options, mode
         const rate = config.rate(opts.rate, step);
         var region = full.UpdateRegion{ .trainer = &trainer, .examples = train, .config = config, .window = &window, .step = step, .rate = rate };
         const start = now();
+        if (quantized) |*q| try q.bind(&trainer, opts.qat.?.active(finished));
         const result = try region.execute();
         const scale = result.scale;
         const local_loss = result.loss;
@@ -485,6 +533,30 @@ fn trainFull(fingerprint: ?[64]u8, a: Allocator, io: std.Io, opts: Options, mode
         if (trace_output) |dir| try captureTrajectoryStep(io, dir, &trainer, step);
         if (index == 0) if (qualification) |capture| try capture.capture(arena.allocator(), &trainer);
         std.debug.print("step {d} loss={d:.6} grad_norm={d:.6} attention_grad_norm={d:.6} input_tokens={d} supervised_tokens={d} seconds={d:.4}\n", .{ step, global_loss, result.gradient_norm, region.attention_gradient_norm, input_tokens, supervised, timings[index] });
+        if (opts.expert) |target| {
+            var busiest: usize = 0;
+            for (region.expert_routes, 0..) |n, i| {
+                if (n > region.expert_routes[busiest]) busiest = i;
+            }
+            if (region.expert_routes[busiest] == 0) return error.MissingExpertRoutes;
+            var routes = region.expert_routes[target.id];
+            // The gradient norm is already global. Gather each worker's exact
+            // route count once per accumulated update, including idle ranks.
+            if (world.size > 1) {
+                var offset: usize = 0;
+                var total: u64 = 0;
+                while (offset < world.size) : (offset += 256) {
+                    var counts: [256]f64 = @splat(0);
+                    const n = @min(counts.len, world.size - offset);
+                    if (world.rank >= offset and world.rank < offset + n) counts[world.rank - offset] = @floatFromInt(routes);
+                    try head.group.?.gatherScores(ctx, counts[0..n]);
+                    for (counts[0..n]) |count| total += @intFromFloat(count);
+                }
+                routes = total;
+            }
+            try activity.?.observe(routes, region.expert_gradient_norm);
+            std.debug.print("expert step={d} routes={d} grad_norm={e} busiest_id={d} busiest_routes={d}\n", .{ step, region.expert_routes[target.id], region.expert_gradient_norm, busiest, region.expert_routes[busiest] });
+        }
         try metrics.log(.{
             .event = "update",
             .rank = world.rank,
@@ -497,6 +569,8 @@ fn trainFull(fingerprint: ?[64]u8, a: Allocator, io: std.Io, opts: Options, mode
             .learning_rate = rate,
             .grad_norm = result.gradient_norm,
             .attention_grad_norm = region.attention_gradient_norm,
+            .expert_grad_norm = region.expert_gradient_norm,
+            .local_expert_routes = if (opts.expert) |target| region.expert_routes[target.id] else 0,
             .clip_scale = scale,
             .input_tokens = input_tokens,
             .supervised_tokens = supervised,
@@ -505,6 +579,7 @@ fn trainFull(fingerprint: ?[64]u8, a: Allocator, io: std.Io, opts: Options, mode
 
         if (!config.due(step)) continue;
         tick = now();
+        if (quantized) |*q| try q.bind(&trainer, true);
         const nll = (try evaluateFull(&trainer, eval, opts.distributed_eval)).?;
         const improved = try monitor.observe(step, nll);
         if (head.group) |group| {
@@ -521,19 +596,26 @@ fn trainFull(fingerprint: ?[64]u8, a: Allocator, io: std.Io, opts: Options, mode
             tick = now();
             if (head.group) |group| try group.verifyState(ctx, state.slots(&trainer));
             if (world.rank == 0) {
-                const path = try std.fmt.allocPrint(a, "{s}/best-step-{d}", .{ opts.output_dir, step });
+                const path = try std.fmt.allocPrint(a, "{s}/best-step-{d}", .{ output_dir, step });
                 defer a.free(path);
                 try saveAndVerify(a, io, path, opts.model_dir, head, &trainer);
-                try writeResult(a, io, path, .{ .base_checkpoint_blake3 = &fingerprint.?, .steps = step, .eval_nll_after = nll });
-                if (opts.save_state) try state.saveState(a, io, path, &trainer, step, digest.?, monitor);
+                if (quantized) |*q| try q.save(a, io, path);
+                try writeResult(a, io, path, .{ .expert_activity = activity, .qat_expert = opts.expert, .qat = opts.qat, .qat_updates = if (opts.qat) |schedule| schedule.count(step) else 0, .base_checkpoint_blake3 = &fingerprint.?, .steps = step, .eval_nll_after = nll });
+                if (opts.save_state) try state.saveState(a, io, path, &trainer, step, digest.?, monitor, activity);
             }
             phases.best_exports += elapsed(tick);
         }
         if (monitor.stop.stopped) break;
     }
+    if (activity) |stats| {
+        if (stats.active_updates == 0 and world.rank == 0)
+            std.log.warn("selected expert received {d} routed tokens and no nonzero gradients since step {d}", .{ stats.routed_tokens, stats.tracked_from_step });
+        try stats.check(opts.require_expert_activity);
+    }
     if (head.group) |group| try group.verifyState(ctx, state.slots(&trainer));
     if (world.rank != 0 and !opts.distributed_eval) return;
     tick = now();
+    if (quantized) |*q| try q.bind(&trainer, true);
     // Reuse a validation collected at the exact same optimizer boundary.
     const final = if (config.due(finished)) Scores{
         .train = if (opts.scoring == .full) try evaluateFull(&trainer, train, opts.distributed_eval) else null,
@@ -541,27 +623,40 @@ fn trainFull(fingerprint: ?[64]u8, a: Allocator, io: std.Io, opts: Options, mode
     } else try score(&trainer, opts, train, eval);
     phases.final_scoring = elapsed(tick);
     tick = now();
-    if (world.rank == 0) try checkpoint_io.saveInto(a, io, opts.output_dir, opts.model_dir, head, &trainer);
+    if (world.rank == 0) try checkpoint_io.saveInto(a, io, output_dir, opts.model_dir, head, &trainer);
+    if (quantized) |*q| {
+        // Rebuild from reloaded factors before checking the score.
+        try q.bind(&trainer, true);
+        if (world.rank == 0) try q.save(a, io, output_dir);
+    }
     phases.export_reload = elapsed(tick);
     tick = now();
     if (!std.meta.eql(final, try score(&trainer, opts, train, eval))) return error.AdapterRoundTripMismatch;
     phases.reload_scoring = elapsed(tick);
     if (world.rank != 0) return;
     tick = now();
-    if (opts.save_state) try state.saveState(a, io, opts.output_dir, &trainer, finished, digest.?, monitor);
+    if (opts.save_state) try state.saveState(a, io, output_dir, &trainer, finished, digest.?, monitor, activity);
     phases.state_save = elapsed(tick);
     const updates = finished - completed;
     const best_dir = if (monitor.best_step > completed)
         try std.fmt.allocPrint(arena.allocator(), "best-step-{d}", .{monitor.best_step})
     else
         null;
-    if (qualification) |capture| try capture.publish(a, opts, train[0], losses, timings, ctx.device_allocations.snapshot().physical_peak, eval, initial.eval, final.eval);
-    try writeResult(a, io, opts.output_dir, .{
+    if (qualification) |capture| {
+        var staged = opts;
+        staged.output_dir = output_dir;
+        try capture.publish(a, staged, train[0], losses, timings, ctx.device_allocations.snapshot().physical_peak, eval, initial.eval, final.eval);
+    }
+    try writeResult(a, io, output_dir, .{
+        .expert_activity = activity,
         .base_checkpoint_blake3 = &fingerprint.?,
-        .targets = checkpoint.layer_count * attention.lora_projection_weights.len + 1,
+        .targets = checkpoint.layer_count * attention.lora_projection_weights.len + 1 + @as(usize, @intFromBool(opts.expert != null)),
+        .qat_expert = opts.expert,
         .decoder_visits = checkpoint.visit_count,
         .device = ctx.info.nameSlice(),
         .steps = finished,
+        .qat = opts.qat,
+        .qat_updates = if (opts.qat) |schedule| schedule.count(finished) else 0,
         .requested_steps = opts.steps,
         .resumed_steps = completed,
         .training_state = if (opts.save_state) state.file_name else null,
@@ -592,6 +687,7 @@ fn trainFull(fingerprint: ?[64]u8, a: Allocator, io: std.Io, opts: Options, mode
         .device_peak_bytes = ctx.device_allocations.snapshot().physical_peak,
         .adapter_reload_exact = true,
     });
+    if (publication) |*output| try output.publish(opts.save_state);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -607,7 +703,7 @@ pub fn main(init: std.process.Init) !void {
         return @import("finetune/lora_merge.zig").runCuda(init.io, base, adapter, output, .inkling2);
     }
     if (std.mem.eql(u8, model_dir, "--help")) {
-        std.debug.print("usage: antfly-inference-inkling2-train-cuda merge-adapter MODEL ADAPTER OUTPUT_DIR\n       antfly-inference-inkling2-train-cuda MODEL DATASET.jsonl OUTPUT_DIR [--targets head|all] [--arithmetic fast|reference] [--dataset-format chat|token_fixture] [--capture-trajectory DIR] [--save-state] [--resume-state FILE] [--eval-dataset EVAL.jsonl] [--rank N] [--steps N] [--max-tokens N] [--learning-rate RATE] [--seed N]\n--steps is the total optimizer step count, including any restored steps. --save-state writes training_state.safetensors.\nAll-target chat controls: [--eval-every N] [--patience N] [--min-delta LOSS] [--distributed-eval] [--scoring full|validation] [--max-grad-norm N] [--warmup-steps N] [--decay-end-step N] [--accumulation-steps N] [--metrics-dir DIR] [--next DATASET OUTPUT_DIR ...]\n", .{});
+        std.debug.print("usage: antfly-inference-inkling2-train-cuda merge-adapter MODEL ADAPTER OUTPUT_DIR\n       antfly-inference-inkling2-train-cuda MODEL DATASET.jsonl OUTPUT_DIR [--targets head|all] [--arithmetic fast|reference] [--dataset-format chat|token_fixture] [--capture-trajectory DIR] [--save-state] [--resume-state FILE] [--eval-dataset EVAL.jsonl] [--rank N] [--steps N] [--max-tokens N] [--learning-rate RATE] [--seed N]\n--steps is the total optimizer step count, including any restored steps. --save-state writes training_state.safetensors.\nAll-target chat controls: [--eval-every N] [--patience N] [--min-delta LOSS] [--distributed-eval] [--scoring full|validation] [--max-grad-norm N] [--warmup-steps N] [--decay-end-step N] [--accumulation-steps N] [--metrics-dir DIR] [--qat-q8-0-start N | --ptq-q8-0 | --qat-q4-k-start N | --ptq-q4-k] [--qat-expert LAYER:ID:gate_up|down [--require-expert-activity]] [--next DATASET OUTPUT_DIR ...]\n", .{});
         return;
     }
     var opts = try options(&args, model_dir);
@@ -637,6 +733,7 @@ pub fn main(init: std.process.Init) !void {
     var base_hash: ?state.Hasher = null;
     var fingerprint: ?[64]u8 = null;
     while (true) {
+        if (opts.expert) |target| try target.validate(text, opts.qat.?.format);
         if (opts.max_tokens > text.model_max_length) return error.InvalidInkling2TrainingLength;
         if (opts.targets == .all and opts.max_tokens > decoder.max_prefill_chunk_rows + 1) return error.InvalidInkling2TrainingLength;
         var arena = std.heap.ArenaAllocator.init(a);

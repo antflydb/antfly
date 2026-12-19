@@ -21,11 +21,18 @@ cd "$(dirname "$0")/.."
 : "${ANTFLY_INKLING2_MODEL_DIR:?point to the released Inkling 2 Mini checkpoint}"
 trainer="$PWD/zig-out/bin/antfly-inference-inkling2-train-cuda"
 model=$(realpath "$ANTFLY_INKLING2_MODEL_DIR")
+files=(adapter_model.safetensors training_state.safetensors)
+qat=()
+if [[ ${1:-} == --qat ]]; then
+    shift
+    qat=(--arithmetic fast --qat-q8-0-start 0)
+    files+=(qat/projections.gguf)
+fi
 case ${1:-} in
     "") ;;
     --loopback) pair=(bash scripts/test_cuda_ranks.sh) ;;
     --two-gpu) pair=("$PWD/zig-out/bin/cuda-train-launch" --gpus 2 --timeout 600 --) ;;
-    *) echo "usage: $0 [--loopback|--two-gpu]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--qat] [--loopback|--two-gpu]" >&2; exit 2 ;;
 esac
 mkdir -p .zig-cache
 work=$(mktemp -d "$PWD/.zig-cache/inkling-controls.XXXXXXXX")
@@ -42,7 +49,7 @@ JSON
 
 # A large delta forces the patience counter to expire at update three,
 # even if a later evaluation sets a small new minimum.
-flags=(--targets all --rank 4 --seed 7 --save-state --eval-dataset "$work/eval.jsonl"
+flags=("${qat[@]}" --targets all --rank 4 --seed 7 --save-state --eval-dataset "$work/eval.jsonl"
        --scoring validation --eval-every 1 --patience 2 --min-delta 100
        --max-grad-norm 0.2 --warmup-steps 2 --decay-end-step 5)
 single=("${flags[@]}" --accumulation-steps 2)
@@ -51,7 +58,7 @@ single=("${flags[@]}" --accumulation-steps 2)
     --next "$train" "$work/resume" "${single[@]}" --steps 5 \
         --resume-state "$work/partial/training_state.safetensors"
 
-for file in adapter_model.safetensors training_state.safetensors; do
+for file in "${files[@]}"; do
     cmp "$work/full/$file" "$work/resume/$file"
 done
 test -s "$work/full/best-step-1/adapter_model.safetensors"
@@ -72,13 +79,17 @@ if [[ -n ${1:-} ]]; then
     "${pair[@]}" "$trainer" "$model" "$train" "$work/dual-resume" \
         "${flags[@]}" --distributed-eval --steps 5 \
         --resume-state "$work/dual-partial/training_state.safetensors"
-    for file in adapter_model.safetensors training_state.safetensors; do
+    for file in "${files[@]}"; do
         cmp "$work/dual/$file" "$work/dual-resume/$file"
     done
     for rank in 0 1; do
         test "$(grep -c '"event":"update"' "$work/dual-metrics/rank-$rank.jsonl")" -eq 3
     done
     cmp "$work/full/adapter_model.safetensors" "$work/dual/adapter_model.safetensors"
+    if (( ${#qat[@]} )); then
+        cmp "$work/full/qat/projections.gguf" "$work/dual/qat/projections.gguf"
+        grep -q '"qat_updates": 3,' "$work/dual/result.json"
+    fi
     diff <(grep '"eval_nll_after"' "$work/full/result.json") \
          <(grep '"eval_nll_after"' "$work/dual/result.json")
 fi

@@ -8,6 +8,16 @@ antfly-inference-zig supports training and fine-tuning through reverse-mode auto
 
 See [Distributed CUDA training](distributed-cuda.md) for the native Zig launcher, supported objectives, cluster preflight, checkpoint rules and qualification procedure.
 
+## Quantization-aware training
+
+[Weight-only Q8_0 and Q4_K training](qat.md) covers GLiDE decision, vision and readout
+jobs, routed expert captures, MoE output heads, GLiNER2 and GLiNER2.5 CUDA.
+[Resident CUDA Q8_0 and Q4_K training](resident-qat.md) covers EmbeddingGemma2 and
+Inkling 2 Mini, live packed expert training, matched PTQ controls, checkpoint resume and dense export.
+[Gemma 4 text LoRA for quantized GGUF](gemma4-qat.md) covers the native CPU recipe,
+its straight-through gradients, checkpoint continuation and the matched
+four-artifact evaluation on reloaded weights.
+
 ## Unified Recipes
 
 The recipe runner gives post-training one stable entry point:

@@ -29,6 +29,7 @@ const source_mod = @import("boundary_training_source.zig");
 const run = @import("boundary_run.zig");
 const optimizer = @import("../seeded_gradient_trainer.zig");
 const adapter = @import("boundary_adapter.zig");
+const qat_codec = @import("../qat_codec.zig");
 const layouts = @import("boundary_adapter_layout.zig");
 const checkpoint = @import("../safetensors_checkpoint.zig");
 const model = @import("../../models/gliner_boundary.zig");
@@ -67,6 +68,7 @@ pub const Snapshot = struct {
     mode: run.Mode,
     slots: []const Slot,
     adapter_layout: ?*const layouts.Layout = null,
+    qat: ?qat_codec.GraphSchedule = null,
     provenance: Provenance,
     /// Optional locator of the full original extractor, not its DeBERTa
     /// encoder. Null is preserved in standard PEFT metadata when unavailable.
@@ -96,6 +98,8 @@ pub const Receipt = struct {
     sidecars: ?[4]bundle.Digest,
     adapter_config: ?bundle.Digest,
     adapter_receipt: ?bundle.Digest,
+    qat: ?qat_codec.GraphSchedule = null,
+    projections: ?bundle.Digest = null,
 };
 pub const Result = struct {
     mode: run.Mode,
@@ -253,7 +257,15 @@ fn execute(a: Allocator, io: std.Io, source: View, output: []const u8, snapshot:
     // byte with this locked epoch. No whole-model read or mmap is required.
     const weights = try verifyWeights(a, io, weight_path, prepared.tensors, limits, control);
     output_bytes = try add(output_bytes, weights.size_bytes);
+    const projections = if (snapshot.qat) |q| blk: {
+        try q.check(snapshot.provenance.optimizer_identity.optimizer_step);
+        const pin = try writeProjections(a, io, payload, source, snapshot, q, control);
+        output_bytes = try add(output_bytes, pin.size_bytes);
+        break :blk pin;
+    } else null;
     const receipt = Receipt{
+        .qat = snapshot.qat,
+        .projections = projections,
         .mode = snapshot.mode,
         .source = source.identity,
         .provenance = snapshot.provenance,
@@ -307,6 +319,13 @@ fn prepare(a: Allocator, source: View, snapshot: Snapshot, limits: Limits, contr
         defer layout.deinit();
         if (!std.mem.eql(u8, &layout.fingerprint, &provided.fingerprint) or layout.slot_count != provided.slot_count or layout.parameter_bytes != provided.parameter_bytes)
             return error.InvalidBoundaryTrainingAdapterLayout;
+        if (snapshot.qat != null) {
+            if (provided.modules.len != layout.modules.len) return error.InvalidBoundaryTrainingAdapterLayout;
+            for (provided.modules, layout.modules) |given, expected| {
+                if (given.rank != expected.rank or given.scale != expected.scale or given.target.in_dim != expected.target.in_dim or given.target.out_dim != expected.target.out_dim or
+                    !std.mem.eql(u8, given.target.base_weight, expected.target.base_weight) or !std.mem.eql(u8, given.a_name, expected.a_name) or !std.mem.eql(u8, given.b_name, expected.b_name)) return error.InvalidBoundaryTrainingAdapterLayout;
+            }
+        }
         if (snapshot.slots.len != layout.slot_count) return error.IncompleteBoundaryTrainingSnapshot;
         tensors = try a.alloc(checkpoint.NamedTensor, layout.slot_count);
         const modules = try a.alloc([]const u8, layout.modules.len);
@@ -368,6 +387,13 @@ fn prepare(a: Allocator, source: View, snapshot: Snapshot, limits: Limits, contr
     } else {
         for (source.identity.sidecars) |pin| output_bound = try add(output_bound, pin.size_bytes);
     }
+    if (snapshot.qat) |q| {
+        const layout = snapshot.adapter_layout orelse return error.InvalidQatConfig;
+        try @import("boundary_qat.zig").validate(q, layout.config, true);
+        _ = try @import("boundary_qat.zig").shadowBytes(layout.*, q);
+        output_bound = try add(output_bound, limits.max_header_bytes);
+        for (layout.modules) |m| output_bound = try add(output_bound, try q.format.encodedLen(try mul(m.target.in_dim, m.target.out_dim)));
+    }
     // Filesystem blocks and two small staging-directory entries. This is an
     // admission allowance, not a claim about a filesystem's allocation policy.
     output_bound = try add(output_bound, 64 * 1024);
@@ -425,6 +451,54 @@ fn namedTensor(a: Allocator, canonical_name: []const u8, slot: Slot) !checkpoint
     for (slot.dimensions, shape) |dim, *value| value.* = @intCast(dim);
     return .{ .name = try a.dupe(u8, canonical_name), .shape = shape, .data = slot.values };
 }
+fn writeProjections(a: Allocator, io: std.Io, payload: []const u8, source: View, snapshot: Snapshot, q: qat_codec.GraphSchedule, control: ?Control) !bundle.Digest {
+    const Overlay = qat_codec.Overlay;
+    const modules = snapshot.adapter_layout.?.modules;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const specs = try scratch.alloc(Overlay.Matrix, modules.len);
+    for (modules, specs) |m, *spec| spec.* = .{ .name = m.target.base_weight, .rows = m.target.out_dim, .cols = m.target.in_dim, .format = q.format };
+    const dir = try std.Io.Dir.cwd().openDir(io, payload, .{});
+    defer dir.close(io);
+    const overlay = try Overlay.create(scratch, io, dir, specs);
+    defer overlay.file.close(io);
+    if (overlay.offsets.count() != modules.len) return error.DuplicateQatWeight;
+    for (modules, specs) |m, spec| {
+        const base = for (source.parameters) |param| {
+            if (std.mem.eql(u8, param.canonical_name, spec.name)) break param.values;
+        } else return error.MissingQatParameter;
+        if (base.len != try mul(spec.rows, spec.cols)) return error.InvalidQatShape;
+        const left = try slotFor(snapshot.slots, m.a_name, &.{ @intCast(m.rank), @intCast(spec.cols) });
+        const right = try slotFor(snapshot.slots, m.b_name, &.{ @intCast(spec.rows), @intCast(m.rank) });
+        const w = try a.alloc(f32, spec.cols);
+        defer a.free(w);
+        const bytes = try a.alloc(u8, try q.format.encodedLen(spec.cols));
+        defer a.free(bytes);
+        for (0..spec.rows) |r| {
+            try check(control);
+            @memcpy(w, base[r * spec.cols ..][0..spec.cols]);
+            try @import("boundary_qat.zig").merged(q.format, w, left.values, right.values[r * m.rank ..][0..m.rank], m.rank, spec.cols, m.scale, bytes);
+            try overlay.file.writePositionalAll(io, bytes, overlay.offsets.get(spec.name).? + r * bytes.len);
+        }
+    }
+    try overlay.file.sync(io);
+    try publication.syncDirectory(io, try std.fs.path.join(scratch, &.{ payload, "qat" }));
+    const file = try dir.openFile(io, Overlay.path, .{});
+    defer file.close(io);
+    const size = (try file.stat(io)).size;
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    var buffer: [64 * 1024]u8 = undefined;
+    var offset: usize = 0;
+    while (offset < size) {
+        const chunk = buffer[0..@min(buffer.len, size - offset)];
+        try readAt(file, io, chunk, offset, control);
+        hash.update(chunk);
+        offset += chunk.len;
+    }
+    return .{ .size_bytes = size, .sha256 = std.fmt.bytesToHex(hash.finalResult(), .lower) };
+}
+
 fn slotFor(slots: []const Slot, name: []const u8, dimensions: []const i32) !Slot {
     for (slots) |slot| if (std.mem.eql(u8, name, slot.name)) {
         if (!std.mem.eql(i32, slot.dimensions, dimensions) or slot.values.len != try elements(dimensions)) return error.InvalidBoundaryTrainingSnapshotShape;

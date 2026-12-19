@@ -88,6 +88,7 @@ pub const Step = struct {
     loss: f64,
     gradient_norm: f64,
     attention_gradient_norm: f64,
+    expert_gradient_norm: f64 = 0,
 };
 
 pub fn widths(text: checkpoint.TextConfig, kind: attention.Weight) [2]u32 {
@@ -97,11 +98,122 @@ pub fn widths(text: checkpoint.TextConfig, kind: attention.Weight) [2]u32 {
         .{ text.hidden_size, attention.projectionWidth(text, kind) };
 }
 
+const qat = @import("qat_cuda.zig");
+const moe = @import("../architectures/inkling2_moe_backward_cuda.zig");
+const packed_op = @import("../ops/cuda/block_scaled_projection_training.zig");
+
+/// One logical projection in the packed bank. The stored layer may be
+/// visited multiple times. All visits share the factors and moments.
+pub const ExpertTarget = struct {
+    layer: u32,
+    id: u32,
+    projection: moe.Projection,
+
+    pub fn parse(value: []const u8) !ExpertTarget {
+        var parts = std.mem.splitScalar(u8, value, ':');
+        const layer = try std.fmt.parseInt(u32, parts.next() orelse return error.InvalidArguments, 10);
+        const id = try std.fmt.parseInt(u32, parts.next() orelse return error.InvalidArguments, 10);
+        const projection = std.meta.stringToEnum(moe.Projection, parts.next() orelse return error.InvalidArguments) orelse return error.InvalidArguments;
+        if (parts.next() != null or layer >= checkpoint.layer_count) return error.InvalidArguments;
+        return .{ .layer = layer, .id = id, .projection = projection };
+    }
+    pub fn module(self: ExpertTarget, a: std.mem.Allocator) ![]const u8 {
+        return std.fmt.allocPrint(a, "model.llm.layers.{d}.mlp.experts.{d}.{s}", .{ self.layer, self.id, @tagName(self.projection) });
+    }
+    pub fn validate(self: ExpertTarget, t: checkpoint.TextConfig, format: @import("qat_codec.zig").Format) !void {
+        if (self.layer >= checkpoint.layer_count or self.id >= t.n_routed_experts) return error.InvalidExpertTarget;
+        const cols = if (self.projection == .gate_up) t.hidden_size else t.intermediate_size;
+        if (cols % format.width() != 0) return error.InvalidQatShape;
+    }
+    pub fn geometry(self: ExpertTarget, model: *decoder.Decoder) !packed_op.Geometry {
+        const t = model.text;
+        if (self.layer >= checkpoint.layer_count or self.id >= t.n_routed_experts) return error.InvalidExpertTarget;
+        const gate = self.projection == .gate_up;
+        return .{ .format = model.layers[self.layer].ffn.format, .experts = t.n_routed_experts, .in_dim = if (gate) t.hidden_size else t.intermediate_size, .out_dim = if (gate) @as(u32, t.intermediate_size) * 2 else t.hidden_size, .split_pairs = gate };
+    }
+};
+
+/// One resident operand per stored projection, shared by every decoder visit.
+/// The released PEFT adapter has alpha=rank. The expert weights stay packed.
+pub const Quantized = struct {
+    matrices: []qat.Matrix,
+    names: [][]const u8,
+    expert_base: Buffer = .{},
+    resident: qat.Resident,
+
+    pub fn init(arena: std.mem.Allocator, t: *Trainer, schedule: @import("qat_codec.zig").Schedule) !Quantized {
+        const text = t.model.text;
+        const count = attention.adapter_count + @as(usize, @intFromBool(t.expert != null));
+        var self: Quantized = .{ .matrices = try arena.alloc(qat.Matrix, count), .names = try arena.alloc([]const u8, count), .resident = undefined };
+        for (self.matrices[0..attention.adapter_count], self.names[0..attention.adapter_count], 0..) |*matrix, *name, index| {
+            const p = try attention.adapterProjection(arena, text, index);
+            name.* = p.native;
+            const head = index == attention.adapter_count - 1;
+            const padding = if (head) text.vocab_size - text.unpadded_vocab_size else 0;
+            const factor = if (head) null else t.bindings[index / 4][index % 4];
+            matrix.* = .{
+                .format = schedule.format,
+                .cols = @intCast(p.input),
+                .rows = @intCast(p.output + padding),
+                .padding = padding,
+                .base = if (head) try t.model.paddedTrainingHead() else t.model.layers[index / 4].attn.get(attention.lora_projection_weights[index % 4]),
+                .rank = t.head.rank,
+                .scale = 1,
+                .a = if (factor) |f| f.a else t.head.a.values,
+                .b = if (factor) |f| f.b else t.head.b.values,
+            };
+        }
+        const ctx = t.model.ctx;
+        errdefer self.expert_base.free(ctx);
+        if (t.expert) |expert| {
+            if (schedule.start_step != 0 or schedule.mode != .qat) return error.InvalidQatSchedule;
+            const target = t.target.?;
+            const g = try target.geometry(t.model);
+            if (g.in_dim % schedule.format.width() != 0) return error.InvalidQatShape;
+            self.names[attention.adapter_count] = try std.fmt.allocPrint(arena, "{s}.weight", .{try target.module(arena)});
+            self.expert_base = try Buffer.alloc(ctx, try g.expansionBytes());
+            var op: packed_op.Module = .{};
+            defer op.deinit(ctx);
+            defer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+            try op.decode(ctx, g, if (g.split_pairs) expert.layer.gate_up else expert.layer.down, expert.id, self.expert_base);
+            self.matrices[attention.adapter_count] = .{ .format = schedule.format, .cols = g.in_dim, .rows = g.out_dim, .rank = expert.rank, .scale = 1, .base = self.expert_base, .a = expert.factors.a, .b = expert.factors.b };
+        }
+        self.resident = try qat.Resident.init(t.allocator, ctx, self.matrices);
+        return self;
+    }
+    pub fn deinit(self: *Quantized, t: *Trainer) void {
+        t.head.merged_head = null;
+        for (&t.bindings) |*layer| {
+            for (layer) |*factor| factor.merged = null;
+        }
+        if (t.expert) |*expert| expert.merged = .{};
+        self.resident.deinit(t.allocator);
+        self.expert_base.free(t.model.ctx);
+    }
+
+    pub fn bind(self: *Quantized, t: *Trainer, active: bool) !void {
+        if (active) try self.resident.refresh(self.matrices);
+        if (t.expert) |*expert| {
+            if (!active) return error.InvalidQatSchedule;
+            expert.merged = self.resident.weights[attention.adapter_count];
+        }
+        for (&t.bindings, 0..) |*layer, i| {
+            for (layer, 0..) |*factor, j| factor.merged = if (active) self.resident.weights[i * 4 + j] else null;
+        }
+        t.head.merged_head = if (active) try self.resident.weights[attention.adapter_count - 1].borrowRange(0, @as(usize, t.head.hidden) * t.head.vocab * 2) else null;
+    }
+    pub fn save(self: *Quantized, a: std.mem.Allocator, io: std.Io, path: []const u8) !void {
+        try self.resident.save(a, io, path, self.matrices, self.names);
+    }
+};
+
 pub const Trainer = struct {
     allocator: std.mem.Allocator,
     model: *decoder.Decoder,
     head: *frozen.Trainer,
     parameters: frozen.Parameter,
+    target: ?ExpertTarget = null,
+    expert: ?moe.ExpertAdapter = null,
     bindings: graph.Bindings,
     tape: ?graph.Tape = null,
     reference: ?ReferenceSchedule = null,
@@ -111,6 +223,11 @@ pub const Trainer = struct {
     }
 
     pub fn initWithArithmetic(allocator: std.mem.Allocator, model: *decoder.Decoder, head: *frozen.Trainer, seed: u64, arithmetic: Arithmetic) !Trainer {
+        return initWithExpert(allocator, model, head, seed, arithmetic, null);
+    }
+
+    pub fn initWithExpert(allocator: std.mem.Allocator, model: *decoder.Decoder, head: *frozen.Trainer, seed: u64, arithmetic: Arithmetic, target: ?ExpertTarget) !Trainer {
+        if (target != null and arithmetic != .fast) return error.UnsupportedQatTarget;
         if (!model.training_graph or model.ctx != head.ctx or model.text.hidden_size != head.hidden) return error.InvalidInkling2TrainingState;
         const ctx = model.ctx;
         const rank = head.rank;
@@ -121,6 +238,10 @@ pub const Trainer = struct {
             count = try std.math.add(usize, count, try std.math.mul(usize, rank, @as(usize, shape[0]) + shape[1]));
         }
         count = try std.math.mul(usize, count, checkpoint.layer_count);
+        const geometry = if (target) |selected| try selected.geometry(model) else null;
+        if (geometry) |g| {
+            count = try std.math.add(usize, count, try std.math.mul(usize, rank, @as(usize, g.in_dim) + g.out_dim));
+        }
         if (count > std.math.maxInt(u32)) return error.InvalidShape;
         const initial = try allocator.alloc(f32, count);
         defer allocator.free(initial);
@@ -135,6 +256,12 @@ pub const Trainer = struct {
             @memset(initial[offset + n ..][0..m], 0);
             offset += n + m;
         };
+        if (geometry) |g| {
+            const n = @as(usize, rank) * g.in_dim;
+            const limit = 1.0 / @sqrt(@as(f32, @floatFromInt(g.in_dim)));
+            for (initial[offset..][0..n]) |*v| v.* = (2 * random.random().float(f32) - 1) * limit;
+            @memset(initial[offset + n ..], 0);
+        }
         var params = try frozen.Parameter.init(allocator, ctx, count, initial);
         errdefer params.deinit(ctx);
         var bindings: graph.Bindings = undefined;
@@ -153,6 +280,20 @@ pub const Trainer = struct {
             };
             offset += a + b;
         };
+        var expert: ?moe.ExpertAdapter = null;
+        if (target) |selected| {
+            const g = geometry.?;
+            const a = @as(usize, rank) * g.in_dim * 4;
+            const b = @as(usize, rank) * g.out_dim * 4;
+            expert = .{
+                .layer = &model.layers[selected.layer].ffn,
+                .id = selected.id,
+                .projection = selected.projection,
+                .rank = rank,
+                .factors = .{ .a = try params.values.borrowRange(offset, a), .b = try params.values.borrowRange(offset + a, b) },
+                .gradients = .{ .a = try params.gradient.borrowRange(offset, a), .b = try params.gradient.borrowRange(offset + a, b) },
+            };
+        }
         var reference: ?ReferenceSchedule = if (arithmetic == .reference) try ReferenceSchedule.init(ctx) else null;
         errdefer if (reference) |*active| active.deinit(ctx);
         return .{
@@ -160,6 +301,8 @@ pub const Trainer = struct {
             .model = model,
             .head = head,
             .parameters = params,
+            .target = target,
+            .expert = expert,
             .bindings = bindings,
             .reference = reference,
         };
@@ -185,6 +328,10 @@ pub const Trainer = struct {
         }
         if (self.tape == null) self.tape = try graph.Tape.init(ctx, model.text, rows, self.head.rank, &self.bindings);
         const tape = &self.tape.?;
+        if (self.expert) |expert| {
+            if (expert.merged.ptr == 0) return error.MissingQatParameter;
+            tape.ffn.expert_adapter = expert;
+        }
         if (self.reference) |*active| try active.bind(model, tape);
         var request: decoder.Request = undefined;
         try request.initWithPrefill(self.allocator, model, rows, rows);
@@ -216,6 +363,11 @@ pub const Trainer = struct {
         var result = try self.forward(tokens, targets);
         defer result.batch.deinit(self.model.ctx);
         const tape = &self.tape.?;
+        // An unselected expert has exactly zero gradient for this chat.
+        if (self.expert) |expert| {
+            @memset(&tape.ffn.expert_routes, 0);
+            for ([_]Buffer{ expert.gradients.a, expert.gradients.b }) |dst| try tape.math.zeroF32(self.model.ctx, dst, @intCast(dst.len / 4));
+        }
         var binding = SeedBinding{ .trainer = self, .tape = tape, .batch = result.batch, .grad = tape.get(.feature_grad) };
         return result.suffix.backward(if (self.reference != null) .bf16_values_f32 else .f32, &binding);
     }
@@ -255,17 +407,20 @@ pub const Trainer = struct {
     }
 
     fn measure(self: *Trainer, loss: f64) !Step {
-        const measured = try self.head.gradientNorms(self.parameters.gradient);
+        const all = self.parameters.gradient;
+        const tail = if (self.expert) |e| e.gradients.a.len + e.gradients.b.len else 0;
+        const measured = try self.head.gradientNorms(try all.borrowRange(0, all.len - tail));
         const norm = measured.extra;
-        const total = @sqrt(measured.head * measured.head + norm * norm);
-        return .{ .loss = loss, .gradient_norm = total, .attention_gradient_norm = norm };
+        const expert_norm = if (tail != 0) (try self.head.gradientNorms(try all.borrowRange(all.len - tail, tail))).extra else 0;
+        const total = @sqrt(measured.head * measured.head + norm * norm + expert_norm * expert_norm);
+        return .{ .loss = loss, .gradient_norm = total, .attention_gradient_norm = norm, .expert_gradient_norm = expert_norm };
     }
 
     pub fn train(self: *Trainer, tokens: []const u32, targets: []const u32, step: u32, rate: f64) !Step {
         if (step == 0 or step > 16777216 or !frozen.validLearningRate(rate)) return error.InvalidOptimizerState;
         var region = UpdateRegion{ .trainer = self, .examples = &.{.{ .inputs = tokens, .targets = targets }}, .step = step, .rate = rate };
         const result = try training.Update.single(&region);
-        return .{ .loss = result.loss, .gradient_norm = result.gradient_norm, .attention_gradient_norm = region.attention_gradient_norm };
+        return .{ .loss = result.loss, .gradient_norm = result.gradient_norm, .attention_gradient_norm = region.attention_gradient_norm, .expert_gradient_norm = region.expert_gradient_norm };
     }
 
     pub fn applyUpdate(self: *Trainer, step: u32, rate: f64) !void {
@@ -294,6 +449,8 @@ pub const UpdateRegion = struct {
     input_tokens: usize = 0,
     supervised: usize = 0,
     attention_gradient_norm: f64 = 0,
+    expert_gradient_norm: f64 = 0,
+    expert_routes: [256]u64 = @splat(0),
     clip_scale: f32 = 1,
 
     pub fn execute(self: *@This()) !training.Update.Result {
@@ -307,7 +464,11 @@ pub const UpdateRegion = struct {
         const e = self.examples[row];
         self.input_tokens += e.inputs.len;
         self.supervised += e.targets.len;
-        return self.trainer.localBackward(e.inputs, e.targets);
+        const loss = try self.trainer.localBackward(e.inputs, e.targets);
+        if (self.trainer.expert != null) {
+            for (&self.expert_routes, self.trainer.tape.?.ffn.expert_routes) |*total, n| total.* += n;
+        }
+        return loss;
     }
     pub fn accumulate(self: *@This(), micro: usize, count: u32) !void {
         try self.window.?.add(self.trainer.model.ctx, self.trainer.gradients(), micro, count);
@@ -318,6 +479,7 @@ pub const UpdateRegion = struct {
     pub fn norm(self: *@This()) !f64 {
         const result = try self.trainer.measure(0);
         self.attention_gradient_norm = result.attention_gradient_norm;
+        self.expert_gradient_norm = result.expert_gradient_norm;
         return result.gradient_norm;
     }
     pub fn clip(self: *@This(), value: f64) !f32 {

@@ -26,6 +26,60 @@ const head_names = [_][]const u8{
     "base_model.model.lm_head.lora_B.weight",
 };
 
+/// Keep the complete QAT run (including nested best checkpoints) private
+/// until adapter reload, packed export, optional state and reports succeed.
+pub const QatOutput = struct {
+    stage: @import("checkpoint_publication.zig").OwnedStagingDir,
+    destination: []const u8,
+
+    pub fn init(a: Allocator, io: std.Io, destination: []const u8) !QatOutput {
+        var stage = try @import("checkpoint_publication.zig").OwnedStagingDir.forNewOutput(a, io, destination);
+        errdefer stage.deinit();
+        return .{ .stage = stage, .destination = destination };
+    }
+
+    pub fn publish(self: *QatOutput, with_state: bool) !void {
+        const io = self.stage.io;
+        var dir = try std.Io.Dir.cwd().openDir(io, self.stage.path, .{});
+        defer dir.close(io);
+        for ([_][]const u8{ "adapter_model.safetensors", "adapter_config.json", @import("qat_codec.zig").Overlay.path, "result.json", "training_state.safetensors" }, 0..) |name, i| {
+            if (!with_state and i == 4) break;
+            const stat = try dir.statFile(io, name, .{ .follow_symlinks = false });
+            if (stat.kind != .file or stat.size == 0) return error.IncompleteQatCheckpoint;
+        }
+        try self.stage.publish(self.destination);
+    }
+
+    pub fn deinit(self: *QatOutput) void {
+        self.stage.deinit();
+    }
+};
+
+test "QAT interrupted Inkling publication never exposes a partial adapter" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const dest = try std.fs.path.join(a, &.{ root, "checkpoint" });
+    defer a.free(dest);
+    {
+        var output = try QatOutput.init(a, io, dest);
+        defer output.deinit();
+        var dir = try std.Io.Dir.cwd().openDir(io, output.stage.path, .{});
+        defer dir.close(io);
+        try dir.createDir(io, "qat", .default_dir);
+        for ([_][]const u8{ "adapter_model.safetensors", "adapter_config.json", "qat/projections.gguf", "result.json" }) |name| {
+            try dir.writeFile(io, .{ .sub_path = name, .data = "fixture" });
+            try std.testing.expectError(error.FileNotFound, output.publish(true));
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "checkpoint", .{}));
+        }
+    }
+    var retry = try QatOutput.init(a, io, dest);
+    defer retry.deinit();
+}
+
 pub fn saveAndVerify(
     a: Allocator,
     io: std.Io,
@@ -38,6 +92,22 @@ pub fn saveAndVerify(
     try cwd.createDir(io, out, .default_dir);
     errdefer cwd.deleteDir(io, out) catch {};
     return saveInto(a, io, out, model_dir, trainer, full_trainer);
+}
+
+fn appendFactors(scratch: Allocator, tensors: *std.ArrayList(writer.NamedTensor), module: []const u8, rank: u32, width: [2]u32, data: []const u8, offset: *usize) !void {
+    for ([_]u8{ 'A', 'B' }, [_][2]usize{ .{ rank, width[0] }, .{ width[1], rank } }) |suffix, shape| {
+        const len = shape[0] * shape[1] * 4;
+        if (len > data.len - offset.*) return error.InvalidShape;
+        const bytes = data[offset.*..][0..len];
+        const values = std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(bytes)));
+        for (values) |v| if (!std.math.isFinite(v)) return error.NonFiniteTrainingWeights;
+        try tensors.append(scratch, .{
+            .name = try std.fmt.allocPrint(scratch, "base_model.model.{s}.lora_{c}.weight", .{ module, suffix }),
+            .data = values,
+            .shape = try scratch.dupe(usize, &shape),
+        });
+        offset.* += len;
+    }
 }
 
 /// The caller has exclusively created the output directory for this run.
@@ -87,7 +157,7 @@ pub fn saveInto(a: Allocator, io: std.Io, out: []const u8, model_dir: []const u8
         const text = active.model.text;
         var offset: usize = 0;
         for (active.bindings, 0..) |layer, index| {
-            for (layer, attention.lora_projection_weights) |factor, kind| {
+            for (layer, attention.lora_projection_weights) |_, kind| {
                 const projection = switch (kind) {
                     .q => "q_proj",
                     .k => "k_proj",
@@ -98,20 +168,17 @@ pub fn saveInto(a: Allocator, io: std.Io, out: []const u8, model_dir: []const u8
                 const module = try std.fmt.allocPrint(scratch, "model.language_model.layers.{d}.self_attn.{s}.linear", .{ index, projection });
                 try modules.append(scratch, module);
                 const width = full.widths(text, kind);
-                for ([_]cuda.DeviceBuffer{ factor.a, factor.b }, [_]u8{ 'A', 'B' }, [_][2]usize{ .{ trainer.rank, width[0] }, .{ width[1], trainer.rank } }) |device, suffix, shape| {
-                    const bytes = attn_bytes[offset..][0..device.len];
-                    const values = std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(bytes)));
-                    for (values) |v| if (!std.math.isFinite(v)) return error.NonFiniteTrainingWeights;
-                    try tensors.append(scratch, .{
-                        .name = try std.fmt.allocPrint(scratch, "base_model.model.{s}.lora_{c}.weight", .{ module, suffix }),
-                        .data = values,
-                        .shape = try scratch.dupe(usize, &shape),
-                    });
-                    offset += device.len;
-                }
+                try appendFactors(scratch, &tensors, module, trainer.rank, width, attn_bytes, &offset);
             }
         }
-        std.debug.assert(offset == attn_bytes.len);
+        if (active.expert != null) {
+            const target = active.target.?;
+            const module = try target.module(scratch);
+            try modules.append(scratch, module);
+            const g = try target.geometry(active.model);
+            try appendFactors(scratch, &tensors, module, trainer.rank, .{ g.in_dim, g.out_dim }, attn_bytes, &offset);
+        }
+        if (offset != attn_bytes.len) return error.InvalidShape;
     }
     try writer.saveControlled(a, path, tensors.items, null, true);
 

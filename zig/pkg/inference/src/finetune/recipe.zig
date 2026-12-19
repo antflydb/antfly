@@ -204,7 +204,10 @@ pub const ArtifactConfig = struct {
     report_path: ?[]const u8 = null,
 };
 
+const gemma_qat = @import("gemma4_qat.zig");
+
 pub const Recipe = struct {
+    qat: ?gemma_qat.Config = null,
     recipe: ?[]const u8 = null,
     kind: ?[]const u8 = null,
     model: ModelConfig = .{},
@@ -1076,9 +1079,11 @@ fn writeSyntheticQwen2Checkpoint(allocator: std.mem.Allocator, path: []const u8)
 }
 
 fn writeSyntheticGemmaCheckpoint(allocator: std.mem.Allocator, path: []const u8) !void {
+    return writeSyntheticGemmaCheckpointWithVocab(allocator, path, 200000, 64);
+}
+
+fn writeSyntheticGemmaCheckpointWithVocab(allocator: std.mem.Allocator, path: []const u8, vocab: usize, intermediate: usize) !void {
     const hidden: usize = 32;
-    const intermediate: usize = 64;
-    const vocab: usize = 200000;
     const num_layers: usize = 1;
     const q_dim: usize = 32;
     const kv_dim: usize = 16;
@@ -1113,6 +1118,13 @@ fn writeSyntheticGemmaCheckpoint(allocator: std.mem.Allocator, path: []const u8)
         try appendOwnedGemmaTensor(allocator, &tensors, &owned_names, "model.layers.{d}.layer_scalar", layer, &.{1}, try makeFilledF32(allocator, 1, 1.0));
     }
 
+    if (vocab == 64) {
+        // Avoid nearly collinear rows in the small QAT comparison.
+        var prng = std.Random.DefaultPrng.init(7);
+        for (tensors.items) |tensor| if (tensor.shape.len == 2) {
+            for (@constCast(tensor.data)) |*x| x.* = (prng.random().float(f32) - 0.5) * 0.32;
+        };
+    }
     try writeHeaderAndTensorsF32(allocator, path, tensors.items);
 }
 
@@ -1211,6 +1223,17 @@ pub fn buildPlan(allocator: std.mem.Allocator, recipe: Recipe) !Plan {
     const kind = try parseKind(recipe.recipe orelse recipe.kind orelse return error.MissingRecipeKind);
     const family = recipe.model.family orelse try inferFamily(recipe);
 
+    if (recipe.qat != null) {
+        if (kind != .lora_sft or !std.mem.eql(u8, family, "gemma4")) return error.UnsupportedQatRecipe;
+        const steps = try allocator.alloc(Step, 1);
+        errdefer allocator.free(steps);
+        const qat_args = try allocator.alloc([]const u8, 2);
+        errdefer allocator.free(qat_args);
+        qat_args[0] = "gemma4-merged-gguf";
+        qat_args[1] = try gemma_qat.describe(allocator, recipe);
+        steps[0] = .{ .kind = .direct_sft, .name = qat_args[0], .argv = qat_args };
+        return .{ .steps = steps };
+    }
     return switch (kind) {
         .sft, .lora_sft, .qlora_sft => try buildLoraSftPlan(allocator, recipe, family),
         .dpo => try buildDpoPlan(allocator, recipe),
@@ -2474,7 +2497,7 @@ fn fingerprintPath(allocator: std.mem.Allocator, io: std.Io, label: []const u8, 
     }
 }
 
-fn sha256FileAlloc(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
+pub fn sha256FileAlloc(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
     var file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
 
@@ -3452,6 +3475,7 @@ fn tokenSequenceHashReward(completion_tokens: []const i32) f32 {
 }
 
 fn runDirectSft(allocator: std.mem.Allocator, io: std.Io, recipe: Recipe, report_path: []const u8) !void {
+    if (recipe.qat != null) return gemma_qat.run(allocator, io, recipe, report_path);
     const path = trainDatasetPath(recipe) orelse return error.MissingDatasetPath;
     const format = recipe.dataset.format orelse "text-sft";
     if (!std.mem.eql(u8, format, "text-sft") and !std.mem.eql(u8, format, "rendered-text-sft")) {
@@ -6094,7 +6118,10 @@ pub fn freePlan(allocator: std.mem.Allocator, plan: Plan) void {
 }
 
 fn freeSteps(allocator: std.mem.Allocator, steps: []Step) void {
-    for (steps) |step| allocator.free(step.argv);
+    for (steps) |step| {
+        if (step.kind == .direct_sft and std.mem.eql(u8, step.name, "gemma4-merged-gguf")) allocator.free(step.argv[1]);
+        allocator.free(step.argv);
+    }
 }
 
 fn installedPackageRoot(allocator: std.mem.Allocator, exe_dir: []const u8) ![]const u8 {
@@ -6821,4 +6848,108 @@ fn containsArg(args: []const []const u8, expected: []const u8) bool {
         if (std.mem.eql(u8, arg, expected)) return true;
     }
     return false;
+}
+
+test "QAT recipe rejects unsupported configurations" {
+    const a = std.testing.allocator;
+    const r = Recipe{ .recipe = "lora_sft", .model = .{ .family = "gemma4" }, .qat = .{ .target = .gguf, .format = .q8_0, .tensors = &.{} }, .optimizer = .{ .max_steps = 1 } };
+    try std.testing.expectError(error.InvalidQatSchedule, buildPlan(a, r));
+    try std.testing.expectError(error.InvalidQatSchedule, gemma_qat.run(a, std.testing.io, r, ""));
+    var bad = r;
+    bad.qat.?.tensors = &.{"model.layers.0.mlp.down_proj.weight"};
+    bad.qat.?.start_step = 1;
+    try std.testing.expectError(error.InvalidQatSchedule, buildPlan(a, bad));
+    bad.qat.?.start_step = 0;
+    bad.backend = "cuda";
+    try std.testing.expectError(error.UnsupportedQatRecipe, buildPlan(a, bad));
+    bad.recipe = "qlora_sft";
+    try std.testing.expectError(error.UnsupportedQatRecipe, buildPlan(a, bad));
+    try std.testing.expectError(error.InvalidEnumTag, std.json.parseFromSlice(gemma_qat.Config, a,
+        \\{"target":"gguf","format":"q5_k","tensors":["w"]}
+    , .{}));
+}
+
+// A one-layer text model exercises the real optimizer, materializer, GGUF
+// writer and native inference without a model download or teacher targets.
+test "QAT native Gemma 4 four-way export and exact resume" {
+    try checkGemmaQat(.q8_0);
+}
+test "QAT native Gemma 4 Q4_K four-way export and exact resume" {
+    try checkGemmaQat(.q4_k);
+}
+fn checkGemmaQat(format: @import("qat_codec.zig").Format) !void {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = if (if (format == .q8_0) @import("antfly_platform").env.getenv("ANTFLY_QAT_FIXTURE_DIR") else null) |path| blk: {
+        try std.Io.Dir.cwd().createDir(io, path, .default_dir);
+        break :blk try std.Io.Dir.cwd().realPathFileAlloc(io, path, a);
+    } else try tmp.dir.realPathFileAlloc(io, ".", a);
+    const model = try std.fs.path.join(a, &.{ root, "model" });
+    const config_text =
+        \\{"model_type":"gemma4_text","hidden_size":32,"num_hidden_layers":1,"num_attention_heads":4,"num_key_value_heads":2,"attention_head_dim":8,"intermediate_size":64,"max_position_embeddings":32,"rope_theta":10000.0,"rms_norm_eps":1e-6,"tie_word_embeddings":true,"vocab_size":64}
+    ;
+    try writeTextFile(io, try std.fs.path.join(a, &.{ model, "config.json" }), if (format == .q8_0) config_text else try std.mem.replaceOwned(u8, a, config_text, "\"intermediate_size\":64", "\"intermediate_size\":256"));
+    const base = try std.fs.path.join(a, &.{ model, "model.safetensors" });
+    try writeSyntheticGemmaCheckpointWithVocab(a, base, 64, if (format == .q8_0) 64 else 256);
+    const base_sha = try sha256FileAlloc(a, io, base);
+    const train = try std.fs.path.join(a, &.{ root, "train.json" });
+    const heldout = try std.fs.path.join(a, &.{ root, "heldout.json" });
+    for ([_][]const u8{ train, heldout }, 0..) |path, split| {
+        var examples: [4]gemma4.PreparedExampleInput = undefined;
+        for (&examples, 0..) |*example, i| {
+            const id: i32 = @intCast(3 + i + 8 * split);
+            const answer: i32 = if (i % 2 == 0) 24 else 17;
+            example.* = .{ .mode = .completion, .input_ids = try a.dupe(i32, &.{ 1, id, 7, answer }), .labels = try a.dupe(i32, &.{ -100, -100, -100, answer }), .prompt_input_ids = try a.dupe(i32, &.{ 1, id, 7 }), .response_input_ids = try a.dupe(i32, &.{answer}), .num_prompt_tokens = 3, .num_response_tokens = 1, .num_input_tokens = 4, .num_supervised_tokens = 1 };
+        }
+        try gemma4.savePreparedInputsSummary(a, path, .{ .model_dir = model, .artifact_family_version = gemma4.artifact_family_version, .max_examples = 4, .examples_seen = 4, .max_seq_len = 4, .examples = &examples });
+    }
+    const name = "model.layers.0.mlp.down_proj.weight";
+    var r = Recipe{ .recipe = "lora_sft", .model = .{ .family = "gemma4", .path = model }, .backend = "native", .dataset = .{ .format = "gemma4_prepared", .train_path = train, .eval_path = heldout }, .adapter = .{ .rank = 2, .alpha = 3 }, .optimizer = .{ .learning_rate = 0.005, .max_steps = 4, .gradient_accumulation_steps = 2 }, .qat = .{ .target = .gguf, .format = format, .tensors = &.{name}, .start_step = 1 } };
+    r.artifacts.root = root;
+    var missing = r;
+    missing.qat.?.tensors = &.{"missing.weight"};
+    try std.testing.expectError(error.UnresolvedQatTensor, buildPlan(a, missing));
+    missing.qat.?.tensors = &.{ name, name };
+    try std.testing.expectError(error.UnresolvedQatTensor, buildPlan(a, missing));
+    var reports: [4]std.json.Value = undefined;
+    for ([_][]const u8{ "ptq", "qat", "partial", "resumed" }, 0..) |tag, i| {
+        const output = try std.fs.path.join(a, &.{ root, tag });
+        r.artifacts.root = output;
+        r.qat.?.mode = if (i == 0) .ptq else .qat;
+        r.qat.?.start_step = if (i == 0) 0 else 1;
+        r.optimizer.max_steps = if (i == 2) 2 else 12;
+        const checkpoint = try std.fs.path.join(a, &.{ root, "partial", "training_state.safetensors" });
+        if (i == 3) r.checkpoint = .{ .resume_path = checkpoint };
+        const config = try std.fmt.allocPrint(a, "{s}/{s}.json", .{ root, tag });
+        try writeJsonFile(a, io, config, r);
+        var parsed = try loadRecipe(a, io, config);
+        defer parsed.deinit();
+        const plan = try buildPlan(a, parsed.value);
+        try std.testing.expect(std.mem.indexOf(u8, plan.steps[0].argv[1], "blk.0.ffn_down.weight") != null);
+        const report = try sftReportPath(a, r);
+        try runDirectSft(std.testing.allocator, io, parsed.value, report);
+        reports[i] = try std.json.parseFromSliceLeaky(std.json.Value, a, try readFileMax(a, io, report, 1 << 20), .{});
+        const obj = reports[i].object;
+        const updates = [_]i64{ 0, 11, 1, 10 };
+        try gemma_qat.checkFixtureBytes(a, r);
+        try std.testing.expect(obj.get("simulation_reload_delta").?.float < 1e-5);
+        try std.testing.expectEqual(2 * updates[i], obj.get("training_tensor_simulations").?.integer);
+        try std.testing.expect(obj.get("max_grad_norm").?.float > 0);
+        try std.testing.expectEqual(updates[i], obj.get("new_qat_updates").?.integer);
+        if (i < 2) std.debug.print("QAT {s} report {s} {s}\n", .{ tag, root, try std.json.Stringify.valueAlloc(a, .{ .dense = obj.get("floating").?, .gguf = obj.get("gguf").?, .training_seconds = obj.get("training_seconds").?, .peak_rss = obj.get("peak_process_rss_bytes").? }, .{}) });
+    }
+    for ([_][]const u8{ "adapter/adapter_model.safetensors", "training_state.safetensors", "gguf/model.gguf" }) |suffix| {
+        const full = try sha256FileAlloc(a, io, try std.fs.path.join(a, &.{ root, "qat", suffix }));
+        const resumed = try sha256FileAlloc(a, io, try std.fs.path.join(a, &.{ root, "resumed", suffix }));
+        try std.testing.expectEqualStrings(full, resumed);
+    }
+    try std.testing.expect(!std.mem.eql(u8, reports[0].object.get("adapter_sha256").?.string, reports[1].object.get("adapter_sha256").?.string));
+    try std.testing.expectEqualStrings(base_sha, try sha256FileAlloc(a, io, base));
+    r.qat.?.start_step = 0;
+    r.artifacts.root = try std.fs.path.join(a, &.{ root, "mismatch" });
+    try std.testing.expectError(error.TrainingStateFingerprintMismatch, runDirectSft(std.testing.allocator, io, r, try sftReportPath(a, r)));
 }

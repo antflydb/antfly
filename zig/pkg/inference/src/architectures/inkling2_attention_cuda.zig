@@ -229,6 +229,9 @@ pub const TrainingCapture = struct {
 pub const Request = struct {
     training_capture: ?TrainingCapture = null,
     training_adapters: ?TrainingAdapters = null,
+    /// Merged training still needs the same BF16 output contraction as
+    /// split training, including its F32 fallback scratch. Only skip BA.
+    merged_output_scratch: ?DeviceBuffer = null,
     training_attention: ?struct { module: *training_gqa.Module, tape: *training_gqa.Tape } = null,
     use_native_prefill: bool = false,
     input: Input,
@@ -481,6 +484,8 @@ pub const Forward = struct {
             if (r.training_adapters) |adapter| {
                 try self.projectTrainingOutput(ctx, blas, text, layer, rows, heads, r.output, r.blas_space, adapter.scratch.base);
                 try adapter.scratch.add(ctx, blas, &self.training_math, rows, q_width, text.hidden_size, heads, r.output, adapter.out);
+            } else if (r.merged_output_scratch) |scratch| {
+                try self.projectTrainingOutput(ctx, blas, text, layer, rows, heads, r.output, r.blas_space, scratch);
             } else try projectBf16(ctx, blas, r, r.output, heads, .{
                 .raw = layer.get(.out),
                 .encoded = layer.packed_output_weights,
