@@ -4135,6 +4135,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed cohort peer envelopes",
             "managed cohort activation requires a valid response from every voter",
             "managed rotation readiness requires a fresh authenticated quorum",
+            "retained primary reports preserve independent payload and wrapping ciphers",
             "retained cohort snapshot authenticates all four wrapping dependencies",
             "retained ordinary Raft state audits all three owners",
             "retained cohort selection binds the actual wrapper and validated fence",

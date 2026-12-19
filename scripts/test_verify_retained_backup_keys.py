@@ -2645,6 +2645,13 @@ def test_raft_cohort_snapshot_checks_every_wrapper(
             assert wrapper["cipher"] == "xchacha20-poly1305"
             report[role]["envelope_cipher"] = "xchacha20-poly1305"
 
+    # Validate before projecting CLI rows. An unrecognized layer cannot
+    # disappear during collection, even when checking only key references.
+    report["manifest"]["envelope_cipher"] = "aes256-gcm"
+    assert retention.main(args) == 2
+    assert json.loads(capsys.readouterr().out)["copies"][0]["status"] == "unverified"
+    del report["manifest"]["envelope_cipher"]
+
     strict = [*args, "--require-key-descriptors"]
     assert retention.main(strict) == 2
     capsys.readouterr()

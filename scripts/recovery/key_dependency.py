@@ -87,6 +87,85 @@ PHYSICAL_LOCAL_ROLES = {
 }
 
 
+# The Raft CLI groups evidence by wrapper. SDK receipts flatten the same
+# components into a table record. Keep a single list of required layers.
+PRIMARY_CIPHERS = {
+    "primary_file": {
+        "cipher": "file_cipher",
+        "envelope_cipher": "file_envelope_cipher",
+        "scope_cipher": "file_scope_cipher",
+    },
+    "primary_field": {
+        "cipher": "field_envelope_cipher",
+        "value_cipher": "field_value_cipher",
+    },
+}
+MANAGED_CIPHERS = tuple(
+    field for fields in PRIMARY_CIPHERS.values() for field in fields.values()
+)
+
+
+def managed_suites(row, role, check_ciphers, *, flat=False):
+    suites = set()
+    for nested, field in PRIMARY_CIPHERS[role].items():
+        name = field if flat else nested
+        if not check_ciphers and name not in row:
+            continue
+        value = row.get(name)
+        # The managed field format requires this codec even when no rows
+        # remain. Changing a wrapping provider cannot change the value format.
+        if value not in ARCHIVE_CIPHERS or (
+            field == "field_value_cipher" and value != "xchacha20-poly1305"
+        ):
+            raise ValueError("invalid managed cipher evidence")
+        suites.add(value)
+    return suites
+
+
+def raft_wrapper_cipher_fields(role):
+    if role in PRIMARY_CIPHERS:
+        return tuple(PRIMARY_CIPHERS[role])
+    # Each of these streams has a separately wrapped data key. Manifest
+    # and selection records carry a single authenticated cipher.
+    if role in ("snapshot", "projection", "primary"):
+        return ("cipher", "envelope_cipher")
+    if role in (
+        "manifest",
+        "selection",
+        "cohort_manifest",
+        *RAFT_STATE_LOCAL_ROLES,
+        "apply_group",
+    ):
+        return ("cipher",)
+    raise ValueError("unknown retained Raft wrapper role")
+
+
+def validate_wrapper_layers(row, role):
+    """Reject misplaced cipher layers before filtering a CLI or fleet report."""
+    allowed = raft_wrapper_cipher_fields(role)
+    if not isinstance(row, dict) or any(
+        not isinstance(field, str)
+        or (field.endswith("_cipher") and field not in allowed)
+        for field in row
+    ):
+        raise ValueError("unexpected Raft wrapper cipher layer")
+
+
+def raft_wrapper_suites(row, check_ciphers):
+    role = row["role"]
+    validate_wrapper_layers(row, role)
+    if role in PRIMARY_CIPHERS:
+        return managed_suites(row, role, check_ciphers)
+    suites = set()
+    for field in raft_wrapper_cipher_fields(role):
+        if not check_ciphers and field not in row:
+            continue
+        if row.get(field) not in ARCHIVE_CIPHERS:
+            raise ValueError("invalid Raft wrapper cipher")
+        suites.add(row[field])
+    return suites
+
+
 def checkpoint_run_ids(ids, counts):
     """Keep the authenticated manifest order, including the empty checkpoint."""
     if (
@@ -495,6 +574,8 @@ def cohort_descriptors(copy, *, required=False):
         or {row["role"] for row in rows} != set(roles)
     ):
         raise ValueError("incomplete cohort dependencies")
+    for row in rows:
+        raft_wrapper_suites(row, False)
     required = required or any("key_dependency" in row for row in rows)
     return {
         row["role"]: EnvelopeDependency.read(
@@ -541,6 +622,8 @@ def physical_descriptors(copy, *, required=False):
         actual = {(row["role"], row["path"]) for row in rows}
     if expected != actual or len(rows) != len(expected):
         raise ValueError("incomplete Raft generation evidence")
+    for row in rows:
+        raft_wrapper_suites(row, False)
     if not required and not any("key_dependency" in row for row in rows):
         return {}
     cuts = {}

@@ -54,6 +54,7 @@ test {
     _ = @import("raft/storage/wal_replica_state.zig");
     _ = @import("raft/storage/managed_rollback_fixture.zig");
     _ = @import("raft/storage/ordinary_snapshot_upgrade_test.zig");
+    _ = @import("raft/storage/retained_dependency.zig");
     _ = @import("raft/storage/retained_cohort_evidence.zig");
     _ = @import("raft/storage/retained_physical_generation.zig");
 }

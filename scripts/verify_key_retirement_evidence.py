@@ -94,6 +94,7 @@ from recovery.rolling import (
     voter_rows,
 )
 from recovery.key_dependency import (
+    raft_wrapper_cipher_fields,
     EnvelopeDependency,
     descriptor_fields,
     require_descriptors,
@@ -156,7 +157,6 @@ from verify_retained_backup_keys import (
     native_primary_owner_groups,
     physical_wrapper_locations as physical_wrapper_locations,
     raft_snapshot_members,
-    raft_wrapper_cipher_fields,
     reconcile_index_control_members,
     recovery_generation,
     s3_dependencies,

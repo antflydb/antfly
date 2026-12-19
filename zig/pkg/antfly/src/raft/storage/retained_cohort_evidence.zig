@@ -28,14 +28,19 @@ const record = local.common_secret_record;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const A = std.mem.Allocator;
 
-fn single(role: record.KeyDependency.Role, view: record.View) struct { wrapping_key_id: []const u8, cipher: []const u8, key_dependency: record.KeyDependency.Descriptor } {
-    const dep: record.KeyDependency = .{ .identity = view.identity, .key_id = view.key_id, .cipher = view.cipher };
-    return .{ .wrapping_key_id = dep.key_id, .cipher = dep.cipher.name(), .key_dependency = dep.describe(role) };
-}
+const Wrapper = @import("retained_dependency.zig");
+const single = Wrapper.authenticated;
+const stream = Wrapper.stream;
 
-fn stream(role: record.KeyDependency.Role, dep: record.KeyDependency, payload: []const u8) struct { wrapping_key_id: []const u8, cipher: []const u8, envelope_cipher: []const u8, key_dependency: record.KeyDependency.Descriptor } {
-    return .{ .wrapping_key_id = dep.key_id, .cipher = payload, .envelope_cipher = dep.cipher.name(), .key_dependency = dep.describe(role) };
-}
+pub const Snapshot = struct {
+    sha256: [32]u8,
+    snapshot: Wrapper,
+    manifest: Wrapper,
+    projection: Wrapper,
+    primary: Wrapper,
+
+    pub const roles = .{ "snapshot", "manifest", "projection", "primary" };
+};
 
 pub const Input = struct {
     path: []const u8,
@@ -48,6 +53,16 @@ pub const Input = struct {
 };
 
 pub fn verify(a: A, io: std.Io, input: Input) ![]u8 {
+    return verifyInto(a, io, input, .json, a);
+}
+
+/// Retain only identity strings in the scan arena. Cipher names are static.
+/// The file, decoder and authenticated plaintext remain scratch-owned.
+pub fn verifyRetained(a: A, io: std.Io, input: Input, arena: A) !Snapshot {
+    return verifyInto(a, io, input, .inventory, arena);
+}
+
+fn verifyInto(a: A, io: std.Io, input: Input, comptime output: enum { json, inventory }, arena: A) !if (output == .json) []u8 else Snapshot {
     try local.common_secret_contract.validateName(input.owner);
     const file = try std.Io.Dir.cwd().openFile(io, input.path, .{ .follow_symlinks = false, .allow_directory = false });
     defer file.close(io);
@@ -84,9 +99,23 @@ pub fn verify(a: A, io: std.Io, input: Input) ![]u8 {
     try body.finish();
     if (!sameVersion(before, try file.stat(io))) return error.SnapshotPayloadIdentityConflict;
 
+    var verified = Snapshot{
+        .sha256 = audit.hasher.finalResult(),
+        .snapshot = stream(.raft_snapshot, audit.dependency(), opened.cipher.suite.name()),
+        .manifest = single(.raft_manifest, manifest_record),
+        .projection = stream(.raft_projection, .{ .identity = projection_identity, .key_id = projection.wrapping_key_id, .cipher = projection.envelope_cipher }, cipherName(projection.cipher)),
+        .primary = stream(.raft_primary, .{ .identity = primary_identity, .key_id = primary.wrapping_key_id, .cipher = primary.envelope_cipher }, cipherName(primary.cipher)),
+    };
+    if (output == .inventory) {
+        inline for (Snapshot.roles) |role| {
+            const part = &@field(verified, role);
+            part.dependency = try part.dependency.dupe(arena);
+        }
+        return verified;
+    }
     return std.json.Stringify.valueAlloc(a, .{
         .format = "raft_cohort_snapshot",
-        .sha256 = std.fmt.bytesToHex(audit.hasher.finalResult(), .lower),
+        .sha256 = std.fmt.bytesToHex(verified.sha256, .lower),
         .owner = input.owner,
         .group = input.cut.group,
         .index = input.cut.index,
@@ -94,10 +123,10 @@ pub fn verify(a: A, io: std.Io, input: Input) ![]u8 {
         .donor = input.cut.donor,
         .cohort = std.fmt.bytesToHex(input.cut.cohort, .lower),
         .scope = std.fmt.bytesToHex(input.scope, .lower),
-        .snapshot = stream(.raft_snapshot, audit.dependency(), opened.cipher.suite.name()),
-        .manifest = single(.raft_manifest, manifest_record),
-        .projection = stream(.raft_projection, .{ .identity = projection_identity, .key_id = projection.wrapping_key_id, .cipher = projection.envelope_cipher }, cipherName(projection.cipher)),
-        .primary = stream(.raft_primary, .{ .identity = primary_identity, .key_id = primary.wrapping_key_id, .cipher = primary.envelope_cipher }, cipherName(primary.cipher)),
+        .snapshot = verified.snapshot,
+        .manifest = verified.manifest,
+        .projection = verified.projection,
+        .primary = verified.primary,
     }, .{});
 }
 
@@ -276,6 +305,41 @@ fn expectDependency(part: std.json.ObjectMap, role: []const u8) !void {
     try std.testing.expect(dep.get("member").?.string.len != 0);
 }
 
+fn checkPackagedSnapshot(input: Input, expected: ?[]const u8) !void {
+    const cli = @import("antfly_platform").env.getenvSlice("ANTFLY_RETAINED_TEST_CLI") orelse return;
+    const a = std.testing.allocator;
+    var arguments: [4][20]u8 = undefined;
+    const result = try std.process.run(a, std.testing.io, .{
+        .argv = &.{
+            cli,
+            "storage",
+            "verify-raft-cohort-snapshot",
+            input.path,
+            input.owner,
+            input.keyring,
+            input.transfer_keyring,
+            try std.fmt.bufPrint(&arguments[0], "{d}", .{input.cut.group}),
+            try std.fmt.bufPrint(&arguments[1], "{d}", .{input.cut.term}),
+            try std.fmt.bufPrint(&arguments[2], "{d}", .{input.cut.index}),
+            try std.fmt.bufPrint(&arguments[3], "{d}", .{input.cut.donor}),
+            &std.fmt.bytesToHex(input.cut.cohort, .lower),
+            &std.fmt.bytesToHex(input.scope, .lower),
+        },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } },
+    });
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+    try std.testing.expect(result.term == .exited);
+    if (expected) |report| {
+        try std.testing.expectEqual(0, result.term.exited);
+        try std.testing.expectEqualStrings(report, std.mem.trimEnd(u8, result.stdout, "\r\n"));
+    } else {
+        try std.testing.expect(result.term.exited != 0);
+        try std.testing.expectEqual(0, result.stdout.len);
+    }
+    std.debug.print("packaged retained cohort {s} verified\n", .{if (expected == null) "rejection" else "inventory"});
+}
+
 test "retained cohort snapshot authenticates all four wrapping dependencies" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -387,6 +451,7 @@ test "retained cohort snapshot authenticates all four wrapping dependencies" {
         _ = try snapshot.writeFile(a, io, file, keys, input.cut.index, input.cut.term, Fixture{ .pieces = .{ projection, primary } }, sealed);
         if (damage_primary) {
             try std.testing.expectError(error.InvalidEncryptedBackup, verify(a, io, input));
+            try checkPackagedSnapshot(input, null);
             try std.testing.expectError(error.InvalidEncryptedBackup, verifyCapture(a, io, capture_input));
             continue;
         }
@@ -406,14 +471,31 @@ test "retained cohort snapshot authenticates all four wrapping dependencies" {
         capture_input.sequence += 1;
         try std.testing.expectError(error.InvalidManagedApplyIdentity, verifyCapture(a, io, capture_input));
 
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const retained = try verifyRetained(a, io, input, arena.allocator());
         const report = try verify(a, io, input);
         defer a.free(report);
+        try checkPackagedSnapshot(input, report);
         const parsed = try std.json.parseFromSlice(std.json.Value, a, report, .{});
         defer parsed.deinit();
         for ([_][]const u8{ "snapshot", "manifest", "projection", "primary" }, [_][]const u8{ "snapshot-key", "manifest-key", "projection-key", "primary-key" }) |kind, expected| {
             const result = parsed.value.object.get(kind).?.object;
             try expectDependency(result, kind);
             try std.testing.expectEqualStrings(expected, result.get("wrapping_key_id").?.string);
+        }
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(retained.sha256, .lower), parsed.value.object.get("sha256").?.string);
+        inline for (Snapshot.roles) |role| {
+            const located = @field(retained, role).located(role, "copy.snap");
+            const encoded_part = try std.json.Stringify.valueAlloc(a, located, .{});
+            defer a.free(encoded_part);
+            const decoded = try std.json.parseFromSlice(std.json.Value, a, encoded_part, .{});
+            defer decoded.deinit();
+            const part = decoded.value.object;
+            try expectDependency(part, role);
+            try std.testing.expectEqualStrings(role, part.get("role").?.string);
+            try std.testing.expectEqualStrings("copy.snap", part.get("path").?.string);
+            try std.testing.expectEqualStrings(parsed.value.object.get(role).?.object.get("wrapping_key_id").?.string, part.get("wrapping_key_id").?.string);
         }
         const bytes = try tmp.dir.readFileAlloc(io, "copy.snap", a, .limited(2 * 1024 * 1024));
         defer a.free(bytes);

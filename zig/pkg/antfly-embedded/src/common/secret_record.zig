@@ -264,6 +264,18 @@ pub const KeyDependency = struct {
         key_version: ?[]const u8 = null,
         cipher: []const u8,
         recovery: Recovery,
+
+        /// Both flat reports and compound inventories derive the legacy ID
+        /// from the descriptor. Preserve explicit null provider versions.
+        pub fn writeIdentity(self: Descriptor, stream: anytype) @TypeOf(stream.*).Error!void {
+            const saved = stream.options;
+            defer stream.options = saved;
+            stream.options = .{};
+            try stream.objectField("key_dependency");
+            try stream.write(self);
+            try stream.objectField("wrapping_key_id");
+            try stream.write(self.key_reference);
+        }
     };
 
     /// Keep the authenticated identity after the backing AFSE buffer is released.
@@ -338,10 +350,7 @@ pub const KeyDependency = struct {
             }
         }
         stream.options = .{};
-        try stream.objectField("key_dependency");
-        try stream.write(descriptor);
-        try stream.objectField("wrapping_key_id");
-        try stream.write(descriptor.key_reference);
+        try descriptor.writeIdentity(stream);
         try stream.objectField(legacy_cipher);
         try stream.write(descriptor.cipher);
         if (role == .cache_envelope) {

@@ -12843,6 +12843,31 @@ to require transfer coverage. An outer descriptor alone cannot establish
 that coverage. Keep manifest, run and payload cipher checks separate
 from envelope cipher checks.
 
+The [retained inventory writer](pkg/antfly/src/raft/storage/retained_dependency.zig)
+uses the same authenticated dependency for the nested descriptor and flat
+wrapping key ID. Standalone and physical primary reports share the file
+and field projections. The physical scan takes all four dependencies
+directly from the verified snapshot and keeps their identities in the
+scan arena. JSON serialization happens at the report boundary.
+The local collector and fleet reader reject cipher layers that the role
+does not carry, even in a key-only audit. For example, a single-record
+manifest cannot declare a separate envelope cipher.
+
+To compare native and packaged inventory, build the candidate CLI first.
+From `zig/`, run the following command and check for both
+`packaged retained cohort inventory verified` and
+`packaged retained cohort rejection verified` in the test output.
+
+```sh
+ANTFLY_RETAINED_TEST_CLI="$PWD/zig-out/bin/antfly" \
+  zig build antfly-managed-raft-recovery-test -Doptimize=Debug -Dstrip=true -j1
+```
+
+On macOS arm64 the stripped Debug CLI `e1fc8e97971c` matched the native
+inventory byte for byte and rejected a damaged primary without emitting
+an inventory. The native suite also checked mixed file and field ciphers,
+the three ordinary directory owners, and cohort selection records.
+
 Raft cohort snapshots expose separate descriptors for the outer snapshot,
 manifest, projection and primary. Rotation captures contain the latter
 three. Selection records carry one selection descriptor. The retained

@@ -34,14 +34,18 @@ from pathlib import Path
 
 from recovery.archives import (
     repository_member_digest,
-    MANAGED_CIPHERS,
     PLAIN_AFE_PAYLOADS,
-    PRIMARY_CIPHERS,
     managed_table_inventory,
     validate_archive_metadata,
 )
 from recovery.evidence import enrollment_envelopes, file_generation, unique_fields
 from recovery.key_dependency import (
+    MANAGED_CIPHERS,
+    PRIMARY_CIPHERS,
+    managed_suites,
+    raft_wrapper_cipher_fields,
+    raft_wrapper_suites,
+    validate_wrapper_layers,
     checkpoint_run_ids,
     source_artifact_cipher,
     valid_source_pin,
@@ -741,47 +745,6 @@ def local_archive_ciphers(protection, check_ciphers, *, require_payload=False):
         suites.update(descriptor_fields(protection))
         if "cipher" in suites:
             suites["archive_cipher"] = suites.pop("cipher")
-    return suites
-
-
-def managed_suites(row, role, check_ciphers, *, flat=False):
-    suites = set()
-    for nested, field in PRIMARY_CIPHERS[role].items():
-        name = field if flat else nested
-        if not check_ciphers and name not in row:
-            continue
-        value = row.get(name)
-        # The managed field format requires this codec even when no rows
-        # remain. Changing a wrapping provider cannot change the value format.
-        if value not in ARCHIVE_CIPHERS or (
-            field == "field_value_cipher" and value != "xchacha20-poly1305"
-        ):
-            raise ValueError("invalid managed cipher evidence")
-        suites.add(value)
-    return suites
-
-
-def raft_wrapper_cipher_fields(role):
-    if role in PRIMARY_CIPHERS:
-        return tuple(PRIMARY_CIPHERS[role])
-    # Each of these streams has a separately wrapped data key. Manifest
-    # and selection records carry a single authenticated cipher.
-    if role in ("snapshot", "projection", "primary"):
-        return ("cipher", "envelope_cipher")
-    return ("cipher",)
-
-
-def raft_wrapper_suites(row, check_ciphers):
-    role = row["role"]
-    if role in PRIMARY_CIPHERS:
-        return managed_suites(row, role, check_ciphers)
-    suites = set()
-    for field in raft_wrapper_cipher_fields(role):
-        if not check_ciphers and field not in row:
-            continue
-        if row.get(field) not in ARCHIVE_CIPHERS:
-            raise ValueError("invalid Raft wrapper cipher")
-        suites.add(row[field])
     return suites
 
 
@@ -2163,6 +2126,7 @@ def verify_raft_retention_artifact(
             detail["phase"] = report["phase"]
         wrappers = []
         for role in RAFT_WRAPPER_ROLES[fmt]:
+            validate_wrapper_layers(report[role], role)
             key, cipher = report[role]["wrapping_key_id"], report[role]["cipher"]
             if not isinstance(key, str) or not key or cipher not in ARCHIVE_CIPHERS:
                 return {"status": "unverified", "reason": "incomplete_scan"}

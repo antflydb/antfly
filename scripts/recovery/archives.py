@@ -20,30 +20,13 @@ import stat
 
 from .key_dependency import (
     ARCHIVE_CIPHERS,
+    MANAGED_CIPHERS,
     NATIVE_PRIMARY_AFE_FORMAT,
     EnvelopeDependency,
     descriptor_fields,
     evidence_rows,
     require_descriptors,
 )
-
-# The Raft CLI groups evidence by wrapper. SDK receipts flatten the same
-# components into a table record. Keep a single list of required layers.
-PRIMARY_CIPHERS = {
-    "primary_file": {
-        "cipher": "file_cipher",
-        "envelope_cipher": "file_envelope_cipher",
-        "scope_cipher": "file_scope_cipher",
-    },
-    "primary_field": {
-        "cipher": "field_envelope_cipher",
-        "value_cipher": "field_value_cipher",
-    },
-}
-MANAGED_CIPHERS = tuple(
-    field for fields in PRIMARY_CIPHERS.values() for field in fields.values()
-)
-
 
 PLAIN_AFE_PAYLOADS = frozenset({"embedded", "other"})
 

@@ -1539,7 +1539,7 @@ class StorageKeyPolicy(unittest.TestCase):
                     (path.relative_to(ROOT).as_posix(), op)
                     for op in dependency_report_operations(path.read_text())
                 )
-        # Retained reports compose typed descriptors across multiple stores.
+        # Flat and compound reports must share the descriptor serializer.
         self.assertEqual(
             operations,
             {
@@ -1553,15 +1553,26 @@ class StorageKeyPolicy(unittest.TestCase):
                     "antfly-embedded/src/storage/encrypted_backup.zig",
                     "unpaired cipher and key ID",
                 ): 2,
-                (
-                    "antfly/src/raft/storage/retained_cohort_evidence.zig",
-                    "descriptor initializer",
-                ): 2,
-                (
-                    "antfly/src/raft/storage/retained_physical_generation.zig",
-                    "descriptor initializer",
-                ): 7,
             },
+        )
+
+    def test_retained_scans_consume_authenticated_dependencies(self):
+        storage = ROOT / "antfly/src/raft/storage"
+        physical = (storage / "retained_physical_generation.zig").read_text()
+        scan = function_flow(physical, "auditSnapshot")
+        self.assertIn("cohort.verifyRetained(", scan)
+        self.assertIn("cohort.Snapshot.roles", scan)
+        self.assertNotIn("std.json.", scan)
+        retained = (storage / "retained_dependency.zig").read_text()
+        writer = function_flow(retained, "jsonStringify")
+        self.assertIn("descriptor.writeIdentity(writer)", writer)
+        secret = (ROOT / "antfly-embedded/src/common/secret_record.zig").read_text()
+        self.assertIn(
+            "descriptor.writeIdentity(stream)", function_flow(secret, "writeReport")
+        )
+        self.assertEqual(
+            list(dependency_report_operations(function_flow(secret, "writeIdentity"))),
+            ["manual JSON field", "manual JSON field"],
         )
 
     def test_nested_dependencies_cannot_cover_a_sibling_report(self):

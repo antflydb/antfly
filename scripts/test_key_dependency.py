@@ -1049,3 +1049,27 @@ def test_raft_dependencies_bind_the_wal_replica_to_the_retained_group(layout, su
         del wrapper["key_dependency"]
     with pytest.raises(ValueError, match="WAL owner"):
         local.retained_dependencies(row, False)
+
+
+@pytest.mark.parametrize(
+    "role,extra",
+    [
+        ("primary_file", "value_cipher"),
+        ("primary_field", "scope_cipher"),
+        ("primary_field", "envelope_cipher"),
+        ("apply_group", "envelope_cipher"),
+        ("cohort_manifest", "value_cipher"),
+        ("manifest", "envelope_cipher"),
+        ("projection", "unknown_cipher"),
+    ],
+)
+def test_retained_roles_reject_unregistered_cipher_layers(role, extra):
+    copy = physical_fixture()
+    wrapper = next(item for item in copy["wrappers"] if item["role"] == role)
+    wrapper[extra] = "aes256-gcm"
+    with pytest.raises(ValueError, match="unexpected Raft wrapper cipher layer"):
+        require_descriptors(copy)
+    for item in copy["wrappers"]:
+        del item["key_dependency"]
+    with pytest.raises(ValueError, match="unexpected Raft wrapper cipher layer"):
+        local.retained_dependencies(copy, False)
