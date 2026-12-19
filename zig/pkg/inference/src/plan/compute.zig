@@ -1315,6 +1315,10 @@ pub const PlanCompute = struct {
                     return err;
                 };
                 if (relaunched) return;
+                if (relaunchDiagEnabled() and self.relaunch_diag_logged < 8) {
+                    self.relaunch_diag_logged += 1;
+                    std.log.info("plan: static segment at place={x} key={x} did not relaunch; falls to the regular framed path", .{ place, key });
+                }
             }
         }
         const framed = may_frame and self.beginFrame(nodes, &frame);
@@ -1482,6 +1486,10 @@ pub const PlanCompute = struct {
         const known = entry.value_ptr;
         if (known.changes > max_static_key_changes) return null;
         if (known.last != key) {
+            if (relaunchDiagEnabled() and self.relaunch_diag_logged < 8) {
+                self.relaunch_diag_logged += 1;
+                std.log.info("plan: static key changed at place={x} change={d} old={x} new={x}", .{ place, known.changes + 1, known.last, key });
+            }
             known.last = key;
             known.changes += 1;
             if (known.changes > max_static_key_changes) {

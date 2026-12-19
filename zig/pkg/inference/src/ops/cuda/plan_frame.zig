@@ -132,12 +132,27 @@ const Log = struct {
     }
 
     fn same(self: *const Log, other: *const Log) bool {
-        if (self.launches != other.launches or self.step != other.step or self.settled != other.settled) return false;
-        if (self.planner_state != other.planner_state or self.events.items.len != other.events.items.len or self.outputs.len != other.outputs.len) return false;
-        if (!std.mem.eql(u64, self.inputs, other.inputs) or !std.mem.eql(bool, self.dying, other.dying)) return false;
-        for (self.events.items, other.events.items) |a, b| if (!std.meta.eql(a, b)) return false;
-        for (self.outputs, other.outputs) |a, b| {
-            if (a.event != b.event or a.dtype != b.dtype or a.elem_count != b.elem_count or !std.mem.eql(i64, a.shape, b.shape)) return false;
+        if (self.launches != other.launches or self.step != other.step or self.settled != other.settled) {
+            diagLog("launches/step/settled ({d}!={d} or {}!={} or {d}!={d})", .{ self.launches, other.launches, self.step, other.step, self.settled, other.settled });
+            return false;
+        }
+        if (self.planner_state != other.planner_state or self.events.items.len != other.events.items.len or self.outputs.len != other.outputs.len) {
+            diagLog("planner_state/events/outputs ({d}!={d} or {d}!={d} or {d}!={d})", .{ self.planner_state, other.planner_state, self.events.items.len, other.events.items.len, self.outputs.len, other.outputs.len });
+            return false;
+        }
+        if (!std.mem.eql(u64, self.inputs, other.inputs) or !std.mem.eql(bool, self.dying, other.dying)) {
+            diagLog("inputs/dying differ (lens {d}/{d}, {d}/{d})", .{ self.inputs.len, other.inputs.len, self.dying.len, other.dying.len });
+            return false;
+        }
+        for (self.events.items, other.events.items, 0..) |a, b, i| if (!std.meta.eql(a, b)) {
+            diagLog("event {d} differs", .{i});
+            return false;
+        };
+        for (self.outputs, other.outputs, 0..) |a, b, i| {
+            if (a.event != b.event or a.dtype != b.dtype or a.elem_count != b.elem_count or !std.mem.eql(i64, a.shape, b.shape)) {
+                diagLog("output {d} differs", .{i});
+                return false;
+            }
         }
         return true;
     }
@@ -183,6 +198,17 @@ pub const State = struct {
 fn relaunchEnabled() bool {
     const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_RELAUNCH") orelse return true;
     return !std.mem.eql(u8, value, "0");
+}
+
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, why a second recording under one
+/// relaunchable key did not agree with the first, capped at 8 lines.
+var same_diag_logged: u8 = 0;
+fn diagLog(comptime fmt: []const u8, args: anytype) void {
+    if (same_diag_logged >= 8) return;
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+    if (!std.mem.eql(u8, value, "1")) return;
+    same_diag_logged += 1;
+    std.log.info("plan: relaunchable recordings differ: " ++ fmt, args);
 }
 
 fn enabled() bool {
