@@ -45,6 +45,7 @@ const checkpoint = @import("inkling2_checkpoint.zig");
 const weights = @import("inkling2_attention_weights.zig");
 const kv = @import("../runtime/kv/hybrid_paged.zig");
 const storage = @import("../runtime/kv/storage.zig");
+const plan_mod = @import("../plan/root.zig");
 const ComputeBackend = ops.ComputeBackend;
 const CT = ops.CT;
 
@@ -419,6 +420,15 @@ pub const Sequence = struct {
 /// Temporaries of one step, freed together.
 const Step = struct {
     cb: *const ComputeBackend,
+    /// The wrapped, unplanned backend: `cb` itself when the step is eager,
+    /// or the plan's backing backend when `cb` is a plan's recording
+    /// wrapper. `seq.page_tables` lives across forwards the way `seq.stack`
+    /// and `seq.histories` do, but (unlike them) it is rebuilt from host
+    /// bytes most steps, so its upload and the old table's free must happen
+    /// here, outside the plan, or the plan would reclaim the fresh table at
+    /// `plan.end()` as a dead local result, and freeing the already-reclaimed
+    /// table next step would double-free it.
+    raw_cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
     model: *const Model,
     seq: *Sequence,
@@ -543,8 +553,10 @@ const Step = struct {
             for (ids, range.first_page..) |*id, logical|
                 id.* = @intCast(self.append.pageId(group, logical) orelse return error.InvalidKvRange);
             if (table.* == null or !std.mem.eql(i32, held.items, ids)) {
-                const fresh = (try self.cb.fromConstantBytes(std.mem.sliceAsBytes(ids), .i32, &.{@intCast(ids.len)})) orelse return error.UnsupportedOperation;
-                if (table.*) |old| self.cb.free(old);
+                // On the raw backend, not `self.cb`: this tensor must outlive
+                // the forward that uploads it (see `Step.raw_cb`).
+                const fresh = (try self.raw_cb.fromConstantBytes(std.mem.sliceAsBytes(ids), .i32, &.{@intCast(ids.len)})) orelse return error.UnsupportedOperation;
+                if (table.*) |old| self.raw_cb.free(old);
                 table.* = fresh;
                 held.clearRetainingCapacity();
                 try held.appendSlice(self.seq.allocator, ids);
@@ -733,7 +745,7 @@ pub fn step(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *con
     var append = try seq.pages.prepareAppend(1);
     var committed = false;
     defer if (!committed) append.abort();
-    var state: Step = .{ .cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &append, .position = @intCast(seq.position()) };
+    var state: Step = .{ .cb = cb, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &append, .position = @intCast(seq.position()) };
     defer state.deinit();
     try state.uploadPageIds();
     // One backend frame for the step where the backend has frames (Metal):
@@ -769,6 +781,69 @@ pub fn step(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *con
         candidate.* = null;
     };
     return logits;
+}
+
+/// Run one token through a recorded plan, so a backend with command frames
+/// or stream capture (`PlanCompute`'s segments) replays the step instead of
+/// dispatching each call: every per-visit scalar the step takes (position,
+/// token id, the depth row, the KV range) is already a plain argument on
+/// one of the backend's optional entries, or a host slice hashed only by
+/// length once `plan.beginStep` marks the forward dynamic, so the same
+/// recording guides every later token at the same key. Returns F32 logits
+/// `[1, unpadded_vocab_size]` detached to `cb` (the wrapped, unplanned
+/// backend); the caller frees them on `cb`, as with `step`.
+pub fn stepPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, token: u32) !CT {
+    const text = model.text;
+    if (token >= text.unpadded_vocab_size) return error.InvalidInkling2Token;
+    var append = try seq.pages.prepareAppend(1);
+    var committed = false;
+    defer if (!committed) append.abort();
+    const position: usize = seq.position();
+    plan.beginStep(plan_mod.key("inkling2-ops-step", &.{}), position, position + 1);
+    var forward = plan.backend();
+    var state: Step = .{ .cb = &forward, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &append, .position = @intCast(position) };
+    defer state.deinit();
+    try state.uploadPageIds();
+    const embedded = try state.need(try forward.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = &.{token}, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
+    try state.copyRows(seq.stack, 0, embedded, 0, 1);
+    for (model.schedule, 0..) |visit, ordinal| {
+        try state.advance(visit);
+        try state.visitLayer(visit, ordinal);
+    }
+    if (state.depth + 1 != block_slots) return error.InvalidResidualSchedule;
+    const normalized = try state.mix(try state.block(state.depth), null, state.depth + 1, model.output_query, model.final_norm);
+    const logits = (try forward.bf16Linear(&.{
+        .input = normalized,
+        .weight = model.unembed,
+        .rows = 1,
+        .in_width = text.hidden_size,
+        .out_width = text.unpadded_vocab_size,
+        .f32_output = true,
+        .softcap = text.final_logit_softcapping,
+    })) orelse return error.UnsupportedOperation;
+    // Give the forward's own tensors to `cb` before `plan.end()`: the next
+    // histories and the logits must outlive this forward, which the plan
+    // would otherwise reclaim.
+    var logits_in_plan = true;
+    errdefer if (logits_in_plan) forward.free(logits);
+    const raw_logits = try plan.detach(logits);
+    logits_in_plan = false;
+    errdefer cb.free(raw_logits);
+    var detached: [visit_count][4]?CT = @splat(@splat(null));
+    errdefer for (&detached) |kinds| for (kinds) |maybe| if (maybe) |t| cb.free(t);
+    for (&state.next, &detached) |*kinds, *out_kinds| for (kinds, out_kinds) |*candidate, *out| if (candidate.*) |tensor| {
+        out.* = try plan.detach(tensor);
+        candidate.* = null;
+    };
+    try plan.end();
+    append.commit();
+    committed = true;
+    for (&seq.histories, &detached) |*kinds, *next| for (kinds, next) |*history, *candidate| if (candidate.*) |tensor| {
+        cb.free(history.*);
+        history.* = tensor;
+        candidate.* = null;
+    };
+    return raw_logits;
 }
 
 /// The highest logit's token, chosen on the backend where it can (one id
