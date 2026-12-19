@@ -2589,6 +2589,23 @@ enforcement, and operational signer rotation still require qualification.
 
 #### Deployment qualification
 
+Stripped Debug CLI `e442ffc4a7cb` passed all 14 local transport cases
+on macOS arm64 in 360 seconds with HAProxy 3.5.0 and OpenSSL 3.5.9.
+They cover HTTP and pgwire ingress and relay, metadata and data Raft,
+cold and rolling QuePaxa peers, standby replication and the lake KMS
+fixture. These checks use disposable loopback endpoints. Hosted proxies,
+cloud KMS and deployed client connections still need independent evidence.
+
+The metadata checkpoint drill previously observed a successful upload
+followed by `CatalogProjectionRevisionRegressed` on the lagging voter.
+An independent regression test reproduced divergent revisions when
+replicas batched the same commands differently. The apply store now
+records the log index of each catalog-changing command, so an unrelated
+trailing command cannot advance the revision. The reader still rejects
+regression within one incarnation. The checkpoint case also passed an
+independent rerun in 31 seconds. This change does not rewrite existing
+snapshots or qualify mixed-version metadata voters.
+
 The stripped macOS arm64 server with SHA-256 prefix `bc184f3f6b8d`
 passed eight loopback TLS tests in 96.48 seconds with HAProxy 3.2.28,
 OpenSSL 3.5.9 and PostgreSQL 18.7. The suite exercised HTTPS and pgwire

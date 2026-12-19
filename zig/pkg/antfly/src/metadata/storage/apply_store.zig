@@ -19399,6 +19399,41 @@ test "metadata raft apply store snapshots and promotes the latest pending reallo
     try std.testing.expect((try target.getReallocationRequest(group_id)) == null);
 }
 
+test "metadata raft apply store catalog revision ignores unrelated batch suffixes" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog-batches", .{tmp.sub_path});
+    defer a.free(root);
+    var store = try ApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    const table = try encodeTransitionCommand(a, .{ .upsert_table = testTransitionTableRecord() });
+    defer a.free(table);
+    const job = try encodeTransitionCommand(a, .{
+        .upsert_restore_job = .{ .key = "\x00\x00__api_restore_jobs__:0000000000000001", .value = "retained" },
+    });
+    defer a.free(job);
+    const together = try replication_apply.encodeCommittedEntries(a, &.{
+        .{ .term = 1, .index = 1, .entry_type = .normal, .data = table },
+        .{ .term = 1, .index = 2, .entry_type = .normal, .data = job },
+    });
+    defer a.free(together);
+    try store.snapshotBuilder().applyBatch(.{ .group_id = 41, .commit_index = 2, .entries_bytes = together });
+    for ([_][]u8{ table, job }, 1..) |data, index| {
+        const one = try replication_apply.encodeCommittedEntries(a, &.{
+            .{ .term = 1, .index = index, .entry_type = .normal, .data = data },
+        });
+        defer a.free(one);
+        try store.snapshotBuilder().applyBatch(.{ .group_id = 42, .commit_index = index, .entries_bytes = one });
+    }
+    for ([_]u64{ 42, 41 }) |group| {
+        const snapshot = try store.captureCatalogProjection(a, group, null);
+        defer store.freeTables(a, snapshot.tables);
+        defer store.freeRanges(a, snapshot.ranges);
+        try std.testing.expectEqual(@as(u64, 1), snapshot.catalog_revision);
+    }
+}
+
 test "metadata raft apply store snapshot replaces one complete projection and preserves other groups" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -45671,17 +45706,6 @@ pub const ApplyStore = struct {
             proof_neutral = try self.projectEntriesWithRejectionsTxn(&txn, group_id, decoded, applied_index, &authored_rejection);
         }
         if (outcome.failure) |err| return err;
-        const extension_changed = for (outcome.committed_keys.items) |changed| {
-            if (std.mem.startsWith(u8, changed.key, "\x00\x00__metadata__:metadata_extension_member:")) break true;
-        } else false;
-        if (extension_changed or outcomeChangesCatalog(outcome.projection_signals.items)) {
-            var catalog_revision_buf: [@sizeOf(u64)]u8 = undefined;
-            std.mem.writeInt(u64, &catalog_revision_buf, commit_index, .little);
-            var catalog_revision_key_buf: [160]u8 = undefined;
-            const catalog_revision_key = try catalogRevisionKeyForGroup(&catalog_revision_key_buf, group_id);
-            try txn.put(catalog_revision_key, &catalog_revision_buf);
-        }
-
         // A projection commit barrier begins only after every fallible
         // projection step has succeeded. It spans the authoritative storage
         // commit and its synchronous signal publication, allowing consumers
@@ -45795,6 +45819,7 @@ pub const ApplyStore = struct {
             if (!self.relationProofNeutralCommand(command)) neutral = false;
             self.active_resolver_apply_position = .{ .term = entry.term, .index = entry.index };
             defer self.active_resolver_apply_position = .{};
+            const before = if (self.active_outcome) |outcome| outcome.checkpointCommand() else null;
             self.applyTransitionCommandTxn(txn, group_id, command) catch |err| {
                 // The graph lane below restores its own journal and buffered
                 // signals before returning. A reused nonce with another body
@@ -45850,6 +45875,22 @@ pub const ApplyStore = struct {
                 if (comptime builtin.is_test) std.debug.print("metadata committed command failed tag={s} err={s}\n", .{ @tagName(command), @errorName(err) });
                 return err;
             };
+            // Raft may deliver the same prefix in different batches on each
+            // replica. Stamp the command that changed the catalog, never the
+            // local batch boundary. Following commands in this transaction
+            // must see the same revision they would after a separate commit.
+            if (before) |start| {
+                const outcome = self.active_outcome.?;
+                const extension_changed = for (outcome.committed_keys.items[start.keys..]) |changed| {
+                    if (std.mem.startsWith(u8, changed.key, "\x00\x00__metadata__:metadata_extension_member:")) break true;
+                } else false;
+                if (extension_changed or outcomeChangesCatalog(outcome.projection_signals.items[start.projections..])) {
+                    var revision: [8]u8 = undefined;
+                    std.mem.writeInt(u64, &revision, entry.index, .little);
+                    var revision_key_buf: [160]u8 = undefined;
+                    try txn.put(try catalogRevisionKeyForGroup(&revision_key_buf, group_id), &revision);
+                }
+            }
         }
         return neutral;
     }
