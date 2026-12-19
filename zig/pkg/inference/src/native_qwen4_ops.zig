@@ -282,6 +282,26 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         cb.free(warm_logits);
     }
     const load_ns = now() - load_started;
+    // The CUDA lazy-weight path already separates host read (dequant, for a
+    // tensor the keep-list doesn't leave quantized, happens inline in this
+    // number), first-touch paging and H2D upload into running stats; print
+    // the split `load_s` folds together, so a slow load can be attributed.
+    if (comptime build_options.enable_cuda) {
+        if (opened.cuda_compute) |compute| {
+            const s = compute.stats;
+            std.debug.print(
+                "qwen4-ops: load breakdown: demand_loads={d} prefetch_hits={d} host_read_s={d:.2} first_touch_s={d:.2} upload_s={d:.2} uploaded_mb={d}\n",
+                .{
+                    s.lazy_demand_loads,
+                    s.lazy_host_prefetch_hits,
+                    @as(f64, @floatFromInt(s.lazy_host_load_ns)) / 1e9,
+                    @as(f64, @floatFromInt(s.lazy_host_page_touch_ns)) / 1e9,
+                    @as(f64, @floatFromInt(s.lazy_upload_ns)) / 1e9,
+                    s.lazy_uploaded_bytes / (1024 * 1024),
+                },
+            );
+        }
+    }
     const started = now();
     var next: u32 = 0;
     if (prefill_chunk > 1 and prompt_ids.len > 0) {

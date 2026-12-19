@@ -629,7 +629,14 @@ const Step = struct {
             .head_map = .tiled,
             .gate = .sigmoid,
         };
-        const core = (try self.cb.gatedDeltaStep(&request)) orelse try self.hostGatedDelta(&request);
+        // ANTFLY_QWEN4_OPS_HOST_GATED_DELTA=1 forces the host fallback even
+        // when the backend's own kernel would otherwise take the request,
+        // to exercise it against a real model (it has no shape it declines
+        // for Qwen4's config, so it never runs on its own).
+        const core = if (@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_HOST_GATED_DELTA"))
+            try self.hostGatedDelta(&request)
+        else
+            (try self.cb.gatedDeltaStep(&request)) orelse try self.hostGatedDelta(&request);
         defer self.cb.free(core);
         return self.project(core, layer, "ssm_out.weight", value_heads * head_dim, hidden);
     }
