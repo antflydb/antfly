@@ -64,6 +64,11 @@ validation as separate gates.
 
 ## Release evidence and remaining cases
 
+- December 18, main `84b6dbdbb9`. Repeated the 70 storage and query
+  checks below with the handoff embedded in the checksummed STL4 head.
+  Truncation and parent corruption failed closed. Repeated the 8 frontier
+  checks after routing direct QuePaxa publication through the range guard.
+  The cold-restart case verifies the guard, not a live QuePaxa split.
 - December 18, main `e87d4ac809`. All 8 tests passed without leaks in
   `zig build antfly-statement-frontier-test -Dstrip=true -j1`. Reject
   cold activation snapshots with a hole, overlap, stale generation or

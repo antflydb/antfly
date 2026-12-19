@@ -56091,7 +56091,7 @@ pub const RaftApplyStore = struct {
         const source_group = scope.reservation.source_group_id;
         if (scope.metadata_group != group or
             !try metadataIncarnationMatchesTxn(txn, group, scope.metadata_incarnation) or
-            !try self.committedTopologyMutationAllowedTxn(txn, group, scope.table_id) or
+            !try self.rangeMutationAllowedTxn(txn, group, scope.table_id) or
             try self.fkGenerationTableLockedTxn(txn, group, scope.table_id) or
             try backupCohortLocksTableTxn(txn, group, scope.table_id) or
             try restoreStagingLocksTableTxn(txn, group, scope.table_id) or
@@ -64722,6 +64722,11 @@ test "metadata.table storage extension preserves statement timeline through cold
     const restored = try recovered.listTables(a, group);
     defer recovered.freeTables(a, restored);
     try std.testing.expectEqual(1, restored.len);
+    {
+        var txn = try recovered.store.beginWriteTxn();
+        defer txn.abort();
+        try std.testing.expect(!try recovered.rangeMutationAllowedTxn(&txn, group, 7));
+    }
     try std.testing.expectEqualDeep(table.statement_timeline, restored[0].statement_timeline);
     try std.testing.expect(try recovered.snapshotBuilder().installSnapshot(a, group, 6, activated));
 }
