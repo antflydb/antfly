@@ -3997,18 +3997,89 @@ def test_restore_binds_artifact_source(
     skip_source,
     echo_generator,  # noqa: F811 - imported pytest fixture
 ):
-    from conftest import E2E_BACKUP_CONNECTION, _wait_for_restore_job
+    _exercise_restore_binding(
+        auth_api, echo_generator, tmp_path, backup_format, skip_source
+    )
 
-    api = auth_api
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("skip_source", [False, True], ids=["complete", "skipped"])
+@pytest.mark.parametrize("backup_format", ["portable", "native"])
+def test_replicated_restore_binds_artifact_source(
+    backup_format,
+    skip_source,
+    echo_generator,  # noqa: F811 - imported pytest fixture
+):
+    from test_backup_restore import ThreeByThreeBackupCluster
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    if not Path(binary).is_file() or Path(binary).name != "antfly":
+        pytest.skip("requires the packaged antfly CLI")
+    cluster = ThreeByThreeBackupCluster(
+        binary,
+        auth_enabled=True,
+        protect_primary=True,
+        protect_raft_transfer=True,
+        protect_raft_wal=True,
+    )
+    try:
+        repository = cluster.root / "artifact-backup"
+        repository.mkdir()
+        api = AuthApi(cluster.data_api_urls[0], cluster)
+        _exercise_restore_binding(
+            api, echo_generator, repository, backup_format, skip_source, cluster
+        )
+    finally:
+        cluster.stop()
+
+
+def _exercise_restore_binding(
+    api, generator, repository, backup_format, skip_source, cluster=None
+):
+    from conftest import (
+        E2E_BACKUP_CONNECTION,
+        _wait_for_restore_job,
+        ready_index_status,
+    )
+
+    def wait_for_index(table, index):
+        status_path = f"/tables/{table}/indexes/{index}"
+
+        def complete():
+            response = api.request_raw("GET", status_path, timeout=10)
+            if response.status_code == 503:
+                return None
+            response.raise_for_status()
+            return ready_index_status(
+                response.json(), until="complete", require_query_fresh=True
+            )
+
+        assert _wait_until(complete, timeout=90, interval=0.5), (
+            status_path,
+            api.get(status_path)["status"].get("milestones"),
+        )
+
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     source, output = "restore_source", "restore_output"
     for table in (source, output):
-        api.create_table(table, {"num_shards": 1})
+        if cluster is None:
+            api.create_table(table, {"num_shards": 1})
+        else:
+            from test_backup_restore import _create_full_roster_table
+
+            _create_full_roster_table(cluster, api.s, table, {"num_shards": 1})
+            assert _wait_until(
+                lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                timeout=90,
+            ), cluster.debug_logs()
+            # Finish the initial catalog backfill before changing the producer
+            # and index definitions that share its publication barrier.
+            wait_for_index(table, "full_text_index_v0")
     original = api.get(f"/tables/{source}")["table_id"]
     api.put(
         f"/tables/{output}/artifacts/brief/enrichment",
         _enrichment(
-            echo_generator,
+            generator,
             {
                 "related": {
                     "query": {
@@ -4022,7 +4093,13 @@ def test_restore_binds_artifact_source(
         ),
     )
     marker = "Archived private source"
-    api.batch_write(source, {"inserts": {"item": {"org": "one", "title": marker}}})
+    api.batch_write(
+        source,
+        {
+            "inserts": {"item": {"org": "one", "title": marker}},
+            "sync_level": "full_text",
+        },
+    )
     path = f"/tables/{output}/documents/out?fields=body,_artifacts"
 
     api.post(
@@ -4043,7 +4120,7 @@ def test_restore_binds_artifact_source(
         "limit": 0,
     }
 
-    def check_denied():
+    def check_denied(api):
         response = api.request_raw(
             "POST", f"/tables/{output}/query", json=query, timeout=10
         )
@@ -4056,7 +4133,7 @@ def test_restore_binds_artifact_source(
         assert "brief" not in visible.get("_artifacts", {}), visible
         return True
 
-    def indexed():
+    def indexed(api):
         response = api.request_raw(
             "POST", f"/tables/{output}/query", json=query, timeout=10
         )
@@ -4065,14 +4142,39 @@ def test_restore_binds_artifact_source(
         assert response.status_code == 200, response.text
         return response.json()["responses"][0]["hits"]["total"]["value"] == 1
 
-    assert _wait_until(indexed), api.get(path)
-    assert marker in str(api.get(path))
+    gateways = [api]
+    if cluster is not None:
+        for url in cluster.data_api_urls[1:]:
+            gateway = AuthApi(url, cluster)
+            _as(gateway, "admin", AUTH_BOOTSTRAP_PASSWORD)
+            gateways.append(gateway)
+
+    def check_visible(gateway):
+        assert _wait_until(lambda: indexed(gateway)), gateway.get(path)
+        assert _wait_until(lambda: marker in str(gateway.get(path))), (
+            gateway.url,
+            gateway.get(path),
+            gateway.get(path + "&read_consistency=read_index"),
+        )
+
+    for gateway in gateways:
+        check_visible(gateway)
+    if cluster is not None:
+        # Sealing the cluster backup requires quiescent index repair state.
+        wait_for_index(source, "full_text_index_v0")
+        wait_for_index(output, "full_text_index_v0")
+        wait_for_index(output, "brief_search")
     archive = {
         "backup_id": "artifact-restore",
         "connection": E2E_BACKUP_CONNECTION,
-        "location": tmp_path.resolve().as_uri(),
+        "location": repository.resolve().as_uri(),
     }
-    backup = api.post("/backup", {**archive, "format": backup_format})
+    coordinator = (
+        api
+        if cluster is None
+        else AuthApi(cluster.metadata_leader_public_url(), cluster)
+    )
+    backup = coordinator.post("/backup", {**archive, "format": backup_format})
     assert backup["status"] == "completed", backup
     assert {t["name"] for t in backup["tables"]} == {source, output}
     for table in [output] if skip_source else [output, source]:
@@ -4082,37 +4184,50 @@ def test_restore_binds_artifact_source(
                 api.request_raw("GET", f"/tables/{table}", timeout=5).status_code == 404
             )
         )
-    accepted = api.post("/restore", {**archive, "restore_mode": "skip_if_exists"})
+    accepted = coordinator.post(
+        "/restore", {**archive, "restore_mode": "skip_if_exists"}
+    )
     restored = _wait_for_restore_job(
-        api.get, accepted, debug_logs=api._server.debug_logs
+        coordinator.get, accepted, debug_logs=api._server.debug_logs
     )
     assert restored["committed_table_count"] == 2 - int(skip_source), restored
     assert restored["skipped_table_count"] == int(skip_source), restored
     current = api.get(f"/tables/{source}")["table_id"]
     assert (current == original) == skip_source
 
-    def check_binding():
+    def check_binding(gateway):
         if skip_source:
             # Even the administrator cannot resolve the skipped source by name.
-            assert _wait_until(check_denied)
+            assert _wait_until(lambda: check_denied(gateway))
         else:
-            assert _wait_until(indexed), api.get(path)
-            assert _wait_until(lambda: marker in str(api.get(path))), api.get(path)
+            check_visible(gateway)
 
-    check_binding()
-    api._server.restart()
-    check_binding()
+    if cluster is None:
+        check_binding(api)
+        api._server.restart()
+    else:
+        for table in (source, output):
+            cluster.table_ids[table] = int(api.get(f"/tables/{table}")["table_id"])
+            assert _wait_until(
+                lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                timeout=90,
+            ), cluster.debug_logs()
+    for gateway in gateways:
+        check_binding(gateway)
 
+    # HTTP users and permissions are local to each data process. Exercise
+    # the same revocation independently on every gateway.
     reader = "archive_reader"
-    _create_user(api, reader, [(output, "read"), (source, "read")])
-    _as(api, reader, reader)
-    check_binding()
-    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-    revoked = api.request_raw(
-        "DELETE",
-        f"/auth/v1/users/{reader}/permissions?resource={source}&resourceType=table",
-        timeout=10,
-    )
-    assert revoked.status_code == 204, revoked.text
-    _as(api, reader, reader)
-    assert _wait_until(check_denied)
+    for gateway in gateways:
+        _create_user(gateway, reader, [(output, "read"), (source, "read")])
+        _as(gateway, reader, reader)
+        check_binding(gateway)
+        _as(gateway, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        revoked = gateway.request_raw(
+            "DELETE",
+            f"/auth/v1/users/{reader}/permissions?resource={source}&resourceType=table",
+            timeout=10,
+        )
+        assert revoked.status_code == 204, revoked.text
+        _as(gateway, reader, reader)
+        assert _wait_until(lambda: check_denied(gateway))

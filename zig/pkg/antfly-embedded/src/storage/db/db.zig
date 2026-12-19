@@ -39964,7 +39964,7 @@ pub const DB = struct {
                 try guard.prepared.bindDagPublication(txn, guard.command);
                 try guard.stageMetadata(alloc, txn);
                 if (guard.command.producer_kind == .resolver) try @import("artifact_publication_resolution.zig").stageHandoff(alloc, txn, guard.command);
-                const inherited = guard.db.promoteContextIntentsTxn(alloc, txn, guard.command, guard.bind_context_artifact_output, guard.record_context_artifact_audience, guard.require_inherited_publication) catch |err| switch (err) {
+                const inherited = DB.promoteContextIntentsTxn(alloc, txn, guard.command, guard.bind_context_artifact_output, guard.record_context_artifact_audience) catch |err| switch (err) {
                     error.EnrichmentSourceChanged => if (guard.require_inherited_publication) return error.InheritedPublicationReplayMismatch else return err,
                     else => return err,
                 };
@@ -40197,16 +40197,19 @@ pub const DB = struct {
     /// Inside an ordered publication's commit, on every replica: promote the
     /// context publish intent recorded for each published asset output (by
     /// exact output digest), so dependency state lands with the artifact.
-    fn promoteContextIntentsTxn(self: *DB, alloc: Allocator, txn: anytype, command: anytype, bind_output: bool, record_audience: bool, require_inherited: bool) !bool {
-        if (!require_inherited and !self.core.index_manager.hasAssetContextSources()) return false;
+    fn promoteContextIntentsTxn(alloc: Allocator, txn: anytype, command: anytype, bind_output: bool, record_audience: bool) !bool {
         // Only context-bound enrichment outputs carry an execution identity
         // (their rendered context). Their dependency state must land with
         // them: an intent superseded by a newer source change (or missing)
         // means the output was built from stale context and must not publish.
         const context_bound = command.producer_kind == .enrichment and command.execution_identity != null;
+        // A follower can apply the output before its local catalog catches
+        // up. Decide from the replicated mutations and durable intent alone,
+        // including when an unbound output matches a pending bound intent.
         var inherited = false;
         for (command.mutations) |effect| {
             const value = effect.value orelse continue;
+            if (effect.family != .document_artifact or !internal_keys.isAssetArtifactKey(effect.key)) continue;
             var ref = (artifact_ids.decodeArtifactRefAlloc(alloc, effect.key) catch null) orelse continue;
             defer ref.deinit(alloc);
             if (ref.kind != .asset or ref.unit_id != null) continue;
@@ -187494,17 +187497,25 @@ test "db standby accepted inherited publication requires its upload before advan
 }
 
 test "db ordered context-bound publication requires its promoted dependency intent" {
+    try checkContextIntentPromotion(true);
+    try checkContextIntentPromotion(false);
+}
+
+fn checkContextIntentPromotion(catalog_installed: bool) !void {
     const alloc = std.testing.allocator;
     const publication = @import("artifact_publication.zig");
     var tmp = try TestDirectory.init("context-promotion-required");
     defer tmp.cleanup();
     var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
     defer db.close();
-    const declaration = try contextSourcesTestDeclarationAlloc(alloc,
-        \\{"peers":{"query":{"filter_query":{"field":"org","term":{"$source":"/org"}}},"fields":["title"],"max_documents":10}}
-    );
-    defer alloc.free(declaration);
-    try db.addEnrichment(.{ .name = "summary", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}", .context_sources_json = declaration });
+    if (catalog_installed) {
+        const declaration = try contextSourcesTestDeclarationAlloc(alloc,
+            \\{"peers":{"query":{"filter_query":{"field":"org","term":{"$source":"/org"}}},"fields":["title"],"max_documents":10}}
+        );
+        defer alloc.free(declaration);
+        try db.addEnrichment(.{ .name = "summary", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}", .context_sources_json = declaration });
+    }
+    try std.testing.expectEqual(catalog_installed, db.core.index_manager.hasAssetContextSources());
     const output_key = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:a", "asset", "summary");
     defer alloc.free(output_key);
     const source = publication.Source{ .document_key = "doc:a", .content_digest = @splat(1), .timestamp = 1, .input_position = null };
@@ -187515,10 +187526,10 @@ test "db ordered context-bound publication requires its promoted dependency inte
     // Context-bound output with no intent for these bytes (superseded or
     // never recorded): the publication must not commit.
     command.execution_identity = @splat(3);
-    try std.testing.expectError(error.EnrichmentSourceChanged, db.promoteContextIntentsTxn(alloc, &txn, command, false, false, false));
+    try std.testing.expectError(error.EnrichmentSourceChanged, DB.promoteContextIntentsTxn(alloc, &txn, command, false, false));
     // Outputs that are not context-bound keep the old, optional promotion.
     command.execution_identity = null;
-    try std.testing.expect(!try db.promoteContextIntentsTxn(alloc, &txn, command, false, false, false));
+    try std.testing.expect(!try DB.promoteContextIntentsTxn(alloc, &txn, command, false, false));
 
     const store = context_dependency_store;
     var reader = store.TxnReader(@TypeOf(txn)){ .txn = &txn };
@@ -187543,13 +187554,13 @@ test "db ordered context-bound publication requires its promoted dependency inte
 
     // An older execution can generate identical bytes. It cannot take the
     // newer capture's place or consume its pending publication.
-    try std.testing.expectError(error.EnrichmentSourceChanged, db.promoteContextIntentsTxn(alloc, &txn, command, false, false, false));
+    try std.testing.expectError(error.EnrichmentSourceChanged, DB.promoteContextIntentsTxn(alloc, &txn, command, false, false));
     const stale_fingerprint: store.Digest = @splat(3);
     command.execution_identity = store.contextExecutionIdentity(&stale_fingerprint);
-    try std.testing.expectError(error.EnrichmentSourceChanged, db.promoteContextIntentsTxn(alloc, &txn, command, true, true, true));
+    try std.testing.expectError(error.EnrichmentSourceChanged, DB.promoteContextIntentsTxn(alloc, &txn, command, true, true));
     try std.testing.expect((try store.loadBoundManifest(alloc, reader.reader(), "doc:a", "summary", effect.value.?)) == null);
     command.execution_identity = store.contextExecutionIdentity(&fingerprint);
-    try std.testing.expect(try db.promoteContextIntentsTxn(alloc, &txn, command, true, true, true));
+    try std.testing.expect(try DB.promoteContextIntentsTxn(alloc, &txn, command, true, true));
     const manifest = (try store.loadBoundManifest(alloc, reader.reader(), "doc:a", "summary", effect.value.?)).?;
     defer alloc.free(manifest);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "srv:10") != null);
