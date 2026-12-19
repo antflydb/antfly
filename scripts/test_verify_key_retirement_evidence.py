@@ -9394,3 +9394,180 @@ def test_native_gcs_indexes_repository_blobs_by_content_and_not_manifest():
         digest: [component.key_reference for component in uses]
         for digest, uses in index.items()
     } == {"aa" * 32: ["catalog"], "bb" * 32: ["shard"]}
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "backup",
+        "role",
+        "scope",
+        "stage_digest",
+        "audit_digest",
+        "scope_digest",
+        "policy",
+        "ref",
+        "seal",
+        "manifest",
+        "signature",
+        "shard",
+        "extra",
+        "missing",
+        "legacy",
+    ],
+)
+def test_complete_signed_native_generation_on_gcs(
+    native_gcs_fleet, inventories, tmp_path, fault
+):
+    from recovery.native import generation_digest
+
+    plan, reports, _, _ = inventories
+    entry, audit, native, check, prepare, now = native_gcs_fleet
+    local = reports["local"]
+    owner = next(row for row in plan["scopes"] if row["id"] == "local")
+    root = str(tmp_path / "repo")
+    owner["scope"]["repository_roots"] = [root]
+    local["repository_coverage"] = [
+        dict(path=root, status="verified", manifest_count=1, blob_count=2)
+    ]
+    identity = dict(ref="daily", format="native_repository")
+    manifest = "ad" * 32
+    path = tmp_path / owner["inventory"]
+    document = json.loads(path.read_bytes())
+    document["copies"].append(
+        dict(
+            **identity,
+            path="repo",
+            sha256=manifest,
+            policy="trusted",
+            signature_set="signed",
+        )
+    )
+    path.write_text(json.dumps(document))
+    owner["inventory_sha256"] = local["inventory_sha256"] = hashlib.sha256(
+        path.read_bytes()
+    ).hexdigest()
+    wrappers = []
+    files = {
+        "refs/example-backup": "12" * 32,
+        "seals/" + manifest: "13" * 32,
+        "manifests/" + manifest: manifest,
+        "attestations/v1/3/" + manifest: "14" * 32,
+    }
+    for i, (name, role) in enumerate(
+        [("catalog.afe", "catalog"), ("shard-4.afe", "encrypted_shard")], 1
+    ):
+        stream = f"{i:032x}"
+        content = f"{i:064x}"
+        key = f"key-{i}"
+        files["blobs/sha256/" + content] = content
+        wrappers.append(
+            dict(
+                path=name,
+                role=role,
+                content_sha256=content,
+                stream_id=stream,
+                wrapping_key_id=key,
+                size_bytes=124,
+                archive_cipher="aes256-gcm",
+                envelope_cipher="aes256-gcm",
+                key_dependency=dict(
+                    version=1,
+                    role="backup_stream",
+                    scope="antfly/backup-stream-key/v1",
+                    member=stream,
+                    revision=1,
+                    key_reference=key,
+                    key_version=None,
+                    cipher="aes256-gcm",
+                    recovery="restore_and_read",
+                ),
+            )
+        )
+    local["copies"].append(
+        dict(
+            **identity,
+            scope="archive_wrapping_keys",
+            backup_id=native["backup_id"],
+            expected_sha256=manifest,
+            manifest_sha256=manifest,
+            manifest_policy_generation=3,
+            verified_object_count=2,
+            wrappers=wrappers,
+            status="verified_other_key",
+        )
+    )
+    template = native["objects"].pop("manifest.json")
+    members = native["objects"] = {
+        name: dict(template, sha256=digest) for name, digest in files.items()
+    }
+    staged = dict(
+        version=1,
+        status="staged",
+        ref="daily",
+        backup_id=native["backup_id"],
+        inventory_sha256=owner["inventory_sha256"],
+        manifest_sha256=manifest,
+        manifest_policy_generation=3,
+        verified_object_count=2,
+        generation_sha256=generation_digest(members),
+    )
+    if fault == "backup":
+        native["backup_id"] = "unrelated"
+    elif fault == "role":
+        wrappers[1]["role"] = "catalog"
+    elif fault == "scope_digest":
+        staged["inventory_sha256"] = "fe" * 32
+    elif fault == "policy":
+        staged["manifest_policy_generation"] = True
+    elif fault == "legacy":
+        del staged["generation_sha256"]
+    elif fault in ("ref", "seal", "manifest", "signature", "shard"):
+        name = list(files)[dict(ref=0, seal=1, manifest=2, signature=3, shard=5)[fault]]
+        members[name]["sha256"] = "ff" * 32
+        if fault in ("manifest", "shard"):
+            staged["generation_sha256"] = generation_digest(members)
+    elif fault == "extra":
+        members["stale/secret"] = template
+        staged["generation_sha256"] = generation_digest(members)
+    elif fault == "missing":
+        del members["seals/" + manifest]
+        staged["generation_sha256"] = generation_digest(members)
+    check.update(
+        native_objects=len(members),
+        native_bytes=124 * len(members),
+        objects_without_kms_key=len(members),
+    )
+    obj, download = audit["copies"]
+    prefix = obj["name"].removesuffix("manifest.json")
+    audit["copies"] = [dict(obj, name=prefix + name) for name in members] + [download]
+    stage = tmp_path / "stage.json"
+    stage.write_text(json.dumps(staged))
+    pin = entry["native_copy_checks"][0]["signed_repository"] = dict(
+        scope_id="local" if fault != "scope" else "gcs",
+        ref="daily",
+        stage=stage.name,
+        audit_sha256=hashlib.sha256(json.dumps(local).encode()).hexdigest(),
+        stage_sha256=hashlib.sha256(stage.read_bytes()).hexdigest(),
+    )
+    if fault in ("stage_digest", "audit_digest"):
+        pin[fault.replace("_digest", "_sha256")] = "ff" * 32
+    result = evidence.reconcile(prepare(), lambda: now, dependency_manifest=True)
+    if fault:
+        assert result["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in result
+        assert "gcs" in result["fleet"]["unverified_scopes"]
+        return
+    assert result["status"] == evidence.DEPENDENCY, result["scopes"]
+    scope = next(s for s in result["scopes"] if s["id"] == "gcs")
+    (link,) = scope["signed_repositories"]
+    assert link["generation_sha256"] == staged["generation_sha256"]
+    assert link["verified_object_count"] == 2
+    resources = next(
+        s for s in result["dependency_manifest"]["scopes"] if s["id"] == "gcs"
+    )["resources"]
+    assert [
+        r["native_copy"]["signed_repository"] for r in resources if "native_copy" in r
+    ] == [link] * 7
+    assert sum("native_member" in r["resource"] for r in resources) == 4

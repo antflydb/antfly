@@ -4994,6 +4994,16 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         report = json.loads(console.out)
         assert report["verified_object_count"] == 2
         assert report["status"] == "staged"
+        published = {
+            path.relative_to(dest).as_posix(): dict(
+                size_bytes=path.stat().st_size,
+                sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            )
+            for path in dest.rglob("*")
+            if path.is_file()
+        }
+        assert len(published) == 6
+        assert report["generation_sha256"] == staging.generation_digest(published)
         assert (dest / "refs/daily").read_bytes() == original
         assert (dest / "attestations/v1/3" / digest).read_bytes() == b"signed"
         assert not (dest / "refs/unrelated").exists()

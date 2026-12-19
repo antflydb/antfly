@@ -516,6 +516,11 @@ audit. If the live ref has advanced, pass the original retained ref with
 `--reference-file`. Keep that file and the matching completion seal when
 archiving a generation. A manifest and its blobs alone cannot be restored.
 
+Keep the staging report with the audit. Each generation's
+`generation_sha256` covers the relative path, byte length and SHA-256
+of the ref, completion seal, manifest, signature attestation and every
+encrypted blob. Shared blobs contribute to each generation that uses them.
+
 Repeat `--ref` to stage multiple backup IDs from the same repository,
 for example `--ref daily:1 --ref weekly:1`. The command copies shared
 blobs once. It authenticates each manifest separately and reuses an
@@ -1413,6 +1418,32 @@ extra live files under a selected backup prefix. Other records in the
 scope still participate in key retirement. Include them in the list to
 check their bytes too. Refresh any comparison report that predates the
 provider audit or lacks the bucket creation time or scratch cipher.
+
+To require the exact publication from a signed repository, add a
+`signed_repository` object inside the corresponding `native_copy_checks`
+entry. For example, the following pin uses the plan's local audit scope
+`retained` and the inventory ref `daily:1`.
+
+```json
+{
+  "signed_repository": {
+    "scope_id": "retained",
+    "ref": "daily:1",
+    "audit_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "stage": "stage-daily.json",
+    "stage_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  }
+}
+```
+
+Pin the exact local audit report and a trusted single-generation staging
+report. For a multi-ref staging run, save the selected row from
+`generations` as a separate file and pin that file. Resolve `stage`
+relative to the plan. The verifier checks the inventory, signing policy,
+manifest, blob descriptors and complete set of paths and bytes against
+the compared GCS and ZIP contents. A mismatch blocks clearance.
+Successful matches appear in `signed_repositories` on the scope and
+under `native_copy.signed_repository` on matching resources.
 
 The scope result counts selected backups, native objects and ZIPs.
 With `--dependency-manifest`, each matching live resource has a

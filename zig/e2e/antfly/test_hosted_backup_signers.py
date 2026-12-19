@@ -1156,6 +1156,25 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             for name in generations:
                 scratch = tmp_path / f"restore-{name}"
                 (staged_report,) = stage_generations(scratch, [name])
+                # Recompute the commitment from the physical staged files,
+                # independently of signature verification and staging code.
+                commitment = hashlib.sha256(
+                    b"antfly/native-repository/generation/v1\x00"
+                )
+                files = sorted(path for path in scratch.rglob("*") if path.is_file())
+                assert len(files) == staged_report["verified_object_count"] + 4
+                for path in files:
+                    with path.open("rb") as stream:
+                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    value = [
+                        path.relative_to(scratch).as_posix(),
+                        path.stat().st_size,
+                        digest,
+                    ]
+                    commitment.update(
+                        json.dumps(value, separators=(",", ":")).encode("ascii") + b"\n"
+                    )
+                assert commitment.hexdigest() == staged_report["generation_sha256"]
                 # Prove the recovery target needs only the keys reported for
                 # this generation, even while the fleet retains both.
                 required = {

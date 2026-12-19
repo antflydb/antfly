@@ -24,6 +24,7 @@ import shutil
 import sys
 from pathlib import Path
 
+from recovery.native import generation_digest
 from verify_retained_backup_keys import (
     MAX_REPOSITORY_MANIFEST_BYTES,
     current_generations,
@@ -224,12 +225,31 @@ def stage_generation(args, copy, destination, observed, copied, blob_reports):
     if report["status"] != "verified":
         raise ValueError("unverified recovery inputs")
     observed.extend(verified[copy["ref"]])
+    # Use the verified blob digests. Shared shards need no additional reads.
+    policy = report["manifest_policy_generation"]
+    publication_files = {
+        "refs/" + manifest["backup_id"]: ref,
+        "seals/" + digest: seal,
+        f"attestations/v1/{policy}/{digest}": signature,
+    }
+    members = {
+        name: {"size_bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+        for name, raw in publication_files.items()
+    }
+    members["manifests/" + digest] = {"size_bytes": len(encoded), "sha256": digest}
+    for obj in objects:
+        content = obj["content_sha256"]
+        members["blobs/sha256/" + content] = {
+            "size_bytes": obj["logical_size_bytes"],
+            "sha256": content,
+        }
     return {
         "version": 1,
         "status": "staged",
         "ref": copy["ref"],
         "inventory_sha256": args.inventory_sha256,
         "manifest_sha256": digest,
+        "generation_sha256": generation_digest(members),
         "backup_id": manifest["backup_id"],
         "manifest_policy_generation": report["manifest_policy_generation"],
         "verified_object_count": report["verified_object_count"],

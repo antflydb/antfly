@@ -27,6 +27,23 @@ from .drills import document_digest
 from .evidence import string_set, timestamp
 
 
+def generation_digest(members):
+    """Commit to the exact published paths, lengths and bytes for one generation."""
+    digest = hashlib.sha256(b"antfly/native-repository/generation/v1\x00")
+    for name in sorted(members):
+        item = members[name]
+        digest.update(
+            json.dumps(
+                [name, item["size_bytes"], item["sha256"]],
+                ensure_ascii=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("ascii")
+        )
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
 def observe(voters, read, document_key):
     """The adapter reads a live document and returns its body and OCC version."""
     processes = voters()

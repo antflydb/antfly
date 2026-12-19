@@ -24,14 +24,15 @@ from verify_gcs_native_copies import copy_summary, layout
 from verify_retained_backup_keys import recovery_generation
 
 from .evidence import timestamp, unique_fields
-from .key_dependency import BACKUP_FORMATS
+from .key_dependency import BACKUP_FORMATS, require_descriptors
+from .native import generation_digest
 
 
 def validate_pins(pins, base):
     if not isinstance(pins, list) or not pins:
         raise ValueError("expected native GCS copy checks")
     for pin in pins:
-        if not isinstance(pin, dict) or pin.keys() != {
+        if not isinstance(pin, dict) or pin.keys() - {"signed_repository"} != {
             "inventory",
             "inventory_sha256",
             "report",
@@ -39,15 +40,33 @@ def validate_pins(pins, base):
         }:
             raise ValueError("invalid native GCS copy check")
         for field in ("inventory", "report"):
-            digest = pin[field + "_sha256"]
+            _pin_file(pin, field, base)
+        if "signed_repository" in pin:
+            repo = pin["signed_repository"]
             if (
-                not isinstance(pin[field], str)
-                or not pin[field].strip()
-                or not isinstance(digest, str)
-                or not re.fullmatch("[0-9a-f]{64}", digest)
+                not isinstance(repo, dict)
+                or repo.keys()
+                != {"scope_id", "ref", "audit_sha256", "stage", "stage_sha256"}
+                or any(
+                    not isinstance(value, str) or not value.strip()
+                    for value in repo.values()
+                )
+                or not re.fullmatch("[0-9a-f]{64}", repo["audit_sha256"])
             ):
-                raise ValueError("invalid native GCS evidence pin")
-            pin[field] = (base / pin[field]).absolute()
+                raise ValueError("invalid signed repository pin")
+            _pin_file(repo, "stage", base)
+
+
+def _pin_file(pin, field, base):
+    digest = pin[field + "_sha256"]
+    if (
+        not isinstance(pin[field], str)
+        or not pin[field].strip()
+        or not isinstance(digest, str)
+        or not re.fullmatch("[0-9a-f]{64}", digest)
+    ):
+        raise ValueError("invalid native GCS evidence pin")
+    pin[field] = (base / pin[field]).absolute()
 
 
 def _load(pin, field, sources):
@@ -70,6 +89,7 @@ def match_copies(pins, audit, scan, sources, now):
     checked = {}
     prefixes = set()
     members = []
+    signed = []
     for pin in pins:
         inventory = _load(pin, "inventory", sources)
         prefix, bundle = layout(inventory)
@@ -114,6 +134,8 @@ def match_copies(pins, audit, scan, sources, now):
                 inventory["backup_id"],
             )
         )
+        if "signed_repository" in pin:
+            signed.append((pin, inventory))
         bundles.add(bundle)
         for name, item in inventory["objects"].items():
             checked[prefix + name] = (item, pin["report_sha256"])
@@ -159,6 +181,10 @@ def match_copies(pins, audit, scan, sources, now):
                     "sha256": item["sha256"],
                     "size_bytes": item["size_bytes"],
                 }
+    for pin, inventory in signed:
+        repository = pin["signed_repository"]
+        stage = _load(repository, "stage", sources)
+        scan.native_stages.append((repository, inventory, stage, pin["report_sha256"]))
     return {
         "backups": len(bundles),
         "native_objects": len(checked) - len(bundles),
@@ -206,3 +232,94 @@ def attribute_members(reports):
                 scan.native_member(
                     components[digest], resource, digest, origins[digest]
                 )
+
+
+def link_repositories(scan, reports, results, *, local_audit, unverified):
+    """Require a complete, separately audited generation for each selected ZIP."""
+    links = {}
+    by_scope = {}
+    for pin, inventory, staged, receipt in scan.native_stages:
+        scope = pin["scope_id"]
+        if scope not in reports or results[scope]["status"] == unverified:
+            raise ValueError("signed repository audit unavailable")
+        entry, audit, _ = reports[scope]
+        if (
+            entry["audit"] != local_audit
+            or results[scope]["report_sha256"] != pin["audit_sha256"]
+        ):
+            raise ValueError("signed repository audit differs from plan")
+        if scope not in by_scope:
+            by_scope[scope] = {
+                copy["ref"]: copy
+                for copy in audit["copies"]
+                if copy["format"] == "native_repository"
+                and copy["status"] != "destruction_confirmed"
+            }
+        copy = by_scope[scope].get(pin["ref"])
+        if copy is None or copy.get("scope") != "archive_wrapping_keys":
+            raise ValueError("missing signed native generation")
+        require_descriptors(copy)
+        digest = copy["manifest_sha256"]
+        policy = copy["manifest_policy_generation"]
+        if (
+            type(policy) is not int
+            or policy <= 0
+            or copy["backup_id"] != inventory["backup_id"]
+        ):
+            raise ValueError("native backup identity or signing policy differs")
+        objects = inventory["objects"]
+        expected = {
+            "refs/" + copy["backup_id"],
+            "manifests/" + digest,
+            "seals/" + digest,
+            f"attestations/v1/{policy}/{digest}",
+        }
+        for wrapper in copy["wrappers"]:
+            content = wrapper["content_sha256"]
+            name = "blobs/sha256/" + content
+            expected.add(name)
+            if (
+                name not in objects
+                or objects[name]["sha256"] != content
+                or type(wrapper.get("size_bytes")) is not int
+                or wrapper["size_bytes"] != objects[name]["size_bytes"]
+            ):
+                raise ValueError("native backup blob differs from signed repository")
+        if (
+            objects.keys() != expected
+            or objects["manifests/" + digest]["sha256"] != digest
+        ):
+            raise ValueError("incomplete signed native generation")
+        fields = dict(
+            version=1,
+            status="staged",
+            ref=pin["ref"],
+            inventory_sha256=entry["inventory_sha256"],
+            manifest_sha256=digest,
+            backup_id=copy["backup_id"],
+            manifest_policy_generation=policy,
+            verified_object_count=len(copy["wrappers"]),
+            generation_sha256=generation_digest(objects),
+        )
+        if not isinstance(staged, dict) or any(
+            type(staged.get(key)) is not type(value) or staged[key] != value
+            for key, value in fields.items()
+        ):
+            raise ValueError(
+                "staged native generation differs from GCS bytes or local audit"
+            )
+        links[receipt] = {
+            "scope_id": scope,
+            "ref": pin["ref"],
+            "manifest_sha256": digest,
+            "generation_sha256": fields["generation_sha256"],
+            "manifest_policy_generation": policy,
+            "verified_object_count": len(copy["wrappers"]),
+            "report_sha256": receipt,
+            "stage_sha256": pin["stage_sha256"],
+        }
+    for resource in scan.resources or ():
+        native = resource.get("native_copy")
+        if native and native["report_sha256"] in links:
+            native["signed_repository"] = links[native["report_sha256"]]
+    return list(links.values())

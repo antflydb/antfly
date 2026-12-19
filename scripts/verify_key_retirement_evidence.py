@@ -570,6 +570,7 @@ class FleetEvidence:
         self.pending_generations = {}
         self.archive_components = {} if index_archives else None
         self.native_members = []
+        self.native_stages = []
         self.cipher_matches = []
         self.matches = []
         self.unresolved = []
@@ -1036,6 +1037,15 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
     cipher_rows = (
         fleet_cipher_status(fleet_ciphers, reports, results) if fleet_ciphers else []
     )
+    for scope_id, (_, _, scan) in reports.items():
+        if not scan.native_stages or results[scope_id]["status"] == UNVERIFIED:
+            continue
+        try:
+            results[scope_id]["signed_repositories"] = gcs_native.link_repositories(
+                scan, reports, results, local_audit=LOCAL, unverified=UNVERIFIED
+            )
+        except (KeyError, ValueError, TypeError) as error:
+            results[scope_id].update(status=UNVERIFIED, reason=str(error))
     missing = []
     for identity, result in results.items():
         if result["status"] == UNVERIFIED:

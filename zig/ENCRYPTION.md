@@ -13185,6 +13185,16 @@ managed field key in both copies while keeping the S3 storage key on
 its own version. All GCS generations still required independent recovery
 for fleet cipher clearance.
 
+A native copy check can also pin a local signed repository audit and
+a trusted staging report using `signed_repository`. The staging digest
+covers the ref, seal, manifest, attestation and each blob by path, length
+and content digest. Reconciliation requires that exact generation in
+the compared GCS objects and ZIP. Staging reuses authenticated blob
+digests to avoid rereading large shards. Local dual-signature data and
+metadata restore tests independently recomputed the digest from staged
+files before restore. The GCS comparisons used simulated responses.
+A cold restore from the provider still requires its own drill.
+
 For dedicated portable AFE prefixes, version 3 through 8 fleet plans can
 pin a restore report for every GCS generation. Reconciliation checks
 provider metadata, the known document digest and the authenticated
