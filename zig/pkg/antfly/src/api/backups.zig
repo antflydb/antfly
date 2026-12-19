@@ -153,6 +153,9 @@ pub const metadata_capability_unavailable_body =
     "{\"code\":\"metadata_capability_unavailable\",\"error\":\"metadata capability unavailable\",\"message\":\"backup requires metadata capability linearizable_snapshot; upgrade metadata nodes before retrying\",\"required_capability\":\"linearizable_snapshot\",\"retryable\":true,\"retry_after_ms\":5000}";
 pub const metadata_capability_retry_after_seconds: u32 = 5;
 pub const integrity_failure_message = "backup artifact failed integrity verification";
+pub const tenant_policy_backup_conflict =
+    "online backup cannot preserve tenant row policies; use tenant snapshots or a stopped cluster image";
+
 pub const backup_already_exists_body =
     "{\"code\":\"backup_already_exists\",\"error\":\"backup id already exists\",\"message\":\"backup id already exists\",\"retryable\":false}";
 pub const catalog_changed_body =

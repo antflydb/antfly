@@ -1,0 +1,145 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Verify operator records for one deployment qualification run."""
+
+import hashlib
+import json
+import math
+import secrets
+import time
+from pathlib import Path
+
+
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate field in controller record")
+    return obj
+
+
+def _timestamp(value):
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError("invalid controller timestamp")
+    return value
+
+
+class ControllerRecords:
+    """Use a pinned verification key. The controller keeps its own signing key."""
+
+    def __init__(self, key_path, placement_path):
+        try:
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+                Ed25519PublicKey,
+            )
+            from cryptography.hazmat.primitives.serialization import load_pem_public_key
+        except ImportError as error:
+            raise ValueError(
+                "use uv run --with cryptography to verify operator records"
+            ) from error
+
+        self.key = load_pem_public_key(key_path.read_bytes())
+        if not isinstance(self.key, Ed25519PublicKey):
+            raise TypeError("expected an Ed25519 public key")
+        placement, digest = self._read(placement_path, "antfly-tenant-placement-v1")
+        deployment = placement.get("deployment")
+        if not isinstance(deployment, str) or not deployment.strip():
+            raise ValueError("missing deployment ID")
+        self.inventory = placement.get("inventory")
+        self.start = _timestamp(placement.get("valid_from_unix"))
+        self.end = _timestamp(placement.get("valid_until_unix"))
+        self.check_validity()
+        self.challenge = {
+            "deployment": deployment,
+            "placement_sha256": digest,
+            "run_id": secrets.token_hex(16),
+        }
+
+    def _read(self, path, kind):
+        from cryptography.exceptions import InvalidSignature
+
+        data = path.read_bytes()
+        try:
+            self.key.verify(Path(str(path) + ".sig").read_bytes(), data)
+        except InvalidSignature as error:
+            raise ValueError(f"controller signature rejected for {path}") from error
+        record = json.loads(data, object_pairs_hook=_unique_object)
+        if not isinstance(record, dict) or record.get("kind") != kind:
+            raise ValueError(f"expected {kind} controller record")
+        return record, hashlib.sha256(data).hexdigest()
+
+    def check_validity(self):
+        if not self.start <= time.time() < self.end:
+            raise ValueError("placement outside its validity window")
+
+    def verify_outages(self, path, observations):
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+        record, digest = self._read(path, "antfly-tenant-outages-v1")
+        self.check_validity()
+        if any(record.get(k) != v for k, v in self.challenge.items()):
+            raise ValueError(
+                "controller events do not match this deployment, placement and run"
+            )
+        events = record.get("events")
+        if (
+            not isinstance(events, list)
+            or not observations
+            or len(events) != len(observations)
+        ):
+            raise ValueError("expected one signed event per observed host")
+        by_host = {}
+        event_ids = set()
+        for event in events:
+            if not isinstance(event, dict):
+                raise TypeError("invalid controller event")
+            host, event_id = event.get("host"), event.get("event_id")
+            if (
+                not isinstance(host, str)
+                or host in by_host
+                or not isinstance(event_id, str)
+                or not event_id.strip()
+                or event_id in event_ids
+            ):
+                raise ValueError("expected distinct hosts and independent event IDs")
+            event_ids.add(event_id)
+            by_host[host] = event
+        previous = self.start
+        for result in observations:
+            event = by_host.pop(result["host"], None)
+            if event is None:
+                raise ValueError("missing controller event for observed host")
+            if not (
+                previous
+                <= result["ready_unix"]
+                <= _timestamp(event.get("down_unix"))
+                <= result["offline_unix"]
+                < result["confirmed_unix"]
+                <= _timestamp(event.get("up_unix"))
+                <= result["recovered_unix"]
+                < self.end
+            ):
+                raise ValueError(
+                    "host event must cover observed loss within the recovery window"
+                )
+            previous = result["recovered_unix"]
+            result["operator_event_id"] = event["event_id"]
+        return {
+            **self.challenge,
+            "events_sha256": digest,
+            "public_key_sha256": hashlib.sha256(
+                self.key.public_bytes(Encoding.Raw, PublicFormat.Raw)
+            ).hexdigest(),
+        }

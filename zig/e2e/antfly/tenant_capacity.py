@@ -81,6 +81,18 @@ def benchmark_statement(rows, owner="tenant_id"):
     )
 
 
+def retryable_snapshot_conflict(response):
+    """Only restart a complete read-only statement on an explicit conflict."""
+    if response.status_code != 409:
+        return False
+    problem = response.json()
+    return (
+        problem.get("code") == "40001"
+        and problem.get("retryable") is True
+        and "rows" not in problem
+    )
+
+
 def measure(
     endpoints,
     tenants,
@@ -114,7 +126,10 @@ def measure(
                 allow_redirects=False,
                 timeout=15,
             )
-            if response.status_code not in (429, 503) or time.monotonic() - start >= 30:
+            if time.monotonic() - start >= 30 or (
+                response.status_code not in (429, 503)
+                and not retryable_snapshot_conflict(response)
+            ):
                 break
             if b'"rows"' in response.content:
                 raise RuntimeError(
@@ -142,8 +157,8 @@ def measure(
             read(session, index, "t0")
             read(session, index, "ungranted", True)
     turn = 0
-    deadline = time.monotonic() + duration_seconds
-    while turn < rounds or time.monotonic() < deadline:
+    measured = 0.0
+    while turn < rounds or measured < duration_seconds:
         for hot in (False, True):
 
             def worker(slot, hot=hot, turn=turn):
@@ -166,6 +181,7 @@ def measure(
             with ThreadPoolExecutor(max_workers=clients) as pool:
                 batches = list(pool.map(worker, range(clients)))
             elapsed = time.monotonic() - start
+            measured += elapsed
             by_endpoint = [
                 sorted(t for batch, _ in batches for t, _ in batch[i])
                 for i in range(len(endpoints))
@@ -242,9 +258,30 @@ def qualify(
         raise RuntimeError("\n".join(failures))
 
 
+def validate_root(endpoint):
+    if not isinstance(endpoint, str):
+        raise TypeError("expected an HTTPS API root")
+    uri = urlsplit(endpoint)
+    if (
+        uri.scheme != "https"
+        or not uri.hostname
+        or uri.username is not None
+        or uri.path != "/db/v1"
+        or uri.query
+        or uri.fragment
+        or uri.port == 0
+        or any(c.isspace() for c in endpoint)
+    ):
+        raise ValueError("expected a trusted HTTPS API root ending in /db/v1")
+    return uri.hostname.rstrip(".").casefold()
+
+
 def placement_report(endpoints, inventory):
     """Validate an operator's physical host inventory before generating load."""
-    if not isinstance(inventory, dict) or set(inventory) != {"ingress", "replicas"}:
+    if not isinstance(inventory, dict) or set(inventory) - {"data_probes"} != {
+        "ingress",
+        "replicas",
+    }:
         raise ValueError("expected ingress and replicas in the placement file")
     ingress = inventory["ingress"]
     groups = inventory["replicas"]
@@ -267,8 +304,20 @@ def placement_report(endpoints, inventory):
 
     ingress_hosts = check(list(ingress.values()))
     replica_hosts = set()
-    for nodes in groups.values():
+    for name, nodes in groups.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("missing replica group ID")
         replica_hosts.update(check(nodes))
+    probes = inventory.get("data_probes", {})
+    if (
+        not isinstance(probes, dict)
+        or not probes.keys() <= replica_hosts - ingress_hosts
+    ):
+        raise ValueError("data probes must name data-only hosts from placement")
+    if probes:
+        names = {validate_root(url) for url in [*endpoints, *probes.values()]}
+        if len(names) != len(endpoints) + len(probes):
+            raise ValueError("expected distinct hostnames for all data probes")
     return {
         "source": "operator_inventory",
         "ingress_hosts": len(ingress_hosts),
@@ -277,10 +326,7 @@ def placement_report(endpoints, inventory):
     }
 
 
-def outage_placement(endpoints, inventory, endpoint):
-    """Check the expected surviving majority on every voting group."""
-    placement_report(endpoints, inventory)
-    host = inventory["ingress"][endpoint].strip().casefold()
+def check_host_quorum(inventory, host):
     for group, nodes in [
         ("ingress", list(inventory["ingress"].values())),
         *inventory["replicas"].items(),
@@ -289,6 +335,41 @@ def outage_placement(endpoints, inventory, endpoint):
         if survivors <= len(nodes) // 2:
             raise ValueError(f"losing {host} would remove quorum in {group}")
     return host
+
+
+def outage_plan(endpoints, inventory, selected, data_hosts, *, complete=False):
+    """Resolve and check every target before the first ready signal."""
+    placement = placement_report(endpoints, inventory)
+    probes = inventory.get("data_probes", {})
+    ingress = {url: h.strip().casefold() for url, h in inventory["ingress"].items()}
+    if complete:
+        if selected or data_hosts:
+            raise ValueError("deployment qualification automatically checks every host")
+        selected = endpoints
+        replicas = {
+            h.strip().casefold()
+            for group in inventory["replicas"].values()
+            for h in group
+        }
+        data_hosts = sorted(replicas - set(ingress.values()))
+    targets = []
+    for url in selected:
+        if url not in ingress:
+            raise ValueError("outage observation requires a listed endpoint")
+        targets.append(
+            (check_host_quorum(inventory, ingress[url]), endpoints.index(url), None)
+        )
+    for host in data_hosts:
+        if host not in probes:
+            raise ValueError(f"missing data-only listener for {host}")
+        targets.append((check_host_quorum(inventory, host), None, probes[host]))
+    return placement, targets
+
+
+def outage_placement(endpoints, inventory, endpoint):
+    """Return the host for one ingress after checking every voting group."""
+    _, targets = outage_plan(endpoints, inventory, [endpoint], [])
+    return targets[0][0]
 
 
 def correlate_host_events(observations, events, minimum):
@@ -347,16 +428,8 @@ def probe_outage_endpoint(
                             f"endpoint {i} returned rows on a retryable error"
                         )
                     return "unavailable"
-                if response.status_code == 409:
-                    # Restart a read-only statement after a retryable
-                    # catalog or snapshot change during election.
-                    problem = response.json()
-                    if (
-                        problem.get("code") == "40001"
-                        and problem.get("retryable") is True
-                        and "rows" not in problem
-                    ):
-                        return "unavailable"
+                if retryable_snapshot_conflict(response):
+                    return "unavailable"
                 if tenant == "ungranted":
                     if response.status_code != 403 or "rows" in response.json():
                         raise RuntimeError(
@@ -375,6 +448,26 @@ def probe_outage_endpoint(
         return "unavailable" if reached else "offline"
 
 
+def probe_data_listener(root):
+    """Observe the listener only. Never forward a tenant or admin credential."""
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            with session.get(
+                root + "/status", allow_redirects=False, timeout=2, stream=True
+            ) as response:
+                # Authenticated stores can require a login even for status.
+                if response.status_code in (200, 401):
+                    return "ok"
+                if response.status_code in (429, 503):
+                    return "unavailable"
+                raise RuntimeError(f"unexpected data status {response.status_code}")
+    except requests.exceptions.SSLError:
+        raise
+    except (requests.ConnectionError, requests.Timeout):
+        return "offline"
+
+
 def observe_outage(
     endpoints,
     index,
@@ -389,11 +482,12 @@ def observe_outage(
     min_pairs_per_second=None,
     on_ready=None,
     on_confirmed=None,
+    data_root=None,
 ):
     """Observe one externally induced outage. The CLI has no fault privileges.
 
-    Count only transport loss at the selected ingress. Require positive and
-    negative authorization decisions from every peer before, during and after
+    Count only transport loss at the selected ingress or data-only store.
+    Require positive and negative decisions from all serving ingresses throughout
     the outage. Only the disposable cluster fixture supplies lifecycle hooks.
     """
     if clients is None:
@@ -406,7 +500,9 @@ def observe_outage(
             and (not math.isfinite(min_pairs_per_second) or min_pairs_per_second <= 0)
         )
         or len(endpoints) < 3
-        or not 0 <= index < len(endpoints)
+        or (index is None) != (data_root is not None)
+        or data_root == ""
+        or (index is not None and not 0 <= index < len(endpoints))
         or any(
             not math.isfinite(x) or x <= 0 for x in (minimum, timeout, max_interruption)
         )
@@ -440,25 +536,33 @@ def observe_outage(
 
     ready = False
     offline = None
+    pending = None
     confirmed = None
     pairs = [0] * count
     offline_unix = None
-    with ThreadPoolExecutor(max_workers=clients) as pool:
+    target = index if data_root is None else data_root
+    with ThreadPoolExecutor(max_workers=clients + int(data_root is not None)) as pool:
         while time.monotonic() < deadline:
+            listener = (
+                pool.submit(probe_data_listener, data_root) if data_root else None
+            )
             results = list(pool.map(probe, range(clients)))
             turn += 1
             status = []
             for i in range(count):
                 samples = set(results[i::count])
                 status.append(samples.pop() if len(samples) == 1 else "unavailable")
+            target_status = listener.result() if listener else status[index]
+            healthy = target_status == "ok" and all(r == "ok" for r in status)
             now = time.monotonic()
             if now > deadline:
                 break
             if not ready:
-                if all(r == "ok" for r in status):
+                if healthy:
                     ready = True
+                    ready_unix = time.time()
                     last_ok = [now] * len(status)
-                    print("tenant_outage_ready", index, flush=True)
+                    print("tenant_outage_ready", target, flush=True)
                     if on_ready:
                         on_ready()
                 else:
@@ -475,30 +579,34 @@ def observe_outage(
                         )
                 if result == "ok":
                     last_ok[i] = now
-            if status[index] == "offline" and confirmed is None:
+            if target_status == "offline" and confirmed is None:
                 if offline is None:
                     offline = now
                     offline_unix = time.time()
                 else:
-                    # Only count complete pairs bracketed by loss observations.
-                    for i, result in enumerate(status):
-                        if result == "ok":
-                            during[i] += 1
-                            pairs[i] += len(results[i::count])
+                    # A target probe can complete before concurrent SQL probes.
+                    # Credit a whole round only after a subsequent loss sample.
+                    if pending is not None:
+                        for i, result in enumerate(pending):
+                            if i != index and result == "ok":
+                                during[i] += 1
+                                pairs[i] += len(results[i::count])
+                    pending = status
                 if now - offline >= minimum and all(
                     n >= 2 for i, n in enumerate(during) if i != index
                 ):
                     confirmed = now
                     confirmed_unix = time.time()
-                    print("tenant_outage_confirmed", index, flush=True)
+                    print("tenant_outage_confirmed", target, flush=True)
                     if on_confirmed:
                         on_confirmed()
             elif confirmed is None:
-                # A responding ingress, including HTTP 503, ends the sample.
+                # Any responding listener, including HTTP 503, ends the sample.
                 offline = None
+                pending = None
                 during = [0] * len(status)
                 pairs = [0] * count
-            elif all(r == "ok" for r in status):
+            elif healthy:
                 rate = sum(pairs) / (confirmed - offline)
                 if min_pairs_per_second is not None and rate < min_pairs_per_second:
                     raise RuntimeError(
@@ -506,6 +614,9 @@ def observe_outage(
                     )
                 report = {
                     "endpoint": index,
+                    "data_root": data_root,
+                    "ready_unix": ready_unix,
+                    "recovered_unix": time.time(),
                     "offline_unix": offline_unix,
                     "confirmed_unix": confirmed_unix,
                     "clients": clients,
@@ -521,7 +632,7 @@ def observe_outage(
                 return report
             time.sleep(0.01 if offline is not None else 0.25)
     raise RuntimeError(
-        "missing healthy baseline, sustained ingress loss or complete recovery"
+        "missing healthy baseline, sustained transport loss or complete recovery"
     )
 
 
@@ -545,6 +656,19 @@ def main():
         action="append",
         default=[],
         help="observe transport loss and recovery on one of the supplied endpoints before load",
+    )
+    parser.add_argument(
+        "--observe-data-outage",
+        metavar="HOST",
+        action="append",
+        default=[],
+        help="observe a data-only host using the inventory's credential-free listener",
+    )
+    parser.add_argument(
+        "--qualify-deployment",
+        metavar="PUBLIC_KEY",
+        type=Path,
+        help="require signed placement and events, explicit objectives and loss of each host in turn",
     )
     parser.add_argument(
         "--host-events",
@@ -589,35 +713,61 @@ def main():
             parser.error("throughput and latency targets must be finite and positive")
     if args.max_retries is not None and args.max_retries < 0:
         parser.error("retry budget cannot be negative")
-    hosts = set()
-    for endpoint in args.endpoints:
-        uri = urlsplit(endpoint)
-        if (
-            uri.scheme != "https"
-            or not uri.hostname
-            or uri.username is not None
-            or uri.path != "/db/v1"
-            or uri.query
-            or uri.fragment
-        ):
-            parser.error("expected a trusted HTTPS API root ending in /db/v1")
-        hosts.add(uri.hostname)
+    try:
+        hosts = {validate_root(endpoint) for endpoint in args.endpoints}
+    except ValueError as error:
+        parser.error(str(error))
     if len(hosts) < 2 or len(hosts) != len(args.endpoints):
         parser.error("supply at least two distinct hostnames")
-    if args.placement:
-        try:
+    if args.report and args.report.exists():
+        parser.error("report destination already exists")
+    controller = None
+    targets = []
+    placement = {"source": "unverified"}
+    try:
+        if args.qualify_deployment:
+            from tenant_evidence import ControllerRecords
+
+            if (
+                not args.placement
+                or not args.host_events
+                or not args.report
+                or not args.duration_seconds
+                or None
+                in (
+                    args.min_qps,
+                    args.max_p99_ms,
+                    args.max_retries,
+                    args.max_other_p99_ratio,
+                    args.min_outage_pairs_per_second,
+                )
+            ):
+                parser.error(
+                    "deployment qualification requires placement, host events, a report, positive duration and all load and outage objectives"
+                )
+            controller = ControllerRecords(args.qualify_deployment, args.placement)
+            inventory = controller.inventory
+        elif args.placement:
             inventory = json.loads(args.placement.read_text())
-            placement = placement_report(args.endpoints, inventory)
-        except (OSError, ValueError) as error:
-            parser.error(str(error))
-    else:
-        placement = {"source": "unverified"}
-    print("tenant_placement", json.dumps(placement), flush=True)
+        elif args.observe_outage or args.observe_data_outage:
+            parser.error("outage observation requires a placement inventory")
+        if args.placement:
+            placement, targets = outage_plan(
+                args.endpoints,
+                inventory,
+                args.observe_outage,
+                args.observe_data_outage,
+                complete=bool(controller),
+            )
+    except (OSError, TypeError, ValueError) as error:
+        parser.error(str(error))
     secret = os.environ.get("ANTFLY_TENANT_CAPACITY_SECRET", "").encode()
     if len(secret) < 32 or not args.issuer:
         parser.error(
             "configure a dedicated benchmark issuer and ANTFLY_TENANT_CAPACITY_SECRET"
         )
+    if controller and args.tenants < args.clients:
+        parser.error("deployment qualification requires at least one tenant per client")
     if (
         not len(args.endpoints) <= args.clients <= 128
         or args.tenants < max(3, len(args.endpoints))
@@ -626,22 +776,28 @@ def main():
         parser.error("invalid workload shape")
     if (
         args.host_events or args.min_outage_pairs_per_second is not None
-    ) and not args.observe_outage:
-        parser.error("host events and outage thresholds require --observe-outage")
+    ) and not targets:
+        parser.error("host events and outage thresholds require an outage observation")
+    print("tenant_placement", json.dumps(placement), flush=True)
+    if controller:
+        print(
+            "tenant_controller_challenge", json.dumps(controller.challenge), flush=True
+        )
+
+    def headers(tenant):
+        return signed_headers(tenant, "tenant_docs", args.issuer, secret)
+
     observations = []
-    for endpoint in args.observe_outage:
-        if endpoint not in args.endpoints or not args.placement:
-            parser.error(
-                "outage observation requires a listed endpoint and placement inventory"
-            )
+    for host, index, data_root in targets:
         try:
-            host = outage_placement(args.endpoints, inventory, endpoint)
+            if controller:
+                controller.check_validity()
+            print("tenant_outage_target", json.dumps(host), flush=True)
             result = observe_outage(
                 args.endpoints,
-                args.endpoints.index(endpoint),
-                lambda tenant: signed_headers(
-                    tenant, "tenant_docs", args.issuer, secret
-                ),
+                index,
+                headers,
+                data_root=data_root,
                 minimum=args.min_offline_seconds,
                 tenants=args.tenants,
                 clients=args.clients,
@@ -657,7 +813,7 @@ def main():
         args.endpoints,
         args.tenants,
         args.clients,
-        lambda tenant: signed_headers(tenant, "tenant_docs", args.issuer, secret),
+        headers,
         args.rounds,
         duration_seconds=args.duration_seconds,
         rows_per_tenant=args.rows_per_tenant,
@@ -671,34 +827,44 @@ def main():
     )
 
     if args.host_events:
-        correlate_host_events(
-            observations,
-            json.loads(args.host_events.read_text()),
-            args.min_offline_seconds,
-        )
+        try:
+            if controller:
+                placement["records"] = controller.verify_outages(
+                    args.host_events, observations
+                )
+                placement["source"] = "signed_controller_records"
+            else:
+                correlate_host_events(
+                    observations,
+                    json.loads(args.host_events.read_text()),
+                    args.min_offline_seconds,
+                )
+        except (OSError, TypeError, ValueError) as error:
+            parser.error(str(error))
         print(
             "tenant_host_events",
             json.dumps([r["operator_event_id"] for r in observations]),
             flush=True,
         )
     if args.report:
-        with args.report.open("x") as output:
-            json.dump(
-                {
-                    "endpoints": args.endpoints,
-                    "placement": placement,
-                    "outages": observations,
-                    "passes": report,
-                    "objectives": {
-                        name: value
-                        for name, value in vars(args).items()
-                        if name.startswith(("min_", "max_"))
-                    },
+        payload = json.dumps(
+            {
+                "endpoints": args.endpoints,
+                "placement": placement,
+                "outages": observations,
+                "passes": report,
+                "objectives": {
+                    name: value
+                    for name, value in vars(args).items()
+                    if name.startswith(("min_", "max_"))
+                    or name in ("duration_seconds", "rounds", "outage_timeout_seconds")
                 },
-                output,
-                indent=2,
-                allow_nan=False,
-            )
+            },
+            indent=2,
+            allow_nan=False,
+        )
+        with args.report.open("x") as output:
+            output.write(payload + "\n")
 
 
 if __name__ == "__main__":

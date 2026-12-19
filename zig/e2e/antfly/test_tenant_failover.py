@@ -19,6 +19,7 @@ import base64
 import json
 import os
 import secrets
+import shutil
 import subprocess
 import time
 from contextlib import ExitStack, contextmanager
@@ -36,6 +37,7 @@ from conftest import (
 )
 from e2e_scheduler import e2e_resource
 from helpers import wait_until
+from process_lifecycle import stop_processes
 from tenant_capacity import (
     correlate_host_events,
     measure,
@@ -44,15 +46,18 @@ from tenant_capacity import (
     placement_report,
     probe_outage_endpoint,
     qualify,
+    retryable_snapshot_conflict,
     row_label,
     signed_headers,
 )
 from tenant_capacity import encode as _encode
 from tenant_raft_links import raft_links
 from test_backup_restore import (
+    BACKUP_CONNECTION,
     PgwireBackupCluster,
     ThreeByThreeBackupCluster,
     _create_cluster_table_when_admitted,
+    _file_location,
     _seed_cluster_docs_when_writable,
 )
 
@@ -447,9 +452,11 @@ def _install_document_cluster(
                 c, admin, c.table_ids["tenant_restore"], column, "tenant_restore"
             )
             tables.append({**pin, **restored, "restore_rows": True})
-        for name in transaction_tables:
+        for index, name in enumerate(transaction_tables, 1):
+            if len(transaction_tables) > 7 and index % 8 == 0:
+                print("tenant_transaction_install", index, name, flush=True)
             _create_cluster_table_when_admitted(
-                c, admin, name, {"num_shards": 1, "schema": schema}
+                c, admin, name, {"num_shards": 1, "schema": schema}, timeout_s=90
             )
             target = _install_tenant_policy(c, admin, c.table_ids[name], column, name)
             tables.append({**pin, **target})
@@ -1352,7 +1359,9 @@ def test_tenant_transaction(tenant_cluster):
 
 def test_tenant_transaction_admission_and_fragments(tenant_cluster):
     c = tenant_cluster
-    extra = [f"tenant_part_{i}" for i in range(7)]
+    count = int(os.getenv("ANTFLY_TENANT_TRANSACTION_TABLES", "9"))
+    assert 2 <= count <= 64
+    extra = [f"tenant_part_{i}" for i in range(count - 2)]
     base = _install_document_cluster(
         c,
         2,
@@ -1360,7 +1369,7 @@ def test_tenant_transaction_admission_and_fragments(tenant_cluster):
         delivery=True,
         recovery=True,
         transaction_tables=extra,
-        transaction_limits={"statements": 4096, "tables": 9},
+        transaction_limits={"statements": 4096, "tables": count},
     )[0]
     tables = ["tenant_docs", "tenant_restore", *extra]
     grant, sql, command = _tenant_worker(c, base, tables, replication=True)
@@ -1404,7 +1413,7 @@ def test_tenant_transaction_admission_and_fragments(tenant_cluster):
         entry = page["entry"]
         assert (entry["first"], entry["last"], entry["sequence"]) == (1, 32, after + 1)
         assert not entry["deletes"]
-        assert len(entry["inserts"]) == (128 if after < 31 else 120)
+        assert len(entry["inserts"]) == min(128, 1 + len(rows) - after * 128)
         assert found.isdisjoint(entry["inserts"])
         found.update(entry["inserts"])
     assert found == {s["parameters"][0] for s in [anchors[0], *rows]}
@@ -1495,6 +1504,151 @@ def test_tenant_restore_and_transform(tenant_cluster):
         page["inserts"] = {_native_key("t0", "a"): observed["documents"][0]}
         assert command(restore, page, table="tenant_restore")["rows"] == 1
         command(restore, page, 409, table="tenant_restore")
+    c.assert_processes_alive()
+
+
+def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch):
+    """Restore the entire stopped deployment to the same node and path identities."""
+    c = tenant_cluster
+    endpoints = _install_document_cluster(c, 2)
+    image = tmp_path / "image"
+    revoked = f"v1/{_encode(b't0')}/{_encode(b'trusted:tenant-e2e:reader')}"
+    withdrawals = {revoked: {"enabled": False, "revision": 1}}
+
+    def verify(endpoints, *, withdrawn):
+        def read(base, tenant):
+            response = requests.post(
+                base + "/sql",
+                headers=_headers(tenant, "tenant_docs"),
+                json={"statement": "SELECT tenant_id, label FROM tenant_docs"},
+                timeout=15,
+            )
+            if response.status_code == 503 or retryable_snapshot_conflict(response):
+                assert "rows" not in response.json()
+                return False
+            if tenant == "ungranted" or (tenant == "t0" and withdrawn):
+                assert response.status_code == 403 and "rows" not in response.json()
+            else:
+                assert response.status_code == 200, response.text[:200]
+                assert response.json()["rows"] == [[tenant, tenant]]
+            return True
+
+        for base in endpoints:
+            for tenant in ("t0", "t1", "ungranted"):
+                assert wait_until(lambda b=base, t=tenant: read(b, t), timeout_s=30)
+
+    def quiesce():
+        c.assert_processes_alive()
+        for processes in (c.data_procs, c.metadata_procs):
+            stop_processes(processes, grace_s=30)
+            assert all(proc.returncode in (0, -15) for proc in processes)
+            processes.clear()
+
+    def boot():
+        c.port_reservations.ensure_reserved(
+            *c.metadata_raft_ports,
+            *c.metadata_admin_ports,
+            *c.data_ports,
+            *c.data_raft_ports,
+        )
+        c._start()
+
+    verify(endpoints, withdrawn=False)
+    quiesce()
+    # Exclude only the fixture's open stdout/stderr handles. Preserve all
+    # database files, including any storage or replication logs.
+    process_logs = set(c.metadata_log_paths + c.data_log_paths)
+    shutil.copytree(
+        c.root,
+        image,
+        ignore=lambda parent, names: [
+            n for n in names if Path(parent) / n in process_logs
+        ],
+    )
+    boot()
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _seed_cluster_docs_when_writable(c, admin, "tenant_grants", withdrawals)
+        verify(endpoints, withdrawn=True)
+        previous = _headers("t0", "tenant_docs")
+        quiesce()
+        # Move the newer generation aside. Reopen only files in the cold image.
+        retired = tmp_path / "retired"
+        retired.mkdir()
+        for path in list(c.root.iterdir()):
+            if path in process_logs:
+                continue
+            shutil.move(path, retired / path.name)
+        shutil.copytree(image, c.root, dirs_exist_ok=True)
+        # The issuer is private during reconciliation. Previously issued
+        # gateway assertions must not work with the recovered permissions.
+        secret = secrets.token_hex(32)
+        monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_SECRET", secret)
+        c.process_env["ANTFLY_TRUSTED_PRINCIPAL_SECRET"] = secret
+        boot()
+        stale = admin.get(
+            c.data_api_urls[0]
+            + "/tables/tenant_grants/documents/"
+            + revoked.replace("/", "%2F"),
+            timeout=10,
+        )
+        assert stale.status_code == 200, stale.text[:200]
+        assert stale.json()["enabled"] is True
+        for base in endpoints:
+            denied = requests.post(
+                base + "/sql",
+                headers=previous,
+                json={"statement": "SELECT tenant_id, label FROM tenant_docs"},
+                timeout=15,
+            )
+            assert denied.status_code in (401, 403) and "rows" not in denied.json()
+        _seed_cluster_docs_when_writable(c, admin, "tenant_grants", withdrawals)
+        verify(endpoints, withdrawn=True)
+        c.assert_processes_alive()
+
+
+def test_tenant_online_backup_admission(tenant_cluster, tmp_path):
+    c = tenant_cluster
+    endpoints = _install_document_cluster(c, 2)
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    location = {
+        "backup_id": "tenant-disaster-recovery",
+        "connection": BACKUP_CONNECTION,
+        "location": _file_location(repository),
+    }
+    leader = c.metadata_stable_leader_id(timeout_s=30)
+    assert leader
+    base = endpoints[leader - 1]
+    for route in ("backup", "restore"):
+        denied = requests.post(
+            base + "/" + route,
+            headers=_headers("t0", "tenant_docs"),
+            json=location,
+            timeout=15,
+        )
+        assert denied.status_code == 403, (route, denied.status_code, denied.text[:200])
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        for path, selection in (
+            ("/backup", {}),
+            ("/backup", {"table_names": ["tenant_grants", "tenant_docs"]}),
+            ("/tables/tenant_docs/backup", {}),
+        ):
+            result = admin.post(base + path, json={**location, **selection}, timeout=30)
+            assert result.status_code == 409, result.text[:200]
+            assert "tenant row policies" in result.text
+            assert not list(repository.iterdir())
+        # The same ID remains usable for an explicit selection of a private
+        # control table. The failed attempts left no marker or cohort fence.
+        control = admin.post(
+            base + "/backup",
+            json={**location, "table_names": ["tenant_grants"]},
+            timeout=60,
+        )
+        assert control.status_code == 200, control.text[:200]
+        assert control.json()["status"] == "completed"
+        assert [t["name"] for t in control.json()["tables"]] == ["tenant_grants"]
     c.assert_processes_alive()
 
 
@@ -1783,12 +1937,9 @@ def test_tenant_document_grant_withdrawal(tenant_cluster):
                 timeout=15,
             )
             # Restart a whole read-only SELECT on a retryable snapshot conflict.
-            retry_select = (
-                response.status_code == 409
-                and body.get("statement", "").startswith("SELECT ")
-                and response.json().get("code") == "40001"
-                and response.json().get("retryable") is True
-            )
+            retry_select = body.get("statement", "").startswith(
+                "SELECT "
+            ) and retryable_snapshot_conflict(response)
             if (
                 (response.status_code != 503 and not retry_select)
                 or route.endswith("/batch")
@@ -1957,6 +2108,38 @@ def test_tenant_outage_observation(tenant_cluster):
     c.assert_processes_alive()
 
 
+def test_tenant_data_only_outage(tenant_cluster):
+    c = tenant_cluster
+    endpoints = _install_document_cluster(c, 24, rows_per_tenant=4)
+    leader = c.metadata_stable_leader_id(timeout_s=30)
+    assert leader
+    group = next(
+        int(row["group_id"])
+        for row in c.metadata_snapshot(leader - 1)["ranges"]
+        if int(row["table_id"]) == c.table_ids["tenant_grants"]
+    )
+    owner = int(c.wait_for_group_leader(group)["leader_store_id"]) - 4
+    report = observe_outage(
+        endpoints,
+        None,
+        lambda tenant: _headers(tenant, "tenant_docs"),
+        data_root=c.data_api_urls[owner],
+        minimum=5,
+        timeout=100,
+        max_interruption=45,
+        clients=6,
+        tenants=24,
+        rows_per_tenant=4,
+        on_ready=lambda: _stop(c, False, owner),
+        on_confirmed=lambda: c.restart_crashed_node(metadata=False, index=owner),
+    )
+    assert report["observed_offline_s"] >= 5
+    assert report["verified_rows"] == sum(report["verified_pairs"]) * 4
+    assert all(n >= 4 for n in report["verified_pairs"])
+    assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+    c.assert_processes_alive()
+
+
 def test_tenant_rotating_outages_under_load(tenant_cluster):
     c = tenant_cluster
     endpoints = _install_document_cluster(c, 24, rows_per_tenant=4)
@@ -2023,6 +2206,8 @@ def test_outage_requires_transport_loss_and_exact_authorization(monkeypatch):
         (allowed, allowed),
         (allowed, (403, {"rows": []})),
         ((503, {"rows": []}),),
+        ((409, {"code": "40001", "retryable": True, "rows": []}),),
+        ((409, {"code": "40001", "retryable": False}),),
         ((500, {"code": "XX000"}),),
     ):
         with pytest.raises(RuntimeError):

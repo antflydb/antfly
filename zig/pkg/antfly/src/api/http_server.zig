@@ -19589,6 +19589,14 @@ pub const ApiHttpServer = struct {
         return error.NotFound;
     }
 
+    // A physical table backup cannot republish a tenant's policy on a
+    // different owner. The storage gate independently rejects such a cut.
+    fn requiresTenantPolicyBackup(self: *const ApiHttpServer, table_id: u64) bool {
+        const profile = self.tenantProfile() orelse return false;
+        const entry = profile.lookup(table_id) catch return false;
+        return !entry.shared_reference;
+    }
+
     fn executePublicTableBackup(
         ptr: *anyopaque,
         _: std.mem.Allocator,
@@ -19617,6 +19625,7 @@ pub const ApiHttpServer = struct {
             }, location, operation_request) catch |err| return switch (err) {
                 error.Canceled, error.DeadlineExceeded, error.NotLeader, error.MetadataCapabilityUnavailable, error.BackupAlreadyExists, error.BackupOutcomeAmbiguous, error.BackupManifestTooLarge, error.MethodNotAllowed, error.InternalFailure => @errorCast(err),
                 error.BackupRepositoryBusy => error.BackupOutcomeAmbiguous,
+                error.TenantPolicyBackupConflict => error.TenantPolicyBackupConflict,
                 error.InvalidRequest => error.UnsupportedBackupFormat,
                 error.NoTables => error.NotFound,
             };
@@ -19641,6 +19650,7 @@ pub const ApiHttpServer = struct {
             };
             defer self.source.freeAdminSnapshot(&authoritative_snapshot);
             const record = tables_api.findTableByName(&authoritative_snapshot, table_name) orelse return error.NotFound;
+            if (self.requiresTenantPolicyBackup(record.table_id)) return error.TenantPolicyBackupConflict;
             if (record.storage_migration != null) return error.UnsupportedBackupMigrationState;
             admitted_fence = backups_api.tableBackupFence(&authoritative_snapshot, record);
             if (expected_fence) |expected| {
@@ -22996,6 +23006,13 @@ pub const ApiHttpServer = struct {
         if (table_names.len == 0) return zig017_failure: {
             zig017_return_error = error.NoTables;
             break :zig017_failure error.NoTables;
+        };
+        // Check the complete selection before any attempt marker or owner
+        // freeze. Silently omitting a protected table would publish a partial
+        // recovery point, including potentially stale private grant state.
+        if (self.tenantProfile() != null) for (table_names) |name| {
+            const record = tables_api.findTableByName(&authoritative_snapshot, name) orelse continue;
+            if (self.requiresTenantPolicyBackup(record.table_id)) return error.TenantPolicyBackupConflict;
         };
         const statuses = op_alloc.alloc(backups_api.ClusterTableBackupStatus, table_names.len) catch |err|
             return trace.internal(err) catch |zig017_err| {

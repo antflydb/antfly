@@ -812,6 +812,47 @@ after losing a response. A different archive, changed grant or policy,
 or intervening write prevents resumption. In that case start on another
 clean destination. Verify the resulting data before redirecting readers.
 
+### Recovering the cluster with private grants
+
+Only a cluster operator should restore shared tables and private control
+state. Restoring a previously enabled grant can undo a later withdrawal.
+
+The online table and cluster backup endpoints cannot transfer a managed
+table's policy publication to a different owner. When the selection
+includes a policy-bound table in the tenant profile, the server returns
+HTTP 409 before freezing owners or writing an attempt marker. This
+applies to implicit and explicit selections. It never silently drops the
+table from the backup. An explicit backup of an eligible private control
+table alone is incomplete for tenant recovery.
+
+Use the tenant snapshot and incremental log procedure above for a fresh
+destination. For a whole stopped deployment, the local Raft test exercises
+the following procedure with unchanged node identities and storage paths.
+
+1. Close client access and pause all writers and background jobs.
+   Stop the data processes and then the metadata processes. Verify all
+   have exited before copying any files.
+2. Capture one generation of **every** node's data directories, replica
+   roots, catalogs, snapshots and configuration. Protect this image as
+   cluster-wide data. Keep independently verified credentials, keys and
+   the current authorization state outside the image.
+3. Isolate the destination from clients and the previous deployment.
+   Restore a complete matching generation to clean paths. Preserve node
+   and store identities. Keep the old deployment fenced. Rotate gateway
+   signing credentials and reconcile local credentials before reuse.
+4. Start metadata first, then data processes. Check leadership and replica
+   convergence. Compare restored permissions with an independent, current
+   authority. Apply withdrawals, credential revisions and contribution
+   ACL changes through the latest confirmed revision. If the current
+   state cannot be established, keep the affected access disabled.
+5. Check table IDs and policy publications against profile pins. Through
+   each ingress, verify an allowed tenant, a revoked tenant and an ungranted
+   principal. Confirm the permitted result contains only its own rows.
+   Reconcile stream checkpoints and worker receipts before resuming traffic.
+
+This test uses the same executable and paths for both boots. It covers
+neither changes in cluster membership nor copying a running database.
+
 ### Running a native transform in a worker
 
 Set `native_jobs` on both a managed document table with `document_writes`
@@ -1448,7 +1489,7 @@ Shared index statistics and timing isolation remain unqualified.
 | Document owners | Primary lookup, bounded scan and SQL document sessions check the complete stored document before projecting fields. The document evaluator supports top-level string columns. Missing or non-string required values deny the row. Batch and transaction gates check existing and proposed images. Distributed mutation recovery still needs qualification. |
 | Verified gateway | Ordinary read proofs require the configured issuer and secret, `aud=antfly:tenant`, `principal_kind=user`, positive integer `auth_revision`, `iat`, `exp`, a lifetime of at most 300 seconds and `metadata.tenant_id`. An optional `tenant` must agree. The proof expires with the token or earlier. The policy principal is `trusted:<issuer>:<subject>` with no local roles. Gateway writes and delegated view proofs remain denied. Strip untrusted principal and internal headers at ingress. |
 | Search and graph | Document policy publication rejects unsupported indexes, graph artifacts and external sources. Use exact SQL scoring, scoped document postings, per-request retrieval or verified collection indexes with bounded traversal. The opt-in document query uses authorized primary images. General persistent search and graph routes stay closed. |
-| Remote and forwarded requests | Participating owners need the signed proof and current generation. Forwarded document reads also require internal service authentication and a policy acknowledgement before consuming a successful response. The quota test transfers leadership and stops a data leader among three local voters. Rolling upgrades, remote fallbacks, restore and physical host failure remain unqualified. Upgrade every participant before creating these policies. Older readers can reject the new proof, policy program or protected document catalog. |
+| Remote and forwarded requests | Participating owners need the signed proof and current generation. Forwarded document reads also require internal service authentication and a policy acknowledgement before consuming a successful response. The quota test transfers leadership and stops a data leader among three local voters. Local tests cover one rolling upgrade and fresh-cluster recovery. Qualify your upgrade path, remote fallbacks, recovery procedure and independent host failure on the intended deployment. Upgrade every participant before creating these policies. Older readers can reject the new proof, policy program or protected document catalog. |
 | pgwire | Opt-in SELECT, read-only transactions and buffered cursors with grant and policy rechecks. Use a protected listener. |
 | MCP, agents and serverless | No end-to-end tenant qualification. Keep these paths inaccessible to untrusted tenants until the applicable credential, query and mutation cases are tested. |
 | Embedded and Lite | The host owns the files, configuration and signing material. Only trusted application code may access that boundary. |
@@ -1699,9 +1740,24 @@ native transform, incremental backup, multiple insert pages, lost client
 progress, duplicate resumption and a complete readback. The streaming
 test saves an encrypted base and a two-fragment increment, shuts down
 the source and restores to a fresh cluster with a new local credential.
+Run `-k "operator_cluster_restore or online_backup_admission"` for
+[operator recovery](#recovering-the-cluster-with-private-grants) and
+the backup admission checks.
 
-The transaction test exercises admission above both defaults, a rejected
-last key, a single 4,096-statement commit on nine tables and a retry.
+The transaction test defaults to nine managed tables. Set
+`ANTFLY_TENANT_TRANSACTION_TABLES` to 2–64 to vary the participant count.
+To exercise both configuration maxima, run from `zig/` with a native build.
+
+```sh
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_TENANT_TRANSACTION_TABLES=64 \
+  uv run --project e2e/antfly pytest -q -s e2e/antfly/test_tenant_failover.py -k transaction_admission_and_fragments
+```
+
+The test rejects an extra table, an extra statement and a foreign final key.
+It checks every stream before the valid commit, retries the same request
+and verifies the change log for the largest participant plus the other
+tables' row counts and stream heads across the 4,096 inserts.
+
 Two loopback tests interrupt Raft connections while keeping API sockets
 open. One isolates the metadata leader during grant withdrawal. The
 other cuts all data voters off from each other. Each requires successful
@@ -1757,7 +1813,9 @@ ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_TENANT_CLUSTER_SCALE=10000 \
 The local driver accepts up to 100,000 tenants. Set
 `ANTFLY_TENANT_CLUSTER_ROWS` to 1–128 rows per tenant (default 1).
 Set `ANTFLY_TENANT_CLUSTER_DURATION_SECONDS` for a longer local run.
-The driver always completes both passes in the final round.
+The driver measures time spent in the paired load passes. Setup and
+separate denial checks between passes do not count toward the minimum
+duration. It always completes both passes in the final round.
 
 For a multi-host test, prepare an isolated benchmark deployment using
 the same schema and policy as `test_tenant_cluster_capacity`. Give
@@ -1805,6 +1863,11 @@ placement is marked `unverified`.
   "replicas": {
     "documents-1": ["host-d", "host-e", "host-f"],
     "grants-1": ["host-d", "host-e", "host-f"]
+  },
+  "data_probes": {
+    "host-d": "https://store1.example.com/db/v1",
+    "host-e": "https://store2.example.com/db/v1",
+    "host-f": "https://store3.example.com/db/v1"
   }
 }
 ```
@@ -1823,9 +1886,17 @@ All clients keep probing throughout the interruption, alternating hot
 and rotating tenants. Only complete read and denial pairs between loss
 observations count. Set `--min-outage-pairs-per-second` to gate aggregate
 surviving throughput. Repeat `--observe-outage` to check several hosts
-in sequence. The runner checks for a surviving majority in each listed
-group before each interruption. HTTP 503 alone cannot demonstrate host
-loss. Verify the actual fault and replica placement separately.
+in sequence. The runner checks the surviving majority for every planned
+interruption before emitting the first ready signal. Verify that the
+previous host has rejoined all its groups before inducing the next fault.
+
+For a data-only host, add its direct HTTPS API root to `data_probes` and
+use `--observe-data-outage host-d`. The driver sends a credential-free
+`GET /status` under that root. HTTP 200 or 401 establishes listener
+reachability. Every SQL ingress must continue to serve authorized reads
+and reject the ungranted principal. HTTP 429 or 503 interrupts a loss
+sample. A listener response cannot establish replica health. Verify
+placement, quorum and recovery independently.
 
 To correlate independent fault records, provide `--host-events events.json`.
 Populate the file from the deployment controller before the load test
@@ -1836,17 +1907,19 @@ ends. Use synchronized Unix timestamps and lowercase placement host IDs.
 ```
 
 Each observed interval must overlap a unique operator event for at least
-`--min-offline-seconds`. The driver cannot authenticate the operator's
-inventory or event source. Supply `--report result.json` to create a new
-file with the requested objectives, placement summary, outages and load
-passes only after all checks pass.
+`--min-offline-seconds`. This mode takes unsigned records on trust.
+Supply `--report result.json` to create a new file with the requested
+objectives, placement summary, outages and load passes only after all
+checks pass.
 
 Every endpoint first has to return the expected rows and reject an
 ungranted tenant with HTTP 403. Each round queries every tenant in
 order and then again in reverse order, interleaving one extra hot read
 per tenant on the second pass. Every result must contain exactly its own
 ordered rows. The JSON reports list endpoint counts, throughput, p50, p95, p99
-and retry counts. Latency includes retries on HTTP 429 and 503.
+and retry counts. Latency includes retries on HTTP 429, 503 and explicit
+retryable HTTP 409 snapshot conflicts (SQLSTATE `40001`) without rows.
+Only complete read-only statements are retried.
 Use `--duration-seconds` to repeat complete rounds until both the minimum
 duration and `--rounds` are satisfied. To assess contention, `other_p99_ms`
 excludes every read of the hot tenant `t0` from both passes. The skewed
@@ -1859,6 +1932,55 @@ endpoint independently in each pass. A missed target fails the run
 after all measurements print. No targets are assumed by default. A local
 run measures process and routing behavior on one machine. Use the
 target deployment's results for provisioning decisions.
+
+##### Checking signed deployment records
+
+Use `--qualify-deployment controller.pem` for a run that requires an
+independent controller's signed inventory and fault records. Obtain the
+controller's Ed25519 public key over a trusted channel. The private key
+stays with the controller. Sign the exact bytes of each JSON file and
+place the raw 64-byte detached signature beside it, for example
+`inventory.json.sig` and `events.json.sig`. Keep the signed files with
+the report. The report itself is local driver output. From `zig/`, run
+`uv run --project e2e/antfly --with cryptography pytest -q e2e/antfly/test_tenant_capacity.py`
+to exercise the verifier with synthetic records without contacting a cluster.
+
+Wrap the inventory shown above in a JSON object. Use
+`"kind": "antfly-tenant-placement-v1"`, a unique `deployment` string,
+numeric `valid_from_unix` and `valid_until_unix` timestamps in seconds
+covering the entire run, and the original object under `inventory`.
+Include every voting group and direct listener for each data-only host.
+With this option the driver selects every ingress host followed by every
+remaining replica host once. Omit the individual outage selectors.
+
+Supply at least one tenant per client. Choose objectives for the
+intended deployment. The values below illustrate the syntax.
+
+```sh
+uv run --project e2e/antfly --with cryptography python e2e/antfly/tenant_capacity.py \
+  --endpoint https://node1.example.com/db/v1 \
+  --endpoint https://node2.example.com/db/v1 \
+  --endpoint https://node3.example.com/db/v1 \
+  --qualify-deployment controller.pem --placement inventory.json \
+  --host-events events.json --report result.json \
+  --tenants 10000 --rows-per-tenant 8 --clients 6 --duration-seconds 600 \
+  --min-qps 75 --max-p99-ms 250 --max-retries 0 \
+  --max-other-p99-ratio 1.25 --min-outage-pairs-per-second 5
+```
+
+The driver prints `tenant_controller_challenge` with a fresh `run_id`,
+the `deployment` and the lowercase hexadecimal `placement_sha256` of
+the signed inventory file. For each `tenant_outage_target`, wait for
+`tenant_outage_ready` before the outage and `tenant_outage_confirmed`
+before recovery. Have the independent controller publish a signed
+object with `"kind": "antfly-tenant-outages-v1"`, all three challenge
+fields and the event array above under `events` before load testing
+finishes. Each event needs a unique ID and host. The controller's
+downtime must cover the full observed loss interval and fall between
+the ready and recovered samples. Synchronize clocks before testing.
+The driver records SHA-256 digests of both signed files and of the
+raw public key. Signatures identify the controller's assertions. They
+cannot establish that its inventory or host telemetry is accurate.
 
 #### Checking deployed search endpoints
 

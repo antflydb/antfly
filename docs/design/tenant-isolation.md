@@ -396,6 +396,40 @@ swap. Provision schema and access controls separately. Physical files,
 cluster state and recovery of the private control table remain under
 operator control.
 
+### Restoring shared data and control state
+
+Keep tenant admission closed during [operator recovery](../reference/auth.md#recovering-the-cluster-with-private-grants).
+A backup can precede a withdrawal. A restored credential revision and
+grant can agree with each other while both are stale. Even a fresh
+ReadIndex can then return a superseded grant. Require a current,
+independent permissions source before serving restored data. Reconcile
+revocations and credential revisions and verify the destination's table
+IDs and active policy publications. Fail closed for permissions whose
+current state cannot be established.
+
+A backup cohort freezes an owner and seals a physical generation.
+These operations cannot republish the compiled policy at a different
+owner. The storage gate rejects the topology operation. Check the full
+resolved selection against profile table IDs at the coordinator before
+creating a repository marker or taking a fence. Report HTTP 409 for
+a policy-bound participant, including one in a mixed selection. Leave
+the owner checks in place. Shared references and the private grants
+table remain subject to ordinary operator backup admission. The local test
+rejected a default cluster backup, a mixed explicit selection and a
+single protected table with an empty repository after each attempt.
+The operator then used the same backup ID for the private grant table
+alone and verified the completed selection.
+
+The cold recovery test stopped all six processes before copying the
+files. It restarted the source, withdrew a grant and verified denial on
+all three ingresses. After stopping again, it moved the newer files aside
+and restored the original generation with a rotated gateway secret.
+An administrator verified that the restored grant was still enabled.
+The old assertion failed on every ingress. Reapplying the independent
+withdrawal kept the revoked and ungranted tenants out, while another
+tenant could read its own row. This exercises the original Raft identities
+and paths. A fresh cluster uses logical tenant recovery instead.
+
 ### Server-managed SQL, index and replica jobs
 
 With `server_jobs` and `durable_changes` a local unfiltered writer can
@@ -901,6 +935,28 @@ host and time overlap. Deployment operators supply the inventory, source
 events and service objectives. Local process restarts alone cannot
 establish independent host loss or production throughput.
 
+In a separate data-only outage the local fixture stopped the elected
+grant store and kept all three SQL processes running. Six clients used
+24 tenants with four rows each. During 5.02 seconds of observed loss
+each ingress completed 46 pairs of authorized reads and denied requests.
+The runner counted 552 authorized rows. It credits only rounds bracketed
+by separate loss samples. A responding listener resets the interval.
+
+The optional [signed deployment check](../reference/auth.md#checking-signed-deployment-records)
+uses a pinned operator key. A fresh challenge binds independent host
+events to the deployment, inventory bytes and run. It requires a
+surviving quorum for each proposed fault, coverage of every declared
+host including data-only stores, complete recovery between observations,
+and explicit load and outage objectives. The operator remains responsible
+for the truth of the placement and fault reports. The local tests use
+synthetic signed records to exercise verification.
+
+With a minimum of 60 measured seconds, six local clients completed
+three uniform and skewed rounds across 1,000 tenants with eight documents
+each. All 9,000 reads and 72,000 rows matched, with zero retries.
+The six passes took 78.24 seconds of load time, excluding setup and
+the separate denial checks between passes.
+
 At [`3217929e8d`](https://github.com/antflydb/antfly/commit/3217929e8df00b2cc03aea3e5515007160d6f9c4)
 the local rolling test started on the preceding binary, replaced the three
 data processes and then the three metadata processes, and checked every
@@ -956,6 +1012,15 @@ The valid request committed once and returned the recorded decision on retry.
 The first table produced 31 fragments of 128 keys and one of 120. Each
 of the other eight tables produced one entry. The default profile still
 rejected a request for 129 distinct keys.
+
+The [maximum configuration run](../reference/auth.md#reproducing-the-isolation-checks)
+used three metadata and three data processes on one machine. It rejected
+the 65th table and the 4,097th statement. A foreign final key left all
+64 stream heads at zero. The valid 4,096 inserts committed once. Retrying
+returned the recorded decision. The first table's 4,033 keys appeared
+exactly once in 31 full fragments and a final fragment of 65. Each of
+the other 63 tables returned one row and had one change entry. The
+private grant table occupied a separate group outside the 64 targets.
 
 A Go test merged 10,000 base rows with out-of-order keys, repeated changes
 and tombstones across multiple encrypted runs. It verified 15,001 output
