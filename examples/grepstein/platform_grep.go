@@ -439,7 +439,7 @@ func registerTraversal(m *http.ServeMux, client *http.Client, name string, c exp
 					if p.visual() && kind == p.units && text != "" {
 						rawRegions, err := json.Marshal(provenance["text_regions"])
 						regions, ok := captionRegions(rawRegions, text)
-						if err != nil || !ok || provenance["method"] != "visual_description" {
+						if err != nil || !ok || !captionMethod(provenance["method"]) {
 							http.Error(w, "Invalid generated location", 502)
 							return
 						}

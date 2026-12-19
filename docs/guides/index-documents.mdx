@@ -253,9 +253,24 @@ reuses a pinned LightOnOCR reader.
 }
 ```
 
-Use either a pinned LightOnOCR-3 0.8B or 4B `reader`, or replace `reader`
-with an Antfly `generator` pinned to Gemma 4 E4B IT. This mode sets the
-prompt and requires a single explicit PDF route. Set `execution.batch_items`
+Choose one image-capable `reader` or `generator` that accepts explicit
+instructions. Pin Antfly models with `@<revision>`. For an external provider,
+use its normal model name and set `ocr.caption_revision` to the 40- or
+64-character lowercase hex revision of the deployment. This records your
+declared revision. Antfly cannot verify a remote deployment's weights.
+
+Choose `ocr.caption_format` according to the model's output capabilities.
+
+- `grounding` (reader default) requests native image grounding, as supported
+  by LightOnOCR-3.
+- `regions` (generator default) requests descriptions with normalized boxes.
+  Readers that follow the same instructions can use it too.
+- `page` accepts one whole-page description prefixed with `CAPTION:` or
+  `NONE` for abstention. The full-page box identifies the source page.
+  It conveys no object location.
+
+This mode sets the prompt and requires a single explicit PDF route.
+Set `execution.batch_items`
 and `execution.max_output_tokens_per_item` on the new artifact to bound
 each batch. Each producer schedules its own reads.
 
@@ -263,7 +278,7 @@ Pages with possible non-text artwork qualify even when embedded text is
 good. Text-only pages can skip inference. A page may yield up to eight
 descriptions, each up to 2048 bytes. Printed text and printed captions
 stay in the literal pipeline. Inspect `provenance.method` for
-`visual_description`, `visual_skipped`, `visual_abstained` or `visual_failed`.
+`visual_description`, `visual_page_description`, `visual_skipped`, `visual_abstained` or `visual_failed`.
 The generated text has byte spans and PDF boxes in `provenance.text_regions`.
 Verify any match against the source page before using it as evidence.
 

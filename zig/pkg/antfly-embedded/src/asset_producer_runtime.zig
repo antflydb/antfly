@@ -3952,7 +3952,7 @@ pub const Runtime = struct {
             }
         }
 
-        const local_attachments = cfg.provider == .antfly and cfg.url.len == 0 and
+        const local_attachments = !request.require_complete_generation and cfg.provider == .antfly and cfg.url.len == 0 and
             self.antfly_provider != null and
             (self.antfly_provider.?.generate_messages_with_attachments_with_context != null or
                 self.antfly_provider.?.generate_messages_with_attachments != null) and
@@ -3967,8 +3967,6 @@ pub const Runtime = struct {
         const messages = [_]generating_runtime.ChatMessage{.{ .role = .user, .content = content }};
         try generating_runtime.validateGenerationMessagesTokenBudget(cfg, &messages);
         if (local_attachments) {
-            // This linked callback returns bare text without a completion reason.
-            if (request.require_complete_generation) return error.UnsupportedInferenceFeature;
             if ((try provider_limits.Policy.fromConfig(cfg.rate_limit)).enabled())
                 return error.UnsupportedLocalRateLimit;
             const local = self.antfly_provider.?;

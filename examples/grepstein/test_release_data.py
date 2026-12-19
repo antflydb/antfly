@@ -131,7 +131,12 @@ class TestRelease(unittest.TestCase):
         write(path, meta)
         path = spool / (key + ".jsonl")
         row = json.loads(path.read_text())
-        row.update(generated=True, correction="", regions=[{"bbox": [1, 2, 3, 4]}])
+        row.update(
+            generated=True,
+            caption_method="visual_page_description",
+            correction="",
+            regions=[{"bbox": [1, 2, 3, 4]}],
+        )
         path.write_text(json.dumps(row) + "\n")
         receipt = spool / (key + ".json")
         rec = json.loads(receipt.read_text())
@@ -144,6 +149,7 @@ class TestRelease(unittest.TestCase):
         self.assertIn("regions_json", schemas["caption_units"])
         self.assertNotIn("regions_json", schemas["units"])
         self.assertTrue(result["generated"])
+        self.assertEqual(result["caption_method"], "visual_page_description")
         self.assertEqual(json.loads(result["regions_json"]), row["regions"])
 
     def test_interrupted_catalog_commit_and_resume(self):

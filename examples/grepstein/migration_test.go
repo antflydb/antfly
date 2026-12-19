@@ -334,7 +334,7 @@ func TestCaptionStage(t *testing.T) {
 	if err := atomicCorpusJSON(reader, map[string]string{"model": "lightonai/LightOnOCR-3-0.8B:safetensors" + pin, "provider": "antfly"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, choice := range []string{"primary", "recovery", "google/gemma-4-E4B-it:safetensors" + pin} {
+	for _, choice := range []string{"primary", "recovery", "example/fresh-vlm" + pin} {
 		var seen atomic.Bool
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == "GET" {
@@ -349,7 +349,7 @@ func TestCaptionStage(t *testing.T) {
 						t.Error(string(raw))
 					}
 				}
-				if strings.Contains(string(raw), "recovery_model") || strings.Contains(string(raw), `"generator"`) != strings.HasPrefix(choice, "google/") {
+				if strings.Contains(string(raw), "recovery_model") || strings.Contains(string(raw), `"generator"`) != strings.HasPrefix(choice, "example/") {
 					t.Error(string(raw))
 				}
 			}
@@ -362,6 +362,33 @@ func TestCaptionStage(t *testing.T) {
 		server.Close()
 		if err := runMigration([]string{"--url", server.URL, "--table", "docs", "--pipeline", "captions_v1", "--action", "promote"}, io.Discard); err == nil || !strings.Contains(err.Error(), "cannot replace") {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestExternalCaptionDeployment(t *testing.T) {
+	units := map[string]any{"producer": map[string]any{"config": map[string]any{}}, "producer_json": `{"config":{}}`}
+	for _, executor := range []string{"reader", "generator"} {
+		for _, revision := range []string{"", "latest", strings.Repeat("a", 64)} {
+			err := configureCaptions(units, "vision-model", "", "", "", executor, "page", "openai", revision, 512)
+			if len(revision) != 64 {
+				if err == nil {
+					t.Fatal("accepted unpinned external deployment")
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := fmt.Sprint(units)
+			for _, token := range []string{revision, executor, "page", "vision-model"} {
+				if !strings.Contains(body, token) {
+					t.Fatal(body)
+				}
+			}
+			if configureCaptions(units, "vision-model", "", "", "private", executor, "page", "openai", revision, 512) == nil {
+				t.Fatal("accepted Antfly credentials on external route")
+			}
 		}
 	}
 }

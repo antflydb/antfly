@@ -39,21 +39,22 @@ import (
 // A private, restartable spool. A unit file is committed only after the
 // qualifier has rechecked the generation and the source binding.
 type datasetUnit struct {
-	Generated  bool            `json:"generated,omitempty"`
-	Regions    json.RawMessage `json:"regions,omitempty"`
-	ID         string          `json:"id"`
-	Ordinal    int             `json:"ordinal"`
-	Generation uint64          `json:"generation"`
-	Page       int             `json:"page"`
-	Text       string          `json:"text"`
-	Model      string          `json:"model"`
-	Revision   string          `json:"revision"`
-	Quality    string          `json:"quality"`
-	Verified   bool            `json:"verified"`
-	Start      *uint64         `json:"start_ms"`
-	End        *uint64         `json:"end_ms"`
-	Timing     string          `json:"timing"`
-	Correction string          `json:"correction"`
+	CaptionMethod string          `json:"caption_method,omitempty"`
+	Generated     bool            `json:"generated,omitempty"`
+	Regions       json.RawMessage `json:"regions,omitempty"`
+	ID            string          `json:"id"`
+	Ordinal       int             `json:"ordinal"`
+	Generation    uint64          `json:"generation"`
+	Page          int             `json:"page"`
+	Text          string          `json:"text"`
+	Model         string          `json:"model"`
+	Revision      string          `json:"revision"`
+	Quality       string          `json:"quality"`
+	Verified      bool            `json:"verified"`
+	Start         *uint64         `json:"start_ms"`
+	End           *uint64         `json:"end_ms"`
+	Timing        string          `json:"timing"`
+	Correction    string          `json:"correction"`
 }
 type recordExport struct {
 	enc         *json.Encoder

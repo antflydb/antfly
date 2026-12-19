@@ -29,6 +29,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
 )
 
 // Keep the serving alias separate from the physical names used to qualify
@@ -66,11 +68,15 @@ func visualPipeline(index string) (corpusPipeline, error) {
 
 // Resolve reuse to a concrete immutable reference before registering the
 // producer. A later OCR migration cannot silently change caption provenance.
-func configureCaptions(units map[string]any, model, recovery, inference, secret string, tokens int) error {
+func configureCaptions(units map[string]any, model, recovery, inference, secret, executor, format, providerName, revision string, tokens int) error {
 	if tokens < 1 || tokens > 8192 {
 		return fmt.Errorf("caption tokens must be in 1..8192")
 	}
 	config := units["producer"].(map[string]any)["config"].(map[string]any)
+	reuse := model == "primary" || model == "recovery"
+	if reuse && (providerName != "antfly" || (executor != "" && executor != "reader")) {
+		return fmt.Errorf("primary and recovery refer to Antfly readers")
+	}
 	if model == "primary" {
 		ocr, _ := config["ocr"].(map[string]any)
 		reader, _ := ocr["reader"].(map[string]any)
@@ -89,20 +95,39 @@ func configureCaptions(units map[string]any, model, recovery, inference, secret 
 	} else if model == "recovery" {
 		model = recovery
 	}
-	if !pinnedReader(model) {
-		return fmt.Errorf("provide a pinned caption model or resolve primary/recovery")
-	}
-	name, _, _ := strings.Cut(strings.TrimPrefix(model, "hf:"), "@")
-	name, _, _ = strings.Cut(name, ":")
-	executor := "reader"
-	switch name {
-	case "lightonai/LightOnOCR-3-0.8B", "lightonai/LightOnOCR-3-4B":
-	case "ggml-org/gemma-4-E4B-it-GGUF", "google/gemma-4-E4B-it":
+	if executor == "" {
 		executor = "generator"
-	default:
-		return fmt.Errorf("unsupported caption model %q", name)
+		if reuse {
+			executor = "reader"
+		}
 	}
-	provider := map[string]any{"model": model, "provider": "antfly"}
+	if executor != "generator" && executor != "reader" {
+		return fmt.Errorf("caption executor must be reader or generator")
+	}
+	if format != "" && format != "regions" && format != "page" && !(format == "grounding" && executor == "reader") {
+		return fmt.Errorf("unsupported caption format for %s", executor)
+	}
+	if providerName == "antfly" {
+		if revision != "" || !pinnedReader(model) {
+			return fmt.Errorf("provide a pinned caption model or resolve primary/recovery")
+		}
+	} else {
+		if inference != "" || secret != "" {
+			return fmt.Errorf("Antfly inference routing options cannot be used with external providers")
+		}
+		if !validCaptionIdentity(providerName+"/"+model, revision) || model == "" {
+			return fmt.Errorf("external captioning requires a model and --caption-revision")
+		}
+		// The server validates task capabilities and provider-specific settings.
+		valid := oapi.GeneratorProvider(providerName).Valid()
+		if executor == "reader" {
+			valid = oapi.DocumentExtractionReaderConfigProvider(providerName).Valid()
+		}
+		if !valid || providerName == "apple" {
+			return fmt.Errorf("unsupported caption %s provider %q", executor, providerName)
+		}
+	}
+	provider := map[string]any{"model": model, "provider": providerName}
 	if inference != "" {
 		u, err := inferenceMLBaseURL(inference)
 		if err != nil {
@@ -116,6 +141,13 @@ func configureCaptions(units map[string]any, model, recovery, inference, secret 
 	config["route_preset"] = "explicit_only"
 	config["routes"] = []any{map[string]any{"extractor": map[string]any{"type": "pdf", "unit": "page"}}}
 	config["ocr"] = map[string]any{"mode": "visual_descriptions", executor: provider, "render": map[string]any{"dpi": 150, "resolution": "model_input", "max_dimension": 1600, "max_pixels": 2000000}}
+	ocr := config["ocr"].(map[string]any)
+	if format != "" {
+		ocr["caption_format"] = format
+	}
+	if revision != "" {
+		ocr["caption_revision"] = revision
+	}
 	units["execution"] = map[string]any{"batch_items": 1, "max_output_tokens_per_item": tokens}
 	return nil
 }
@@ -137,6 +169,10 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 	action := f.String("action", "plan", "plan, stage, start, advance, status, cancel, attach, validate, promote or restore")
 	state := f.String("state", "./grepstein-corpus", "Sealed publication for coverage checks")
 	caption := f.String("caption-model", "", "For captions_<version>, primary, recovery or pinned model")
+	executor := f.String("caption-executor", "", "reader or generator (direct models default to generator)")
+	format := f.String("caption-format", "", "grounding, regions or page")
+	provider := f.String("caption-provider", "antfly", "Caption provider")
+	revision := f.String("caption-revision", "", "External deployment revision")
 	tokens := f.Int("caption-tokens", 1024, "Caption output budget per page")
 	reader := f.String("reader-config", "", "Primary reader configuration")
 	recovery := f.String("recovery-model", "", "Pinned alternate OCR reader")
@@ -192,7 +228,7 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 	if p.visual() && (*action == "promote" || *action == "restore") {
 		return fmt.Errorf("caption pipelines cannot replace literal search")
 	}
-	if (*caption != "" || *tokens != 1024) && (!p.visual() || *action != "stage") {
+	if (*caption != "" || *tokens != 1024 || *executor != "" || *format != "" || *provider != "antfly" || *revision != "") && (!p.visual() || *action != "stage") {
 		return fmt.Errorf("caption options require stage with --pipeline captions_<version>")
 	}
 	if *action == "plan" {
@@ -269,7 +305,7 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 		defs := indexes[corpusTextIndex].(map[string]any)["enrichments"].([]any)
 		units, chunks := defs[0].(map[string]any), defs[1].(map[string]any)
 		if p.visual() {
-			if e = configureCaptions(units, *caption, *recovery, *inference, *secret, *tokens); e != nil {
+			if e = configureCaptions(units, *caption, *recovery, *inference, *secret, *executor, *format, *provider, *revision, *tokens); e != nil {
 				return e
 			}
 		}
@@ -546,4 +582,20 @@ func pipelineTextIndex(raw []byte, artifact string) bool {
 	}
 	source := idx.Config.Sources[0]
 	return source.Artifact == artifact && (source.Field == "text" || idx.Config.Field == "text") && (source.Field == "" || source.Field == "text") && (idx.Config.Field == "" || idx.Config.Field == "text")
+}
+
+func validCaptionIdentity(model, revision string) bool {
+	if len(model)+len(revision)+1 > 512 || model == "" || strings.ContainsAny(model, "@ \t\n\r") || len(revision) != 40 && len(revision) != 64 {
+		return false
+	}
+	for _, c := range revision {
+		if !strings.ContainsRune("0123456789abcdefABCDEF", c) {
+			return false
+		}
+	}
+	return true
+}
+
+func captionMethod(method any) bool {
+	return method == "visual_description" || method == "visual_page_description"
 }

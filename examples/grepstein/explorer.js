@@ -72,7 +72,7 @@ function pageEvidence(match) {
     status: known ? q.status : "unknown",
     reasons: known && Array.isArray(q.reasons) ? q.reasons.filter(v => typeof v === "string") : [],
     verified: known && q.human_verified === true,
-    warning: field("extraction_warning"),
+    method: field("method"), warning: field("extraction_warning"),
     artifact: match.hierarchy?.ancestors?.unit?.artifact_name,
     box: field("page_bbox"), regions: field("text_regions"),
     page: field("page_number"), model: field("reader_model"), revision: field("reader_revision"),
@@ -84,7 +84,7 @@ function regionMap(info) {
   const [x, y, right, top] = info.box, width = right - x, height = top - y;
   const map = document.createElement("div"), rotate = document.createElement("button");
   const canvas = document.createElement("div"), label = document.createElement("small");
-  const caption = element("span", (info.generated ? "Visual regions" : "Text regions") + " on the page · select one for its coordinates");
+  const caption = element("span", (info.method === "visual_page_description" ? "Whole-page bounds" : info.generated ? "Visual regions" : "Text regions") + " on the page · select one for its coordinates");
   rotate.type = "button";
   rotate.className = "text";
   rotate.textContent = "Rotate";
@@ -117,7 +117,7 @@ function regionMap(info) {
 }
 // Readers see a quality line only when it says something. Reviewers see all of it.
 function qualityText(info, full) {
-  if (info.generated) return ["AI-generated description", info.model, info.revision].filter(Boolean).join(" · ");
+  if (info.generated) return [info.method === "visual_page_description" ? "AI-generated whole-page description" : "AI-generated description", info.model, info.revision].filter(Boolean).join(" · ");
   const flagged = ["needs_review", "unresolved", "failed"].includes(info.status);
   return (full ? [qualityLabels[info.status], ...info.reasons, info.verified ? "Human verified" : "Unverified", info.model, info.revision] :
     [...(flagged ? [qualityLabels[info.status], ...info.reasons] : []), info.verified && "Human verified"]).filter(Boolean).join(" · ");

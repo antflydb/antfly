@@ -3184,8 +3184,12 @@ pub const DocumentExtractionNativeTextConfig = struct {
 pub const DocumentExtractionOcrConfig = struct {
     reader: ?DocumentExtractionReaderConfig = null,
     generator: ?antfly_generating_openapi.GeneratorConfig = null,
-    /// `auto` reads PDF pages whose native text fails `native_text.quality`, and images. `always` reads every page. `visual_descriptions` produces only generated visual descriptions in a separate PDF-only artifact. Requires explicit_only routing and a pinned Antfly LightOnOCR-3 reader or Gemma 4 E4B generator. Omit prompt and OCR recovery options.
+    /// `auto` reads PDF pages whose native text fails `native_text.quality`, and images. `always` reads every page. `visual_descriptions` produces only generated visual descriptions in a separate PDF-only artifact. Requires explicit_only routing and an image-capable reader or generator. Omit prompt and OCR recovery options.
     mode: ?[]const u8 = null,
+    /// Visual descriptions only. Reader-native grounding (reader default), prompted image blocks (generator default), or a prompted whole-page caption without inferred object coordinates.
+    caption_format: ?[]const u8 = null,
+    /// Operator-declared revision of an external vision deployment. Required for external captions. Antfly models use the immutable model reference instead.
+    caption_revision: ?[]const u8 = null,
     /// Overrides the OCR prompt. Omit it to let the reader run its own OCR task. Apple readers reject prompts.
     prompt: ?[]const u8 = null,
     render: ?DocumentExtractionRenderConfig = null,
@@ -3200,6 +3204,8 @@ pub const DocumentExtractionOcrConfig = struct {
         .{ "reader", "reader", true },
         .{ "generator", "generator", false },
         .{ "mode", "mode", true },
+        .{ "caption_format", "caption_format", true },
+        .{ "caption_revision", "caption_revision", true },
         .{ "prompt", "prompt", true },
         .{ "render", "render", true },
         .{ "quality", "quality", true },
@@ -3230,6 +3236,14 @@ pub const DocumentExtractionOcrConfig = struct {
         }
         if (self.mode) |value| {
             try jw.objectField("mode");
+            try jw.write(value);
+        }
+        if (self.caption_format) |value| {
+            try jw.objectField("caption_format");
+            try jw.write(value);
+        }
+        if (self.caption_revision) |value| {
+            try jw.objectField("caption_revision");
             try jw.write(value);
         }
         if (self.prompt) |value| {

@@ -166,7 +166,7 @@ func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, s
 				if text == "" {
 					valid = valid && !p.OCRUsed && (p.Method == "visual_skipped" || (p.Method == "visual_abstained" && p.Status == "completed_no_text"))
 				} else {
-					valid = valid && p.Status == "completed" && p.Method == "visual_description" && pinnedReader(p.Model+"@"+p.Revision) && p.OCRUsed && validCaptionRegions(p.Regions, text)
+					valid = valid && p.Status == "completed" && captionMethod(p.Method) && validCaptionIdentity(p.Model, p.Revision) && p.OCRUsed && validCaptionRegions(p.Regions, text)
 					evidence++
 				}
 				if !valid {
@@ -178,6 +178,7 @@ func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, s
 				row := datasetUnit{ID: id, Ordinal: units + 1, Generation: export.generation, Text: text, Model: p.Model, Revision: p.Revision, Quality: p.Quality.Status, Verified: p.Quality.Verified}
 				if visual {
 					row.Generated = true
+					row.CaptionMethod = p.Method
 					row.Verified = false
 					row.Regions = p.Regions
 				}

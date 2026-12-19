@@ -209,12 +209,12 @@ func collectionHits(raw json.RawMessage, limit int, c explorerCollection) (json.
 			match := map[string]any{"_source": map[string]string{"text": m.Source.Text}, "hierarchy": map[string]any{"ancestors": map[string]any{"unit": map[string]any{"artifact_name": u.Artifact, "provenance": evidence}}}}
 			if c.Profile == "captions" {
 				pipeline, err := visualPipeline(c.TextIndex)
-				if err != nil || u.Artifact != pipeline.units || p["method"] != "visual_description" {
+				if err != nil || u.Artifact != pipeline.units || !captionMethod(p["method"]) {
 					return nil, errors.New("unexpected caption source")
 				}
 				match["generated"] = true
 				delete(evidence, "quality")
-			} else if p["method"] == "visual_description" || strings.HasPrefix(u.Artifact, "document_units_captions_") {
+			} else if captionMethod(p["method"]) || strings.HasPrefix(u.Artifact, "document_units_captions_") {
 				return nil, errors.New("unexpected generated source")
 			}
 			if f := m.Highlights["text"]; len(f) == 1 && f[0].valid(m.Source.Text) {

@@ -313,7 +313,7 @@ pub fn encodeWithTransitionAlloc(alloc: Allocator, doc_key: []const u8, artifact
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const transcription = unit.ocr_used and !std.mem.eql(u8, unit.method, "visual_description");
+    const transcription = unit.ocr_used and !std.mem.startsWith(u8, unit.method, "visual_");
     const format: documents.tabular.TextFormat = if (transcription) .ocr_markup else .plain;
     var structure = try format.structure(scratch, unit.text);
     if (unit.tables_json != null) {

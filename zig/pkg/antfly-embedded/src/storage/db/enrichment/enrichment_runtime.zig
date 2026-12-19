@@ -6070,6 +6070,12 @@ fn assetProviderFailure(runtime: anytype, producer: asset_producer_mod.Producer,
     return if (isOperationCanceled(err)) error.ProviderInvocationCanceled else err;
 }
 
+fn checkVisualCapabilities(config: document_extraction_mod.Config, caps: inference_work.InferenceCapabilities) !void {
+    if (config.ocr_mode != .visual_descriptions) return;
+    const expected: inference_work.Task = if (config.ocr_executor == .reader) .read else .generate;
+    if (caps.task != expected or !caps.supports(.{ .image = true }) or caps.prompt_policy != .explicit) return error.UnsupportedInferenceModality;
+}
+
 fn assetProviderCapabilities(runtime: anytype, producer: asset_producer_mod.Producer, alloc: Allocator, requests: []const asset_producer_mod.Request) !?inference_work.InferenceCapabilities {
     return producer.capabilitiesForRequests(alloc, requests) catch |err| return assetProviderFailure(runtime, producer, err);
 }
@@ -14373,6 +14379,7 @@ const SharedPdfWindowScheduler = struct {
             .inline_media_trusted = true,
         };
         const caps = try assetProviderCapabilities(self.runtime, scoped, alloc, &.{prototype}) orelse return;
+        try checkVisualCapabilities(consumer.config, caps);
         const raster = try assetProducerBorrowedRasterBatchAvailableGuarded(self.runtime, scoped, alloc, &.{prototype});
         if (!caps.supports(.{ .image = true })) return;
         const codecs: PdfCodecPolicy = if (raster) .png else pdfReaderCodecs(caps) orelse return;
@@ -16896,6 +16903,7 @@ const DocumentPreparationPipeline = struct {
             try self.checkDiscovery(producer, &.{prototype});
             self.raster = producer.borrowedRasterBatchAvailable(a, &.{prototype}) catch |err| return assetProviderFailure(&self.context, producer, err);
             if (try assetProviderCapabilities(&self.context, producer, a, &.{prototype})) |cap| {
+                try checkVisualCapabilities(self.config, cap);
                 if (!cap.supports(.{ .image = true })) return;
                 if (!self.raster) self.policy.pdf_codecs = pdfReaderCodecs(cap) orelse return;
                 self.capabilities = cap;
@@ -28390,6 +28398,7 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
             .inline_media_trusted = true,
         };
         if (try assetProviderCapabilities(runtime, invocation_producer, working_alloc, &.{prototype})) |capabilities| {
+            try checkVisualCapabilities(config, capabilities);
             if (!capabilities.supports(.{ .image = true })) return error.UnsupportedInferenceModality;
             if (borrowed_image) {
                 if (!capabilities.acceptsMimeType(reader_mime)) {
@@ -29509,7 +29518,8 @@ fn applyParsedRuntimeGeneratedUnitText(
     selection: enum { compare_quality, corroborated },
 ) !void {
     const visual = kind == .ocr and std.mem.eql(u8, unit.method, "visual_pending");
-    if (visual) try @import("visual_descriptions.zig").filter(alloc, parsed, unit.*);
+    const page_caption = visual and std.mem.eql(u8, ocr_prompt, @import("visual_descriptions.zig").page_prompt);
+    if (visual) try @import("visual_descriptions.zig").filter(alloc, parsed, unit.*, page_caption);
     var grounded_ocr_text_len: usize = if (kind == .ocr) parsed.text.len else 0;
     if (kind == .ocr and document_extraction_mod.isOcrPromptEcho(parsed.text, ocr_prompt)) return error.OcrPromptEcho;
     // A validated reader response with no observations is a successful OCR
@@ -29606,7 +29616,7 @@ fn applyParsedRuntimeGeneratedUnitText(
         );
     }
     if (visual and mapped_regions.len != parsed.regions.len) return error.InvalidVisualDescription;
-    const owned_method = try alloc.dupe(u8, if (visual) (if (reader_no_text) "visual_abstained" else "visual_description") else method);
+    const owned_method = try alloc.dupe(u8, if (visual) (if (reader_no_text) "visual_abstained" else if (page_caption) "visual_page_description" else "visual_description") else method);
     errdefer alloc.free(owned_method);
     const owned_status = try alloc.dupe(u8, if (reader_no_text) "completed_no_text" else status);
     errdefer alloc.free(owned_status);
@@ -30035,7 +30045,7 @@ const RuntimeReaderProof = struct {
 fn visualDescriptionPin(config: document_extraction_mod.Config, unit: *const document_extraction_mod.Unit) !?RuntimeReaderAttribution {
     if (unit.page_review != null or !std.mem.startsWith(u8, unit.method, "visual_")) return error.InvalidVisualDescription;
     if (unit.text.len == 0) return null;
-    if (!std.mem.eql(u8, unit.method, "visual_description") or unit.text_regions.len == 0) return error.InvalidVisualDescription;
+    if ((!std.mem.eql(u8, unit.method, "visual_description") and !std.mem.eql(u8, unit.method, "visual_page_description")) or unit.text_regions.len == 0) return error.InvalidVisualDescription;
     const pin = configuredRuntimeReader(config.ocr_model) orelse return error.InvalidDocumentExtractionConfig;
     if (unit.reader_revision) |revision| if (!std.ascii.eqlIgnoreCase(revision, pin.revision)) return error.InvalidReaderResponseIdentity;
     if (unit.reader_model) |reported| {
@@ -30954,7 +30964,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
         // resolves the page without sending an empty grid to the reader.
         if (unit.extraction_status != null or unit.tables_json != null) return null;
         var pending = unit;
-        pending.method = @constCast("pdf_ocr_pending");
+        pending.method = if (std.mem.startsWith(u8, unit.method, "visual_")) @constCast("visual_pending") else @constCast("pdf_ocr_pending");
         pending.extraction_status = @constCast("pending_ocr");
         pending.ocr_trigger_reasons = @constCast("retry_failed_ocr");
         return pending;
@@ -61444,4 +61454,21 @@ test "visual descriptions only publish visual bodies and map their exact spans" 
             }
         }
     }
+}
+
+test "visual descriptions require image and prompt support for the selected task" {
+    const config: document_extraction_mod.Config = .{ .ocr_mode = .visual_descriptions };
+    var caps: inference_work.InferenceCapabilities = .{ .task = .read, .input_modalities = .{ .image = true }, .input_granularity = .page, .output = .read_result };
+    try checkVisualCapabilities(config, caps);
+    caps.input_modalities = .{ .text = true };
+    try std.testing.expectError(error.UnsupportedInferenceModality, checkVisualCapabilities(config, caps));
+    caps.input_modalities = .{ .image = true };
+    caps.prompt_policy = .model_default;
+    try std.testing.expectError(error.UnsupportedInferenceModality, checkVisualCapabilities(config, caps));
+    caps.prompt_policy = .explicit;
+    caps.task = .generate;
+    caps.output = .generated_text;
+    try std.testing.expectError(error.UnsupportedInferenceModality, checkVisualCapabilities(config, caps));
+    try checkVisualCapabilities(.{ .ocr_mode = .visual_descriptions, .ocr_executor = .generator }, caps);
+    try checkVisualCapabilities(.{}, caps);
 }

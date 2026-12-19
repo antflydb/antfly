@@ -3370,6 +3370,10 @@ def test_unreachable_pdf_error_identity_and_successful_repair_clear_debt(statefu
     ("executor", "case"),
     [
         ("reader", "ok"),
+        ("reader", "page"),
+        ("generator", "page"),
+        ("generator", "external"),
+        ("reader", "transcription"),
         ("generator", "ok"),
         ("reader", "text"),
         ("reader", "truncated"),
@@ -3383,6 +3387,10 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
     caption = (
         "![image](10,10,900,900) Green rectangle\n![footer](0,950,1000,1000) FOOTER"
     )
+    page = case in ("page", "transcription", "external")
+    success = case in ("ok", "page", "external")
+    if page:
+        caption = "CAPTION: Green rectangle" if success else "Printed text only"
     if case == "truncated":
         server.truncate_reads = True
         server.generator_finish_reason = "length"
@@ -3391,11 +3399,11 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
     if case == "abstain":
         caption = "NONE"
     if executor == "reader":
-        model = "lightonai/LightOnOCR-3-4B:safetensors@" + "a" * 40
+        model = "example/unlisted-reader@" + "a" * 40
         server.recovery_model = model
         server.whole_page_text = caption
     else:
-        model = "ggml-org/gemma-4-E4B-it-GGUF:Q4_K_M@" + "b" * 40
+        model = "example/unlisted-vlm@" + "b" * 40
         server.generator_model = model
         server.generator_text = caption
     table = f"visual_{time.time_ns()}"
@@ -3414,10 +3422,22 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
             },
         },
     )
+    if case == "external":
+        model = "openai/vision-2026@" + "b" * 40
+        ocr = artifact["producer"]["config"]["ocr"]
+        ocr["caption_revision"] = model.split("@")[1]
+        ocr["generator"] = {
+            "provider": "openai",
+            "model": "vision-2026",
+            "url": server.base_url + "/v1",
+            "api_key": "fixture",
+        }
+    if page:
+        artifact["producer"]["config"]["ocr"]["caption_format"] = "page"
     artifact["execution"] = {"batch_items": 1, "max_output_tokens_per_item": 512}
     name = "document_units_captions_v1"
     stateful_api.put(f"{_table_artifact_path(table, name)}/enrichment", artifact)
-    if case == "ok":
+    if success:
         chunks = "document_chunks_captions_v1"
         stateful_api.put(
             f"{_table_artifact_path(table, chunks)}/enrichment",
@@ -3465,7 +3485,7 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
 
     manifest = wait_until(published, timeout_s=40, interval_s=0.25)
     assert manifest, server.stats()
-    failed = case in ("truncated", "malformed")
+    failed = case in ("truncated", "malformed", "transcription")
     assert manifest["ocr_failed_count"] == int(failed), (manifest, server.stats())
     if case == "text":
         assert manifest["unit_count"] == 3
@@ -3489,7 +3509,7 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
     unit = response["responses"][0]["hits"]["hits"][0]["_source"]
     if case == "malformed":
         assert len(server.stats()["requests"]) == 1
-    if case != "ok":
+    if not success:
         assert not unit["text"]
         if failed:
             assert json.loads(manifest["manifest_json"])["incomplete_unit_count"] == 1
@@ -3500,7 +3520,8 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
         return
     assert unit["text"] == "Green rectangle", unit
     provenance = unit["provenance"]
-    assert provenance["method"] == "visual_description"
+    method = "visual_page_description" if page else "visual_description"
+    assert provenance["method"] == method
     assert provenance["reader_revision"] == model.split("@")[1]
     assert len(provenance["text_regions"]) == 1
     assert provenance["text_regions"][0]["span"] == [0, 15]
@@ -3534,12 +3555,19 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
     hit = matches("rectangle")[0]["hierarchy"]["matches"][0]
     ancestor = hit["hierarchy"]["ancestors"]["unit"]
     assert ancestor["artifact_name"] == name, ancestor
-    assert (
-        ancestor.get("document", ancestor)["provenance"]["method"]
-        == "visual_description"
-    ), ancestor
+    assert ancestor.get("document", ancestor)["provenance"]["method"] == method, (
+        ancestor
+    )
     assert not matches("footer")
+    if case == "external":
+        request = server.generator_calls[0]
+        assert request["model"] == "vision-2026"
+        assert "data:image/png;base64," in json.dumps(request["messages"])
+        assert "CAPTION:" in json.dumps(request["messages"])
+        return
     if executor == "generator":
         assert server.generator_calls[0]["max_tokens"] == 512
+    elif page:
+        assert "CAPTION:" in server.stats()["requests"][0]["prompt"]
     else:
         assert server.stats()["requests"][0]["prompt"] == "grounding"

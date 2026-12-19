@@ -2696,24 +2696,35 @@ pub fn parseConfig(alloc: Allocator, raw: []const u8) !Config {
         const ocr = object.get("ocr").?.object;
         const model = config.ocr_model;
         if (model.len > 512 or config.ocr_max_rendered_pixels > 40_000_000) return error.InvalidDocumentExtractionConfig;
-        const reference = if (std.mem.startsWith(u8, model, "hf:")) model[3..] else model;
-        const name = reference[0 .. std.mem.indexOfAny(u8, reference, ":@") orelse reference.len];
-        if (ocr.contains("prompt") or ocr.contains("quality") or config.ocr_recovery_model.len != 0 or
-            object.contains("transcription") or !@import("asset_producer.zig").immutableAntflyModel(model))
-            return error.InvalidDocumentExtractionConfig;
-        switch (config.ocr_executor) {
-            .reader => {
-                if (!config.pinned_ocr_reader or !(std.mem.eql(u8, name, "lightonai/LightOnOCR-3-4B") or std.mem.eql(u8, name, "lightonai/LightOnOCR-3-0.8B"))) return error.InvalidDocumentExtractionConfig;
-                config.ocr_prompt = try alloc.dupe(u8, "grounding");
-            },
-            .generator => {
-                const generator = ocr.get("generator").?.object;
-                try rejectUnknownFields(generator, &.{ "provider", "model", "api_url", "api_key", "temperature", "max_tokens", "top_p", "top_k", "timeout" });
-                if (!std.mem.eql(u8, generator.get("provider").?.string, "antfly") or
-                    !(std.mem.eql(u8, name, "ggml-org/gemma-4-E4B-it-GGUF") or std.mem.eql(u8, name, "google/gemma-4-E4B-it"))) return error.InvalidDocumentExtractionConfig;
-                config.ocr_prompt = try alloc.dupe(u8, @import("visual_descriptions.zig").prompt);
-            },
+        const visual = @import("visual_descriptions.zig");
+        const producer = (ocr.get("reader") orelse ocr.get("generator").?).object;
+        const provider = producer.get("provider").?.string;
+        if (ocr.contains("prompt") or producer.contains("prompt") or ocr.contains("quality") or config.ocr_recovery_model.len != 0 or
+            object.contains("transcription") or std.mem.eql(u8, provider, "apple")) return error.InvalidDocumentExtractionConfig;
+        if (std.mem.eql(u8, provider, "antfly")) {
+            if (ocr.contains("caption_revision") or !@import("asset_producer.zig").immutableAntflyModel(model)) return error.InvalidDocumentExtractionConfig;
+        } else {
+            // Keep provider-native names on the wire. The declared pin is
+            // operator metadata, never a claim of installation verification.
+            const rev = ocr.get("caption_revision") orelse return error.InvalidDocumentExtractionConfig;
+            if (rev != .string or (rev.string.len != 40 and rev.string.len != 64)) return error.InvalidDocumentExtractionConfig;
+            for (rev.string) |c| if (!std.ascii.isHex(c)) return error.InvalidDocumentExtractionConfig;
+            for (model) |c| if (c <= ' ' or c == 0x7f or c == '@') return error.InvalidDocumentExtractionConfig;
+            const pinned = try std.fmt.allocPrint(alloc, "{s}/{s}@{s}", .{ provider, model, rev.string });
+            if (pinned.len > 512) {
+                alloc.free(pinned);
+                return error.InvalidDocumentExtractionConfig;
+            }
+            alloc.free(model);
+            config.ocr_model = pinned;
         }
+        if (config.ocr_executor == .generator) {
+            for ([_][]const u8{ "tools", "tool_choice", "response_format", "chain", "fallback", "messages", "system_prompt" }) |key| if (producer.contains(key)) return error.InvalidDocumentExtractionConfig;
+        }
+        const format = ocr.get("caption_format") orelse std.json.Value{ .string = if (config.ocr_executor == .reader) "grounding" else "regions" };
+        if (format != .string) return error.InvalidDocumentExtractionConfig;
+        const instruction: []const u8 = if (std.mem.eql(u8, format.string, "page")) visual.page_prompt else if (std.mem.eql(u8, format.string, "regions")) visual.prompt else if (config.ocr_executor == .reader and std.mem.eql(u8, format.string, "grounding")) "grounding" else return error.InvalidDocumentExtractionConfig;
+        config.ocr_prompt = try alloc.dupe(u8, instruction);
     }
     try parseTranscriptionOptions(alloc, object, &config);
     config.route_preset = try parseRoutePreset(object);
@@ -2802,7 +2813,7 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
     const value = object.get("ocr") orelse return;
     if (value != .object) return error.InvalidDocumentExtractionConfig;
     const ocr = value.object;
-    try rejectUnknownFields(ocr, &.{ "reader", "generator", "mode", "render", "prompt", "quality", "recovery_model", "recovery_generator" });
+    try rejectUnknownFields(ocr, &.{ "caption_format", "caption_revision", "reader", "generator", "mode", "render", "prompt", "quality", "recovery_model", "recovery_generator" });
     const reader = ocr.get("reader");
     const generator = ocr.get("generator");
     if (reader != null and generator != null) return error.InvalidDocumentExtractionConfig;
@@ -2845,6 +2856,7 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
         else
             return error.InvalidDocumentExtractionConfig;
     }
+    if (config.ocr_mode != .visual_descriptions and (ocr.contains("caption_format") or ocr.contains("caption_revision"))) return error.InvalidDocumentExtractionConfig;
     if (ocr.get("prompt")) |prompt| {
         if (prompt != .string) return error.InvalidDocumentExtractionConfig;
         config.ocr_prompt = try alloc.dupe(u8, prompt.string);
@@ -7892,7 +7904,7 @@ test "visual descriptions require independent pinned PDF producers" {
     const a = std.testing.allocator;
     const prefix = "{\"route_preset\":\"explicit_only\",\"routes\":[{\"extractor\":{\"type\":\"pdf\"}}],\"ocr\":{\"mode\":\"visual_descriptions\",";
     const pin = "@0123456789abcdef0123456789abcdef01234567";
-    inline for (.{ "reader", "generator" }, .{ "lightonai/LightOnOCR-3-4B:safetensors", "ggml-org/gemma-4-E4B-it-GGUF:Q4_K_M" }) |field, model| {
+    inline for (.{ "reader", "generator" }, .{ "example/new-reader", "example/new-vision" }) |field, model| {
         const head = prefix ++ "\"" ++ field ++ "\":{\"provider\":\"antfly\",\"model\":\"" ++ model;
         var config = try parseConfig(a, head ++ pin ++ "\"}}}");
         defer config.deinit(a);
@@ -7900,4 +7912,16 @@ test "visual descriptions require independent pinned PDF producers" {
         try std.testing.expect(config.ocr_prompt.len > 0);
         try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a, head ++ "\"}}}"));
     }
+}
+
+test "visual descriptions keep external provider model names separate from configured identity" {
+    const a = std.testing.allocator;
+    const raw =
+        \\{"route_preset":"explicit_only","routes":[{"extractor":{"type":"pdf"}}],"ocr":{"mode":"visual_descriptions","caption_format":"page","caption_revision":"0123456789abcdef0123456789abcdef01234567","generator":{"provider":"openai","model":"vision-2026"}}}
+    ;
+    var config = try parseConfig(a, raw);
+    defer config.deinit(a);
+    try std.testing.expectEqualStrings(@import("visual_descriptions.zig").page_prompt, config.ocr_prompt);
+    try std.testing.expect(std.mem.indexOf(u8, config.ocr_config_json, "vision-2026@") == null);
+    try std.testing.expect(std.mem.startsWith(u8, config.ocr_model, "openai/vision-2026@"));
 }

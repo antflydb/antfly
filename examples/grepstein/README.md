@@ -1600,7 +1600,17 @@ migrate_pdf captions_gemma stage \
   --caption-tokens 1024
 ```
 
-For remote inference, supply the matching `--inference-url` and
+Primary and recovery select readers. A named model defaults to a generator.
+Use `--caption-executor reader` for another reader. Select `--caption-format
+grounding` for native reader grounding, `regions` for prompted boxes, or
+`page` for a whole-page description without localized evidence. For example,
+to use a hosted image generator with server-configured credentials, pass
+`--caption-provider openai --caption-model "$MODEL" --caption-revision "$REVISION" --caption-format page`.
+Record the deployment's immutable 40- or 64-digit lowercase hex revision.
+Use the native artifact configuration for providers that require additional
+settings such as a project ID. Keep Antfly routing options off external requests.
+
+For remote Antfly inference, supply the matching `--inference-url` and
 `--inference-secret` at stage time. Include `--source-connection` for
 private sources. Confirm that the endpoint serves the selected pin.
 Grepstein renders at 150 dpi within 1600 pixels on the longer edge and

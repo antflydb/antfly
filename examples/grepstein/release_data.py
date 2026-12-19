@@ -89,7 +89,11 @@ def write(path, obj):
     path.write_text(json.dumps(obj, sort_keys=True, indent=2, allow_nan=False) + "\n")
 
 
-CAPTION_SCHEMA = SCHEMAS["units"].append(pa.field("regions_json", pa.string()))
+CAPTION_SCHEMA = (
+    SCHEMAS["units"]
+    .append(pa.field("regions_json", pa.string()))
+    .append(pa.field("caption_method", pa.string()))
+)
 
 
 class Part:
@@ -219,6 +223,12 @@ def package_locked(root, item, originals, release, name, src):
                     if visual:
                         require(
                             row.get("generated") is True
+                            and row.get("caption_method")
+                            in (
+                                ("visual_description", "visual_page_description")
+                                if row["text"]
+                                else ("visual_skipped", "visual_abstained")
+                            )
                             and not row["verified"]
                             and not row["correction"],
                             "invalid generated evidence",
