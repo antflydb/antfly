@@ -740,8 +740,7 @@ pub const RaftApplyStore = struct {
             }
             if (current.commit_index > snapshot_index or current.last_entry_index > snapshot_index)
                 return false;
-            try shard_state_store.requireRetainedStatementDrain(&previous.store, group_id, try shard_state_store.snapshotStatementDrain(group_id, snapshot));
-            try shard_state_store.requireRetainedStatementCut(&previous.store, group_id, current.last_entry_index, incoming_route);
+            try shard_state_store.requireRetainedStatementCut(self.alloc, &previous.store, group_id, current.last_entry_index, try shard_state_store.snapshotStatementDrain(group_id, snapshot), incoming_route);
             if (retained != null) try shard_state_store.verifyRetainedRaftReceipts(&previous.store, snapshot);
         }
         try shard.generation_preparations.ensureUnusedCapacity(self.alloc, 1);
@@ -847,10 +846,31 @@ pub const RaftApplyStore = struct {
         return bytes;
     }
 
+    pub fn checkStatementHandoff(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, term: u64, index: u64, bytes: []const u8) !void {
+        if (!self.native_source_delegate or group == 0 or index <= 1 or term == 0) return error.InvalidTimelinePosition;
+        const install = try statement_control.decodeInstall(a, group, .{ .term = term, .index = index }, bytes);
+        defer install.deinit();
+        const cut = install.replacement orelse return error.InvalidTimelineRecord;
+        var scratch: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
+        defer shard_state_store.freeOwnedWrites(a, &scratch);
+        const io = self.runtimeIo();
+        const shard = self.batchShard(group);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        try self.requireTransitionReadyLocked(shard, group);
+        const mounted = (try self.readableGroupStoreLocked(shard, group)) orelse return error.MissingTimelineBaseline;
+        var tx = try mounted.store.beginReadTxn();
+        defer tx.abort();
+        var key: [160]u8 = undefined;
+        const mark = try tx.get(try keyForGroup(&key, group));
+        if (mark.len < 8 or std.mem.readInt(u64, mark[0..8], .little) != index - 1) return error.InvalidTimelinePosition;
+        try shard_state_store.stageOrderedSuccessor(&tx, a, &cut.plan, cut.proof, cut.parent_key, cut.sequence, &install.record, &scratch);
+    }
+
     pub fn statementRouteBytesForEntry(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, term: u64, index: u64, bytes: []const u8) ![]u8 {
         if (!self.native_source_delegate) return error.StorageKernelOwnerUnavailable;
         if (group_id == 0 or term == 0 or index == 0 or bytes.len > @import("../statement_entry.zig").max_bytes or
-            (!@import("../statement_entry.zig").looksLikeEntry(bytes) and !statement_control.isInstall(bytes))) return error.InvalidDataApplyBatch;
+            (!@import("../statement_entry.zig").looksLikeEntry(bytes) and !statement_control.changesRoute(bytes))) return error.InvalidDataApplyBatch;
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
@@ -2682,10 +2702,18 @@ pub const RaftApplyStore = struct {
         try appendWorkAssignment(&group_store.store, self.alloc, group_id, if (existing_batch) |batch| batch.last_entry_index else 0, decoded_entries, &writes);
         if (metadata.drain) |digest|
             try shard_state_store.stageOrderedStatementDrain(&group_store.store, self.alloc, group_id, digest, &writes);
-        if (metadata.install) |*install|
-            try shard_state_store.stageOrderedStatementRoute(&group_store.store, self.alloc, group_id, &install.record, &writes);
-        if (metadata.statement_effect) |effect|
-            try shard_state_store.stageStatementHead(self.alloc, group_id, effect, metadata.statement_seal, &writes);
+        if (metadata.install != null and metadata.install.?.replacement != null) {
+            const install = &metadata.install.?;
+            const cut = install.replacement.?;
+            var tx = try group_store.store.beginReadTxn();
+            defer tx.abort();
+            try shard_state_store.stageOrderedSuccessor(&tx, self.alloc, &cut.plan, cut.proof, cut.parent_key, cut.sequence, &install.record, &writes);
+        } else {
+            if (metadata.install) |*install|
+                try shard_state_store.stageOrderedStatementRoute(&group_store.store, self.alloc, group_id, &install.record, &writes);
+            if (metadata.statement_effect) |effect|
+                try shard_state_store.stageStatementHead(self.alloc, group_id, effect, metadata.statement_seal, &writes);
+        }
         // PREPARE contains intents, not authoritative post-images. COMMIT
         // materializes them in the native owner after this raw fold. Retire
         // the projection proof atomically so split handoff must reconcile.
@@ -3057,7 +3085,10 @@ pub const RaftApplyStore = struct {
                         drain = control.logical;
                         continue;
                     }
-                    if (statement_control.isInstall(entry.data)) {
+                    if (statement_control.changesRoute(entry.data)) {
+                        // A handoff is a hard boundary, including during leader
+                        // catch-up. Its predecessor must already be durable.
+                        if (!statement_control.isInstall(entry.data) and decoded.len != 1) return error.InvalidTimelinePosition;
                         try operations.append(alloc, .{ .require_batch_protocol = @import("../../common/data_raft_protocol.zig").statement_v1_batch_floor });
                         if (!native_source_delegate) return error.StorageKernelOwnerUnavailable;
                         if (row_outcome != null) return error.InvalidResolvedRowProjection;
@@ -4212,6 +4243,20 @@ test "data raft apply store persists batches across reopen" {
         try std.testing.expectEqualStrings("b", group_state[1].key);
         try std.testing.expectEqualStrings("", group_state[1].value);
     }
+}
+
+pub fn checkStatementSuccessor(store: *docstore.DocStore, route: *const @import("../statement_route.zig").Record, bytes: []const u8) !void {
+    const a = std.testing.allocator;
+    const prefix = RaftApplyStore.StatementPrefix{ .store = store, .group = route.fence.route.group_id };
+    const entry = replication_apply.DecodedCommittedEntry{ .term = route.installed.term, .index = route.installed.index, .entry_type = .normal, .data = bytes };
+    const previous = entry.index - 1;
+    try std.testing.expectError(error.StorageKernelOwnerUnavailable, RaftApplyStore.describeDecodedEntries(prefix, a, &.{entry}, previous, false, null));
+    try std.testing.expectError(error.InvalidTimelinePosition, RaftApplyStore.describeDecodedEntries(prefix, a, &.{ entry, entry }, previous, true, null));
+    const decoded = try RaftApplyStore.describeDecodedEntries(prefix, a, &.{entry}, previous, true, null);
+    defer RaftApplyStore.freeEntryMetadata(a, decoded);
+    try std.testing.expectEqualDeep(route.*, decoded.install.?.record);
+    try std.testing.expect(decoded.install.?.replacement != null);
+    try std.testing.expectEqualDeep(route.installed, decoded.statement_effect.?);
 }
 
 pub fn checkStatementSeal(store: *docstore.DocStore, route: *const @import("../statement_route.zig").Record, request: shard_state_store.SplitSealRequest) !void {

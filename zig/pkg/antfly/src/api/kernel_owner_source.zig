@@ -10155,6 +10155,14 @@ pub const ProvisionedKernelOwnerSource = struct {
             return timeline.verifyOrderedTimelineBaseline(entry, instant, bounds);
         }
 
+        pub fn checkOrderedTimelineSuccessor(self: StatementVerifier, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: visibility.Receiver) !void {
+            var held = try self.acquireOwner();
+            defer held.deinit();
+            const timeline = try held.owner().timelineOwner(self.table, self.group);
+            try timeline.checkOrderedTimelineSuccessor(entry, bounds, parents, receiver);
+            try (ReadControls{ .execution_deadline_ns = self.deadline }).check();
+        }
+
         pub fn verifyOrderedTimelineSuccessor(self: StatementVerifier, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: visibility.Receiver) !visibility.InstalledBaseline {
             var held = try self.acquireOwner();
             defer held.deinit();

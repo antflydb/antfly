@@ -230,8 +230,79 @@ pub fn encodeInstall(a: std.mem.Allocator, intent: Intent, accepted: [32]u8, tar
     return bytes;
 }
 
+const Activation = @import("../metadata/storage/statement_activation.zig");
+const Split = Activation.Split;
+const SuccessorWire = struct {
+    statement_v1: []const u8,
+    decoder: u16,
+    table: []const u8,
+    fence: Fence,
+    descriptor: Descriptor,
+    decision: []const u8,
+    parent_key: [32]u8,
+};
+
+pub const Replacement = struct {
+    plan: Split.Prepared,
+    proof: Split.Frozen,
+    parent_key: [32]u8,
+    sequence: u64,
+};
+
+/// Only the data leader may propose these bytes after matching SSD1 and
+/// the enrolled parent key under a linearizable metadata read. Replicas
+/// use the committed copy, including arbitrary binary partition keys.
+pub fn encodeSuccessor(a: std.mem.Allocator, committed: []const u8, parent_key: [32]u8, target: Target) ![]u8 {
+    try target.validate();
+    if (committed.len > 4 * 1024 * 1024) return error.InvalidTimelineRecord;
+    const encoder = std.base64.standard.Encoder;
+    const encoded = try a.alloc(u8, encoder.calcSize(committed.len));
+    defer a.free(encoded);
+    const bytes = try std.json.Stringify.valueAlloc(a, SuccessorWire{ .statement_v1 = "successor", .decoder = 1, .table = target.table, .fence = target.fence.*, .descriptor = target.descriptor, .decision = encoder.encode(encoded, committed), .parent_key = parent_key }, .{});
+    errdefer a.free(bytes);
+    if (bytes.len > max_body or !changesRoute(bytes)) return error.InvalidTimelineRecord;
+    return bytes;
+}
+
+pub fn changesRoute(bytes: []const u8) bool {
+    return @import("../common/data_raft_protocol.zig").changesStatementRoute(bytes);
+}
+
+fn decodeSuccessor(a: std.mem.Allocator, group: u64, position: Position, bytes: []const u8) !Installation {
+    var parsed = try std.json.parseFromSlice(SuccessorWire, a, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
+    errdefer parsed.deinit();
+    const raw = parsed.value;
+    if (raw.decoder != 1 or raw.fence.route.group_id != group or !std.mem.eql(u8, raw.statement_v1, "successor")) return error.InvalidTimelineRecord;
+    const arena = parsed.arena.allocator();
+    const decoder = std.base64.standard.Decoder;
+    const size = decoder.calcSizeForSlice(raw.decision) catch return error.InvalidTimelineRecord;
+    if (size > 4 * 1024 * 1024) return error.InvalidTimelineRecord;
+    const body = try a.alloc(u8, size);
+    defer a.free(body);
+    decoder.decode(body, raw.decision) catch return error.InvalidTimelineRecord;
+    const cut = try Split.Decision.read(arena, body);
+    const plan = try cut.split.prepare(arena, Activation.Receipt.from(cut.prior), cut.prior);
+    const parent = if (group == plan.destination) plan.source else group;
+    const ordinal = for (plan.prior.ranges, 0..) |r, i| {
+        if (r.group == parent) break i;
+    } else return error.InvalidTimelineOwner;
+    const mounted = for (plan.next.ranges) |r| {
+        if (r.group == group) break r;
+    } else return error.InvalidTimelineOwner;
+    const proof = cut.proofs[ordinal];
+    const successor = try Split.successor(&plan, mounted, proof, raw.parent_key, cut.sequence, position);
+    const target = Target{ .table = raw.table, .fence = &raw.fence, .descriptor = raw.descriptor };
+    const record = try Record.fromPreparation(a, plan.next, try plan.next.digest(a), target, position);
+    if (raw.fence.topology_epoch != plan.next_epoch) return error.InvalidTableTransitionFence;
+    return .{ .backing = .{ .successor = parsed }, .intent = plan.next, .record = record, .predecessor = successor.entry.predecessor, .authorization = Split.Publication.identity(body), .replacement = .{ .plan = plan, .proof = proof, .parent_key = raw.parent_key, .sequence = cut.sequence } };
+}
+
 pub const Installation = struct {
-    wire: std.json.Parsed(Install),
+    backing: union(enum) { initial: std.json.Parsed(Install), successor: std.json.Parsed(SuccessorWire) },
+    intent: Intent,
+    predecessor: u64,
+    authorization: [32]u8,
+    replacement: ?Replacement = null,
     record: Record,
 
     /// The member comes from the local applied replica descriptor. Do
@@ -241,7 +312,7 @@ pub const Installation = struct {
     /// A crash can leave the native head ahead of the host Ready cursor.
     /// A replay skip never issues an installation acknowledgment.
     pub fn replayReplica(self: *const Installation, a: std.mem.Allocator, member: local.storage_read_consistency.ReadSafetyBarrier.Placement, lease: anytype) !void {
-        const intent = self.wire.value.preparation;
+        const intent = self.intent;
         const selected = for (intent.ranges) |r| {
             if (r.group == lease.group) break r;
         } else return error.InvalidTimelineOwner;
@@ -254,11 +325,17 @@ pub const Installation = struct {
         if (member.replica == selected.placement.replica) {
             if (member.version < selected.placement.version) return error.InvalidTimelineOwner;
             historical.version = selected.placement.version;
-            if (!std.meta.eql(historical, selected.placement) or lease.binding.root != selected.primary_root) return error.InvalidTimelineOwner;
-        } else if (lease.binding.root == selected.primary_root or member.root == selected.placement.root) return error.InvalidTimelineOwner;
+        }
+        var mounted = selected;
+        mounted.placement = historical;
+        mounted.primary_root = lease.binding.root;
+        _ = try intent.validateMountedRange(mounted);
         if (try lease.replayHead((try intent.timeline()).lineage, self.record.bounds)) |head| {
             if (head.position.index > self.record.installed.index) {
-                const floor = @FieldType(@TypeOf(head), "closed").tick(intent.baseline);
+                const floor = if (self.replacement) |cut| blk: {
+                    const change = try Split.successor(&cut.plan, selected, cut.proof, cut.parent_key, cut.sequence, self.record.installed);
+                    break :blk try local.storage_db_apply_receipts.visibility.successorFloor(change.entry.owner, &.{change.parent});
+                } else @FieldType(@TypeOf(head), "closed").tick(intent.baseline);
                 if (head.position.term < self.record.installed.term or @backingInt(head.closed) < @backingInt(floor)) return error.InvalidTimelinePosition;
                 return;
             }
@@ -275,23 +352,31 @@ pub const Installation = struct {
         const ns = lease.binding.namespace;
         if (lease.group != self.record.fence.route.group_id or ns.table_id != self.record.fence.table_id or
             !std.mem.eql(u8, lease.table, self.record.table)) return error.InvalidTimelineOwner;
-        return self.wire.value.preparation.installReplica(a, .{
+        const mounted = Activation.Range{
             .group = lease.group,
             .shard = ns.shard_id,
             .range = ns.range_id,
             .primary_root = lease.binding.root,
             .bounds = self.record.bounds,
             .placement = member,
-        }, lease, self.record.installed, self.wire.value.predecessor);
+        };
+        if (self.replacement) |cut| {
+            const change = try Split.successor(&cut.plan, mounted, cut.proof, cut.parent_key, cut.sequence, self.record.installed);
+            return change.apply(lease);
+        }
+        return self.intent.installReplica(a, mounted, lease, self.record.installed, self.predecessor);
     }
 
     pub fn deinit(self: *const Installation) void {
-        self.wire.deinit();
+        switch (self.backing) {
+            inline else => |parsed| parsed.deinit(),
+        }
     }
 };
 
 pub fn decodeInstall(a: std.mem.Allocator, group: u64, position: Position, bytes: []const u8) !Installation {
-    if (bytes.len > max_body or !isInstall(bytes)) return error.InvalidTimelineRecord;
+    if (bytes.len > max_body or !changesRoute(bytes)) return error.InvalidTimelineRecord;
+    if (!isInstall(bytes)) return decodeSuccessor(a, group, position, bytes);
     var wire = try std.json.parseFromSlice(Install, a, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
     errdefer wire.deinit();
     const value = &wire.value;
@@ -302,7 +387,7 @@ pub fn decodeInstall(a: std.mem.Allocator, group: u64, position: Position, bytes
         .descriptor = value.descriptor,
         .fence = &value.fence,
     }, position);
-    return .{ .wire = wire, .record = record };
+    return .{ .backing = .{ .initial = wire }, .intent = value.preparation, .predecessor = value.predecessor, .authorization = value.digest, .record = record };
 }
 
 /// Own all slices after the borrowed control page is released.

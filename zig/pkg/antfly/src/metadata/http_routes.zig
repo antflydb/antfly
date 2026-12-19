@@ -19,13 +19,58 @@ pub const StatementPreparationRequest = struct {
     table: u64,
     name: []const u8,
     digest: [32]u8,
+    split_receiver: ?u64 = null,
 
     pub fn validate(self: @This()) !void {
+        if (self.split_receiver == 0) return error.InvalidTableTransitionFence;
         if (self.table == 0 or self.name.len == 0 or self.name.len > 1024 or
             !std.unicode.utf8ValidateSlice(self.name) or std.mem.indexOfScalar(u8, self.name, 0) != null)
             return error.InvalidTableTransitionFence;
     }
 };
+
+/// SSD1 contains arbitrary binary partition keys. Bound decoded bytes
+/// independently of JSON overhead and echo the receiver of this proof.
+pub const StatementSplitReply = struct {
+    receiver: u64,
+    decision_base64: []const u8,
+    parent_key: [32]u8,
+
+    const limit = 4 * 1024 * 1024;
+    pub const wire_limit = std.base64.standard.Encoder.calcSize(limit) + 1024;
+
+    pub fn encode(a: std.mem.Allocator, receiver: u64, bytes: []const u8, parent_key: [32]u8) !@This() {
+        if (receiver == 0 or bytes.len == 0 or bytes.len > limit) return error.InvalidTableTransitionFence;
+        const encoder = std.base64.standard.Encoder;
+        const data = try a.alloc(u8, encoder.calcSize(bytes.len));
+        return .{ .receiver = receiver, .decision_base64 = encoder.encode(data, bytes), .parent_key = parent_key };
+    }
+
+    pub fn decode(self: @This(), a: std.mem.Allocator, receiver: u64) ![]u8 {
+        if (self.receiver != receiver or receiver == 0) return error.InvalidTableTransitionFence;
+        const decoder = std.base64.standard.Decoder;
+        const size = decoder.calcSizeForSlice(self.decision_base64) catch return error.InvalidTableTransitionFence;
+        if (size == 0 or size > limit) return error.InvalidTableTransitionFence;
+        const bytes = try a.alloc(u8, size);
+        errdefer a.free(bytes);
+        decoder.decode(bytes, self.decision_base64) catch return error.InvalidTableTransitionFence;
+        return bytes;
+    }
+};
+
+test "statement split reply binds the receiver and preserves binary keys" {
+    const a = std.testing.allocator;
+    const raw = [_]u8{ 0, 255, 0x80, 0, 42 };
+    var reply = try StatementSplitReply.encode(a, 3, &raw, @splat(1));
+    const encoded = reply.decision_base64;
+    defer a.free(encoded);
+    const decoded = try reply.decode(a, 3);
+    defer a.free(decoded);
+    try std.testing.expectEqualSlices(u8, &raw, decoded);
+    try std.testing.expectError(error.InvalidTableTransitionFence, reply.decode(a, 4));
+    reply.decision_base64 = "....";
+    try std.testing.expectError(error.InvalidTableTransitionFence, reply.decode(a, 3));
+}
 
 pub const TableMutationKind = enum {
     create_table,

@@ -447,7 +447,40 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn nextPendingStatement(self: *RaftApplyStore, group: u64, after: *u64, budget: ProjectionBudget) !?u64 {
-        const page = try self.controlledProjection(contract.PendingStatementPage, self.alloc, group, .{ .statement_pending_page = after.* }, budget);
+        return self.statementPage(group, after, .{ .statement_pending_page = after.* }, budget);
+    }
+
+    pub fn nextDecidedStatementSplit(self: *RaftApplyStore, group: u64, after: *u64, budget: ProjectionBudget) !?u64 {
+        return self.statementPage(group, after, .{ .statement_split_page = after.* }, budget);
+    }
+
+    const StatementSplit = @import("../metadata/storage/statement_activation.zig").Split;
+
+    pub fn decidedStatementSplit(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64, budget: ProjectionBudget) !?[]u8 {
+        var response = try self.controlledProjection(abi.OwnedBytes, self.alloc, group, .{ .statement_split_decision = table }, budget);
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.len == 0) return null;
+        const bytes = response.slice();
+        if (bytes.len > 4 * 1024 * 1024 or !std.mem.startsWith(u8, bytes, "SSD1")) return error.StorageKernelFailure;
+        return try alloc.dupe(u8, bytes);
+    }
+
+    pub fn statementSplitDelivery(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64, receiver: u64, expected: [32]u8, budget: ProjectionBudget) !StatementSplit.Delivery {
+        var response = try self.controlledProjection(abi.OwnedBytes, self.alloc, group, .{ .statement_split_delivery = .{ .table = table, .receiver = receiver, .expected = expected } }, budget);
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        const bytes = response.slice();
+        if (bytes.len < 36 or bytes.len > 32 + 4 * 1024 * 1024 or !std.mem.startsWith(u8, bytes[32..], "SSD1")) return error.StorageKernelFailure;
+        if (!std.meta.eql(StatementSplit.Publication.identity(bytes[32..]), expected)) return error.InvalidTableTransitionFence;
+        try budget.checkpoint();
+        return .{ .parent_key = bytes[0..32].*, .decision = try alloc.dupe(u8, bytes[32..]) };
+    }
+
+    pub fn statementSplitPublished(self: *RaftApplyStore, group: u64, table: u64, decision: [32]u8, budget: ProjectionBudget) !bool {
+        return self.controlledProjection(bool, self.alloc, group, .{ .statement_split_published = .{ .table = table, .decision = decision } }, budget);
+    }
+
+    fn statementPage(self: *RaftApplyStore, group: u64, after: *u64, request: contract.CatalogProjectionRequest, budget: ProjectionBudget) !?u64 {
+        const page = try self.controlledProjection(contract.PendingStatementPage, self.alloc, group, request, budget);
         if (page.table) |table| if (table == 0 or table != page.after) return error.StorageKernelFailure;
         after.* = page.after;
         return page.table;
@@ -478,12 +511,20 @@ pub const RaftApplyStore = struct {
         };
         const bytes = try std.json.Stringify.valueAlloc(alloc, request, .{});
         defer alloc.free(bytes);
-        const result = try self.projectionWithAllocator(T, alloc, .{
+        const input = abi.MetadataProjectionRequest{
             .kind = .system_catalog,
             .group_id = group_id,
             .key = .fromSlice(bytes),
             .control = .{ .execution_deadline_ns = deadline orelse 0, .has_execution_deadline = @intFromBool(deadline != null), .cancellation_ctx = @ptrCast(@constCast(&budget.cancellation)), .cancellation_fn = Callback.cancelled },
-        });
+        };
+        if (T == abi.OwnedBytes) {
+            var raw: abi.OwnedBytes = .{};
+            try statusToError(abi.antfly_metadata_apply_store_projection(self.handle, &input, &raw));
+            errdefer abi.antfly_storage_owner_buffer_destroy(&raw);
+            try budget.checkpoint();
+            return raw;
+        }
+        const result = try self.projectionWithAllocator(T, alloc, input);
         try budget.checkpoint();
         return result;
     }

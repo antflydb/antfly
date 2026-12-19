@@ -810,6 +810,8 @@ pub const DataApplyProjectionKind = enum(u32) {
     statement_route = 16,
     /// Read the installed cut after log compaction. Never authorizes apply.
     statement_baseline = 17,
+    /// Validate prospective handoff at next position without changing state.
+    check_statement_successor = 18,
     /// Raw retained normal entry; after_sequence=index, through_sequence=term.
     committed_normal_entry = 10,
     quepaxa_work_assignment = 11,
@@ -1411,7 +1413,7 @@ pub extern fn antfly_storage_owner_statement_participant(owner: ?*anyopaque, req
 
 pub const StatementProgressRequest = extern struct {
     version: u32 = abi_version,
-    operation: enum(u32) { binding, probe, install, verify_install, predecessor, replay_probe, _ } = .binding,
+    operation: enum(u32) { binding, probe, install, verify_install, predecessor, replay_probe, check_successor, _ } = .binding,
     table_name: BorrowedBytes = .{},
     group_id: u64 = 0,
     lineage: [16]u8 = @splat(0),

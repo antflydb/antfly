@@ -11310,6 +11310,81 @@ pub const MetadataHttpService = struct {
         return ack;
     }
 
+    pub const SplitInstaller = struct {
+        ptr: *anyopaque,
+        deliver: *const fn (*anyopaque, u64, u64, []const u8, u64, u64, [32]u8, api_operation.RequestContext) anyerror!?TimelineActivation.Split.Installed,
+    };
+
+    /// Rebuild an interrupted delivery solely from the in-flight decision.
+    /// Never retain partial replies across elections. Already installed
+    /// groups can regenerate the exact acknowledgment from their owners.
+    pub fn resumeStatementSplit(self: *MetadataHttpService, after: *u64, installer: SplitInstaller) !void {
+        const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+        var request = api_operation.RequestContext{ .deadline_ns = deadline };
+        const term = self.statementLeaderTerm(request) catch |err| switch (err) {
+            error.NotLeader => return,
+            else => return err,
+        };
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        const group = self.metadata_group_id;
+        const table = try store.nextDecidedStatementSplit(group, after, .{ .deadline_ns = deadline }) orelse return;
+        try self.ensureLinearizableReadWithContext(request);
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const bytes = try store.decidedStatementSplit(a, group, table, .{ .deadline_ns = deadline }) orelse return;
+        const split = TimelineActivation.Split;
+        const id = split.Publication.identity(bytes);
+        const cut = try split.Decision.read(a, bytes);
+        const plan = try cut.split.prepare(a, TimelineActivation.Receipt.from(cut.prior), cut.prior);
+        const current = try store.getTable(a, group, table) orelse return error.TableNotFound;
+        const responses = try a.alloc(split.Installed, plan.next.ranges.len);
+        request.deadline_ns = deadline +| @as(u64, @intCast(responses.len)) * 2 * std.time.ns_per_s;
+        const placements = try store.listPlacementIntents(a, group);
+        defer store.freePlacementIntents(a, placements);
+        const stores = try store.listStores(a, group);
+        defer store.freeStores(a, stores);
+        var client = @import("../api/http_client.zig").ApiHttpClient.init(a, self.raft.host.http_host.request_executor);
+        _ = client.withInternalServiceAuth(self.internal_service_secret, self.internal_service_issuer);
+        for (plan.next.ranges, responses) |range, *response| {
+            // The frozen signer may have lost leadership. Route to current
+            // voting owners. The publication CAS verifies every signature
+            // and enrollment again under one metadata transaction.
+            var failure: anyerror = error.InvalidTimelineOwner;
+            for (placements) |member| {
+                if (member.record.group_id != range.group or member.serving_state != .serving or
+                    std.mem.indexOfScalar(u64, member.learner_node_ids, member.record.local_node_id) != null) continue;
+                const candidate = for (stores) |item| {
+                    if (item.node_id == member.record.local_node_id and item.store_id == member.store_id and item.live) break item;
+                } else continue;
+                try request.ensureActive();
+                if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
+                var attempt = request;
+                attempt.deadline_ns = @min(request.deadline_ns.?, platform_time.monotonicNs() +| 2 * std.time.ns_per_s);
+                const local = installer.deliver(installer.ptr, candidate.node_id, term, current.name, table, range.group, id, attempt) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    failure = err;
+                    continue;
+                };
+                if (local == null and candidate.api_url.len == 0) continue;
+                const receipt = local orelse @import("../api/distributed_txn.zig").fetchStatementSuccessor(&client, candidate.api_url, range.group, current.name, table, id, attempt.deadline_ns.?) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    failure = err;
+                    continue;
+                };
+                const position = receipt.mounted.placement;
+                if (receipt.mounted.group != range.group or position.node != candidate.node_id or
+                    position.store != candidate.store_id or position.root != candidate.replica_root_incarnation or
+                    position.replica != member.record.replica_id or position.version != member.record.metadata_version)
+                    return error.InvalidTimelineOwner;
+                _ = try plan.next.validateMountedRange(receipt.mounted);
+                response.* = receipt;
+                break;
+            } else return failure;
+        }
+        try self.publishStatementSplit(term, .{ .table = table, .decision = id, .owners = responses }, request);
+    }
+
     /// The scan is a hint. Re-read the plan under current authority before
     /// proposing anything, including on a metadata-only replacement node.
     pub fn resumePreparedStatement(self: *MetadataHttpService, after: *u64, installer: StatementInstaller) !void {
@@ -23124,6 +23199,12 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         defer recovery.deinit();
         const migration_bytes = try store.getStatementPreparationWithBudget(recovery.allocator(), group, 99, .{}) orelse return error.MissingStatementPreparation;
         const prior_cover = try Receiver.activation.decode(recovery.allocator(), Receiver.activation.Intent, migration_bytes);
+        var split_after: u64 = 0;
+        try svc.resumeStatementSplit(&split_after, .{ .ptr = &svc, .deliver = struct {
+            fn unexpected(_: *anyopaque, _: u64, _: u64, _: []const u8, _: u64, _: u64, _: [32]u8, _: api_operation.RequestContext) anyerror!?Receiver.activation.Split.Installed {
+                return error.UnexpectedSplitDelivery;
+            }
+        }.unexpected });
         try svc.resumePreparedStatement(&after, transport);
         try std.testing.expectEqual(@as(usize, 2), receiver.attempts);
         try svc.runStatementActivation(99, expected, transport, request);

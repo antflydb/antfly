@@ -51,7 +51,7 @@ pub fn needsObservation(alloc: std.mem.Allocator, entries: []const raft.Entry) !
     for (entries) |entry| {
         if (entry.entry_type != .normal) return true;
         if (entry.data.len == 0) continue;
-        if (@import("../common/data_raft_protocol.zig").statement_v1_ready or installs(entry.data) or drains(entry.data) or
+        if (@import("../common/data_raft_protocol.zig").statement_v1_ready or @import("statement_route.zig").changesRoute(entry.data) or drains(entry.data) or
             @import("statement_entry.zig").looksLikeEntry(entry.data) or try acquires(alloc, entry.data)) return true;
     }
     return false;
@@ -73,6 +73,17 @@ fn drains(payload: []const u8) bool {
 }
 
 pub fn checkWithInstall(alloc: std.mem.Allocator, observed: Observation, context: raft.ProposalAdmission.Context, permit: ?[]const u8) !void {
+    return checkAuthorized(alloc, observed, context, permit, null);
+}
+
+/// Only set by the leader after deriving the next route from the durable
+/// decision and validating the mounted parent or completed bootstrap.
+pub const Successor = enum { retained, destination };
+
+pub fn checkAuthorized(alloc: std.mem.Allocator, observed: Observation, context: raft.ProposalAdmission.Context, permit: ?[]const u8, successor: ?Successor) !void {
+    if (successor != null and (context.proposed_entries.len != 1 or
+        !@import("statement_route.zig").changesRoute(context.proposed_entries[0].data) or
+        installs(context.proposed_entries[0].data))) return error.MembershipChangeFenced;
     var installing = false;
     var changing_seal = false;
     // A retained drain fences immediately, even across leader change. It
@@ -103,7 +114,7 @@ pub fn checkWithInstall(alloc: std.mem.Allocator, observed: Observation, context
             changing_seal = true;
         } else if (drains(entry.data)) {
             draining = true;
-        } else if (installs(entry.data)) {
+        } else if (@import("statement_route.zig").changesRoute(entry.data)) {
             installing = true;
         } else if (try acquires(alloc, entry.data)) {
             fenced = true;
@@ -126,14 +137,19 @@ pub fn checkWithInstall(alloc: std.mem.Allocator, observed: Observation, context
             pending_configuration = true;
         } else if (entry.data.len != 0 and changing_seal) {
             return error.MembershipChangeFenced;
-        } else if (installs(entry.data) or drains(entry.data)) {
-            if (context.origin != .local or uncertain or observed.statement_installed or installing or fenced)
+        } else if (@import("statement_route.zig").changesRoute(entry.data) or drains(entry.data)) {
+            if (context.origin != .local or uncertain or installing or fenced)
                 return error.MembershipChangeFenced;
             if (pending_configuration) return error.PendingConfChange;
             if (context.conf_state.voters_outgoing.len != 0) return error.MustLeaveJointFirst;
-            // Only the ordered pair drain -> install is legal. A duplicate
-            // drain would replace the identity of an in-flight preparation.
-            if (drains(entry.data) == draining) return error.MembershipChangeFenced;
+            if (installs(entry.data) or drains(entry.data)) {
+                // Only the ordered pair drain -> install is legal here.
+                if (observed.statement_installed or drains(entry.data) == draining) return error.MembershipChangeFenced;
+            } else {
+                const retained = (successor orelse return error.MembershipChangeFenced) == .retained;
+                if (draining or retained != observed.statement_installed or retained != observed.statement_sealed or
+                    retained != (observed.statement_target != null)) return error.MembershipChangeFenced;
+            }
             // Each transition is its own append. A legacy row in the
             // unapplied suffix could otherwise invalidate the drained cut.
             if (context.proposed_entries.len != 1 or lower != context.retained_entries.len or
@@ -234,6 +250,44 @@ fn acquires(alloc: std.mem.Allocator, payload: []const u8) !bool {
         if (checkpoint.kind == .accept or checkpoint.kind == .begin_copy) return true;
     }
     return false;
+}
+
+test "statement successor protocol preflight requires a dedicated local permit and clean applied prefix" {
+    const a = std.testing.allocator;
+    const bytes = "{\"statement_v1\":\"successor\",\"decoder\":1}";
+    const entry = raft.Entry{ .index = 4, .data = @constCast(bytes) };
+    const context: raft.ProposalAdmission.Context = .{
+        .group_id = 2,
+        .origin = .local,
+        .conf_state = .{},
+        .applied_index = 3,
+        .pending_conf_index = 0,
+        .first_index = 4,
+        .retained_entries = &.{},
+        .proposed_entries = &.{entry},
+    };
+    try std.testing.expect(try needsObservation(std.testing.failing_allocator, context.proposed_entries));
+    const old = Observation{ .applied_index = 3, .statement_installed = true, .statement_sealed = true, .statement_target = @as([32]u8, @splat(1)) };
+    const fresh = Observation{ .applied_index = 3 };
+    for ([_]Observation{ old, fresh }, [_]Successor{ .retained, .destination }) |obs, kind| {
+        try checkAuthorized(a, obs, context, bytes, kind);
+        try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(a, obs, context, bytes));
+        try std.testing.expectError(error.MembershipChangeFenced, checkAuthorized(a, obs, context, "other", kind));
+        try std.testing.expectError(error.MembershipChangeFenced, checkAuthorized(a, obs, context, bytes, if (kind == .retained) .destination else .retained));
+        var wrong = obs;
+        wrong.statement_sealed = !wrong.statement_sealed;
+        try std.testing.expectError(error.MembershipChangeFenced, checkAuthorized(a, wrong, context, bytes, kind));
+        var pending = context;
+        pending.retained_entries = &.{entry};
+        try std.testing.expectError(error.MembershipChangeFenced, checkAuthorized(a, obs, pending, bytes, kind));
+        try std.testing.expectError(error.MembershipChangeFenced, check(a, obs, pending));
+        pending = context;
+        pending.pending_conf_index = 4;
+        try std.testing.expectError(error.PendingConfChange, checkAuthorized(a, obs, pending, bytes, kind));
+        pending = context;
+        pending.proposed_entries = &.{ entry, entry };
+        try std.testing.expectError(error.MembershipChangeFenced, checkAuthorized(a, obs, pending, bytes, kind));
+    }
 }
 
 test "membership reducer rejects acquire plus configuration in either batch order" {

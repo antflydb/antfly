@@ -294,6 +294,7 @@ pub const AdminSource = struct {
         ensure_schema_reader_readiness: ?*const fn (ptr: *anyopaque, request: operation.RequestContext) anyerror!metadata_api.StoreDecoderReadiness = null,
         linearizable_snapshot: ?*const fn (ptr: *anyopaque, request: operation.RequestContext) anyerror!metadata_api.AdminSnapshot = null,
         provisioning_snapshot: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, node_id: u64) anyerror!@import("restore_staging.zig").ProvisioningSnapshot = null,
+        statement_split_delivery: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementSplitReply = null,
         statement_preparation: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!@import("storage/statement_activation.zig").Intent = null,
         restore_staging_authority: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: @import("restore_staging.zig").AuthorityRequest) anyerror!@import("restore_staging.zig").AuthorityResponse = null,
         runtime_topology: ?*const fn (ptr: *anyopaque) anyerror!metadata_api.MetadataRuntimeTopology = null,
@@ -827,6 +828,7 @@ pub const AdminSource = struct {
                 .admin_snapshot = metadataHttpServiceAdminSnapshot,
                 .provisioning_snapshot = metadataHttpServiceProvisioningSnapshot,
                 .statement_preparation = metadataHttpServiceStatementPreparation,
+                .statement_split_delivery = metadataHttpServiceStatementSplitDelivery,
                 .restore_staging_authority = metadataHttpServiceRestoreStagingAuthority,
                 .routing_snapshot = metadataHttpServiceRoutingSnapshot,
                 .table_routing_snapshot = metadataHttpServiceTableRoutingSnapshot,
@@ -1053,6 +1055,23 @@ pub const AdminSource = struct {
     fn metadataServiceRestoreStagingAuthority(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: @import("restore_staging.zig").AuthorityRequest) !@import("restore_staging.zig").AuthorityResponse {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
         return captureRestoreStagingAuthority(service.MetadataService, svc, alloc, request, input);
+    }
+
+    fn metadataHttpServiceStatementSplitDelivery(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementSplitReply {
+        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+        const receiver = input.split_receiver orelse return error.InvalidTableTransitionFence;
+        try request.ensureActive();
+        const term = try svc.statementLeaderTerm(request);
+        const delivery = try svc.loadStatementSplitDelivery(alloc, term, input.table, receiver, input.digest, request);
+        defer alloc.free(delivery.decision);
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        const record = try store.getTable(alloc, svc.metadata_group_id, input.table) orelse return error.InvalidTableTransitionFence;
+        if (record.table_id != input.table or record.statement_timeline == null or !std.mem.eql(u8, record.name, input.name))
+            return error.InvalidTableTransitionFence;
+        const reply = try routes.StatementSplitReply.encode(alloc, receiver, delivery.decision, delivery.parent_key);
+        if (try svc.statementLeaderTerm(request) != term) return error.NotLeader;
+        try request.ensureActive();
+        return reply;
     }
 
     fn metadataHttpServiceStatementPreparation(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !@import("storage/statement_activation.zig").Intent {
@@ -2953,10 +2972,20 @@ pub const MetadataHttpServer = struct {
         var parsed = std.json.parseFromSlice(routes.StatementPreparationRequest, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid preparation request");
         defer parsed.deinit();
         parsed.value.validate() catch return ctx.status(400).text("invalid preparation request");
-        const capture = self.source.vtable.statement_preparation orelse return ctx.status(503).text("statement preparation unavailable");
         var scratch = std.heap.ArenaAllocator.init(ctx.allocator);
         defer scratch.deinit();
         const request = requestContext(ctx);
+        if (parsed.value.split_receiver != null) {
+            const lookup = self.source.vtable.statement_split_delivery orelse return ctx.status(503).text("split delivery unavailable");
+            const reply = lookup(self.source.ptr, scratch.allocator(), request, parsed.value) catch |err| switch (err) {
+                error.InvalidTableTransitionFence, error.InvalidTimelineOwner => return ctx.status(409).text("split decision changed"),
+                else => return metadataReadError(ctx, err),
+            };
+            try ctx.setHeader("Cache-Control", "no-store");
+            request.ensureActive() catch |err| return metadataReadError(ctx, err);
+            return ctx.json(reply);
+        }
+        const capture = self.source.vtable.statement_preparation orelse return ctx.status(503).text("statement preparation unavailable");
         const plan = capture(self.source.ptr, scratch.allocator(), request, parsed.value) catch |err| switch (err) {
             error.InvalidTableTransitionFence, error.MissingStatementPreparation => return ctx.status(409).text("statement preparation changed"),
             else => return metadataReadError(ctx, err),
@@ -8124,6 +8153,11 @@ test "restore staging authority HTTP rejects unscoped requests and preserves lea
     {
         server.internal_service_auth_capability = "v1; mode=migration";
         defer server.internal_service_auth_capability = null;
+        const lookup = try std.json.Stringify.valueAlloc(std.testing.allocator, routes.StatementPreparationRequest{ .table = 7, .name = "docs", .digest = @splat(1), .split_receiver = 11 }, .{});
+        defer std.testing.allocator.free(lookup);
+        var denied = try server.executeTypedHandlerWithBodyForTest(.POST, routes.Routes.internal_statement_preparation, &.{}, lookup, MetadataHttpServer.metadataStatementPreparation);
+        defer denied.deinit();
+        try std.testing.expectEqual(@as(u16, 403), denied.status.code);
         var response = try server.executeTypedHandlerWithBodyForTest(.POST, routes.Routes.internal_statement_preparation, &.{}, "{}", MetadataHttpServer.metadataStatementPreparation);
         defer response.deinit();
         try std.testing.expectEqual(@as(u16, 403), response.status.code);

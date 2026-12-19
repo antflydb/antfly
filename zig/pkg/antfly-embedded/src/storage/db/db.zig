@@ -10343,7 +10343,7 @@ pub const DB = struct {
     const TimelineInstall = union(enum) {
         seal: struct { prior_term: u64, action: apply_receipts.visibility.SealAction, value: apply_receipts.visibility.SourceSeal },
         initial: @import("../statement_timeline.zig").Time,
-        successor: struct { parents: []const apply_receipts.visibility.Progress, receiver: apply_receipts.visibility.Receiver },
+        successor: struct { parents: []const apply_receipts.visibility.Progress, receiver: apply_receipts.visibility.Receiver, probe: bool = false },
     };
 
     /// The transition owner verifies the frozen cover and final row copy
@@ -10352,8 +10352,18 @@ pub const DB = struct {
         return self.installOrderedTimeline(entry, bounds, .{ .successor = .{ .parents = parents, .receiver = receiver } });
     }
 
+    /// A leader must check the exact local freeze or copy before appending
+    /// an irreversible route entry. Exercise the same transaction as apply
+    /// and abort it. This operation must never produce a signable receipt.
+    pub fn checkOrderedTimelineSuccessor(self: *DB, entry: apply_receipts.visibility.Entry, bounds: [32]u8, parents: []const apply_receipts.visibility.Progress, receiver: apply_receipts.visibility.Receiver) !void {
+        _ = try self.installOrderedTimeline(entry, bounds, .{ .successor = .{ .parents = parents, .receiver = receiver, .probe = true } });
+    }
+
     fn installOrderedTimeline(self: *DB, entry: apply_receipts.visibility.Entry, bounds: [32]u8, install: TimelineInstall) !apply_receipts.visibility.InstalledBaseline {
-        lockApply(self);
+        const checking = install == .successor and install.successor.probe;
+        if (checking) {
+            if (!self.core.tryLockApplyExclusive()) return error.RaftApplyWriterUnavailable;
+        } else lockApply(self);
         defer self.core.unlockApply();
         // A split can change the mounted range without replacing the
         // physical database. Verify the live bounds under the same lock
@@ -10385,7 +10395,7 @@ pub const DB = struct {
             }
         }
         const progress = try apply_receipts.visibility.Progress.load(&txn, entry.owner);
-        if (disposition == .apply) try txn.commit() else txn.abort();
+        if (disposition == .apply and !checking) try txn.commit() else txn.abort();
         return .{ .binding = binding, .progress = progress };
     }
 

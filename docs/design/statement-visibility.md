@@ -1170,9 +1170,29 @@ when an admitted command proves stale at apply. This protects a later
 leader from replaying undecodable commands.
 
 The stored drain and installation commands retain decoder format 5.
-Negotiated peer profile 6 includes freeze and release support. Check the
-whole applying membership again before any transition. The qualification
-build alone advertises this capability.
+Negotiated data peer profile 7 adds ordered successor installation to
+profile 6's freeze and release commands. A profile 6 peer cannot replace
+an installed route. Check every applying replica again before any
+transition. Only the qualification build advertises this capability.
+
+A delivery request names a table, group and decision digest. The data
+leader resolves the committed SSD1 and historical parent key together
+under a metadata read barrier. The daughter uses its source's signer.
+The current receiving owner signs its own acknowledgment. Project the
+new bounds and descriptor from the old authoritative route and the
+committed split. Preflight the raw controls and run the native transition
+in an aborted transaction. A probe can reject a proposal but can never
+supply an installation receipt.
+
+After peer checks, reread the metadata decision and recheck the exact
+data term, mount, configuration and applied prefix. Append one control.
+The leader permit is specific to either a sealed predecessor or a copied
+destination. It cannot authorize a forwarded entry or a batch. Replicas
+derive the successor from the committed bytes and their own local mount.
+The raw projection may become durable before the native transaction.
+Recovery signs only after both match at the same term and index. Retry a
+lost reply by reading back that installation. A stale reply cannot
+publish the cover after the decision or receiving enrollment changes.
 
 The successor starts at the greatest logical assignment or close of every
 parent. A child receives no history before this instant. A retained parent

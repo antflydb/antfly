@@ -2860,7 +2860,7 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.statementBase(group_id, input.incarnation, input.table, input.ids, ranges, budget) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
-                .statement_pending_page, .statement_activation_matches => {
+                .statement_pending_page, .statement_activation_matches, .statement_split_page, .statement_split_decision, .statement_split_delivery, .statement_split_published => {
                     if (request.control.version != kernel_owner_abi.query_abi_version) break :blk .invalid_abi;
                     const budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget = .{
                         .deadline_ns = if (request.control.has_execution_deadline != 0) request.control.execution_deadline_ns else null,
@@ -2871,6 +2871,25 @@ pub fn metadataApplyStoreProjection(
                             var after = start;
                             const table = handle.store.nextPendingStatement(group_id, &after, budget) catch |err| break :blk storageOwnerStatusFromError(err);
                             break :blk metadataProjectionJson(alloc, out_json, .{ .after = after, .table = table });
+                        },
+                        .statement_split_page => |start| {
+                            var after = start;
+                            const table = handle.store.nextDecidedStatementSplit(group_id, &after, budget) catch |err| break :blk storageOwnerStatusFromError(err);
+                            break :blk metadataProjectionJson(alloc, out_json, contract.PendingStatementPage{ .after = after, .table = table });
+                        },
+                        .statement_split_decision => |table| {
+                            const value = handle.store.decidedStatementSplit(a, group_id, table, budget) catch |err| break :blk storageOwnerStatusFromError(err);
+                            break :blk metadataProjectionBytes(alloc, out_json, value orelse break :blk .ok);
+                        },
+                        .statement_split_delivery => |input| {
+                            const value = handle.store.statementSplitDelivery(a, group_id, input.table, input.receiver, input.expected, budget) catch |err| break :blk storageOwnerStatusFromError(err);
+                            const bytes = std.mem.concat(alloc, u8, &.{ &value.parent_key, value.decision }) catch |err| break :blk storageOwnerStatusFromError(err);
+                            out_json.* = .{ .ptr = bytes.ptr, .len = @intCast(bytes.len) };
+                            break :blk .ok;
+                        },
+                        .statement_split_published => |input| {
+                            const published = handle.store.statementSplitPublished(group_id, input.table, input.decision, budget) catch |err| break :blk storageOwnerStatusFromError(err);
+                            break :blk metadataProjectionJson(alloc, out_json, published);
                         },
                         .statement_activation_matches => |input| {
                             const matches = handle.store.statementActivationMatches(group_id, input.table, input.receipt, budget) catch |err| break :blk storageOwnerStatusFromError(err);
@@ -4310,16 +4329,20 @@ pub fn dataApplyStoreProjection(
                 else => return storageOwnerStatusFromError(err),
             };
         },
-        .statement_route => blk: {
+        .statement_route, .check_statement_successor => blk: {
             if (request.after_key.ptr == null or request.after_key.len == 0 or
                 request.after_key.len > @import("../data/statement_entry.zig").max_bytes or
                 !std.meta.eql(request.*, kernel_owner_abi.DataApplyProjectionRequest{
-                    .kind = .statement_route,
+                    .kind = request.kind,
                     .group_id = request.group_id,
                     .after_sequence = request.after_sequence,
                     .through_sequence = request.through_sequence,
                     .after_key = request.after_key,
                 })) return .invalid_argument;
+            if (request.kind == .check_statement_successor) {
+                handle.store.checkStatementHandoff(alloc, request.group_id, request.through_sequence, request.after_sequence, request.after_key.slice()) catch |err| return storageOwnerStatusFromError(err);
+                return .ok;
+            }
             break :blk handle.store.statementRouteBytesForEntry(alloc, request.group_id, request.through_sequence, request.after_sequence, request.after_key.slice()) catch |err|
                 return storageOwnerStatusFromError(err);
         },
@@ -6278,7 +6301,7 @@ pub fn storageOwnerStatementSuccessor(owner: ?*anyopaque, input: *const kernel_o
     out.* = .{};
     const request = &input.header;
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
-    if ((request.operation != .install and request.operation != .verify_install) or
+    if ((request.operation != .install and request.operation != .verify_install and request.operation != .check_successor) or
         !std.mem.allEqual(u8, &request.baseline, 0) or input.count == 0 or input.count > input.parents.len or
         input.retained > input.count or request.term == 0 or request.index <= request.predecessor or
         std.mem.allEqual(u8, &request.bounds, 0)) return .invalid_argument;
@@ -6299,6 +6322,10 @@ pub fn storageOwnerStatementSuccessor(owner: ?*anyopaque, input: *const kernel_o
         if (!std.meta.eql(input.copy, kernel_owner_abi.StatementSuccessorRequest.Copy{})) return .invalid_argument;
         break :blk .{ .retained = input.retained - 1 };
     } else .{ .split_destination = .{ .marker = .{ .transition_id = input.copy.transition, .attempt_epoch = input.copy.attempt, .source_group_id = input.copy.source, .destination_group_id = request.group_id, .bootstrap_complete = true }, .sequence = input.copy.sequence } };
+    if (request.operation == .check_successor) {
+        handle.db.checkOrderedTimelineSuccessor(entry, request.bounds, parents, receiver) catch |err| return storageOwnerStatusFromError(err);
+        return .ok;
+    }
     const installed = (if (request.operation == .install)
         handle.db.applyOrderedTimelineSuccessor(entry, request.bounds, parents, receiver)
     else

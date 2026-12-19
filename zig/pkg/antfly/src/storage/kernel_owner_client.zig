@@ -833,19 +833,23 @@ pub const Owner = struct {
         }
 
         pub fn applyOrderedTimelineSuccessor(self: Timeline, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: visibility.Receiver) !visibility.InstalledBaseline {
-            return self.successor(entry, bounds, parents, receiver, false);
+            return (try self.successor(entry, bounds, parents, receiver, .install)).?;
         }
 
         pub fn verifyOrderedTimelineSuccessor(self: Timeline, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: visibility.Receiver) !visibility.InstalledBaseline {
-            return self.successor(entry, bounds, parents, receiver, true);
+            return (try self.successor(entry, bounds, parents, receiver, .verify_install)).?;
         }
 
-        fn successor(self: Timeline, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: visibility.Receiver, verify_only: bool) !visibility.InstalledBaseline {
+        pub fn checkOrderedTimelineSuccessor(self: Timeline, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: visibility.Receiver) !void {
+            _ = try self.successor(entry, bounds, parents, receiver, .check_successor);
+        }
+
+        fn successor(self: Timeline, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: visibility.Receiver, operation: @FieldType(abi.StatementProgressRequest, "operation")) !?visibility.InstalledBaseline {
             if (!std.meta.eql(entry.owner.incarnation, self.binding.domain() orelse return error.InvalidTimelineOwner)) return error.InvalidTimelineOwner;
             const floor = try visibility.successorFloor(entry.owner, parents);
             _ = try visibility.successorRecord(entry, bounds, parents, receiver);
             var input: abi.StatementSuccessorRequest = .{ .header = .{
-                .operation = if (verify_only) .verify_install else .install,
+                .operation = operation,
                 .table_name = .fromSlice(self.table),
                 .group_id = self.group,
                 .lineage = entry.owner.lineage,
@@ -871,7 +875,8 @@ pub const Owner = struct {
             }
             var result: abi.StatementProgressResult = .{};
             try statusToError(abi.antfly_storage_owner_statement_successor(self.owner.handle, &input, &result));
-            return checkedInstall(try self.decodeProgress(input.header, result), entry, floor);
+            if (operation == .check_successor) return null;
+            return try checkedInstall(try self.decodeProgress(input.header, result), entry, floor);
         }
 
         fn baseline(self: Timeline, entry: visibility.Entry, instant: Instant, bounds: [32]u8, verify_only: bool) !visibility.InstalledBaseline {

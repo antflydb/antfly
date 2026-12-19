@@ -4299,6 +4299,22 @@ fn readFixtureParent(owner: @import("kernel_owner_client.zig").Owner.Timeline, l
     return error.ParentAdmissionTimeout;
 }
 
+test "compiled timeline owner metadata adapter distinguishes absent decisions from stale deliveries" {
+    const a = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/split-controls-cabi", .{directory.sub_path});
+    defer a.free(root);
+    const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
+    var store = try @import("metadata_raft_apply_client.zig").RaftApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    var after: u64 = 0;
+    try std.testing.expect(try store.nextDecidedStatementSplit(group, &after, .{}) == null);
+    try std.testing.expect(try store.decidedStatementSplit(a, group, 9, .{}) == null);
+    try std.testing.expectError(error.InvalidTableTransitionFence, store.statementSplitDelivery(a, group, 9, 303, @splat(1), .{}));
+    try std.testing.expect(!try store.statementSplitPublished(group, 9, @splat(1), .{}));
+}
+
 test "compiled timeline owner survives remount and rejects obsolete apply" {
     const a = std.testing.allocator;
     const client = @import("kernel_owner_client.zig");
@@ -4365,6 +4381,11 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
             }
             if (phase == 1) parent = try readFixtureParent(held, timeline.lineage, bounds);
             const install: vis.Entry = .{ .owner = identity, .term = 3, .index = 3, .predecessor = 2 };
+            try held.checkOrderedTimelineSuccessor(install, bounds, &.{parent}, .{ .retained = 0 });
+            if (phase == 1) {
+                try std.testing.expectEqualDeep(parent, try readFixtureParent(held, timeline.lineage, bounds));
+                try std.testing.expectError(error.InvalidTimelineBaseline, held.verifyOrderedTimelineSuccessor(install, bounds, &.{parent}, .{ .retained = 0 }));
+            }
             const result = try held.applyOrderedTimelineSuccessor(install, bounds, &.{parent}, .{ .retained = 0 });
             try std.testing.expectEqual(T.tick(4), result.progress.closed);
             try std.testing.expectEqualDeep(result, try held.verifyOrderedTimelineSuccessor(install, bounds, &.{parent}, .{ .retained = 0 }));

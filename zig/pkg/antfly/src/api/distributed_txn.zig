@@ -127,8 +127,10 @@ const StatementFence = @import("antfly_local_sources").metadata_catalog_route_co
 const StatementInstallAck = @import("../metadata/storage/statement_activation.zig").Ack;
 
 const OwnerProof = @import("../metadata/storage/statement_activation.zig").OwnerProof;
-pub const InstallationReply = union(enum) { installed: StatementInstallAck, owner: OwnerProof };
+const StatementSuccessorAck = @import("../metadata/storage/statement_activation.zig").Split.Installed;
+pub const InstallationReply = union(enum) { installed: StatementInstallAck, owner: OwnerProof, successor: StatementSuccessorAck };
 pub const StatementInstaller = struct {
+    successor: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!StatementSuccessorAck = null,
     inspect: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64, bool) anyerror!OwnerProof = null,
     ptr: *anyopaque,
     install: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!StatementInstallAck,
@@ -137,6 +139,7 @@ pub const StatementInstaller = struct {
 /// The request identifies durable metadata. It never supplies the
 /// placement, predecessor, signing key or a purported Raft position.
 const StatementInstallRequest = struct {
+    successor: bool = false,
     drain: bool = false,
     inspect: bool = false,
     group: u64,
@@ -145,9 +148,10 @@ const StatementInstallRequest = struct {
     digest: [32]u8,
 
     fn validate(self: @This(), group_id: u64, table_name: []const u8) !void {
+        if ((self.drain and !self.inspect) or (self.successor and self.inspect)) return error.InvalidInstallRequest;
         if (group_id == 0 or self.group != group_id or self.table_id == 0 or
             std.mem.allEqual(u8, &self.digest, 0) or !std.mem.eql(u8, self.table, table_name) or
-            table_name.len == 0 or std.mem.eql(u8, table_name, ".") or std.mem.eql(u8, table_name, "..") or
+            table_name.len == 0 or table_name.len > 1024 or std.mem.eql(u8, table_name, ".") or std.mem.eql(u8, table_name, "..") or
             std.mem.indexOfAny(u8, table_name, "/\\?#%") != null) return error.InvalidInstallRequest;
         for (table_name) |byte| if (byte <= 0x20 or byte == 0x7f) return error.InvalidInstallRequest;
     }
@@ -159,7 +163,12 @@ pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator,
     defer parsed.deinit();
     try parsed.value.validate(group_id, table_name);
     _ = try remainingDeadlineTimeoutMs(deadline_ns);
-    if (parsed.value.drain and !parsed.value.inspect) return error.InvalidInstallRequest;
+    if (parsed.value.successor) {
+        const deliver = installer.successor orelse return error.InvalidInstallRequest;
+        const ack = try deliver(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns);
+        if (ack.mounted.group != group_id) return error.InvalidTimelineOwner;
+        return .{ .successor = ack };
+    }
     if (parsed.value.inspect) {
         const inspect = installer.inspect orelse return error.InvalidInstallRequest;
         return .{ .owner = try inspect(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns, parsed.value.drain) };
@@ -170,20 +179,47 @@ pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator,
 /// The activation owner checks this receipt against the exact preparation
 /// and range signing identity before accepting it.
 pub fn fetchStatementInstall(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64) !StatementInstallAck {
-    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, deadline_ns, false, false);
+    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, deadline_ns, .installed);
     return if (reply == .installed) reply.installed else error.InvalidInstallRequest;
 }
 
 pub fn fetchStatementOwner(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64, drain: bool) !OwnerProof {
-    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, deadline_ns, true, drain);
+    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, deadline_ns, if (drain) .drain else .inspect);
     return if (reply == .owner) reply.owner else error.InvalidInstallRequest;
 }
 
-fn fetchInstallationReply(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64, inspect: bool, drain: bool) !InstallationReply {
-    const request: StatementInstallRequest = .{ .inspect = inspect, .drain = drain, .group = group_id, .table = table_name, .table_id = table_id, .digest = digest };
+/// The metadata owner verifies the returned mounted identity and signature
+/// against the pending split decision before publishing the new cover.
+pub fn fetchStatementSuccessor(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64) !StatementSuccessorAck {
+    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, deadline_ns, .successor);
+    if (reply != .successor or reply.successor.mounted.group != group_id) return error.InvalidInstallRequest;
+    return reply.successor;
+}
+
+fn fetchInstallationReply(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64, mode: enum { installed, inspect, drain, successor }) !InstallationReply {
+    const request = StatementInstallRequest{
+        .inspect = mode == .inspect or mode == .drain,
+        .drain = mode == .drain,
+        .successor = mode == .successor,
+        .group = group_id,
+        .table = table_name,
+        .table_id = table_id,
+        .digest = digest,
+    };
     try request.validate(group_id, table_name);
-    const body = try std.json.Stringify.valueAlloc(client.alloc, request, .{});
+    // Omit the new field on existing calls so an older strict decoder can
+    // finish pending installations during a rolling upgrade.
+    const body = try std.json.Stringify.valueAlloc(client.alloc, .{
+        .inspect = request.inspect,
+        .drain = request.drain,
+        .successor = if (request.successor) @as(?bool, true) else null,
+        .group = group_id,
+        .table = table_name,
+        .table_id = table_id,
+        .digest = digest,
+    }, .{ .emit_null_optional_fields = false });
     defer client.alloc.free(body);
+    if (body.len > 4096) return error.InvalidInstallRequest;
     var response = try client.fetchGroupStatementInstall(base_uri, group_id, table_name, body, try remainingDeadlineTimeoutMs(deadline_ns));
     defer response.deinit(client.alloc);
     if (response.body.len > 1024) return error.InvalidInstallRequest;
@@ -6742,6 +6778,13 @@ fn implementationTests() type {
         test "distributed txn acknowledgement windows reject misdirected and expired installations before dispatch" {
             const Receiver = struct {
                 calls: usize = 0,
+                fn receiveSplit(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, name: []const u8, table_id: u64, digest: [32]u8, until: u64) !StatementSuccessorAck {
+                    const ack = try accept(ptr, alloc, group, name, table_id, digest, until);
+                    return .{
+                        .mounted = .{ .group = group, .shard = 41, .range = 41, .primary_root = std.math.maxInt(u128), .bounds = @splat(255), .placement = .{ .node = 1, .store = 2, .replica = 3, .version = 4, .root = std.math.maxInt(u128) } },
+                        .ack = .{ .term = ack.term, .index = ack.index, .signature = @splat(255) },
+                    };
+                }
                 fn accept(ptr: *anyopaque, _: std.mem.Allocator, group: u64, name: []const u8, table_id: u64, digest: [32]u8, _: u64) !StatementInstallAck {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.calls += 1;
@@ -6763,7 +6806,33 @@ fn implementationTests() type {
             try std.testing.expectEqual(0, receiver.calls);
             const ack = try installStatement(installer, a, 42, "docs", body, deadline);
             try std.testing.expectEqual(17, ack.installed.index);
+            var split_request = command;
+            split_request.successor = true;
+            const split_body = try std.json.Stringify.valueAlloc(a, split_request, .{});
+            defer a.free(split_body);
+            try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "docs", split_body, deadline));
+            var enabled = installer;
+            enabled.successor = Receiver.receiveSplit;
+            for ([_]u2{ 1, 2, 3 }) |flags| {
+                var invalid = split_request;
+                invalid.inspect = flags & 1 != 0;
+                invalid.drain = flags & 2 != 0;
+                const mixed = try std.json.Stringify.valueAlloc(a, invalid, .{});
+                defer a.free(mixed);
+                try std.testing.expectError(error.InvalidInstallRequest, installStatement(enabled, a, 42, "docs", mixed, deadline));
+            }
+            try std.testing.expectError(error.InvalidInstallRequest, installStatement(enabled, a, 41, "docs", split_body, deadline));
+            try std.testing.expectError(error.Timeout, installStatement(enabled, a, 42, "docs", split_body, 0));
             try std.testing.expectEqual(1, receiver.calls);
+            const reply = try installStatement(enabled, a, 42, "docs", split_body, deadline);
+            try std.testing.expectEqual(2, receiver.calls);
+            try std.testing.expectEqual(42, reply.successor.mounted.group);
+            const encoded = try std.json.Stringify.valueAlloc(a, reply, .{});
+            defer a.free(encoded);
+            try std.testing.expect(encoded.len <= 1024);
+            const parsed = try std.json.parseFromSlice(InstallationReply, a, encoded, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqualDeep(reply, parsed.value);
         }
 
         test "distributed txn acknowledgement windows bind ordinary writes without explicit catalog guards" {

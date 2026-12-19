@@ -102,6 +102,22 @@ validation as separate gates.
   receipt. The restored-owner case passed in
   `zig build antfly-data-storage-test -Dstrip=true -j1` (137 tests).
   This calls the storage operations directly.
+- [x] Recover a delivery key and decision together after metadata restart.
+  Main `ca670c072a` passed eight metadata and six worker checks with
+  `zig build antfly-statement-frontier-test antfly-statement-frontier-worker-test -Dstrip=true -j1`.
+  Rejected unknown groups, changed decisions and consumed deliveries.
+- [x] On December 19 the main storage suite passed 137 checks, including
+  decoding a successor through the Raft projection and applying the
+  decoded installation to a restored receipt store. The eight runtime
+  preflight checks rejected profile 6 and an ordinary permit. These
+  tests use the storage and protocol commands above.
+- [x] Verify the compiled owner preflight aborts without consuming the
+  seal. Main passed the compiled remount test and eight metadata worker
+  checks, including receiver binding, binary keys and unauthenticated
+  requests. Run the compiled owner and worker commands above.
+- [ ] Exercise local and remote delivery against fresh leaders. Include
+  a copied daughter, a shortened source and an unchanged neighbor.
+  Verify preflight, replay and lost replies at each real Raft owner.
 - [ ] Deliver successor installs through data Raft. Replay freeze and install
   together on a follower with a native owner and interrupt at each boundary.
   Validate the old route, seal and copy before replacing the drain, route
