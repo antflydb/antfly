@@ -3044,6 +3044,17 @@ read the public column with a renewed grant without a KMS request, and
 recovered the private bytes with the replacement key alone. This run
 covered the embedded matrix only. Deployed routes require separate evidence.
 
+The expanded twelve-case embedded matrix passed separately with
+`d18af15902d4`. Two cases migrated 4,096 plaintext Lite rows with
+distinct grants for two nested fields. The fixture removed the plaintext
+source before recovery and resumed on either side of the file rename.
+Rejected field KMS connections and denial of either key left the pending
+file digest and job unchanged. The recovery identity published the
+verified copy using three or fewer decrypt requests. After cold reopen,
+the test checked partial and full disclosure at the first, middle and
+last keys. This synthetic source uses the current SDK. A released-writer
+upgrade and a hosted KMS drill require independent evidence.
+
 A repeat of all 40 cases on the same binaries retained the metadata
 coordinator's `signed_recovery` measurements. Publication took 17.513 s
 from the AES cipher policy change. The first verified read took 25.945 s

@@ -514,6 +514,82 @@ def test_sdk_strict_pq_field_rewrap_revocation(require_native, tmp_path, kms, mo
     assert set(calls[before:]) == {("TrentService.Decrypt", RECOVERY)}
 
 
+@pytest.mark.parametrize("kms", ["strict_pq"], indirect=True)
+@pytest.mark.parametrize("installed", [False, True], ids=["staged", "installed"])
+def test_sdk_strict_pq_resume_plaintext_migration(require_native, tmp_path, kms, monkeypatch, installed):
+    ring, calls, denied, _, _, recovery_env = kms
+    secret, options, schema = _migration_config(tmp_path)
+    options.update(file_keyring=str(ring("file", BACKUP)), field_keyring=str(ring("fields", RECOVERY)))
+    schema["managed_encryption"] = {
+        "fields": ["patient.notes", "patient.diagnosis"],
+        "read_role": "reader",
+        "write_role": "writer",
+        "decrypt_roles": ["notes", "diagnosis"],
+    }
+    source, path = tmp_path / "source.aflite", tmp_path / "managed"
+    rows = {
+        str(i): {"patient": {"notes": secrets.token_hex(64), "diagnosis": secrets.token_hex(32), "visits": i}}
+        for i in range(4096)
+    }
+    with af.create(source, storage=af.Storage.LITE) as writer:
+        writer.batch_json({"inserts": rows})
+    request = dict(
+        source=str(source), source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(), operator_secret=secret
+    )
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        receipt = db.migrate_plaintext_table("reports", schema, stage_only=True, **request)
+        assert receipt["rows"] == len(rows)
+        (job,) = db.pending_plaintext_migrations(operator_secret=secret)
+        # Bound migration and job inspection separately from file inventory.
+        assert len(calls) <= 10
+        inventory = db.protected_table("reports").file_inventory(operator_secret=secret)
+    source.unlink()
+    _use_recovery_identity(monkeypatch, recovery_env)
+    tables = path / "embedded" / "tables"
+    (candidate,) = tables.glob(".antfly-protected-*/table.aflite")
+    if installed:
+        candidate = candidate.rename(tables / f"{inventory['table_id']}.aflite")
+
+    def reject_resume(config):
+        with af.open(path, storage=af.Storage.DIRECTORY) as db:
+            db.configure_protected_tables(config, signing_secret=secret)
+            with pytest.raises(af.errors.AntflyError):
+                db.migrate_plaintext_table("reports", schema, **request)
+            assert "reports" not in db.list_tables()
+            assert db.pending_plaintext_migrations(operator_secret=secret) == [job]
+        assert hashlib.sha256(candidate.read_bytes()).hexdigest() == job["file_sha256"]
+
+    for control in _tls_controls():
+        before = len(calls)
+        reject_resume(dict(options, field_keyring=str(ring(control, RECOVERY, tls_control=control))))
+        assert not any(key == RECOVERY for _, key in calls[before:])
+    for key in (BACKUP, RECOVERY):
+        denied.add(key)
+        before = len(calls)
+        reject_resume(options)
+        assert ("TrentService.Decrypt", key) in calls[before:]
+        denied.remove(key)
+    before = len(calls)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        assert db.migrate_plaintext_table("reports", schema, **request) == receipt
+        assert db.pending_plaintext_migrations(operator_secret=secret) == []
+    assert len(calls) - before <= 3
+    assert set(calls[before:]) == {("TrentService.Decrypt", key) for key in (BACKUP, RECOVERY)}
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        notes = _proof(secret, policy, ["reader", "notes"], "read", relational=False)
+        full = _proof(secret, policy, ["reader", "notes", "diagnosis"], "read", relational=False)
+        for key in ("0", str(len(rows) // 2), str(len(rows) - 1)):
+            expected = rows[key]["patient"]
+            visible = {"notes": expected["notes"], "visits": expected["visits"]}
+            assert table.get(notes, key, decrypt=True) == ({"patient": visible}, None)
+            assert table.get(full, key, decrypt=True) == (rows[key], None)
+
+
 @pytest.mark.parametrize("failure", ["before-copy", "staged", "cancel-staged", "published", "older-writer"])
 def test_managed_file_rewrap_resumes_after_kms_failure(require_native, tmp_path, kms, kms_reject, failure):
     previous = os.environ.get("ANTFLY_PRE_REWRAP_LIBRARY") if failure == "older-writer" else None

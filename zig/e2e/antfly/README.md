@@ -342,8 +342,8 @@ part of the second. Use the third to compare restore times across runs.
 The full cutover includes intentional failure and recovery exercises.
 
 Add `--embedded-library "$ANTFLY_LIBRARY"` with the path to the stripped
-native library to require nine more SDK cases and record its digest.
-Expect 41 passes with signed recovery or 39 without. The ten embedded
+native library to require eleven more SDK cases and record its digest.
+Expect 43 passes with signed recovery or 41 without. The twelve embedded
 cases, including the CLI archive restore, share strict loopback KMS checks.
 The fixture compares every KMS request with the proxy's negotiated group
 after shutdown. Each downgrade control must reach ClientHello and send
@@ -360,6 +360,10 @@ zero KMS requests to that endpoint.
   cold reopen, stale grants and public reads must make no field KMS
   requests. The relational case also checks stale and renewed public SQL
   projections. A renewed decrypt grant uses only the new wrapping key.
+- Plaintext migration tests resume a staged or renamed file after removing
+  the source. Failed TLS checks and independently denied file and field keys
+  must preserve the pending job and file digest. A separate recovery identity
+  finishes publication and verifies nested field grants after cold reopen.
 - Managed file tests interrupt rewrap before copying, after staging and
   after publication, and exercise staged cancellation. A separate writer
   checks the fence. After rotation the recovery identity can read the
