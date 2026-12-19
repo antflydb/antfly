@@ -2863,6 +2863,18 @@ pub fn publicationAudiencePrefixAlloc(alloc: Allocator, artifact: []const u8) ![
     return key.toOwnedSlice(alloc);
 }
 
+/// Check the immutable source before replay can add new memberships.
+/// The caller owns the returned fence key, if any.
+pub fn missingAudienceFenceAlloc(alloc: Allocator, cursor: anytype, name: []const u8) !?[]u8 {
+    const prefix = try publicationAudiencePrefixAlloc(alloc, name);
+    defer alloc.free(prefix);
+    if (prefix.len + missing_restored_audience.len > 1024 * 1024) return error.TransactionTooLarge;
+    if (try cursor.seekAtOrAfter(prefix)) |first| {
+        if (std.mem.startsWith(u8, first.key, prefix)) return null;
+    }
+    return try std.mem.concat(alloc, u8, &.{ prefix, missing_restored_audience });
+}
+
 pub fn validatePublicationAudienceEntry(key: []const u8, value: []const u8) !void {
     if (value.len != 0) return error.InvalidDependencyState;
     _ = try publicationAudienceIdentityOffset(key);

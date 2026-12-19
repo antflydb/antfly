@@ -6344,11 +6344,16 @@ continue to block use of that artifact. Staged restore checks context
 producers named by the archived and destination catalogs. It retains an
 unresolved entry when historical access records are absent, including
 when the destination omits a producer still named in the archive.
-The unresolved entry survives later publications. Coordinate metadata
+The initial artifact pass also checks document dependency state and
+history keys when the staged image retains them. It probes the source
+for each distinct name on the page and commits missing-access markers
+with the page cursor before row replay. Recorded memberships still use
+the normal archive and destination identity checks. The unresolved
+entry survives later publications. Coordinate metadata
 protocol 282, data Raft protocol 104 and standby mutation format 35
 before starting these restores. Rebuilding and qualifying derived data
 from older archives remains open for producers absent from both
-catalogs and for partial histories that span the introduction of
+catalogs without retained dependency keys and for partial histories that span the introduction of
 audience recording.
 
 Ordered publication promotes the durable dependency intent for a

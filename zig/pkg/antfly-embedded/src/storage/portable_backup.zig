@@ -4211,14 +4211,8 @@ pub fn fenceMissingRestoredContextAudiences(alloc: Allocator, store: *DocStore, 
             defer cursor.close();
             for (page) |name| {
                 try cancellation.check();
-                const prefix = try context_dependency.publicationAudiencePrefixAlloc(a, name);
-                if (prefix.len + context_dependency.missing_restored_audience.len > 1024 * 1024) return error.TransactionTooLarge;
-                const first = try cursor.seekAtOrAfter(prefix);
-                if (first != null and std.mem.startsWith(u8, first.?.key, prefix)) continue;
-                try writes.append(a, .{
-                    .key = try std.mem.concat(a, u8, &.{ prefix, context_dependency.missing_restored_audience }),
-                    .value = "",
-                });
+                const key = try context_dependency.missingAudienceFenceAlloc(a, &cursor, name) orelse continue;
+                try writes.append(a, .{ .key = key, .value = "" });
             }
         }
         if (writes.items.len != 0) try store.putBatch(writes.items, &.{});

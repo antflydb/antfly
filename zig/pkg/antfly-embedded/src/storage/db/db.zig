@@ -53694,15 +53694,10 @@ pub const DB = struct {
                     if (std.mem.order(u8, name, last) != .gt) continue;
                     if (cancellation.isCancelled()) return error.Canceled;
                     if (missing.items.len == max_rows or examined == 1024 or (examined != 0 and monotonicTimeNs() >= deadline)) break;
-                    const prefix = try audience.publicationAudiencePrefixAlloc(alloc, name);
-                    defer alloc.free(prefix);
-                    const first = try artifacts_cursor.seekAtOrAfter(prefix);
-                    if (first == null or !std.mem.startsWith(u8, first.?.key, prefix)) {
-                        const size = prefix.len + audience.missing_restored_audience.len;
-                        if (size > 1024 * 1024) return error.TransactionTooLarge;
-                        if (bytes + size > 16 * 1024 * 1024) break;
-                        try missing.append(owned, .{ .key = try std.mem.concat(owned, u8, &.{ prefix, audience.missing_restored_audience }), .value = "" });
-                        bytes += size;
+                    if (try audience.missingAudienceFenceAlloc(owned, &artifacts_cursor, name)) |key| {
+                        if (bytes + key.len > 16 * 1024 * 1024) break;
+                        try missing.append(owned, .{ .key = key, .value = "" });
+                        bytes += key.len;
                     }
                     examined += 1;
                     last = name;
@@ -53739,6 +53734,9 @@ pub const DB = struct {
             var artifacts: std.ArrayList(staging.Artifact) = .empty;
             var artifact_bytes: usize = 0;
             var examined_artifacts: usize = 0;
+            var observed: audience.RestoredProducers = .{};
+            defer observed.deinit(alloc);
+            var emitted_fence = false;
             // Artifact and projection passes only scan the immutable source;
             // they often emit no writes. Give a bounded cursor turn enough
             // time to amortize reopening the decoder and committing its
@@ -53821,13 +53819,30 @@ pub const DB = struct {
                     if (artifacts.items.len != 0 and artifact_bytes + size > staging.snapshot_page_target_bytes) break;
                     try artifacts.append(owned, .{ .key = try owned.dupe(u8, row.key), .value = try owned.dupe(u8, value) });
                     artifact_bytes += size;
+                } else if (!projections) {
+                    // State and history can outlive both catalogs. Check each
+                    // distinct name once per page without disturbing the scan.
+                    // On overflow leave the dependency key for the next page.
+                    const before = observed.names.count();
+                    if (!try observed.observe(alloc, row.key)) break;
+                    if (observed.names.count() != before) {
+                        var audience_cursor = try read.openCursor();
+                        defer audience_cursor.close();
+                        const name = observed.names.keys()[before];
+                        if (try audience.missingAudienceFenceAlloc(scratch, &audience_cursor, name)) |key| {
+                            if (artifacts.items.len != 0 and artifact_bytes + key.len > staging.snapshot_page_target_bytes) break;
+                            try artifacts.append(owned, .{ .key = try owned.dupe(u8, key), .value = "" });
+                            artifact_bytes += key.len;
+                            emitted_fence = true;
+                        }
+                    }
                 }
                 continuation_buffer.clearRetainingCapacity();
                 try continuation_buffer.appendSlice(alloc, row.key);
                 continuation.* = continuation_buffer.items;
                 examined_artifacts += 1;
             }
-            if (audience_pass) {
+            if (audience_pass or emitted_fence) {
                 std.mem.sort(staging.Artifact, artifacts.items, {}, struct {
                     fn lessThan(_: void, lhs: staging.Artifact, rhs: staging.Artifact) bool {
                         return std.mem.order(u8, lhs.key, rhs.key) == .lt;
@@ -53878,9 +53893,9 @@ pub const DB = struct {
                 .scope = scope.digest(),
                 .timestamps = &.{},
                 .artifact_page = !projections,
-                .artifact_audience_page = audience_pass or source_has_audience,
+                .artifact_audience_page = emitted_fence or audience_pass or source_has_audience,
                 .artifact_owner_audience_page = audience_pass or source_has_audience,
-                .artifact_missing_audience_page = !projections and has_context_producers and (first_artifact_page or std.mem.eql(u8, continuation.*, audit_prefix)),
+                .artifact_missing_audience_page = emitted_fence or (!projections and has_context_producers and (first_artifact_page or std.mem.eql(u8, continuation.*, audit_prefix))),
                 .projection_page = projections,
                 .artifacts = artifacts.items,
             } } } };
@@ -182497,6 +182512,13 @@ test "db embedded restore unbinds server audiences across encrypted Lite write b
         var reader: Reader = .{ .history_key = history, .history_value = manifest, .with_audience = recorded };
         try DB.stageFreshEmbeddedStore(a, &store, &reader, .{ .table_id = 3, .shard_id = 3, .range_id = 3 });
         try std.testing.expectEqual(2, reader.released);
+        const inline_prefix = try audience.publicationAudiencePrefixAlloc(a, "removed\x00producer");
+        defer a.free(inline_prefix);
+        const inline_key = try std.mem.concat(a, u8, &.{ inline_prefix, audience.missing_restored_audience });
+        defer a.free(inline_key);
+        const inline_fence = try store.get(a, inline_key);
+        defer a.free(inline_fence);
+        try std.testing.expectEqualStrings("", inline_fence);
         // Force a page boundary between the two history keys. The second
         // name must still be checked and existing memberships preserved.
         const extra = try audience.stateKeyAlloc(a, "zzz", "second-removed");
@@ -182618,6 +182640,14 @@ test "db restore staged pages preserve publication audiences across bounded page
         try source.core.store.put(archived_key, manifest);
         try source.core.store.put(tampered_key, manifest);
 
+        // Neither catalog mentions these producers. One still has a
+        // recorded audience, the other only has historical evidence.
+        for ([_][]const u8{ "related", "retired" }) |name| {
+            const key = try audience.historyKeyAlloc(a, "doc", name, 2);
+            defer a.free(key);
+            try source.core.store.put(key, manifest);
+        }
+
         // Model the sealed decoder's completed checkpoint. Its archive block
         // decoding and verification are exercised by the portable backup suite.
         const checkpoint = try std.json.Stringify.valueAlloc(a, .{
@@ -182734,9 +182764,11 @@ test "db restore staged pages preserve publication audiences across bounded page
     // An ordinary new publication supplies its own source evidence, but the
     // restored index may still contain contributions from unknown sources.
     try target.core.store.put(audience.publication_audience_prefix ++ "legacy\x00\x00srv:20", "");
+    try target.core.store.put(audience.publication_audience_prefix ++ "retired\x00\x00srv:20", "");
     var snapshot = try target.core.store.beginReadTxn();
     defer snapshot.abort();
     var source_reader: audience.TxnReader(@TypeOf(snapshot)) = .{ .txn = &snapshot };
+    try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"retired"}, &.{"srv:20"}));
     try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"summary"}, &.{ "srv:20", "srv:7" }));
     try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"own"}, &.{"srv:10"}));
     try audience.requirePublicationAudience(a, source_reader.reader(), &.{"own"}, &.{"srv:20"});
