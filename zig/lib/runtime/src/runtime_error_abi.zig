@@ -43,7 +43,7 @@ test "identified batch failures preserve meaning across API and data callbacks" 
     try std.testing.expectEqual(error.RequestConflict, errorFromStatus(conflict));
     const graph_required = statusFromError(error.IdentifiedGraphRequired);
     try std.testing.expectEqual(@backingInt(Code.conflict), graph_required.code);
-    try std.testing.expectEqual(@as(c_int, 1239), graph_required.detail);
+    try std.testing.expectEqual(@as(c_int, 1246), graph_required.detail);
     try std.testing.expectEqual(error.IdentifiedGraphRequired, errorFromStatus(graph_required));
 }
 
@@ -100,6 +100,13 @@ test "metadata head races remain retryable across runtime callbacks" {
     try std.testing.expectEqual(@backingInt(Code.retryable), transported.code);
     try std.testing.expectEqual(error.MetadataSnapshotHeadMismatch, errorFromStatus(transported));
     try std.testing.expect(errorHasStableDetail(error.MetadataSnapshotHeadMismatch));
+}
+
+test "unavailable quorum remains retryable across runtime callbacks" {
+    const transported = statusFromError(error.QuorumUnavailable);
+    try std.testing.expectEqual(@backingInt(Code.retryable), transported.code);
+    try std.testing.expectEqual(error.QuorumUnavailable, errorFromStatus(transported));
+    try std.testing.expect(errorHasStableDetail(error.QuorumUnavailable));
 }
 
 test "hierarchy cursor conflicts retain identity across runtime callbacks" {
@@ -1362,6 +1369,7 @@ pub const Detail = enum(c_int) {
     wrong_request_scope = 1244,
     upstream_response_truncated = 1245,
     identified_graph_required = 1246,
+    quorum_unavailable = 1247,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -1901,6 +1909,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.MissingSplitRuntime => status(.not_found, .missing_split_runtime),
         error.MissingMergeRuntime => status(.not_found, .missing_merge_runtime),
         error.MetadataSnapshotUnavailable => status(.retryable, .metadata_snapshot_unavailable),
+        error.QuorumUnavailable => status(.retryable, .quorum_unavailable),
         error.MetadataSnapshotHeadMismatch => status(.retryable, .metadata_snapshot_head_mismatch),
         error.SplitSourceProjectionNotReady => status(.retryable, .split_source_projection_not_ready),
         error.SplitSourceProjectionAdvanced => status(.retryable, .split_source_projection_advanced),
@@ -3199,6 +3208,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .missing_split_runtime => "MissingSplitRuntime",
         .missing_merge_runtime => "MissingMergeRuntime",
         .metadata_snapshot_unavailable => "MetadataSnapshotUnavailable",
+        .quorum_unavailable => "QuorumUnavailable",
         .metadata_snapshot_head_mismatch => "MetadataSnapshotHeadMismatch",
         .split_source_projection_not_ready => "SplitSourceProjectionNotReady",
         .split_source_projection_advanced => "SplitSourceProjectionAdvanced",

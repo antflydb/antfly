@@ -1022,6 +1022,27 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
             inserts={"8:new-child": {"id": 17}},
             offline_data=offline_data,
         )
+        validation = session.post(
+            f"{cluster.data_api_urls[1]}/sql",
+            json={"statement": f"ALTER TABLE {child} VALIDATE CONSTRAINT parent_fk"},
+            timeout=30,
+        )
+        assert validation.status_code in (200, 202), (
+            validation.text,
+            cluster.debug_logs(),
+        )
+
+        def validated():
+            response = session.get(
+                f"{cluster.data_api_urls[0]}/tables/{child}", timeout=5
+            )
+            if response.status_code in (503, 504):
+                return False
+            keys = backups._check_response(response)["schema"]["foreign_keys"]
+            assert len(keys) == 1 and keys[0]["name"] == "parent_fk"
+            return not keys[0].get("not_valid", False)
+
+        assert wait_until(validated, timeout_s=90), cluster.debug_logs()
         backups._batch_cluster_docs_when_writable(
             cluster, session, parent, deletes=("0:parent",), offline_data=offline_data
         )
