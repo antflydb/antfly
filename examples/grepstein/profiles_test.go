@@ -110,7 +110,7 @@ func TestTranscriptionUsesSharedNativeRecipeAndServerCredentials(t *testing.T) {
 
 func TestTranscriptQualificationChecksEveryUnitAndTimeSpan(t *testing.T) {
 	source := "gs://originals/objects/sha256/" + strings.Repeat("a", 64) + ".wav?generation=123"
-	for _, problem := range []string{"", "missing-time", "empty-text", "missing-unit", "missing-hits", "provider-error"} {
+	for _, problem := range []string{"", "missing-time", "zero-duration", "gap", "tail", "split", "empty-text", "missing-unit", "missing-hits", "provider-error"} {
 		t.Run(problem, func(t *testing.T) {
 			requests := 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -135,6 +135,16 @@ func TestTranscriptQualificationChecksEveryUnitAndTimeSpan(t *testing.T) {
 					text := "hello"
 					if problem == "missing-time" {
 						delete(span, "start_ms")
+					}
+					switch problem {
+					case "zero-duration":
+						span["end_ms"] = 0
+					case "gap":
+						span["char_start"] = 1
+					case "tail":
+						text = "hello world"
+					case "split":
+						text = "hellé"
 					}
 					if problem == "empty-text" {
 						text = ""

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 )
 
 var errPublicationFailed = errors.New("document_artifact_publication_failed")
@@ -156,13 +157,21 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 			if !unit.Provenance.Used || len(unit.Provenance.TranscriptSpans) == 0 {
 				return 0, fmt.Errorf("%s: missing transcript timing", id)
 			}
-			var previous uint64
+			text := unit.Text
+			var previous, covered uint64
 			for _, span := range unit.Provenance.TranscriptSpans {
 				if span.Start == nil || span.End == nil || span.CharStart == nil || span.CharEnd == nil || *span.End <= *span.Start || *span.Start < previous || *span.CharEnd <= *span.CharStart || *span.CharEnd > uint64(len(unit.Text)) {
 					return 0, fmt.Errorf("%s: invalid transcript timestamp/span evidence", id)
 				}
+				if *span.CharStart < covered || strings.TrimSpace(text[covered:*span.CharStart]) != "" || !utf8.ValidString(text[*span.CharStart:*span.CharEnd]) {
+					return 0, fmt.Errorf("%s: overlapping, split or untimed transcript text", id)
+				}
+				covered = *span.CharEnd
 				previous = *span.Start
 				evidence++
+			}
+			if strings.TrimSpace(text[covered:]) != "" {
+				return 0, fmt.Errorf("%s: untimed transcript tail", id)
 			}
 			units++
 		}
