@@ -2567,6 +2567,7 @@ pub const MetadataHttpClient = struct {
             var status = parsed.value;
             status.statement_frontier_decoder = metadata_api.observedFrontierDecoder(resp.headers);
             status.statement_timeline_decoder = metadata_api.observedTimelineDecoder(resp.headers);
+            status.statement_split_decoder = status.statement_timeline_decoder and metadata_api.observedStatementSplitDecoder(resp.headers);
             return status;
         }
         if (T == metadata_api.MetadataStatus)

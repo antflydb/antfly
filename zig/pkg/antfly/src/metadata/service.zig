@@ -5158,6 +5158,34 @@ fn prepareCoordinatedDecoderAdmission(service: anytype, commands: []const metada
     return prepareCoordinatedDecoderAdmissionWithContext(service, commands, .{});
 }
 
+fn requireStatementDecoder(decoders: *metadata_api.StatementDecoders, command: std.meta.Tag(metadata_storage.TransitionCommand)) void {
+    switch (command) {
+        .publish_statement_frontier => decoders.frontier = true,
+        .prepare_statement_timeline, .activate_statement_timeline => decoders.timeline = true,
+        .decide_statement_split => {
+            decoders.timeline = true;
+            decoders.split = true;
+        },
+        else => {},
+    }
+}
+
+test "mixed metadata batches preserve every named decoder requirement for a split" {
+    var decoders: metadata_api.StatementDecoders = .{};
+    requireStatementDecoder(&decoders, .publish_statement_frontier);
+    requireStatementDecoder(&decoders, .activate_statement_timeline);
+    try std.testing.expect(!decoders.split);
+    requireStatementDecoder(&decoders, .decide_statement_split);
+    requireStatementDecoder(&decoders, .prepare_statement_timeline);
+    try std.testing.expect(decoders.frontier and decoders.timeline and decoders.split);
+    var peer = metadata_api.TableTopologyProtocolStatus{ .metadata_group_id = 1, .table_topology_protocol_version = 65535, .statement_timeline_decoder = true, .statement_frontier_decoder = true };
+    try std.testing.expect(!decoders.accepts(peer));
+    peer.statement_split_decoder = true;
+    try std.testing.expect(decoders.accepts(peer));
+    peer.statement_frontier_decoder = false;
+    try std.testing.expect(!decoders.accepts(peer));
+}
+
 fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []const metadata_storage.TransitionCommand, request: api_operation.RequestContext) !CoordinatedDecoderAdmission {
     // Reject malformed requirement facts before acquiring the runtime/apply
     // lock. Keep payload scanning out of final append's cheap group-ID checks.
@@ -5175,11 +5203,9 @@ fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []c
         if (metadata_storage.raft_apply_store.apply_contract.transitionMutatesRelationSource(command)) required_version = @max(required_version, source_floor);
     }
     var decoders: metadata_api.StatementDecoders = .{};
-    for (commands) |command| {
-        if (command == .publish_statement_frontier) decoders.frontier = true;
-        if (command == .prepare_statement_timeline or command == .activate_statement_timeline) decoders.timeline = true;
-    }
+    for (commands) |command| requireStatementDecoder(&decoders, std.meta.activeTag(command));
     if (decoders.timeline and !metadata_api.timeline_decoder_ready) return error.TableTopologyProtocolUpgradeRequired;
+    if (decoders.split and !metadata_api.statement_split_decoder_ready) return error.TableTopologyProtocolUpgradeRequired;
     if (!decoders.required() and required_version == 0) return .{ .source_mutation = has_source };
     if (comptime !@hasDecl(@TypeOf(service.*), "cachedCoordinatedDecoderReadiness"))
         return error.TableTopologyProtocolUpgradeRequired;
@@ -11529,6 +11555,34 @@ pub const MetadataHttpService = struct {
         }
     };
 
+    /// The controller passes the term under which it gathered the sealed
+    /// cover. A stale proposal can commit as a no-op, so the applied index
+    /// alone must never authorize a successor installation.
+    pub fn decideStatementSplit(self: *MetadataHttpService, term: u64, decision: TimelineActivation.Split.Decision, context: api_operation.RequestContext) !void {
+        const request = try context.platformDeadline();
+        try request.ensureActive();
+        const group = self.metadata_group_id;
+        if (!metadata_api.statement_split_decoder_ready) return error.UnsupportedRaftBatchProtocolVersion;
+        if (request.deadline_ns == null or decision.prior.metadata_group != group) return error.InvalidTableTransitionFence;
+        if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        const encoded = try decision.encode(self.alloc);
+        defer self.alloc.free(encoded);
+        const budget = @import("antfly_local_sources").api_routing_budget.RoutingBudget{ .deadline_ns = request.deadline_ns, .cancellation = request.cancellation };
+        try self.ensureLinearizableReadWithContext(request);
+        if (try store.decidedStatementSplit(self.alloc, group, decision.prior.table, budget)) |existing| {
+            defer self.alloc.free(existing);
+            if (!std.mem.eql(u8, existing, encoded)) return error.InvalidTableTransitionFence;
+        } else {
+            const receipt = try self.proposeTransitionCommandWithReceiptInContext(.{ .decide_statement_split = encoded }, term, null, null, request, true, null);
+            try self.waitForTransitionAppliedWithContext(receipt, request);
+            const committed = try store.decidedStatementSplit(self.alloc, group, decision.prior.table, budget) orelse return error.InvalidTableTransitionFence;
+            defer self.alloc.free(committed);
+            if (!std.mem.eql(u8, committed, encoded)) return error.InvalidTableTransitionFence;
+        }
+        if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
+    }
+
     /// Only the maintenance owner may start a migration. A new leader
     /// resumes by table id alone. Do not hold a catalog lock across RPCs.
     pub fn runStatementActivation(self: *MetadataHttpService, table_id: u64, initial: ?ActivationRequest, installer: StatementInstaller, context: api_operation.RequestContext) !void {
@@ -13821,6 +13875,7 @@ pub const MetadataHttpService = struct {
                 slot.status = .{
                     .statement_frontier_decoder = true,
                     .statement_timeline_decoder = metadata_api.timeline_decoder_ready,
+                    .statement_split_decoder = metadata_api.statement_split_decoder_ready,
                     .metadata_group_id = self.metadata_group_id,
                     .table_topology_protocol_version = metadata_topology_protocol.current_version,
                     .metadata_incarnation = incarnation,
@@ -23022,10 +23077,40 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         try std.testing.expectEqual(@as(usize, 0), receiver.attempts);
         try std.testing.expectError(error.Timeout, svc.runStatementActivation(99, expected, transport, request));
         var after: u64 = 0;
+        var recovery = std.heap.ArenaAllocator.init(a);
+        defer recovery.deinit();
+        const migration_bytes = try store.getStatementPreparationWithBudget(recovery.allocator(), group, 99, .{}) orelse return error.MissingStatementPreparation;
+        const prior_cover = try Receiver.activation.decode(recovery.allocator(), Receiver.activation.Intent, migration_bytes);
         try svc.resumePreparedStatement(&after, transport);
         try std.testing.expectEqual(@as(usize, 2), receiver.attempts);
         try svc.runStatementActivation(99, expected, transport, request);
         try std.testing.expectEqual(@as(usize, 2), receiver.attempts);
+        // A correctly signed request without a matching pending transition
+        // can be ordered but must never authorize successor installation.
+        const migration = Receiver.activation;
+        const owner = prior_cover.ranges[0];
+        var daughter = owner;
+        daughter.group = 101;
+        daughter.primary_root = 43;
+        daughter.bounds = Receiver.local.storage_statement_read_fence.RankedRead.rangeDigest("m", "");
+        const change = migration.Split{ .source = owner.group, .destination = daughter, .start = "", .boundary = "m", .end = "", .transition = 1, .attempt = 1, .prior_epoch = 2, .next_epoch = 3, .fence_generation = prior_cover.generation + 3 };
+        const prepared_cut = try change.prepare(a, migration.Receipt.from(prior_cover), prior_cover);
+        defer a.free(prepared_cut.next.ranges);
+        const owner_binding = Receiver.visibility.Binding{ .root = owner.primary_root, .namespace = .{ .table_id = 99, .shard_id = owner.shard, .range_id = owner.range } };
+        const instant = @FieldType(Receiver.visibility.Progress, "closed").tick(prior_cover.baseline);
+        const frozen_point = Receiver.visibility.Progress{
+            .owner = .{ .lineage = (try prior_cover.timeline()).lineage, .incarnation = owner_binding.domain().? },
+            .position = .{ .index = 7, .term = 3 },
+            .last = instant,
+            .closed = instant,
+            .seal = .{ .plan = prepared_cut.plan, .bounds = owner.bounds, .copy = try Receiver.visibility.SourceSeal.splitCopy(daughter.bounds, .{ .marker = .{ .transition_id = 1, .attempt_epoch = 1, .source_group_id = owner.group, .destination_group_id = daughter.group, .bootstrap_complete = true }, .sequence = 2 }) },
+        };
+        const signed_parent = try migration.Split.Frozen.sign(&prepared_cut, 0, owner.placement, frozen_point, .{ .position = frozen_point.position, .seal = frozen_point.seal }, 2, receiver.signer);
+        const proposed = migration.Split.Decision{ .prior = prior_cover, .split = change, .sequence = 2, .proofs = &.{signed_parent} };
+        const decision_term = try svc.statementLeaderTerm(request);
+        try std.testing.expectError(error.NotLeader, svc.decideStatementSplit(decision_term + 1, proposed, request));
+        try std.testing.expectError(error.InvalidTableTransitionFence, svc.decideStatementSplit(decision_term, proposed, request));
+        try std.testing.expect(try store.decidedStatementSplit(a, group, 99, .{}) == null);
         try std.testing.expect(!try store.hasStatementFrontier(group, head.table));
         return;
     }

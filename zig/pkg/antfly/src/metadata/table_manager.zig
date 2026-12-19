@@ -2661,6 +2661,47 @@ pub fn cloneRoutingRange(alloc: std.mem.Allocator, record: RangeRecord) !RangeRe
     };
 }
 
+/// Routing and Raft cutover must hash exactly the same ordered physical
+/// ranges, including document namespaces retained through a split.
+pub const TopologyEpoch = struct {
+    hasher: std.hash.Wyhash,
+    pub fn init(table: TableRecord, count: usize) !@This() {
+        var hasher = std.hash.Wyhash.init(0);
+        if (table.statement_timeline) |timeline| {
+            try timeline.validate();
+            hasher.update("antfly/statement-timeline/v1");
+            var epoch: [8]u8 = undefined;
+            std.mem.writeInt(u64, &epoch, timeline.activation_epoch, .big);
+            hasher.update(&epoch);
+            hasher.update(&timeline.lineage);
+        }
+        hasher.update(table.name);
+        hasher.update(std.mem.asBytes(&table.table_id));
+        hasher.update(std.mem.asBytes(&@as(u64, @intCast(count))));
+        return .{ .hasher = hasher };
+    }
+
+    pub fn add(self: *@This(), range: *const RangeRecord) void {
+        self.hasher.update(std.mem.asBytes(&range.group_id));
+        self.hasher.update(std.mem.asBytes(&range.range_id));
+        const identity_shard_id = rangeDocIdentityShardId(range.*);
+        const identity_range_id = rangeDocIdentityRangeId(range.*);
+        self.hasher.update(std.mem.asBytes(&identity_shard_id));
+        self.hasher.update(std.mem.asBytes(&identity_range_id));
+        self.hasher.update(range.start_key);
+        if (range.end_key) |end_key| {
+            self.hasher.update(&[_]u8{1});
+            self.hasher.update(end_key);
+        } else {
+            self.hasher.update(&[_]u8{0});
+        }
+    }
+
+    pub fn finish(self: *@This()) u64 {
+        return self.hasher.final();
+    }
+};
+
 pub fn rangeDocIdentityShardId(record: RangeRecord) u64 {
     return if (record.doc_identity_shard_id == 0) record.group_id else record.doc_identity_shard_id;
 }

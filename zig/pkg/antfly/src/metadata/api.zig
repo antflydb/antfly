@@ -48,12 +48,15 @@ test "metadata table topology protocol requires exact independent frontier decod
 pub const frontier_decoder_header = "X-Antfly-Statement-Frontier-Decoder";
 
 pub const timeline_decoder_header = "X-Antfly-Statement-Timeline-Decoder";
+pub const statement_split_decoder_header = "X-Antfly-Statement-Split-Decoder";
 /// Enable only with prepare and activate decoders, snapshot support, and
 /// durable downgrade protection. A legacy witness decoder is insufficient.
 // The dedicated live-voter test root exercises the decoder before
 // advertising it from any shipping binary.
 pub const timeline_decoder_ready = (@import("builtin").is_test and @hasDecl(@import("root"), "qualify_statement_timeline")) or
     (@hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0);
+// Older timeline-capable voters cannot decode split decisions.
+pub const statement_split_decoder_ready = timeline_decoder_ready;
 
 pub fn observedFrontierDecoder(headers: anytype) bool {
     return observedDecoder(headers, frontier_decoder_header);
@@ -61,6 +64,10 @@ pub fn observedFrontierDecoder(headers: anytype) bool {
 
 pub fn observedTimelineDecoder(headers: anytype) bool {
     return observedDecoder(headers, timeline_decoder_header);
+}
+
+pub fn observedStatementSplitDecoder(headers: anytype) bool {
+    return observedDecoder(headers, statement_split_decoder_header);
 }
 
 fn observedDecoder(headers: anytype, name: []const u8) bool {
@@ -76,14 +83,16 @@ fn observedDecoder(headers: anytype, name: []const u8) bool {
 pub const StatementDecoders = struct {
     frontier: bool = false,
     timeline: bool = false,
+    split: bool = false,
 
     pub fn required(self: StatementDecoders) bool {
-        return self.frontier or self.timeline;
+        return self.frontier or self.timeline or self.split;
     }
 
     pub fn accepts(self: StatementDecoders, status: TableTopologyProtocolStatus) bool {
         return (!self.frontier or status.statement_frontier_decoder) and
-            (!self.timeline or status.statement_timeline_decoder);
+            (!(self.timeline or self.split) or status.statement_timeline_decoder) and
+            (!self.split or status.statement_split_decoder);
     }
 };
 
@@ -106,12 +115,34 @@ test "metadata table topology protocol requires independent timeline proof on ev
     try std.testing.expect(!both.accepts(peer));
 }
 
+test "statement split decisions require both timeline and split capability on every voter" {
+    const H = struct { name: []const u8 = statement_split_decoder_header, value: []const u8 = "1" };
+    try std.testing.expect(!observedStatementSplitDecoder(&[_]H{}));
+    try std.testing.expect(!observedStatementSplitDecoder(&[_]H{.{ .name = timeline_decoder_header }}));
+    try std.testing.expect(!observedStatementSplitDecoder(&[_]H{.{ .value = "10" }}));
+    try std.testing.expect(!observedStatementSplitDecoder(&[_]H{ .{}, .{} }));
+    try std.testing.expect(observedStatementSplitDecoder(&[_]H{.{ .name = "x-antfly-statement-split-decoder" }}));
+    const split = StatementDecoders{ .split = true };
+    const timeline = StatementDecoders{ .timeline = true };
+    try std.testing.expect(split.required());
+    var peer = TableTopologyProtocolStatus{ .metadata_group_id = 1, .table_topology_protocol_version = 65535, .statement_frontier_decoder = true };
+    try std.testing.expect(!split.accepts(peer));
+    peer.statement_split_decoder = true;
+    try std.testing.expect(!split.accepts(peer));
+    peer.statement_timeline_decoder = true;
+    try std.testing.expect(split.accepts(peer));
+    peer.statement_split_decoder = false;
+    try std.testing.expect(!split.accepts(peer));
+    try std.testing.expect(timeline.accepts(peer));
+}
+
 /// Allocation-free subset of `/status` used by rolling-upgrade admission
 /// probes. Keeping this separate from MetadataStatus avoids parsing and
 /// retaining unrelated status strings on every table DDL operation.
 pub const TableTopologyProtocolStatus = struct {
     statement_frontier_decoder: bool = false,
     statement_timeline_decoder: bool = false,
+    statement_split_decoder: bool = false,
 
     metadata_group_id: u64,
     table_topology_protocol_version: u16 = 0,

@@ -2039,36 +2039,13 @@ fn topologyEpochFromSortedRangesWithBudget(
     budget: RoutingBudget,
 ) !u64 {
     try budget.checkpoint();
-    var hasher = std.hash.Wyhash.init(0);
-    if (table.statement_timeline) |timeline| {
-        try timeline.validate();
-        hasher.update("antfly/statement-timeline/v1");
-        var epoch: [8]u8 = undefined;
-        std.mem.writeInt(u64, &epoch, timeline.activation_epoch, .big);
-        hasher.update(&epoch);
-        hasher.update(&timeline.lineage);
-    }
-    hasher.update(table.name);
-    hasher.update(std.mem.asBytes(&table.table_id));
-    hasher.update(std.mem.asBytes(&@as(u64, @intCast(ranges.len))));
+    var epoch = try metadata_table_manager.TopologyEpoch.init(table, ranges.len);
     for (ranges, 0..) |range, index| {
         try budget.checkpointIndex(index);
-        hasher.update(std.mem.asBytes(&range.group_id));
-        hasher.update(std.mem.asBytes(&range.range_id));
-        const identity_shard_id = metadata_table_manager.rangeDocIdentityShardId(range.*);
-        const identity_range_id = metadata_table_manager.rangeDocIdentityRangeId(range.*);
-        hasher.update(std.mem.asBytes(&identity_shard_id));
-        hasher.update(std.mem.asBytes(&identity_range_id));
-        hasher.update(range.start_key);
-        if (range.end_key) |end_key| {
-            hasher.update(&[_]u8{1});
-            hasher.update(end_key);
-        } else {
-            hasher.update(&[_]u8{0});
-        }
+        epoch.add(range);
     }
     try budget.checkpoint();
-    return hasher.final();
+    return epoch.finish();
 }
 
 pub fn transactionTopologyEpoch(

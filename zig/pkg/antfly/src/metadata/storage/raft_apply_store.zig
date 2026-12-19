@@ -13913,6 +13913,7 @@ pub const TransitionCommand = union(enum) {
     create_restore_job_with_staging: RestoreJobWithStaging,
     publish_statement_frontier: []const u8,
     activate_statement_timeline: []const u8,
+    decide_statement_split: []const u8,
     prepare_statement_timeline: []const u8,
     compare_and_set_backup_cohort: BackupCohortWrite,
     remove_restore_job_if_matches: struct { key: []const u8, value_hash: []const u8 },
@@ -14083,6 +14084,7 @@ pub const TransitionCommand = union(enum) {
             },
             .publish_statement_frontier => |bytes| alloc.free(bytes),
             .activate_statement_timeline => |bytes| alloc.free(bytes),
+            .decide_statement_split => |bytes| alloc.free(bytes),
             .prepare_statement_timeline => |bytes| alloc.free(bytes),
             .compare_and_set_backup_cohort => |record| alloc.free(record.value),
             .remove_restore_job => |record| alloc.free(record.key),
@@ -14378,7 +14380,7 @@ pub fn validateTransitionCommandDataGroupIds(command: TransitionCommand) !void {
             try validateRestoreJobLogicalKey(record.key);
             if (record.value.len == 0 or record.value.len > max_restore_job_value_bytes or record.plan_json.len == 0 or record.plan_json.len > restore_staging.max_encoded_bytes) return error.InvalidRestoreJobRecord;
         },
-        .prepare_statement_timeline, .activate_statement_timeline => |bytes| if (bytes.len == 0 or bytes.len > 4 * 1024 * 1024) return error.InvalidTableTransitionFence,
+        .decide_statement_split, .prepare_statement_timeline, .activate_statement_timeline => |bytes| if (bytes.len == 0 or bytes.len > 4 * 1024 * 1024) return error.InvalidTableTransitionFence,
         .publish_statement_frontier => |bytes| if (bytes.len == 0 or bytes.len > 2 * 1024 * 1024) return error.InvalidTableTransitionFence,
         .compare_and_set_backup_cohort => |record| {
             if (record.job_id == 0 or record.value.len == 0 or record.value.len > @import("antfly_local_sources").metadata_backup_cohort.Job.max_encoded_bytes)
@@ -16041,6 +16043,210 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
         try std.testing.expectError(error.InvalidTableTransitionFence, target.requireStatementActivation(group, stale_cut, .{}));
     }
     try std.testing.expect(try replica.statementBase(group, incarnation, 9, &.{ 301, 302 }, &ranges, .{}) == null);
+    {
+        const digest_range = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest;
+        var destination = owners[1];
+        destination.group = 303;
+        destination.primary_root = 403;
+        destination.bounds = digest_range("s", "");
+        const record = metadata.SplitTransitionRecord{
+            .transition_id = 7,
+            .attempt_epoch = 1,
+            .source_group_id = 302,
+            .destination_group_id = 303,
+            .phase = .cutover_pending,
+            .split_key = "s",
+            .table_contract = .{ .table_id = 9, .table_name = "rows", .schema_json = "{}", .indexes_json = table.indexes_json, .source_identity = .{ .shard_id = 302, .range_id = 302 }, .target_identity = .{ .shard_id = 302, .range_id = 302 } },
+        };
+        const first_range = metadata.RangeRecord{ .table_id = 9, .group_id = 301, .range_id = 301, .start_key = "", .end_key = "m", .doc_identity_shard_id = 12, .doc_identity_range_id = 21 };
+        const parent = metadata.RangeRecord{ .table_id = 9, .group_id = 302, .range_id = 302, .start_key = "m", .split_attempt_epoch = 1 };
+        var left = parent;
+        left.end_key = "s";
+        const right = initial_placement.splitDestination(record).?;
+        var old_epoch = try metadata_table_manager.TopologyEpoch.init(active_table, 2);
+        old_epoch.add(&first_range);
+        old_epoch.add(&parent);
+        var new_epoch = try metadata_table_manager.TopologyEpoch.init(active_table, 3);
+        new_epoch.add(&first_range);
+        new_epoch.add(&left);
+        new_epoch.add(&right);
+        const split = migration.Split{ .fence_generation = activation_plan.generation + 3, .prior_epoch = old_epoch.finish(), .next_epoch = new_epoch.finish(), .transition = 7, .attempt = 1, .source = 302, .destination = destination, .start = "m", .boundary = "s", .end = "" };
+        const plan = try split.prepare(a, migration.Receipt.from(activation_plan), activation_plan);
+        defer a.free(plan.next.ranges);
+        var frozen: [2]migration.Split.Frozen = undefined;
+        for (owners, 0..) |route, i| {
+            const binding = visibility.Binding{ .root = route.primary_root, .namespace = .{ .table_id = 9, .shard_id = route.shard, .range_id = route.range } };
+            const instant = @FieldType(visibility.Progress, "closed").tick(12 + i);
+            const point = visibility.Progress{
+                .owner = .{ .lineage = active_table.statement_timeline.?.lineage, .incarnation = binding.domain().? },
+                .position = .{ .term = 5, .index = 70 + i },
+                .closed = instant,
+                .last = instant,
+                .seal = .{ .plan = plan.plan, .bounds = route.bounds, .copy = if (route.group == 302)
+                    try visibility.SourceSeal.splitCopy(destination.bounds, .{
+                        .marker = .{ .source_group_id = 302, .destination_group_id = 303, .transition_id = 7, .attempt_epoch = 1, .bootstrap_complete = true },
+                        .sequence = 43,
+                    })
+                else
+                    @splat(0) },
+            };
+            frozen[i] = try migration.Split.Frozen.sign(&plan, i, route.placement, point, .{ .position = point.position, .seal = point.seal }, 43, signer);
+        }
+        const decision = migration.Split.Decision{ .prior = activation_plan, .split = split, .sequence = 43, .proofs = &frozen };
+        const bytes_decision = try decision.encode(a);
+        defer a.free(bytes_decision);
+        var restart = std.heap.ArenaAllocator.init(a);
+        defer restart.deinit();
+        const replayed = try migration.Split.Decision.read(restart.allocator(), bytes_decision);
+        const again = try replayed.encode(a);
+        defer a.free(again);
+        try std.testing.expectEqualSlices(u8, bytes_decision, again);
+        try std.testing.expectEqualDeep(decision, replayed);
+        try std.testing.expectError(error.InvalidTableTransitionFence, migration.Split.Decision.read(restart.allocator(), bytes_decision[0 .. bytes_decision.len - 1]));
+        const longer = try std.mem.concat(a, u8, &.{ bytes_decision, "x" });
+        defer a.free(longer);
+        try std.testing.expectError(error.InvalidTableTransitionFence, migration.Split.Decision.read(restart.allocator(), longer));
+        // Materialize rollback in a separate Raft snapshot receiver.
+        // A later process must reject old signatures with no local history.
+        const rollback_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/rolled-back", .{tmp.sub_path});
+        defer a.free(rollback_root);
+        {
+            const baseline = try replica.snapshotBuilder().buildSnapshot(a, group);
+            defer a.free(baseline);
+            var receiver = try RaftApplyStore.init(a, .{ .root_dir = rollback_root });
+            defer receiver.deinit();
+            try std.testing.expect(try receiver.snapshotBuilder().installSnapshot(a, group, 9, baseline));
+            var tx = try receiver.store.beginWriteTxn();
+            errdefer tx.abort();
+            var keys: [192]u8 = undefined;
+            const source_bytes = try encodeRangeRecord(a, parent);
+            defer a.free(source_bytes);
+            try tx.put(try rangeKeyForGroup(&keys, group, 302), source_bytes);
+            const transition_key = try splitTransitionKeyForGroup(&keys, group, record.transition_id);
+            const transition_bytes = try encodeSplitTransitionRecord(a, record);
+            defer a.free(transition_bytes);
+            try tx.put(transition_key, transition_bytes);
+            try receiver.updateTableTransitionFenceTxn(&tx, group, 9, false, true);
+            try tx.commit();
+        }
+        {
+            var receiver = try RaftApplyStore.init(a, .{ .root_dir = rollback_root });
+            defer receiver.deinit();
+            // Exercise the Raft command in a separate process so the rollback
+            // case below still starts at the undecided transition.
+            const pending_snapshot = try receiver.snapshotBuilder().buildSnapshot(a, group);
+            defer a.free(pending_snapshot);
+            const decision_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/decided", .{tmp.sub_path});
+            defer a.free(decision_root);
+            const wire_decision = try encodeTransitionCommand(a, .{ .decide_statement_split = bytes_decision });
+            defer a.free(wire_decision);
+            var decoded_decision = (try decodeTransitionCommand(a, wire_decision)).?;
+            defer decoded_decision.deinit(a);
+            const committed_snapshot = blk: {
+                var writer = try RaftApplyStore.init(a, .{ .root_dir = decision_root });
+                defer writer.deinit();
+                try std.testing.expect(try writer.snapshotBuilder().installSnapshot(a, group, 10, pending_snapshot));
+                try writer.applyStandaloneCommand(group, decoded_decision);
+                try writer.applyStandaloneCommand(group, decoded_decision);
+                break :blk try writer.snapshotBuilder().buildSnapshot(a, group);
+            };
+            defer a.free(committed_snapshot);
+            {
+                const fresh_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/fresh-decision", .{tmp.sub_path});
+                defer a.free(fresh_path);
+                var fresh = try RaftApplyStore.init(a, .{ .root_dir = fresh_path });
+                defer fresh.deinit();
+                try std.testing.expect(try fresh.snapshotBuilder().installSnapshot(a, group, 11, committed_snapshot));
+                {
+                    var verification = try fresh.store.beginReadTxn();
+                    defer verification.abort();
+                    var saved_key: [192]u8 = undefined;
+                    try std.testing.expectEqualSlices(u8, bytes_decision, try verification.get(try statementSplitDecisionKey(&saved_key, group, 9)));
+                }
+                var cursor_table: u64 = 0;
+                try std.testing.expectEqual(@as(?u64, 9), try fresh.nextDecidedStatementSplit(group, &cursor_table, .{}));
+                try std.testing.expect(try fresh.nextDecidedStatementSplit(group, &cursor_table, .{}) == null);
+                const decision_copy = try fresh.decidedStatementSplit(a, group, 9, .{}) orelse return error.MissingSplitDecision;
+                defer a.free(decision_copy);
+                try std.testing.expectEqualSlices(u8, bytes_decision, decision_copy);
+                try std.testing.expectError(error.InvalidMetadataSnapshot, fresh.snapshotBuilder().installSnapshot(a, group, 12, pending_snapshot));
+            }
+            var tx = try receiver.store.beginWriteTxn();
+            errdefer tx.abort();
+            var keys: [192]u8 = undefined;
+            const transition_key = try splitTransitionKeyForGroup(&keys, group, record.transition_id);
+            const validated = try receiver.verifiedFrozenSplitTxn(&tx, group, replayed.prior, replayed.split, replayed.sequence, replayed.proofs, .{});
+            bytes_decision[bytes_decision.len - 1] ^= 1;
+            const changed = try migration.Split.Decision.read(restart.allocator(), bytes_decision);
+            try std.testing.expectError(error.InvalidTimelineOwner, receiver.verifiedFrozenSplitTxn(&tx, group, changed.prior, changed.split, changed.sequence, changed.proofs, .{}));
+            defer a.free(validated.next.ranges);
+            var abort_record = record;
+            abort_record.phase = .rolled_back;
+            var outcome: CommittedApplyOutcome = .{ .alloc = a };
+            defer outcome.deinit();
+            var rollback_guard = ApplyOutcomeGuard.init(&receiver.active_outcome, &outcome);
+            defer rollback_guard.release();
+            try receiver.writeSplitTransitionTxn(&tx, group, transition_key, record, abort_record);
+            if (outcome.failure) |failure| return failure;
+            try tx.commit();
+        }
+        {
+            var cold = try RaftApplyStore.init(a, .{ .root_dir = rollback_root });
+            defer cold.deinit();
+            const released = try cold.getTableTransitionFence(group, 9);
+            try std.testing.expect(!released.active());
+            try std.testing.expectEqual(split.fence_generation + 1, released.generation);
+            var tx = try cold.store.beginReadTxn();
+            defer tx.abort();
+            try std.testing.expectError(error.InvalidTableTransitionFence, cold.verifiedFrozenSplitTxn(&tx, group, activation_plan, split, 43, &frozen, .{}));
+        }
+        // Neither owner needs a coordinator cache or a past publication.
+        for ([_]*RaftApplyStore{ &reopened, &replica }) |target| {
+            var txn = try target.store.beginWriteTxn();
+            defer txn.abort();
+            const rejected = struct {
+                fn check(store_ptr: *RaftApplyStore, tx: *docstore.DocStore.Txn, prior: migration.Intent, operation: migration.Split, seals: []const migration.Split.Frozen) !void {
+                    try std.testing.expectError(error.InvalidTableTransitionFence, store_ptr.verifiedFrozenSplitTxn(tx, prior.metadata_group, prior, operation, 43, seals, .{}));
+                }
+            }.check;
+            try rejected(target, &txn, activation_plan, split, &frozen);
+            var key_buf: [192]u8 = undefined;
+            const encoded_parent = try encodeRangeRecord(a, parent);
+            defer a.free(encoded_parent);
+            try txn.put(try rangeKeyForGroup(&key_buf, group, 302), encoded_parent);
+            const pending = try encodeSplitTransitionRecord(a, record);
+            defer a.free(pending);
+            try txn.put(try splitTransitionKeyForGroup(&key_buf, group, 7), pending);
+            try target.updateTableTransitionFenceTxn(&txn, group, 9, false, true);
+            const verified = try target.verifiedFrozenSplitTxn(&txn, group, activation_plan, split, 43, &frozen, .{});
+            defer a.free(verified.next.ranges);
+            try std.testing.expectEqualDeep(plan.plan, verified.plan);
+            try std.testing.expectError(error.InvalidTableTransitionFence, target.verifiedFrozenSplitTxn(&txn, group, activation_plan, split, 44, &frozen, .{}));
+            try std.testing.expectError(error.InvalidTableTransitionFence, target.verifiedFrozenSplitTxn(&txn, group, activation_plan, split, 43, frozen[1..], .{}));
+            var changed_range = first_range;
+            changed_range.range_id = 99;
+            const changed_bytes = try encodeRangeRecord(a, changed_range);
+            defer a.free(changed_bytes);
+            try txn.put(try rangeKeyForGroup(&key_buf, group, 301), changed_bytes);
+            try rejected(target, &txn, activation_plan, split, &frozen);
+            const original_bytes = try encodeRangeRecord(a, first_range);
+            defer a.free(original_bytes);
+            try txn.put(try rangeKeyForGroup(&key_buf, group, 301), original_bytes);
+            var aborted = record;
+            aborted.phase = .rolled_back;
+            const terminal = try encodeSplitTransitionRecord(a, aborted);
+            defer a.free(terminal);
+            try txn.put(try splitTransitionKeyForGroup(&key_buf, group, 7), terminal);
+            try rejected(target, &txn, activation_plan, split, &frozen);
+            try txn.put(try splitTransitionKeyForGroup(&key_buf, group, 7), pending);
+            var removal_key: [192]u8 = undefined;
+            try txn.delete(try placementKeyForGroup(&removal_key, group, 301, 2));
+            try std.testing.expectError(error.InvalidTimelineOwner, target.verifiedFrozenSplitTxn(&txn, group, activation_plan, split, 43, &frozen, .{}));
+            try target.updateTableTransitionFenceTxn(&txn, group, 9, true, false);
+            try target.updateTableTransitionFenceTxn(&txn, group, 9, false, true);
+            try rejected(target, &txn, activation_plan, split, &frozen);
+        }
+    }
     var delayed = head;
     delayed.definition = metadata_table_manager.tableDefinitionFingerprint(active_table);
     delayed.predecessor = null;
@@ -20886,7 +21092,7 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn applyStandaloneCommand(self: *RaftApplyStore, group_id: u64, command: TransitionCommand) !void {
-        defer if (command == .publish_statement_frontier or command == .prepare_statement_timeline or command == .activate_statement_timeline) self.frontier_admission.afterApply(self, group_id, 0, null);
+        defer if (command == .decide_statement_split or command == .publish_statement_frontier or command == .prepare_statement_timeline or command == .activate_statement_timeline) self.frontier_admission.afterApply(self, group_id, 0, null);
         try validateTransitionCommandSchemaReaderRequirements(command);
         if (command == .compare_and_replace_table and command.compare_and_replace_table.relation_guard != null)
             try validateTransitionCommandDataGroupIds(command);
@@ -21721,10 +21927,7 @@ pub const RaftApplyStore = struct {
     fn metadataIncarnationMatchesTxn(txn: anytype, group: u64, expected: ?[32]u8) !bool {
         const incarnation = expected orelse return true;
         var buf: [160]u8 = undefined;
-        const raw = txn.get(try metadataIncarnationKeyForGroup(&buf, group)) catch |err| switch (err) {
-            error.NotFound => return false,
-            else => return err,
-        };
+        const raw = try stagingGet(txn, try metadataIncarnationKeyForGroup(&buf, group)) orelse return false;
         return std.mem.eql(u8, &(try decodeMetadataIncarnationRecord(raw)).incarnation, &incarnation);
     }
 
@@ -34877,25 +35080,114 @@ pub const RaftApplyStore = struct {
     fn statementPreparing(txn: *docstore.DocStore.Txn, group: u64, table: u64) !bool {
         var buf: [192]u8 = undefined;
         const bytes = try stagingGet(txn, try statementActivationKey(&buf, group, table)) orelse return false;
-        return try StatementActivationReceipt.read(bytes) == null;
+        return try StatementActivationReceipt.read(bytes) == null or try stagingGet(txn, try statementSplitDecisionKey(&buf, group, table)) != null;
     }
 
     fn statementRouteAtFenceTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, incarnation: [32]u8, table_id: u64, items: anytype, ranges: []statement_frontier.Base.Range, budget: StatementBudget, prepared: bool) !?statement_frontier.Base {
+        // Legacy admission must never observe an activated table.
+        return statementCoverTxn(self.alloc, txn, group, incarnation, table_id, items, ranges, budget, prepared, null, null);
+    }
+
+    /// Validate a transition against a single metadata transaction. The
+    /// caller owns the returned next cover. This verifies the old owners
+    /// only, and cannot by itself authorize publishing the destination.
+    fn verifiedFrozenSplitTxn(
+        self: *RaftApplyStore,
+        txn: *docstore.DocStore.Txn,
+        group: u64,
+        prior: statement_activation.Intent,
+        split: statement_activation.Split,
+        sequence: u64,
+        proofs: []const statement_activation.Split.Frozen,
+        budget: StatementBudget,
+    ) !statement_activation.Split.Prepared {
+        return verifyFrozenCover(self.alloc, LiveCover{ .store = self }, txn, group, prior, split, sequence, proofs, budget);
+    }
+
+    const LiveCover = struct {
+        store: *RaftApplyStore,
+        fn matches(self: LiveCover, txn: *docstore.DocStore.Txn, group: u64, contract: metadata.TransitionTableContract) !bool {
+            return self.store.tableMatchesTransitionContractTxn(txn, group, contract);
+        }
+        fn enrolled(self: LiveCover, txn: *docstore.DocStore.Txn, group: u64, incarnation: [32]u8, range: statement_activation.Range) !?[32]u8 {
+            return self.store.statementPlacementKey(txn, group, incarnation, range);
+        }
+    };
+
+    /// A replacement leader may see a different serving placement. Validate
+    /// the original signer against immutable enrollment, never a live lease.
+    const ColdCover = struct {
+        alloc: std.mem.Allocator,
+        fn matches(self: ColdCover, txn: anytype, group: u64, contract: metadata.TransitionTableContract) !bool {
+            var key: [192]u8 = undefined;
+            const table = try decodeTableRecord(self.alloc, try txn.get(try tableKeyForGroup(&key, group, contract.table_id)));
+            defer metadata_table_manager.freeTable(self.alloc, table);
+            return matchesTransitionDefinition(table, contract);
+        }
+        fn enrolled(self: ColdCover, txn: anytype, group: u64, incarnation: [32]u8, range: statement_activation.Range) !?[32]u8 {
+            const place = range.placement;
+            var key: [256]u8 = undefined;
+            const bytes = try txn.get(try store_root_enrollment.key(&key, group, place.store, place.root));
+            var parsed = try std.json.parseFromSlice(store_root_enrollment.Identity, self.alloc, bytes, .{});
+            defer parsed.deinit();
+            const id = parsed.value;
+            try id.validate();
+            if (!std.meta.eql(incarnation, id.metadata_incarnation) or id.node_id != place.node or id.store_id != place.store or id.root_incarnation != place.root) return null;
+            return id.public_key;
+        }
+    };
+
+    fn verifyFrozenCover(allocator: std.mem.Allocator, context: anytype, txn: anytype, group: u64, prior: statement_activation.Intent, split: statement_activation.Split, sequence: u64, proofs: []const statement_activation.Split.Frozen, budget: StatementBudget) !statement_activation.Split.Prepared {
+        try budget.checkpoint();
+        if (prior.metadata_group != group or prior.ranges.len != proofs.len) return error.InvalidTableTransitionFence;
+        var key: [192]u8 = undefined;
+        const encoded = try stagingGet(txn, try statementActivationKey(&key, group, prior.table)) orelse return error.InvalidTableTransitionFence;
+        const receipt = try StatementActivationReceipt.read(encoded) orelse return error.InvalidTableTransitionFence;
+        const result = try split.prepare(allocator, receipt, prior);
+        errdefer allocator.free(result.next.ranges);
+        // Only an admitted, still pending cutover can consume a frozen
+        // cover. A release leaves the activation receipt unchanged.
+        const raw = try stagingGet(txn, try splitTransitionKeyForGroup(&key, group, split.transition)) orelse return error.InvalidTableTransitionFence;
+        const record = try decodeSplitTransitionRecord(allocator, raw);
+        defer metadata_table_manager.freeSplitTransitionRecord(allocator, record);
+        if (record.transition_id != split.transition or record.phase != .cutover_pending or record.rollback_reason != null or
+            record.attempt_epoch != split.attempt or record.source_group_id != split.source or
+            record.destination_group_id != split.destination.group or record.table_contract.table_id != prior.table or
+            !std.mem.eql(u8, record.split_key orelse return error.InvalidTableTransitionFence, split.boundary) or
+            !std.mem.eql(u8, record.source_range_end orelse "", split.end)) return error.InvalidTableTransitionFence;
+        try record.table_contract.validateForSplit();
+        if (!try context.matches(txn, group, record.table_contract) or
+            try stagingGet(txn, try rangeKeyForGroup(&key, group, split.destination.group)) != null)
+            return error.InvalidTableTransitionFence;
+        const base = try statementCoverTxn(allocator, txn, group, prior.incarnation, prior.table, prior.ranges, &.{}, budget, true, try prior.timeline(), .{ .record = record, .split = split }) orelse return error.InvalidTableTransitionFence;
+        if (base.generation != split.fence_generation) return error.InvalidTableTransitionFence;
+        for (prior.ranges, proofs, 0..) |range, proof, ordinal| {
+            try budget.checkpoint();
+            const enrolled = try context.enrolled(txn, group, prior.incarnation, range) orelse return error.InvalidTimelineOwner;
+            try proof.verify(&result, ordinal, sequence, enrolled);
+        }
+        try budget.checkpoint();
+        return result;
+    }
+
+    fn statementCoverTxn(allocator: std.mem.Allocator, txn: anytype, group: u64, incarnation: [32]u8, table_id: u64, items: anytype, ranges: []statement_frontier.Base.Range, budget: StatementBudget, prepared: bool, expected_timeline: ?metadata.TableRecord.StatementTimeline, cutover: ?struct { record: metadata.SplitTransitionRecord, split: statement_activation.Split }) !?statement_frontier.Base {
         try budget.checkpoint();
         if (!try metadataIncarnationMatchesTxn(txn, group, incarnation)) return null;
-        const fence = try self.loadTableTransitionFenceTxn(txn, group, table_id);
+        var fence_key: [192]u8 = undefined;
+        const fence = if (try stagingGet(txn, try tableTransitionFenceKeyForGroup(&fence_key, group, table_id))) |raw_fence| try decodeTableTransitionFence(raw_fence) else TableTransitionFence{};
         if (fence.active_count != @as(u32, @intFromBool(prepared))) return null;
         var membership: topology_protocol.RangeMembershipAccumulator = .{};
-        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         var table_buf: [192]u8 = undefined;
         const raw_table = try stagingGet(txn, try tableKeyForGroup(&table_buf, group, table_id)) orelse return null;
         const table = try decodeTableRecord(arena.allocator(), raw_table);
-        // This lookup serves both legacy witness sampling and its final
-        // Raft CAS. Once activated, only the owner timeline may prove a
-        // readable cut, even for queued work from before activation.
-        if (table.table_id != table_id or table.statement_timeline != null) return null;
+        // Only an exact match can open the activated cover. Passing null
+        // for a legacy sample or its final CAS still rejects activation.
+        if (table.table_id != table_id or !std.meta.eql(table.statement_timeline, expected_timeline)) return null;
         const definition = metadata_table_manager.tableDefinitionFingerprint(table);
+        var prior_epoch = if (cutover != null) try metadata_table_manager.TopologyEpoch.init(table, items.len) else null;
+        var next_epoch = if (cutover != null) try metadata_table_manager.TopologyEpoch.init(table, items.len + 1) else null;
         const capture = comptime @TypeOf(items[0]) == u64;
         var lower: ?[]const u8 = "";
         for (items, 0..) |item, i| {
@@ -34907,6 +35199,20 @@ pub const RaftApplyStore = struct {
             if (range.table_id != table_id or range.group_id != id or
                 !std.mem.eql(u8, lower orelse return null, range.start_key)) return null;
             if (range.end_key) |end| if (std.mem.order(u8, range.start_key, end) != .lt) return null;
+            if (cutover) |cut| {
+                const record = cut.record;
+                prior_epoch.?.add(&range);
+                if (range.group_id == record.source_group_id) {
+                    if (range.split_attempt_epoch != record.attempt_epoch or
+                        !rangeMatchesTransitionIdentity(range, record.table_contract.source_identity) or
+                        !optionalBytesEqual(range.end_key, record.source_range_end)) return null;
+                    var left = range;
+                    left.end_key = record.split_key;
+                    const right = initial_placement.splitDestination(record) orelse return null;
+                    next_epoch.?.add(&left);
+                    next_epoch.?.add(&right);
+                } else next_epoch.?.add(&range);
+            }
             const actual = statement_frontier.Base.Range{
                 .group = id,
                 .shard = metadata_table_manager.rangeDocIdentityShardId(range),
@@ -34920,6 +35226,9 @@ pub const RaftApplyStore = struct {
             lower = range.end_key;
         }
         if (lower != null or !membership.finish(table_id).eql(fence.membership(table_id))) return null;
+        if (cutover) |cut| {
+            if (prior_epoch.?.finish() != cut.split.prior_epoch or next_epoch.?.finish() != cut.split.next_epoch) return null;
+        }
         return .{ .generation = fence.generation, .definition = definition, .ranges = ranges, .predecessor = null };
     }
 
@@ -34988,6 +35297,36 @@ pub const RaftApplyStore = struct {
         }
         try budget.checkpoint();
         return base;
+    }
+
+    fn applyStatementSplitDecisionTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8) !void {
+        var buf: [192]u8 = undefined;
+        const identity_key = try metadataIncarnationKeyForGroup(&buf, group);
+        var identity = try decodeMetadataIncarnationRecord(try txn.get(identity_key));
+        if (!identity.statement_split) {
+            identity.statement_split = true;
+            identity.statement_timeline = true;
+            identity.statement_frontier = true;
+            try writeMetadataIncarnationRecordTxn(txn, group, identity);
+        }
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const decision = statement_activation.Split.Decision.read(arena.allocator(), bytes) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        const prior = decision.prior;
+        if (prior.metadata_group != group or !std.meta.eql(prior.incarnation, identity.incarnation)) return;
+        const key = try statementSplitDecisionKey(&buf, group, prior.table);
+        // A retry can observe the outcome by comparing canonical bytes.
+        // A competing attempt can never replace a committed decision.
+        if (try stagingGet(txn, key) != null) return;
+        const plan = self.verifiedFrozenSplitTxn(txn, group, prior, decision.split, decision.sequence, decision.proofs, .{}) catch |err| switch (err) {
+            error.InvalidTableTransitionFence, error.InvalidTimelineOwner, error.InvalidTimelinePosition, error.InvalidTimelineBaseline => return,
+            else => return err,
+        };
+        defer self.alloc.free(plan.next.ranges);
+        try txn.put(key, bytes);
     }
 
     fn applyStatementTimelineTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8, comptime activate: bool) !void {
@@ -35124,6 +35463,14 @@ pub const RaftApplyStore = struct {
     /// numeric high watermark. Discovery grants no authority to install.
     /// Do not retain a transaction or decode a range plan across RPCs.
     pub fn nextPendingStatement(self: *RaftApplyStore, group: u64, after: *u64, budget: StatementBudget) !?u64 {
+        return self.nextStatementWork(group, after, budget, false);
+    }
+
+    pub fn nextDecidedStatementSplit(self: *RaftApplyStore, group: u64, after: *u64, budget: StatementBudget) !?u64 {
+        return self.nextStatementWork(group, after, budget, true);
+    }
+
+    fn nextStatementWork(self: *RaftApplyStore, group: u64, after: *u64, budget: StatementBudget, split: bool) !?u64 {
         try budget.checkpoint();
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
@@ -35131,8 +35478,8 @@ pub const RaftApplyStore = struct {
         defer cursor.close();
         var buf: [192]u8 = undefined;
         var resume_buf: [192]u8 = undefined;
-        const prefix = try statementActivationPrefix(&buf, group);
-        const key = if (after.* == 0) prefix else try statementActivationKey(&resume_buf, group, after.*);
+        const prefix = if (split) try statementSplitDecisionPrefix(&buf, group) else try statementActivationPrefix(&buf, group);
+        const key = if (after.* == 0) prefix else if (split) try statementSplitDecisionKey(&resume_buf, group, after.*) else try statementActivationKey(&resume_buf, group, after.*);
         var row = try cursor.seekAtOrAfter(key);
         if (row) |item| {
             if (after.* != 0 and std.mem.eql(u8, item.key, key)) row = try cursor.next();
@@ -35142,13 +35489,31 @@ pub const RaftApplyStore = struct {
             const item = row orelse break;
             if (!std.mem.startsWith(u8, item.key, prefix)) break;
             const table = std.fmt.parseUnsigned(u64, item.key[prefix.len..], 10) catch return error.InvalidTableTransitionFence;
-            if (table == 0 or !std.mem.eql(u8, item.key, try statementActivationKey(&resume_buf, group, table))) return error.InvalidTableTransitionFence;
+            if (table == 0 or !std.mem.eql(u8, item.key, if (split) try statementSplitDecisionKey(&resume_buf, group, table) else try statementActivationKey(&resume_buf, group, table))) return error.InvalidTableTransitionFence;
             after.* = table;
-            if (try StatementActivationReceipt.read(item.value) == null) return table;
+            if (split or try StatementActivationReceipt.read(item.value) == null) return table;
             row = try cursor.next();
         } else return null;
         after.* = 0;
         return null;
+    }
+
+    /// A cold leader resolves the decision and historical keys from one
+    /// snapshot. No placement lease or storage transaction crosses the RPC.
+    pub fn decidedStatementSplit(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64, budget: StatementBudget) !?[]u8 {
+        try budget.checkpoint();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var key: [192]u8 = undefined;
+        const bytes = try stagingGet(&txn, try statementSplitDecisionKey(&key, group, table)) orelse return null;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const choice = try statement_activation.Split.Decision.read(arena.allocator(), bytes);
+        if (choice.prior.table != table) return error.InvalidTableTransitionFence;
+        const checked = try verifyFrozenCover(alloc, ColdCover{ .alloc = alloc }, &txn, group, choice.prior, choice.split, choice.sequence, choice.proofs, budget);
+        defer alloc.free(checked.next.ranges);
+        try budget.checkpoint();
+        return try alloc.dupe(u8, bytes);
     }
 
     /// Recover the frozen intent without consulting the former leader.
@@ -38919,6 +39284,7 @@ pub const RaftApplyStore = struct {
         native_return_cutover,
         quepaxa_successor_plan,
         quepaxa_split_publication,
+        statement_split_decision,
         quepaxa_merge_donor,
     };
     const MetadataSnapshotKey = union(enum) {
@@ -38994,6 +39360,7 @@ pub const RaftApplyStore = struct {
         .{ .projection = .extension_dependency, .key = .{ .prefix = extensionDependencyPrefixForGroup } },
         .{ .projection = .shuffle_join_lease, .key = .{ .prefix = shuffleJoinLeasePrefixForGroup } },
         .{ .projection = .restore_job, .key = .{ .prefix = restoreJobPrefixForGroup } },
+        .{ .projection = .statement_split_decision, .key = .{ .prefix = statementSplitDecisionPrefix } },
         .{ .projection = .statement_activation_intent, .key = .{ .prefix = statementActivationPrefix } },
         .{ .projection = .statement_frontier_head, .key = .{ .prefix = statementFrontierPrefix } },
         .{ .projection = .backup_cohort, .key = .{ .prefix = backupCohortPrefixForGroup } },
@@ -39165,6 +39532,7 @@ pub const RaftApplyStore = struct {
             .upsert_restore_job, .create_restore_job, .remove_restore_job, .remove_restore_jobs, .remove_restore_job_if_matches => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.sql_completion_reference),
             .create_restore_job_with_staging => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.restore_staging),
             .compare_and_set_job_state, .remove_job_state_if_matches => metadataSnapshotProjectionBit(.job_state) | metadataSnapshotProjectionBit(.job_owner) | metadataSnapshotProjectionBit(.job_schedule),
+            .decide_statement_split => metadataSnapshotProjectionBit(.metadata_incarnation) | metadataSnapshotProjectionBit(.statement_split_decision),
             .prepare_statement_timeline, .activate_statement_timeline => metadataSnapshotProjectionBit(.metadata_incarnation) | metadataSnapshotProjectionBit(.table_transition_fence) | metadataSnapshotProjectionBit(.statement_activation_intent) | metadataSnapshotProjectionBit(.statement_frontier_head) | metadataSnapshotProjectionBit(.table) | metadataSnapshotProjectionBit(.catalog_revision),
             .publish_statement_frontier => metadataSnapshotProjectionBit(.statement_frontier_head) | metadataSnapshotProjectionBit(.metadata_incarnation),
             .compare_and_set_backup_cohort => metadataSnapshotProjectionBit(.backup_cohort) | metadataSnapshotProjectionBit(.backup_cohort_progress) | metadataSnapshotProjectionBit(.backup_cohort_lock),
@@ -43067,6 +43435,7 @@ pub const RaftApplyStore = struct {
                     .metadata_group_id = group_id,
                 });
             },
+            .decide_statement_split => |bytes| try self.applyStatementSplitDecisionTxn(txn, group_id, bytes),
             .prepare_statement_timeline => |bytes| try self.applyStatementTimelineTxn(txn, group_id, bytes, false),
             .activate_statement_timeline => |bytes| try self.applyStatementTimelineTxn(txn, group_id, bytes, true),
             .publish_statement_frontier => |bytes| try self.publishStatementFrontierTxn(txn, group_id, bytes),
@@ -43956,10 +44325,10 @@ pub const RaftApplyStore = struct {
         return null;
     }
 
-    fn stagingGet(txn: *docstore.DocStore.Txn, key: []const u8) !?[]const u8 {
-        return txn.get(key) catch |err| switch (err) {
-            error.NotFound => null,
-            else => return err,
+    fn stagingGet(txn: anytype, key: []const u8) !?[]const u8 {
+        return txn.get(key) catch |err| {
+            if (err == error.NotFound) return null;
+            return err;
         };
     }
 
@@ -55253,7 +55622,11 @@ pub const RaftApplyStore = struct {
             }
         }
         if (!coordinated_schema and contract.integrity_protocol != .none) return false;
-        return table.table_id == contract.table_id and
+        return matchesTransitionDefinition(table, contract);
+    }
+
+    fn matchesTransitionDefinition(table: metadata.TableRecord, contract: metadata.TransitionTableContract) bool {
+        return table.relational_retirement_json.len == 0 and table.table_id == contract.table_id and
             std.mem.eql(u8, table.name, contract.table_name) and
             std.mem.eql(u8, table.schema_json, contract.schema_json) and
             std.mem.eql(u8, table.read_schema_json, contract.read_schema_json) and
@@ -57724,6 +58097,7 @@ const transition_magic = "afmd1";
 const statement_prefixes = [_][transition_magic.len + 1]u8{
     transition_magic.* ++ [_]u8{@backingInt(TransitionTag.publish_statement_frontier)},
     transition_magic.* ++ [_]u8{@backingInt(TransitionTag.prepare_statement_timeline)},
+    transition_magic.* ++ [_]u8{@backingInt(TransitionTag.decide_statement_split)},
     transition_magic.* ++ [_]u8{@backingInt(TransitionTag.activate_statement_timeline)},
 };
 
@@ -58090,9 +58464,11 @@ const reallocation_request_extension_version: u16 = 1;
 const metadata_incarnation_extension_frontier_version: u16 = 5;
 // Version six also requires the timeline decoder. Set both bits in
 // the trailing marker so flipping the version alone cannot opt in.
+const metadata_incarnation_extension_split_version: u16 = 7;
 const metadata_incarnation_extension_timeline_version: u16 = 6;
 const MetadataIncarnationRecord = struct {
     statement_frontier: bool = false,
+    statement_split: bool = false,
     statement_timeline: bool = false,
 
     incarnation: metadata_incarnation.MetadataClusterIncarnation,
@@ -58102,7 +58478,7 @@ const MetadataIncarnationRecord = struct {
     schema_reader_floor: metadata_table_manager.SchemaReaderFloor = .{},
 
     fn decoderFloor(self: @This()) u8 {
-        return if (self.statement_timeline) 3 else if (self.statement_frontier) 1 else 0;
+        return if (self.statement_split) 7 else if (self.statement_timeline) 3 else if (self.statement_frontier) 1 else 0;
     }
 };
 
@@ -58401,7 +58777,8 @@ fn decodeMetadataIncarnationRecord(encoded: []const u8) !MetadataIncarnationReco
     var pos: usize = incarnation_len + metadata_incarnation_extension_magic.len;
     const extension_version = std.mem.readInt(u16, encoded[pos..][0..@sizeOf(u16)], .little);
     pos += @sizeOf(u16);
-    const timeline = extension_version == metadata_incarnation_extension_timeline_version;
+    const split_decision = extension_version == metadata_incarnation_extension_split_version;
+    const timeline = split_decision or extension_version == metadata_incarnation_extension_timeline_version;
     const frontier = timeline or extension_version == metadata_incarnation_extension_frontier_version;
     if (!frontier and extension_version != metadata_incarnation_extension_runtime_status_version and
         extension_version != metadata_incarnation_extension_version and
@@ -58418,7 +58795,7 @@ fn decodeMetadataIncarnationRecord(encoded: []const u8) !MetadataIncarnationReco
     const expected_len = incarnation_len + minimum_extension_len + trailing_len + @as(usize, @intFromBool(frontier));
     if (encoded.len != expected_len) return error.InvalidMetadataIncarnation;
     // A version-bit change on an old schema record cannot activate the feature.
-    if (frontier and encoded[expected_len - 1] != @as(u8, if (timeline) 3 else 1)) return error.InvalidMetadataIncarnation;
+    if (frontier and encoded[expected_len - 1] != @as(u8, if (split_decision) 7 else if (timeline) 3 else 1)) return error.InvalidMetadataIncarnation;
     const runtime_status_record_version = std.mem.readInt(u16, encoded[pos..][0..@sizeOf(u16)], .little);
     pos += @sizeOf(u16);
     if (runtime_status_record_version != 0 and
@@ -58448,6 +58825,7 @@ fn decodeMetadataIncarnationRecord(encoded: []const u8) !MetadataIncarnationReco
     return .{
         .incarnation = incarnation,
         .statement_frontier = frontier,
+        .statement_split = split_decision,
         .statement_timeline = timeline,
         .runtime_status_record_version = runtime_status_record_version,
         .dense_native_storage_protocol_activated_version = dense_native_storage_protocol_activated_version,
@@ -58474,7 +58852,7 @@ fn writeMetadataIncarnationRecordTxn(
     pos += metadata_incarnation_extension_magic.len;
     const has_topology_floor = record.relational_topology_protocol_activated_version != 0;
     const has_reader_floor = record.statement_frontier or record.schema_reader_floor.active();
-    std.mem.writeInt(u16, encoded[pos..][0..@sizeOf(u16)], if (record.statement_timeline) metadata_incarnation_extension_timeline_version else if (record.statement_frontier) metadata_incarnation_extension_frontier_version else if (has_reader_floor) metadata_incarnation_extension_schema_reader_version else if (has_topology_floor) metadata_incarnation_extension_relational_topology_version else metadata_incarnation_extension_version, .little);
+    std.mem.writeInt(u16, encoded[pos..][0..@sizeOf(u16)], if (record.statement_split) metadata_incarnation_extension_split_version else if (record.statement_timeline) metadata_incarnation_extension_timeline_version else if (record.statement_frontier) metadata_incarnation_extension_frontier_version else if (has_reader_floor) metadata_incarnation_extension_schema_reader_version else if (has_topology_floor) metadata_incarnation_extension_relational_topology_version else metadata_incarnation_extension_version, .little);
     pos += @sizeOf(u16);
     std.mem.writeInt(u16, encoded[pos..][0..@sizeOf(u16)], record.runtime_status_record_version, .little);
     pos += @sizeOf(u16);
@@ -58495,6 +58873,7 @@ fn writeMetadataIncarnationRecordTxn(
         std.mem.writeInt(u32, encoded[pos..][0..4], record.schema_reader_floor.encoding_version, .little);
         pos += 4;
     }
+    if (record.statement_split and !record.statement_timeline) return error.InvalidMetadataIncarnation;
     if (record.statement_timeline and !record.statement_frontier) return error.InvalidMetadataIncarnation;
     if (record.statement_frontier) {
         encoded[pos] = record.decoderFloor();
@@ -58981,6 +59360,7 @@ const TransitionTag = enum(u8) {
     remove_restore_job_if_matches = 53,
     publish_statement_frontier = 116,
     activate_statement_timeline = 118,
+    decide_statement_split = 119,
     prepare_statement_timeline = 117,
     compare_and_set_backup_cohort = 61,
     compare_and_set_online_merge = 62,
@@ -59617,6 +59997,11 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
         .activate_statement_timeline => |bytes| {
             try validateTransitionCommandDataGroupIds(command);
             try out.append(alloc, @backingInt(TransitionTag.activate_statement_timeline));
+            try appendRequiredString(alloc, &out, bytes);
+        },
+        .decide_statement_split => |bytes| {
+            try validateTransitionCommandDataGroupIds(command);
+            try out.append(alloc, @backingInt(TransitionTag.decide_statement_split));
             try appendRequiredString(alloc, &out, bytes);
         },
         .prepare_statement_timeline => |bytes| {
@@ -60388,6 +60773,13 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
             const value = try readRequiredString(alloc, encoded, &pos);
             errdefer alloc.free(value);
             const command: TransitionCommand = .{ .activate_statement_timeline = value };
+            try validateTransitionCommandDataGroupIds(command);
+            break :blk command;
+        },
+        .decide_statement_split => blk: {
+            const value = try readRequiredString(alloc, encoded, &pos);
+            errdefer alloc.free(value);
+            const command: TransitionCommand = .{ .decide_statement_split = value };
             try validateTransitionCommandDataGroupIds(command);
             break :blk command;
         },
@@ -64534,12 +64926,27 @@ fn requireSnapshotAuthority(view: BorrowedTableProjection, authority: ?MetadataI
 fn checkPreparedTimelines(alloc: std.mem.Allocator, group: u64, existing: []const docstore.OwnedKVPair, rows: []const docstore.OwnedKVPair, incoming: *const SnapshotTimelines) !void {
     var buf: [192]u8 = undefined;
     const prefix = try statementActivationPrefix(&buf, group);
+    var decision_buf: [192]u8 = undefined;
+    const decisions = try statementSplitDecisionPrefix(&decision_buf, group);
+    var enrollment_buf: [256]u8 = undefined;
+    const enrollment = try store_root_enrollment.prefix(&enrollment_buf, group);
+    var has_decision = false;
     var pending: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer pending.deinit(alloc);
-    for (rows) |row| if (std.mem.startsWith(u8, row.key, prefix)) {
+    for (rows) |row| {
+        if (std.mem.startsWith(u8, row.key, decisions)) has_decision = true else if (!std.mem.startsWith(u8, row.key, prefix)) continue;
         try pending.put(alloc, row.key, row.value);
+    }
+    if (has_decision) for (rows) |row| {
+        if (std.mem.startsWith(u8, row.key, enrollment)) try pending.put(alloc, row.key, row.value);
     };
     for (existing) |row| {
+        // Restore may neither revoke a committed decision nor substitute
+        // a key to make a different set of signed parents appear valid.
+        if (std.mem.startsWith(u8, row.key, decisions) or (has_decision and std.mem.startsWith(u8, row.key, enrollment))) {
+            if (!std.mem.eql(u8, row.value, pending.get(row.key) orelse return error.InvalidMetadataSnapshot)) return error.InvalidMetadataSnapshot;
+            continue;
+        }
         if (!std.mem.startsWith(u8, row.key, prefix)) continue;
         if (pending.get(row.key)) |next| {
             if (std.mem.eql(u8, row.value, next)) continue;
@@ -64923,6 +65330,33 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: []c
         }
         if (incoming) |out| try out.put(alloc, view.table_id, view.statement_timeline);
     }
+    const ReferenceReader = struct {
+        values: *const std.StringHashMapUnmanaged([]const u8),
+        pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
+            return self.values.get(key) orelse error.NotFound;
+        }
+    };
+    var reference_reader: ReferenceReader = .{ .values = &seen };
+    var decision_key_buf: [192]u8 = undefined;
+    const decision_prefix = try statementSplitDecisionPrefix(&decision_key_buf, group_id);
+    for (rows) |row| {
+        if (!std.mem.startsWith(u8, row.key, decision_prefix)) continue;
+        if (!(authority orelse return error.InvalidMetadataSnapshot).statement_split) return error.InvalidMetadataSnapshot;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const cut = statement_activation.Split.Decision.read(arena.allocator(), row.value) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidMetadataSnapshot,
+        };
+        var expected: [192]u8 = undefined;
+        if (!std.mem.eql(u8, row.key, try statementSplitDecisionKey(&expected, group_id, cut.prior.table))) return error.InvalidMetadataSnapshot;
+        const context = RaftApplyStore.ColdCover{ .alloc = alloc };
+        const checked = RaftApplyStore.verifyFrozenCover(alloc, context, &reference_reader, group_id, cut.prior, cut.split, cut.sequence, cut.proofs, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidMetadataSnapshot,
+        };
+        alloc.free(checked.next.ranges);
+    }
     try validateQuePaxaPlacementSnapshot(alloc, group_id, rows, &seen, cancelled);
     validateSchemaReaderSnapshotCut(alloc, group_id, rows, &seen, cancelled) catch |err| switch (err) {
         error.OutOfMemory, error.SnapshotBuildCancelled => return err,
@@ -64939,13 +65373,6 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: []c
             };
         }
     }
-    const ReferenceReader = struct {
-        values: *const std.StringHashMapUnmanaged([]const u8),
-        pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
-            return self.values.get(key) orelse error.NotFound;
-        }
-    };
-    var reference_reader: ReferenceReader = .{ .values = &seen };
     for (rows) |row| {
         if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
         if (try graphPolicyAddress(row.key)) |address| {
@@ -68054,6 +68481,16 @@ pub fn mergeTransitionPrefixForGroup(buf: []u8, group_id: u64) ![]const u8 {
 }
 
 const StatementActivationReceipt = statement_activation.Receipt;
+
+fn statementSplitDecisionPrefix(buf: []u8, group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:statement_split:{d}:", .{group});
+}
+
+fn statementSplitDecisionKey(buf: []u8, group: u64, table: u64) ![]const u8 {
+    const base = try statementSplitDecisionPrefix(buf, group);
+    const suffix = try std.fmt.bufPrint(buf[base.len..], "{d}", .{table});
+    return buf[0 .. base.len + suffix.len];
+}
 
 fn statementActivationPrefix(buf: []u8, group: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:statement_activation:{d}:", .{group});
