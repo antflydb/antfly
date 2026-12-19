@@ -127,12 +127,12 @@ def measure(
                 raise RuntimeError(
                     f"endpoint {index} failed ungranted probe with status {response.status_code}"
                 )
-        elif response.status_code != 200 or response.json().get(
-            "rows"
-        ) != expected_rows(tenant, rows_per_tenant):
+        elif response.status_code != 200:
             raise RuntimeError(
-                f"endpoint {index} returned incorrect rows for {tenant} with status {response.status_code}"
+                f"endpoint {index} failed read for {tenant} with status {response.status_code}"
             )
+        elif response.json().get("rows") != expected_rows(tenant, rows_per_tenant):
+            raise RuntimeError(f"endpoint {index} returned incorrect rows for {tenant}")
         return 1000 * (time.monotonic() - start), retries
 
     report = []
