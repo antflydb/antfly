@@ -164929,7 +164929,15 @@ test "source vector checkpoint serves filtered dense reads and retries snapshot 
     const alloc = std.testing.allocator;
     var tmp = try TestDirectory.init("source-checkpoint-serving");
     defer tmp.cleanup();
+    // Exercise snapshot replacement independent of the build volume's
+    // free-space floor. The capacity-source test covers a denied reservation.
+    var capacity: u8 = 0;
     var db = try DB.open(alloc, std.mem.span(tmp.path().ptr), .{
+        .capacity_source = .{ .ptr = &capacity, .domain_id = 71, .observe = struct {
+            fn observe(_: *anyopaque) !resource_manager_mod.CapacityObservation {
+                return .{ .available_bytes = 64 << 30, .capacity_bytes = 128 << 30 };
+            }
+        }.observe },
         .table_storage = .{ .dense_embeddings = .vector_store },
         .start_index_workers = false,
         .start_optional_runtimes = false,
@@ -164988,6 +164996,13 @@ test "source vector checkpoint serves filtered dense reads and retries snapshot 
     try store.vtable.prepare(store.ptr, &.{.{ .reference = try PayloadReference.forArtifact("before-refresh", value), .artifact = value }});
     source.requestConsolidation();
     const before = source.currentGeneration();
+    // The stage probe just ran a foreground query. End the quiet windows
+    // explicitly so the maintenance turn reaches the activation fence even
+    // on a fast machine. Active sessions would still defer consolidation.
+    const manager = db.owned_resource_manager.?;
+    manager.foreground_query_quiet_until_ns.store(0, .release);
+    manager.foreground_write_quiet_until_ns.store(0, .release);
+    try std.testing.expect(!manager.shouldDeferOptionalMaintenanceForForegroundTraffic());
     db.async_context.portable_runtime_activation_pending.store(true, .release);
     defer db.async_context.portable_runtime_activation_pending.store(false, .release);
     try std.testing.expectError(error.PortableRuntimeActivationPending, db.runSourceVectorConsolidation());

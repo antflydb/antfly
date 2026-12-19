@@ -5180,6 +5180,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "resource manager capacity source is immutable after composition",
         "capacity percentage safety floor is capped on large volumes",
         "capacity reservation revalidation fails closed when available space falls",
+        "resource manager quiet deadlines follow the supplied awake clock",
         "resource manager background deferral follows slice policy",
         "budgeted allocator admits before allocation and releases exact live bytes",
         "budgeted allocator reclamation is opt in and retries without raising limits",
@@ -6700,7 +6701,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "transaction recovery executes production pass on borrowed VoprIo",
         "background maintenance services lifecycle runs on borrowed VoprIo",
         "generation publication replays durable identities on borrowed VoprIo",
-        "graph ownership cleanup runs on borrowed VoprIo before replicated merge",
         "db replay truncation waits for repair pins through borrowed VoprIo",
         "db apply fences wait through their borrowed runtime",
         "apply rw lock VOPR",
@@ -6721,11 +6721,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         // reachable; runtime filtering executes only the selected tests.
         .filters = compileFiltersWithAnchors(b, &.{ "api module compiles", "metadata module compiles" }, vopr_runtime_adapter_selected_filters),
     });
-    const run_vopr_runtime_adapter_tests = addFilteredTestRunArtifactWithRuntimeFilters(b, vopr_runtime_adapter_tests, vopr_runtime_adapter_selected_filters);
+    const run_vopr_runtime_adapter_tests = b.step("vopr-owner-adapters-test", "Run deterministic runtime adapters across embedded and server owners");
     const vopr_runtime_adapter_test_step = b.step("vopr-runtime-test", "Run Antfly background-service adapters on the deterministic VOPR runtime");
-    vopr_runtime_adapter_test_step.dependOn(&run_vopr_runtime_adapter_tests.step);
+    vopr_runtime_adapter_test_step.dependOn(run_vopr_runtime_adapter_tests);
     vopr_runtime_adapter_test_step.dependOn(&run_data_runtime_vopr_tests.step);
-    derived_workflow_vopr_test_step.dependOn(&run_vopr_runtime_adapter_tests.step);
+    derived_workflow_vopr_test_step.dependOn(run_vopr_runtime_adapter_tests);
 
     b.step("vopr-build", "Install the VOPR campaign and replay executable").dependOn(&b.addInstallArtifact(vopr_cli, .{}).step);
 
@@ -6847,7 +6847,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     vopr_test_step.dependOn(&run_derived_workflow_vopr_tests.step);
     vopr_test_step.dependOn(&run_backup_restore_vopr_tests.step);
     vopr_test_step.dependOn(&run_clock_fault_vopr_tests.step);
-    vopr_test_step.dependOn(&run_vopr_runtime_adapter_tests.step);
+    vopr_test_step.dependOn(run_vopr_runtime_adapter_tests);
     vopr_test_step.dependOn(&run_lib_metadata_vopr_virtual_smoke_tests.step);
     vopr_test_step.dependOn(&run_lib_metadata_vopr_tests.step);
     vopr_test_step.dependOn(&run_lib_metadata_vopr_data_tests.step);
@@ -7461,6 +7461,20 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .optimize = optimize,
     });
     test_imports.configure(b, server_db_test_mod, true);
+    // Graph ownership cleanup moved to the server integration root. Audit
+    // selections across both owners so this regression stays in the suite.
+    const graph_adapter_filters = &.{"graph ownership cleanup runs on borrowed VoprIo before replicated merge"};
+    const graph_adapter_tests = b.addTest(.{
+        .root_module = server_db_test_mod,
+        // The native macOS Debug integration root peaks at 10.94 GB.
+        .max_rss = @as(usize, if (target.result.os.tag == .macos) 12 else 10) * 1024 * 1024 * 1024,
+        .filters = graph_adapter_filters,
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    @import("../../../build_support/antfly/test_support.zig").addOwnerTestRuns(b, run_vopr_runtime_adapter_tests, &.{
+        .{ .artifact = vopr_runtime_adapter_tests, .filters = vopr_runtime_adapter_filters },
+        .{ .artifact = graph_adapter_tests, .filters = graph_adapter_filters },
+    }, &.{});
     const local_recovery_tests = b.addTest(.{
         .root_module = server_db_test_mod,
         .filters = &.{"local transaction recovery"},

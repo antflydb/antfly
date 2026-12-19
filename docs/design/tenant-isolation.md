@@ -456,12 +456,22 @@ existing deployment default. Use a fresh epoch for signed reissue in
 either recovery mode and keep all other grant writers paused.
 
 The [grant recovery tool](../reference/auth.md#reissuing-current-grants)
-takes independent issuer decisions, collects only version preconditions
-from the destination and verifies the signed list before writing.
-A transaction conditionally updates up to 100 records. A second run can
-confirm identical, newer versions without rewriting them. A 201-record
-CLI test stops the second transaction, resumes with the same signed
-bytes and checks that the first 100 grants keep their versions.
+separates version collection from issuance. The destination supplies
+identities and version preconditions. The issuer independently selects
+the target and allowed identities, exports their complete current grants
+and signs the intersection with the destination versions. Missing
+versions for approved identities abort issuance. Proposal-only identities
+stay denied. The issuer needs no recovery credentials or cluster access.
+
+The destination checks the signed list, pinned key, target and expiry.
+It conditionally writes up to 100 grants per transaction and verifies
+the result. It stops if the local issuer files change during reissue.
+An unchanged list can confirm newer identical records without rewriting
+them. If approvals change, keep readers offline and start with another
+fresh epoch to invalidate any already committed batches. The issuer must
+deliver withdrawals and confirm currency before reopening. A CLI test
+supplied 202 candidates, authorized 201, stopped the second transaction
+and resumed without rewriting the first 100 grants.
 
 The local test matrix covers the portable and native formats with a
 three-shard document table and a single-shard relational table in
@@ -479,7 +489,9 @@ all three ingresses. After stopping again, it moved the newer files aside
 and restored the original generation with a rotated gateway secret.
 An administrator verified that the restored grant was still enabled.
 The old assertion and fresh assertions with archived grants failed on
-every ingress. Only a grant reissued in the new epoch permitted a read.
+every ingress. The version proposal included the withdrawn identity.
+The independent decision list excluded it. Only the approved grant
+reissued in the new epoch permitted a read.
 Replaying the reissue after a later withdrawal failed. This exercises the
 original Raft identities and paths. Coordinated recovery in either format
 and logical tenant snapshots support a fresh cluster.
@@ -756,6 +768,32 @@ physical WAL, general changefeeds, native host programs, agents and MCP.
 These paths can cross tenant boundaries or retain authority beyond an
 individual request. Keep administrative operations on private credentials and listeners.
 
+### Replaying interrupted index operations
+
+The managed readiness VOPR fixture finishes the in-flight step before
+closing its database when a replay stops early. It uses a separate
+event sink and a bounded scheduler loop so cleanup can release a writer
+without adding transitions to the recorded history. A regression test
+records and exactly replays prefixes of 2, 7 and 117 transitions.
+
+Two of 160 earlier index race runs diverged on a one-nanosecond timer
+transition. Optional compaction consults quiet periods after writes,
+queries and derived replay. Host time can expire those periods between
+two scheduler choices. The readiness fixture supplies the VOPR awake
+clock for both creating and checking those deadlines, including after
+reopen. Other owners keep the process monotonic clock. The fixture
+retains one-write flushes and the usual compaction thresholds. The
+18-test index suite passed 240 consecutive runs with this clock.
+
+`resource-budget-test` advances a controlled clock across each deadline.
+`lsm-vopr-test` exercises compaction and crash recovery on the real
+backend. `derived-workflow-vopr-test` includes graph cleanup before
+replicated merge from the server integration module. The vector
+checkpoint regression fixes the available storage and ends its
+foreground quiet period explicitly so consolidation reaches the
+pending activation check before it retries publication. A separate
+capacity test exercises refused reservations.
+
 ### Local measurements
 
 The [tested revision](https://github.com/antflydb/antfly/commit/642c7c438e54b1b01b41d12579ccae47a9cab546)
@@ -997,6 +1035,12 @@ was 39.95 seconds. This fit the local fixture's 45-second budget and
 would exceed the deployment driver's 30-second default. An operator
 should select a budget from the application's service objectives.
 
+A repeat with six clients and four documents per tenant checked all 24
+tenants on each surviving ingress again. The three outages accounted
+for 356 allowed reads paired with 356 denials and 1,424 verified rows.
+The longest gap in this run was 4.49 seconds. The difference between
+runs is a reason to retain the slower sample when evaluating a budget.
+
 A larger local run stopped the elected grant store with 1,000 tenants,
 four documents per tenant and six clients. All three SQL ingresses
 independently served all 1,000 tenants during 68.18 seconds of observed
@@ -1020,9 +1064,19 @@ and explicit load and outage objectives. The driver tracks distinct
 authorized tenants per surviving ingress between confirmed loss samples.
 Each ingress rotates independently through the population. A responding
 listener resets coverage along with the interruption window.
-The operator remains responsible
-for the truth of the placement and fault reports. The local tests use
-synthetic signed records to exercise verification.
+
+For [offline verification](../reference/auth.md#verifying-a-completed-deployment-run),
+the controller binds an immutable revision into both signed records.
+A separate measurement key signs the report. The verifier checks the
+three signatures against two pinned keys, verifies the inventory for
+the measured interval and applies an independent release policy.
+It reconstructs the outage plan and expected reads per ingress, checks
+row counts, survivor gaps and tenant coverage, and recomputes throughput
+and the p99 ratio for other tenants. The reviewer specifies the expected
+deployment, revision, workload, maximum age and service objectives.
+Local tests use synthetic signed records for five hosts. The controller
+remains responsible for actual placement and fault telemetry, and the
+measurement host for the accuracy of its samples.
 
 With a minimum of 60 measured seconds, six local clients completed
 three uniform and skewed rounds across 1,000 tenants with eight documents

@@ -72,7 +72,9 @@ def verify_manifest(raw, signature, public_key):
     return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
 
 
-def prepare(manifest, base, table_id, epoch, *, collect_versions=False):
+def prepare(
+    manifest, base, table_id, epoch, *, collect_versions=False, allow_identities=False
+):
     target = urlsplit(base)
     if (
         not target.hostname
@@ -112,15 +114,19 @@ def prepare(manifest, base, table_id, epoch, *, collect_versions=False):
     if not collect_versions:
         fields.add("version")
     for item in manifest["grants"]:
-        if set(item) != fields:
+        identity_only = allow_identities and set(item) == fields - {"grant"}
+        if not identity_only and set(item) != fields:
             raise ValueError("unexpected grant record")
         key = grant_key(item["tenant"], item["principal"])
         version = item.get("version")
-        grant = item["grant"]
         if key in records or (
             not collect_versions and (not integer(version) or not version)
         ):
             raise ValueError("duplicate identity or missing version")
+        if identity_only:
+            records[key] = (version, None)
+            continue
+        grant = item["grant"]
         if not isinstance(grant, dict) or (
             grant.get("enabled") is not True
             or "grant_epoch" in grant
@@ -159,7 +165,9 @@ def require_table(session, endpoint, table_id):
 
 def collect(session, manifest, base, table_id, epoch):
     """Only add conditional versions. The issuer supplies the complete allowlist."""
-    keys = prepare(manifest, base, table_id, epoch, collect_versions=True)
+    keys = prepare(
+        manifest, base, table_id, epoch, collect_versions=True, allow_identities=True
+    )
     endpoint = f"{base}/tables/{TABLE}"
     require_table(session, endpoint, table_id)
     grants = []
@@ -172,7 +180,48 @@ def collect(session, manifest, base, table_id, epoch):
     return {**manifest, "grants": grants}
 
 
-def reissue(session, manifest, base, table_id, epoch):
+def issue(proposal, decisions, base, table_id, epoch):
+    """The target supplies only concurrency preconditions, never permissions."""
+    if not epoch:
+        raise ValueError("expected a fresh grant epoch")
+    versions = prepare(proposal, base, table_id, epoch, allow_identities=True)
+    allowed = prepare(decisions, base, table_id, epoch, collect_versions=True)
+    if allowed.keys() - versions.keys():
+        raise ValueError("missing destination version for a current grant")
+    result = []
+    for record, key in zip(decisions["grants"], allowed, strict=True):
+        result.append({**record, "version": versions[key][0]})
+    return {
+        **decisions,
+        "expires": min(proposal["expires"], decisions["expires"]),
+        "grants": result,
+    }
+
+
+def write_private(path, data):
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "wb") as output:
+        output.write(data)
+
+
+def sign_decisions(proposal, decisions, key_path, output, target):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+    def read(path):
+        return json.loads(path.read_bytes(), object_pairs_hook=unique_object)
+
+    manifest = issue(read(proposal), read(decisions), *target)
+    key = load_pem_private_key(key_path.read_bytes(), password=None)
+    if not isinstance(key, Ed25519PrivateKey):
+        raise TypeError("expected an Ed25519 signing key")
+    raw = json.dumps(manifest, allow_nan=False, indent=2).encode()
+    signature = key.sign(raw)
+    write_private(output, raw)
+    write_private(Path(str(output) + ".sig"), signature)
+
+
+def reissue(session, manifest, base, table_id, epoch, *, check_current=None):
     # Validate the complete input before the first request. Never derive
     # enabled flags, revision, publication or ACLs from the recovered bytes.
     records = prepare(manifest, base, table_id, epoch)
@@ -201,6 +250,8 @@ def reissue(session, manifest, base, table_id, epoch):
                 reads.append({"table": TABLE, "key": key, "version": str(version)})
         if not inserts:
             continue
+        if check_current:
+            check_current()
         check_expiry(manifest["expires"])
         result = session.post(
             base + "/transactions/commit",
@@ -219,6 +270,10 @@ def reissue(session, manifest, base, table_id, epoch):
         for key in inserts:
             if pending(key, *records[key]):
                 raise RuntimeError("unconfirmed grant version")
+    require_table(session, endpoint, table_id)
+    if check_current:
+        check_current()
+    check_expiry(manifest["expires"])
     return len(keys)
 
 
@@ -235,12 +290,40 @@ def main():
     )
     parser.add_argument("--issuer-key", type=Path)
     parser.add_argument("--signature", type=Path)
-    parser.add_argument("--user", required=True)
+    parser.add_argument(
+        "--issue",
+        type=Path,
+        metavar="OUTPUT",
+        help="on the issuer, sign current decisions with destination version preconditions",
+    )
+    parser.add_argument("--decisions", type=Path)
+    parser.add_argument("--signing-key", type=Path)
+    parser.add_argument("--user")
     parser.add_argument("manifest", type=Path)
     args = parser.parse_args()
     if args.grant_epoch <= 0:
         parser.error("supply a fresh positive grant epoch for this recovery")
     target = args.api_root, args.table_id, args.grant_epoch
+    if args.issue:
+        if (
+            not args.decisions
+            or not args.signing_key
+            or args.collect_versions
+            or args.user
+            or args.issuer_key
+            or args.signature
+        ):
+            parser.error(
+                "issuance requires only the proposal, target, decisions and signing key"
+            )
+        sign_decisions(
+            args.manifest, args.decisions, args.signing_key, args.issue, target
+        )
+        return
+    if args.signing_key or args.decisions or not args.user:
+        parser.error(
+            "destination commands require --user and cannot accept a signing key or decisions"
+        )
     with requests.Session() as session:
         session.auth = (args.user, os.environ["ANTFLY_RECOVERY_PASSWORD"])
         if args.collect_versions:
@@ -251,20 +334,28 @@ def main():
             )
             doc = collect(session, source, *target)
             raw = json.dumps(doc, allow_nan=False, indent=2).encode()
-            fd = os.open(
-                args.collect_versions, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
-            )
-            with os.fdopen(fd, "wb") as output:
-                output.write(raw)
+            write_private(args.collect_versions, raw)
             return
         if not args.signature or not args.issuer_key:
             parser.error("reissue requires the issuer key and signature")
-        manifest = verify_manifest(
-            args.manifest.read_bytes(),
-            args.signature.read_bytes(),
-            args.issuer_key.read_bytes(),
-        )
-        count = reissue(session, manifest, *target)
+        raw = args.manifest.read_bytes()
+        signature = args.signature.read_bytes()
+        public = args.issuer_key.read_bytes()
+        manifest = verify_manifest(raw, signature, public)
+
+        def current():
+            # A replacement or withdrawal in the live issuer feed must stop
+            # this run, including a change during the final readback.
+            if (
+                args.signature.read_bytes() != signature
+                or args.manifest.read_bytes() != raw
+                or args.issuer_key.read_bytes() != public
+            ):
+                raise RuntimeError(
+                    "issuer records changed, keep the destination closed"
+                )
+
+        count = reissue(session, manifest, *target, check_current=current)
     print(f"Confirmed {count} grants")
 
 

@@ -701,6 +701,11 @@ def main():
         type=Path,
         help="create a JSON report after all requested checks pass",
     )
+    parser.add_argument(
+        "--report-signing-key",
+        type=Path,
+        help="sign the completed deployment report with the measurement host's Ed25519 key",
+    )
     parser.add_argument("--min-offline-seconds", type=float, default=5)
     parser.add_argument("--outage-timeout-seconds", type=float, default=300)
     parser.add_argument("--max-peer-gap-seconds", type=float, default=30)
@@ -742,6 +747,9 @@ def main():
     if args.report and args.report.exists():
         parser.error("report destination already exists")
     controller = None
+    signer = None
+    if args.report_signing_key and not args.qualify_deployment:
+        parser.error("report signing requires deployment qualification")
     targets = []
     placement = {"source": "unverified"}
     try:
@@ -767,6 +775,18 @@ def main():
                     "deployment qualification requires placement, host events, a report, positive duration and all load and outage objectives"
                 )
             controller = ControllerRecords(args.qualify_deployment, args.placement)
+            if args.report_signing_key:
+                from tenant_evidence import load_signer
+
+                if not controller.challenge.get("revision"):
+                    parser.error(
+                        "signed reports require the deployed revision in the signed placement"
+                    )
+                if Path(str(args.report) + ".sig").exists():
+                    parser.error("report signature already exists")
+                signer = load_signer(args.report_signing_key)
+                if signer.public_key() == controller.key:
+                    parser.error("use separate measurement and controller keys")
             inventory = controller.inventory
         elif args.placement:
             inventory = json.loads(args.placement.read_text())
@@ -805,6 +825,7 @@ def main():
         (2 if controller else 1) <= args.min_outage_tenants_per_ingress <= args.tenants
     ):
         parser.error("invalid outage tenant coverage for this workload")
+    started_unix = time.time()
     print("tenant_placement", json.dumps(placement), flush=True)
     if controller:
         print(
@@ -877,6 +898,9 @@ def main():
     if args.report:
         payload = json.dumps(
             {
+                "kind": "antfly-tenant-qualification-v1",
+                "started_unix": started_unix,
+                "finished_unix": time.time(),
                 "endpoints": args.endpoints,
                 "placement": placement,
                 "outages": observations,
@@ -891,8 +915,12 @@ def main():
             indent=2,
             allow_nan=False,
         )
-        with args.report.open("x") as output:
-            output.write(payload + "\n")
+        raw = (payload + "\n").encode()
+        with args.report.open("xb") as output:
+            output.write(raw)
+        if signer:
+            with Path(str(args.report) + ".sig").open("xb") as signature:
+                signature.write(signer.sign(raw))
 
 
 if __name__ == "__main__":

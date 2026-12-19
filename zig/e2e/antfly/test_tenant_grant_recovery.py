@@ -112,7 +112,18 @@ def test_signed_command_resumes_only_uncommitted_batches(tmp_path, monkeypatch, 
     source = json.loads(json.dumps(data))
     for grant in source["grants"]:
         del grant["version"]
+    (tmp_path / "decisions.json").write_text(json.dumps(source))
+    for item in source["grants"]:
+        del item["grant"]
+    source["grants"].append({"tenant": "withdrawn", "principal": template["principal"]})
     (tmp_path / "candidates.json").write_text(json.dumps(source))
+    (tmp_path / "signing.pem").write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
     (tmp_path / "issuer.pem").write_bytes(
         key.public_key().public_bytes(
             serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
@@ -136,7 +147,7 @@ def test_signed_command_resumes_only_uncommitted_batches(tmp_path, monkeypatch, 
             "--issuer-key",
             "issuer.pem",
             "--signature",
-            "list.sig",
+            "list.json.sig",
             "list.json",
         ],
     )
@@ -178,18 +189,37 @@ def test_signed_command_resumes_only_uncommitted_batches(tmp_path, monkeypatch, 
         [
             *apply_argv[: apply_argv.index("--issuer-key")],
             "--collect-versions",
-            "list.json",
+            "proposal.json",
             "candidates.json",
         ],
     )
     recovery.main()
     assert not batches
-    raw = (tmp_path / "list.json").read_bytes()
-    assert json.loads(raw) == data
-    assert (tmp_path / "list.json").stat().st_mode & 0o077 == 0
+    proposal = json.loads((tmp_path / "proposal.json").read_bytes())
+    assert len(proposal["grants"]) == 202
+    assert all("grant" not in item for item in proposal["grants"])
     with pytest.raises(FileExistsError):
         recovery.main()
-    (tmp_path / "list.sig").write_bytes(key.sign(raw))
+    with monkeypatch.context() as issuer:
+        issuer.delenv("ANTFLY_RECOVERY_PASSWORD")
+        issuer.setattr(
+            sys,
+            "argv",
+            [
+                *apply_argv[: apply_argv.index("--user")],
+                "--issue",
+                "list.json",
+                "--signing-key",
+                "signing.pem",
+                "--decisions",
+                "decisions.json",
+                "proposal.json",
+            ],
+        )
+        recovery.main()
+        assert json.loads((tmp_path / "list.json").read_bytes()) == data
+        for name in ("list.json", "list.json.sig", "proposal.json"):
+            assert (tmp_path / name).stat().st_mode & 0o077 == 0
     monkeypatch.setattr(sys, "argv", apply_argv)
     with pytest.raises(RuntimeError, match="409"):
         recovery.main()
@@ -197,3 +227,55 @@ def test_signed_command_resumes_only_uncommitted_batches(tmp_path, monkeypatch, 
     recovery.main()
     assert len(committed) == 201 and batches == [100, 100, 100, 1]
     assert capsys.readouterr().out == "Confirmed 201 grants\n"
+
+    signature = tmp_path / "list.json.sig"
+    original = signature.read_bytes()
+
+    def replace_while_reading(*args, **opts):
+        signature.write_bytes(b"withdrawn")
+        return read(*args, **opts)
+
+    # An idempotent retry still checks the issuer after the last read.
+    with monkeypatch.context() as retry:
+        retry.setattr(recovery.requests.Session, "get", replace_while_reading)
+        with pytest.raises(RuntimeError, match="issuer records changed"):
+            recovery.main()
+
+    # Publication of a replacement during batch one must prevent batch two.
+    signature.write_bytes(original)
+    committed.clear()
+    batches.clear()
+
+    def withdraw_after_commit(*args, **opts):
+        result = commit(*args, **opts)
+        signature.write_bytes(b"withdrawn")
+        return result
+
+    monkeypatch.setattr(recovery.requests.Session, "post", withdraw_after_commit)
+    with pytest.raises(RuntimeError, match="issuer records changed"):
+        recovery.main()
+    assert batches == [100] and len(committed) == 100
+
+
+def test_issuer_uses_only_current_decisions():
+    proposed = manifest()
+    approved = manifest()
+    approved["expires"] = proposed["expires"] + 60
+    del approved["grants"][0]["version"]
+    proposed["grants"][0]["grant"]["replicate"] = True
+    issued = recovery.issue(proposed, approved, BASE, 37, 91)
+    assert "replicate" not in issued["grants"][0]["grant"]
+    assert issued["expires"] == proposed["expires"]
+    proposed["grants"] = []
+    with pytest.raises(ValueError, match="missing destination"):
+        recovery.issue(proposed, approved, BASE, 37, 91)
+    with pytest.raises(ValueError, match="target"):
+        recovery.issue(proposed, approved, BASE, 37, 92)
+
+
+def test_issuer_can_withdraw_every_candidate():
+    proposed = manifest()
+    decisions = {**proposed, "grants": []}
+    issued = recovery.issue(proposed, decisions, BASE, 37, 91)
+    assert issued["grants"] == []
+    assert recovery.prepare(issued, BASE, 37, 91) == {}

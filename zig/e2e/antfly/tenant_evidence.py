@@ -26,7 +26,7 @@ from pathlib import Path
 def _unique_object(pairs):
     obj = dict(pairs)
     if len(obj) != len(pairs):
-        raise ValueError("duplicate field in controller record")
+        raise ValueError("duplicate field in JSON record")
     return obj
 
 
@@ -36,27 +36,57 @@ def _timestamp(value):
     return value
 
 
+def read_key(key_path):
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        from cryptography.hazmat.primitives.serialization import load_pem_public_key
+    except ImportError as error:
+        raise ValueError(
+            "use uv run --with cryptography to verify signed records"
+        ) from error
+
+    key = load_pem_public_key(key_path.read_bytes())
+    if not isinstance(key, Ed25519PublicKey):
+        raise TypeError("expected an Ed25519 public key")
+    return key
+
+
+def signed_record(key, path, kind):
+    from cryptography.exceptions import InvalidSignature
+
+    data = path.read_bytes()
+    try:
+        key.verify(Path(str(path) + ".sig").read_bytes(), data)
+    except InvalidSignature as error:
+        raise ValueError(f"signature rejected for {path}") from error
+    record = json.loads(data, object_pairs_hook=_unique_object)
+    if not isinstance(record, dict) or record.get("kind") != kind:
+        raise ValueError(f"expected {kind} record")
+    return record, hashlib.sha256(data).hexdigest()
+
+
+def load_signer(path):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+    key = load_pem_private_key(path.read_bytes(), password=None)
+    if not isinstance(key, Ed25519PrivateKey):
+        raise TypeError("expected an Ed25519 measurement key")
+    return key
+
+
 class ControllerRecords:
     """Use a pinned verification key. The controller keeps its own signing key."""
 
-    def __init__(self, key_path, placement_path):
-        try:
-            from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-                Ed25519PublicKey,
-            )
-            from cryptography.hazmat.primitives.serialization import load_pem_public_key
-        except ImportError as error:
-            raise ValueError(
-                "use uv run --with cryptography to verify operator records"
-            ) from error
-
-        self.key = load_pem_public_key(key_path.read_bytes())
-        if not isinstance(self.key, Ed25519PublicKey):
-            raise TypeError("expected an Ed25519 public key")
-        placement, digest = self._read(placement_path, "antfly-tenant-placement-v1")
+    def __init__(self, key_path, placement_path, *, recorded=None):
+        self.key = read_key(key_path)
+        placement, digest = signed_record(
+            self.key, placement_path, "antfly-tenant-placement-v1"
+        )
         deployment = placement.get("deployment")
         if not isinstance(deployment, str) or not deployment.strip():
             raise ValueError("missing deployment ID")
+        self.recorded = recorded
         self.inventory = placement.get("inventory")
         self.start = _timestamp(placement.get("valid_from_unix"))
         self.end = _timestamp(placement.get("valid_until_unix"))
@@ -64,30 +94,31 @@ class ControllerRecords:
         self.challenge = {
             "deployment": deployment,
             "placement_sha256": digest,
-            "run_id": secrets.token_hex(16),
+            "run_id": recorded["run_id"] if recorded else secrets.token_hex(16),
         }
-
-    def _read(self, path, kind):
-        from cryptography.exceptions import InvalidSignature
-
-        data = path.read_bytes()
-        try:
-            self.key.verify(Path(str(path) + ".sig").read_bytes(), data)
-        except InvalidSignature as error:
-            raise ValueError(f"controller signature rejected for {path}") from error
-        record = json.loads(data, object_pairs_hook=_unique_object)
-        if not isinstance(record, dict) or record.get("kind") != kind:
-            raise ValueError(f"expected {kind} controller record")
-        return record, hashlib.sha256(data).hexdigest()
+        if "revision" in placement:
+            revision = placement["revision"]
+            if not isinstance(revision, str) or not revision.strip():
+                raise ValueError("empty candidate revision")
+            self.challenge["revision"] = revision
 
     def check_validity(self):
-        if not self.start <= time.time() < self.end:
+        if self.recorded:
+            valid = (
+                self.start
+                <= _timestamp(self.recorded["started_unix"])
+                < _timestamp(self.recorded["finished_unix"])
+                < self.end
+            )
+        else:
+            valid = self.start <= time.time() < self.end
+        if not valid:
             raise ValueError("placement outside its validity window")
 
     def verify_outages(self, path, observations):
         from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-        record, digest = self._read(path, "antfly-tenant-outages-v1")
+        record, digest = signed_record(self.key, path, "antfly-tenant-outages-v1")
         self.check_validity()
         if any(record.get(k) != v for k, v in self.challenge.items()):
             raise ValueError(
@@ -135,7 +166,11 @@ class ControllerRecords:
                     "host event must cover observed loss within the recovery window"
                 )
             previous = result["recovered_unix"]
-            result["operator_event_id"] = event["event_id"]
+            if self.recorded:
+                if result.get("operator_event_id") != event["event_id"]:
+                    raise ValueError("host event ID does not match signed measurement")
+            else:
+                result["operator_event_id"] = event["event_id"]
         return {
             **self.challenge,
             "events_sha256": digest,

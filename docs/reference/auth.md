@@ -910,21 +910,38 @@ versions and epochs. The tool adds `grant_epoch` to each grant.
 }
 ```
 
-From the repository root, supply the operator password through
-`ANTFLY_RECOVERY_PASSWORD`. To collect the stored versions in bulk,
-start with the same manifest without the `version` members. This
-read-only command creates a new private file for the issuer to review.
-It never enumerates grants or copies grant values from the backup.
+On the private recovery host, supply the operator password through
+`ANTFLY_RECOVERY_PASSWORD`. Use the envelope above for `candidates.json`
+and include only `tenant` and `principal` in each entry. List existing
+identities whose versions the issuer may need, including any whose
+current permissions are unknown. The read-only command below collects
+stored versions in a new private file. Run it from the repository root.
 
 ```sh
 uv run zig/scripts/tenant_grant_recovery.py candidates.json \
   --api-root https://recovery.example.com/db/v1 --user admin \
-  --table-id 37 --grant-epoch 91 --collect-versions current.json
+  --table-id 37 --grant-epoch 91 --collect-versions proposal.json
 ```
 
-Verify the completed list against current decisions at the issuer and
-sign those exact bytes. To apply it, use a trusted API root, the issuer's
-PEM public key and the raw detached signature.
+Transfer `proposal.json` to the issuer. There, export `decisions.json`
+from the current authority using the same envelope. Each entry must
+contain `tenant`, `principal` and the full current `grant` without
+`grant_epoch`. Omit revoked identities and include any contribution
+withdrawals in continuing grants. Supply the target URL, ID and epoch
+independently. Keep the Ed25519 private key on the issuer.
+
+```sh
+uv run zig/scripts/tenant_grant_recovery.py proposal.json \
+  --api-root https://recovery.example.com/db/v1 --table-id 37 --grant-epoch 91 \
+  --issue current.json --decisions decisions.json --signing-key issuer-private.pem
+```
+
+Issuance runs offline with an unencrypted PEM key. It takes versions
+only from the proposal, grants only from the decisions and the earlier
+of the two expirations. An approved identity without a version stops
+issuance. The command creates `current.json` and `current.json.sig`.
+Transfer both to the recovery host. Apply with the independently pinned
+issuer public key and the raw detached signature.
 
 ```sh
 uv run zig/scripts/tenant_grant_recovery.py current.json \
@@ -933,16 +950,20 @@ uv run zig/scripts/tenant_grant_recovery.py current.json \
   --issuer-key issuer.pem --signature current.json.sig
 ```
 
-The tool checks the signature, target and expiry, then conditionally
-replaces at most 100 existing grants per transaction. It checks each
-version and verifies the stored result. A failed run may have committed
-earlier batches. Retry the same valid list to acknowledge identical
-newer records. A changed record requires a fresh issuer decision. An
-omission leaves the stored row unchanged. Under the fresh epoch, archived
-rows stay denied. A later withdrawal of an already reissued grant needs
-an explicit revocation. Keep the issuer current throughout the operation
-and check for changes before reopening. Provision brand-new grants
-through the normal issuer path.
+The command verifies the signature, target and expiry and conditionally
+replaces up to 100 grants per transaction. It verifies the stored result
+and checks for changed manifest, signature or public key files before
+each write and after the last readback. It cannot observe changes that
+the issuer has yet to deliver. Confirm that the decisions are still
+current before reopening ingress.
+
+A failed run can leave committed batches. Keep clients and other writers
+stopped. Retry an unchanged, valid list to confirm identical newer records.
+If approvals have changed, select another fresh epoch and repeat collection
+and issuance. Omitting an identity leaves the stored row unchanged, so an
+earlier batch in the same epoch could otherwise keep that grant active.
+After reopening, revoke later withdrawals explicitly. Provision new
+identities through the normal issuer path.
 
 ### Running a native transform in a worker
 
@@ -2047,7 +2068,11 @@ controller's Ed25519 public key over a trusted channel. The private key
 stays with the controller. Sign the exact bytes of each JSON file and
 place the raw 64-byte detached signature beside it, for example
 `inventory.json.sig` and `events.json.sig`. Keep the signed files with
-the report. The report itself is local driver output. From `zig/`, run
+the report. For an independently verifiable report, also include
+`revision` in the signed inventory envelope. Use the deployed commit or
+immutable build digest. Supply `--report-signing-key` as shown below with
+a separate Ed25519 private key on the measurement host. Omit this option
+for unsigned local output. From `zig/`, run
 `uv run --project e2e/antfly --with cryptography pytest -q e2e/antfly/test_tenant_capacity.py`
 to exercise the verifier with synthetic records without contacting a cluster.
 
@@ -2069,6 +2094,7 @@ uv run --project e2e/antfly --with cryptography python e2e/antfly/tenant_capacit
   --endpoint https://node3.example.com/db/v1 \
   --qualify-deployment controller.pem --placement inventory.json \
   --host-events events.json --report result.json \
+  --report-signing-key measurement-private.pem \
   --tenants 10000 --rows-per-tenant 8 --clients 6 --duration-seconds 600 \
   --min-qps 75 --max-p99-ms 250 --max-retries 0 \
   --max-other-p99-ratio 1.25 --min-outage-pairs-per-second 5 \
@@ -2076,11 +2102,12 @@ uv run --project e2e/antfly --with cryptography python e2e/antfly/tenant_capacit
 ```
 
 The driver prints `tenant_controller_challenge` with a fresh `run_id`,
-the `deployment` and the lowercase hexadecimal `placement_sha256` of
-the signed inventory file. For each `tenant_outage_target`, wait for
+the `deployment`, the lowercase hexadecimal `placement_sha256` of
+the signed inventory file and its `revision` when supplied.
+For each `tenant_outage_target`, wait for
 `tenant_outage_ready` before the outage and `tenant_outage_confirmed`
 before recovery. Have the independent controller publish a signed
-object with `"kind": "antfly-tenant-outages-v1"`, all three challenge
+object with `"kind": "antfly-tenant-outages-v1"`, all challenge
 fields and the event array above under `events` before load testing
 finishes. Each event needs a unique ID and host. The controller's
 downtime must cover the full observed loss interval and fall between
@@ -2088,6 +2115,54 @@ the ready and recovered samples. Synchronize clocks before testing.
 The driver records SHA-256 digests of both signed files and of the
 raw public key. Signatures identify the controller's assertions. They
 cannot establish that its inventory or host telemetry is accurate.
+
+##### Verifying a completed deployment run
+
+The measurement host signs the completed report with its own unencrypted
+PEM key and writes `result.json.sig`. Keep the three JSON files and their
+detached signatures together. Pin the two public keys independently and
+choose a release policy before testing. For example, save the following
+as `release.json` after replacing the deployment, revision and objectives.
+
+```json
+{
+  "deployment": "staging",
+  "revision": "replace-with-the-deployed-build-digest",
+  "max_age_seconds": 86400,
+  "rounds": 1,
+  "duration_seconds": 600,
+  "tenants": 10000,
+  "rows_per_tenant": 8,
+  "clients": 6,
+  "min_qps": 75,
+  "max_p99_ms": 250,
+  "max_retries": 0,
+  "max_other_p99_ratio": 1.25,
+  "min_offline_seconds": 5,
+  "max_peer_gap_seconds": 30,
+  "min_outage_pairs_per_second": 5,
+  "min_outage_tenants_per_ingress": 100
+}
+```
+
+From `zig/`, verify the run offline.
+
+```sh
+uv run --project e2e/antfly --with cryptography python e2e/antfly/tenant_qualification.py \
+  --report result.json --measurement-key measurement.pem \
+  --controller-key controller.pem --placement inventory.json \
+  --host-events events.json --policy release.json
+```
+
+The verifier matches the exact deployment, revision, clients, tenants
+and rows per tenant. Rounds and total load duration are minima. The
+inventory must have been valid throughout the run. The report must be
+within the policy's age limit at verification time. The verifier checks
+every host, the surviving ingresses, paired uniform and skewed loads,
+latency and retry limits using the trusted policy. Success prints the
+run ID and report digest for the release record. A failed check exits
+with a nonzero status. Keep the policy and pinned keys separate from
+the evidence submitted for review.
 
 #### Checking deployed search endpoints
 

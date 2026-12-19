@@ -81,6 +81,46 @@ def test_capacity_counts_snapshot_restarts(monkeypatch):
     assert [p["reads"] for p in report] == [3, 6]
 
 
+def test_offline_check_matches_rotating_load_driver(monkeypatch):
+    from itertools import count
+    from types import SimpleNamespace
+
+    from tenant_qualification import verify_passes
+
+    def post(session, url, *, headers, **kwargs):
+        tenant = headers["tenant"]
+        denied = tenant == "ungranted"
+        return SimpleNamespace(
+            status_code=403 if denied else 200,
+            json=lambda: {} if denied else {"rows": runner.expected_rows(tenant, 4)},
+        )
+
+    ticks = count()
+    monkeypatch.setattr(requests.Session, "post", post)
+    monkeypatch.setattr(
+        runner, "time", SimpleNamespace(monotonic=lambda: next(ticks) / 1000)
+    )
+    passes = runner.measure(
+        ROOTS, 11, 5, lambda tenant: {"tenant": tenant}, rounds=3, rows_per_tenant=4
+    )
+    policy = {
+        "rounds": 3,
+        "tenants": 11,
+        "rows_per_tenant": 4,
+        "clients": 5,
+        "duration_seconds": 0.01,
+        "min_qps": 1,
+        "max_retries": 0,
+        "max_p99_ms": 1000,
+        "max_other_p99_ratio": 100,
+    }
+    measured = verify_passes(json.loads(json.dumps(passes)), policy, len(ROOTS))
+    assert measured == sum(p["elapsed"] for p in passes)
+    passes[-1]["per_endpoint"] = passes[1]["per_endpoint"]
+    with pytest.raises(ValueError, match="ingress"):
+        verify_passes(passes, policy, len(ROOTS))
+
+
 def test_complete_outage_plan():
     _, plan = runner.outage_plan(ROOTS, INVENTORY, [], [], complete=True)
     assert [h for h, _, _ in plan] == list("abcde")
@@ -262,7 +302,30 @@ def test_signed_records_require_current_run_and_placement(controller):
 
 
 def test_deployment_gate(controller, tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from tenant_qualification import main as check_release
+    from tenant_qualification import verify
+
     public, placement, events, sign = controller
+    sign(placement, {**json.loads(placement.read_bytes()), "revision": "rev1"})
+    key = Ed25519PrivateKey.generate()
+    private = tmp_path / "measure.pem"
+    private.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    pinned = tmp_path / "measure-public.pem"
+    pinned.write_bytes(
+        key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    )
     report = tmp_path / "report.json"
     secret = secrets.token_hex(32)
     monkeypatch.setenv("ANTFLY_TENANT_CAPACITY_SECRET", secret)
@@ -276,6 +339,10 @@ def test_deployment_gate(controller, tmp_path, monkeypatch, capsys):
         str(events),
         "--report",
         str(report),
+        "--report-signing-key",
+        str(private),
+        "--tenants",
+        "100",
         "--duration-seconds",
         "1",
         "--min-qps",
@@ -292,12 +359,25 @@ def test_deployment_gate(controller, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", argv)
     seen = []
     start_time = time.time() - 200
+    clock = [start_time]
+    monkeypatch.setattr(runner, "time", SimpleNamespace(time=lambda: clock[0]))
 
     def observe(roots, index, headers, *, data_root, **kwargs):
         assert kwargs["min_tenants_per_ingress"] == 25
         seen.append((index, data_root))
         start = start_time + 20 * len(seen)
+        checks = [0 if i == index else 25 for i in range(3)]
         return {
+            "endpoint": index,
+            "data_root": data_root,
+            "verified_pairs": [n * 2 for n in checks],
+            "clients": 6,
+            "verified_tenants": checks,
+            "verified_rows": sum(checks) * 2,
+            "observed_offline_s": 7,
+            "during_checks": checks,
+            "pairs_per_second": sum(checks) * 2 / 7,
+            "peer_max_probe_gap_s": [1 if n else 0 for n in checks],
             "ready_unix": start,
             "offline_unix": start + 2,
             "confirmed_unix": start + 9,
@@ -326,11 +406,21 @@ def test_deployment_gate(controller, tmp_path, monkeypatch, capsys):
         sign(
             events, {"kind": "antfly-tenant-outages-v1", **challenge, "events": records}
         )
+        clock[0] = time.time() - 10
         return [
             {
                 "round": 0,
                 "hot": hot,
-                "other_p99_ratio": 1.1,
+                "clients": 6,
+                "tenants": 100,
+                "rows_per_tenant": 1,
+                "reads": 200 if hot else 100,
+                "other_reads": 99,
+                "verified_rows": 200 if hot else 100,
+                "elapsed": 8 if hot else 4,
+                "per_endpoint": [66, 68, 66] if hot else [34, 33, 33],
+                "other_p99_ms": 110 if hot else 100,
+                "other_p99_ratio": 1.1 if hot else 1,
                 "qps": 25,
                 "retries": 0,
                 "per_endpoint_p99_ms": [300] * 3,
@@ -365,3 +455,133 @@ def test_deployment_gate(controller, tmp_path, monkeypatch, capsys):
     assert [item["operator_event_id"] for item in result["outages"]] == [
         f"event-{h}" for h in "abcde"
     ]
+
+    policy = {
+        "revision": "rev1",
+        "deployment": "staging",
+        "max_age_seconds": 300,
+        "rounds": 1,
+        "duration_seconds": 10,
+        "clients": 6,
+        "tenants": 100,
+        "rows_per_tenant": 1,
+        "min_qps": 20,
+        "max_p99_ms": 350,
+        "max_retries": 0,
+        "max_other_p99_ratio": 1.2,
+        "min_offline_seconds": 5,
+        "max_peer_gap_seconds": 2,
+        "min_outage_pairs_per_second": 10,
+        "min_outage_tenants_per_ingress": 25,
+    }
+
+    def check(**limits):
+        return verify(report, pinned, public, placement, events, {**policy, **limits})
+
+    assert check()["hosts"] == 5
+    # The inventory has to cover the run. A release reviewer can verify
+    # it later as long as the independent freshness requirement still holds.
+    with monkeypatch.context() as later:
+        later.setattr(
+            "tenant_qualification.time", SimpleNamespace(time=lambda: start_time + 900)
+        )
+        assert check(max_age_seconds=1000)["hosts"] == 5
+        with pytest.raises(ValueError, match="stale"):
+            check()
+    release = tmp_path / "release.json"
+    release.write_text(json.dumps(policy))
+    capsys.readouterr()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "tenant_qualification",
+            "--policy",
+            str(release),
+            "--report",
+            str(report),
+            "--measurement-key",
+            str(pinned),
+            "--controller-key",
+            str(public),
+            "--placement",
+            str(placement),
+            "--host-events",
+            str(events),
+        ],
+    )
+    check_release()
+    assert (
+        json.loads(capsys.readouterr().out)["report_sha256"]
+        == hashlib.sha256(report.read_bytes()).hexdigest()
+    )
+    for change in (
+        {"revision": "different"},
+        {"deployment": "wrong"},
+        {"max_age_seconds": 1},
+        {"tenants": 90},
+        {"max_peer_gap_seconds": 0.9},
+        {"min_outage_tenants_per_ingress": 26},
+        {"min_outage_pairs_per_second": 20},
+        {"min_offline_seconds": 10},
+        {"max_p99_ms": 200},
+        {"max_other_p99_ratio": 1.05},
+        {"min_qps": 30},
+        {"duration_seconds": 15},
+        {"rounds": 2},
+        {"min_qps": float("nan")},
+    ):
+        with pytest.raises((RuntimeError, ValueError)):
+            check(**change)
+
+    raw = report.read_bytes()
+    report.write_bytes(raw + b" ")
+    with pytest.raises(ValueError, match="signature"):
+        check()
+
+    def replace_report(obj):
+        data = json.dumps(obj).encode()
+        report.write_bytes(data)
+        Path(str(report) + ".sig").write_bytes(key.sign(data))
+
+    for key_name in ("outages", "passes"):
+        replace_report({**result, key_name: result[key_name][:-1]})
+        with pytest.raises(ValueError):
+            check()
+    for field, value in (
+        ("verified_rows", 0),
+        ("qps", 30),
+        ("other_p99_ratio", 0.1),
+        ("rows_per_tenant", True),
+        ("round", False),
+        ("per_endpoint", [100, 50, 50]),
+    ):
+        replace_report(
+            {
+                **result,
+                "passes": [result["passes"][0], {**result["passes"][1], field: value}],
+            }
+        )
+        with pytest.raises(ValueError):
+            check()
+    replace_report({**result, "placement": {**result["placement"], "data_hosts": 999}})
+    with pytest.raises(ValueError, match="placement counts"):
+        check()
+    replace_report(
+        {
+            **result,
+            "outages": [
+                {**result["outages"][0], "operator_event_id": "wrong"},
+                *result["outages"][1:],
+            ],
+        }
+    )
+    with pytest.raises(ValueError, match="event ID"):
+        check()
+    sign(report, result)
+    with pytest.raises(ValueError, match="distinct"):
+        verify(report, public, public, placement, events, policy)
+    replace_report(result)
+    sign(events, {**json.loads(events.read_bytes()), "run_id": "0" * 32})
+    with pytest.raises(ValueError, match="run"):
+        check()

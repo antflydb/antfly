@@ -720,6 +720,9 @@ const ManagedReadinessFixture = struct {
                 .inline_retry_max_attempts = 1,
             },
         });
+        // Optional L0 work consults the foreground and replay quiet windows.
+        // A host-time expiry adds an unrecorded decision to the enabled set.
+        db.owned_resource_manager.?.quiet_window_io = self.sim.io();
         // vopr-audit: allow(host_filesystem) HBC's mmap/native storage remains
         // the reviewed differential boundary; all protocol scheduling above
         // it borrows VoprIo.
@@ -1130,8 +1133,37 @@ pub const ManagedReadinessScenario = struct {
         return .{ .state = state };
     }
 
+    // An interrupted exact replay can leave a production step suspended
+    // with a writer lease. Future.cancel cannot join an unfinished VoprIo
+    // task from the harness fiber. Finish just the in-flight step, including
+    // any close/reopen pair, before closing the fixture. No new scenario
+    // step or trace event may be emitted into the recorded history here.
+    fn finishInterruptedStep(state: *State, allocator: std.mem.Allocator) !void {
+        const task = if (state.step_task) |*pending| pending else return;
+        const sim = state.fixture.sim;
+        var enabled: vopr.transition.List = .{};
+        defer enabled.deinit(allocator);
+        var events: vopr.event.Sink = .{};
+        defer events.deinit(allocator);
+        for (0..4096) |turn| {
+            if (!state.step_running) break;
+            enabled.items.clearRetainingCapacity();
+            events.deinit(allocator);
+            events = .{};
+            try sim.scheduler().enumerateReady(&enabled, allocator);
+            try enabled.canonicalize();
+            const choices = enabled.items.items;
+            if (choices.len == 0) return error.ManagedReadinessTeardownStalled;
+            try sim.scheduler().executeReady(choices[turn % choices.len].id, &events, allocator);
+        }
+        if (state.step_running) return error.ManagedReadinessTeardownBudgetExceeded;
+        task.await(sim.io());
+        state.step_task = null;
+    }
+
     pub fn deinit(world: *World, allocator: std.mem.Allocator) void {
-        if (world.state.step_task) |*task| task.cancel(world.state.fixture.sim.io());
+        finishInterruptedStep(world.state, allocator) catch |err|
+            std.debug.panic("managed readiness cleanup failed {s}", .{@errorName(err)});
         world.state.fixture.deinit();
         allocator.destroy(world.state.fixture);
         allocator.destroy(world.state);
@@ -1299,6 +1331,27 @@ fn runManagedReadinessMode(allocator: std.mem.Allocator, mode_id: u64) !void {
     defer artifact.deinit();
     try std.testing.expectEqual(@as(u64, 0), artifact.summary.?.property_failures);
     for (0..5) |_| {
+        var replayed = try vopr.replay.exact(ManagedReadinessScenario, allocator, &artifact);
+        replayed.deinit();
+    }
+}
+
+test "DB index request races VOPR exact replays stop safely during managed readiness" {
+    var alloc_state: VoprTestAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
+    defer std.debug.assert(alloc_state.deinit() == 0);
+    const allocator = alloc_state.allocator();
+    // Exercise a future before its first resume, an early write, and the
+    // original interrupted replay boundary with the same scheduler seed.
+    for ([_]u64{ 2, 7, 117 }) |budget| {
+        var scripted = vopr.choice.PrefixedFairSeeded.init(&.{ManagedReadinessScenario.mode_ids[0]}, 0x4d41_4e41);
+        var artifact = try vopr.runner.run(ManagedReadinessScenario, allocator, scripted.source(), .{
+            .system = "antfly",
+            .transition_budget = budget,
+            .source_revision = "managed-index-readiness-vopr-v3",
+            .target = "native",
+            .optimize = @tagName(builtin.mode),
+        });
+        defer artifact.deinit();
         var replayed = try vopr.replay.exact(ManagedReadinessScenario, allocator, &artifact);
         replayed.deinit();
     }

@@ -1571,7 +1571,21 @@ def _reissue_current_grants(c, admin, tenants, epoch):
             }
         )
 
-    manifest = recovery.collect(admin, manifest, base, table_id, epoch)
+    if epoch:
+        # Include the withdrawn identity in the recovery request. Only the
+        # independent current list can supply permissions in the new epoch.
+        request = {
+            **manifest,
+            "grants": [
+                {"tenant": tenant, "principal": principal}
+                for tenant in ("t0", *tenants)
+            ],
+        }
+        proposal = recovery.collect(admin, request, base, table_id, epoch)
+        manifest = recovery.issue(proposal, manifest, base, table_id, epoch)
+        assert [item["tenant"] for item in manifest["grants"]] == list(tenants)
+    else:
+        manifest = recovery.collect(admin, manifest, base, table_id, epoch)
 
     def reconcile():
         return recovery.reissue(admin, manifest, base, table_id, epoch)
