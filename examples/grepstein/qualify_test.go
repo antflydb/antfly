@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -250,7 +251,7 @@ func TestPublicationConflict(t *testing.T) {
 }
 
 func TestPDFUnitContinuation(t *testing.T) {
-	for _, tc := range []string{"exact", "extra", "changed", "missing", "partial", "unretained"} {
+	for _, tc := range []string{"exact", "extra", "changed", "missing", "partial", "unretained", "live"} {
 		t.Run(tc, func(t *testing.T) {
 			expected := 100
 			if tc == "extra" {
@@ -267,7 +268,7 @@ func TestPDFUnitContinuation(t *testing.T) {
 				if tc == "unretained" {
 					snapshot = ""
 				}
-				group := map[string]any{"status": 200}
+				group := map[string]any{"status": 200, "live_read": tc == "live"}
 				first, last := 1, 100
 				if body["search_after"] != nil {
 					if fmt.Sprint(body["search_after"]) != "[100 last]" || body["remote_snapshot"] != "a" {
@@ -294,6 +295,40 @@ func TestPDFUnitContinuation(t *testing.T) {
 			_, err := qualifyMediaUnits(context.Background(), server.Client(), server.URL, "doc", "source", expected, corpusProfile{Evidence: pdfPageEvidence})
 			if (err == nil) != (tc == "exact" || tc == "extra") {
 				t.Fatalf("unexpected continuation result %v", err)
+			}
+		})
+	}
+}
+
+func TestExportUnitProjection(t *testing.T) {
+	for _, tc := range []string{"missing", "blank"} {
+		t.Run(tc, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body struct{ Limit int }
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+					return
+				}
+				switch body.Limit {
+				case 100:
+					w.WriteHeader(413)
+				case 50:
+					fmt.Fprint(w, `{"responses":[{"status":413}]}`)
+				case 25:
+					if tc == "blank" {
+						servePDFUnits(w, "source", []int{1})
+						return
+					}
+					fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"1","_source":{"provenance":{"source_url":"source","page_number":1}}}]}}]}`)
+				default:
+					t.Errorf("unexpected limit %d", body.Limit)
+				}
+			}))
+			defer server.Close()
+			out := recordExport{enc: json.NewEncoder(io.Discard), generation: 1, first: 1}
+			_, err := walkProducerUnits(t.Context(), server.Client(), server.URL, "doc", "source", 1, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, &out)
+			if tc == "blank" && err != nil || tc == "missing" && (err == nil || !strings.Contains(err.Error(), "missing unit text")) {
+				t.Fatal(err)
 			}
 		})
 	}

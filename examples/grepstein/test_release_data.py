@@ -175,6 +175,11 @@ class TestRelease(unittest.TestCase):
             publish(root, "release", digest)
             self.assertEqual(json.loads(catalog.body)["latest"], release)
             withdraw(bucket, release, catalog.generation)
+            generation = catalog.generation
+            withdraw(bucket, release, generation)
+            self.assertEqual(generation, catalog.generation)
+            with self.assertRaisesRegex(ValueError, "unknown release"):
+                withdraw(bucket, "2026-12-18.2", generation)
             with self.assertRaisesRegex(ValueError, "stale or duplicate"):
                 publish(root, "release", digest)
 

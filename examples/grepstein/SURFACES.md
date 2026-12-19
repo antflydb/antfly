@@ -164,7 +164,8 @@ exports and uploads. Never upload the spool or approval bundle as a directory.
    partitions use the collection and record ID as the join key.
 
 5. For an approved withdrawal use the current releases.json generation.
-   Retry CDN invalidation independently if it fails after the catalog update.
+   If CDN invalidation fails after the catalog update, repeat the command
+   with the new generation. It skips the completed withdrawal and retries the purge.
 
    ```sh
    uv run release_data.py withdraw 2026-12-18.1 --bucket "$BUCKET" --generation "$CURRENT" --project "$PROJECT" --url-map "$MAP"

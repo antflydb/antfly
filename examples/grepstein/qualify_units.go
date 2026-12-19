@@ -95,6 +95,7 @@ func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, s
 				Status   int             `json:"status"`
 				Error    json.RawMessage `json:"error"`
 				Snapshot string          `json:"remote_snapshot"`
+				Live     bool            `json:"live_read"`
 				Hits     *struct {
 					Hits []struct {
 						ID     string   `json:"_id"`
@@ -132,10 +133,15 @@ func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, s
 			return 0, fmt.Errorf("%s: invalid native unit traversal response", id)
 		}
 		page := response.Responses[0]
+		// A batch can deliver transport success and an oversized query result.
+		if page.Status == http.StatusRequestEntityTooLarge && pageSize > 1 {
+			pageSize /= 2
+			continue
+		}
 		if page.Status != 200 || hasQueryErrors(page.Errors) || page.Hits == nil || page.Hits.Hits == nil || len(page.Hits.Hits) > pageSize || (len(page.Error) > 0 && string(page.Error) != "null") {
 			return 0, fmt.Errorf("%s: native unit traversal is incomplete", id)
 		}
-		if cursor != nil && page.Snapshot != snapshot {
+		if page.Live && (cursor != nil || len(page.Hits.Hits) == pageSize) || cursor != nil && page.Snapshot != snapshot {
 			return 0, fmt.Errorf("%s: native unit snapshot changed", id)
 		}
 		snapshot = page.Snapshot

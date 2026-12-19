@@ -452,8 +452,9 @@ def publish_verified(root, bucket, approval, inventory, inventory_digest):
         )
     index["releases"].insert(0, root.name)
     index["latest"] = root.name
-    payload = json.dumps(index)
-    require(len(payload) <= 1 << 20, "catalog exceeds origin limit")
+    payload = json.dumps(index, separators=(",", ":"))
+    # Reserve room for adding the withdrawn list even at the catalog limit.
+    require(len(payload) <= (1 << 20) - 32, "catalog exceeds origin limit")
     catalog.upload_from_string(
         payload,
         content_type="application/json",
@@ -465,11 +466,14 @@ def withdraw(destination, release, generation):
     require(RELEASE.fullmatch(release), "invalid release")
     catalog = destination.blob("releases.json")
     index = json.loads(catalog.download_as_bytes(if_generation_match=generation))
+    # A failed cache purge can be retried with the current catalog generation.
+    if release in index.get("withdrawn", []) and release not in index["releases"]:
+        return
     require(release in index["releases"], "unknown release")
     index["releases"].remove(release)
     index.setdefault("withdrawn", []).append(release)
     index["latest"] = next(iter(index["releases"]), None)
-    payload = json.dumps(index)
+    payload = json.dumps(index, separators=(",", ":"))
     require(len(payload) <= 1 << 20, "catalog exceeds origin limit")
     catalog.upload_from_string(
         payload,
