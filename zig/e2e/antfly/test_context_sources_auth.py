@@ -3985,3 +3985,134 @@ def test_lineage_wait_loses_admission_across_regrant(
     fresh = dependencies(5000)
     assert fresh.status_code == 200 and source in fresh.text, fresh.text
     assert not echo_generator.errors
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("skip_source", [False, True], ids=["complete", "skipped"])
+@pytest.mark.parametrize("backup_format", ["portable", "native"])
+def test_restore_binds_artifact_source(
+    backup_format,
+    auth_api,  # noqa: F811 - imported pytest fixture
+    tmp_path,
+    skip_source,
+    echo_generator,  # noqa: F811 - imported pytest fixture
+):
+    from conftest import E2E_BACKUP_CONNECTION, _wait_for_restore_job
+
+    api = auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    source, output = "restore_source", "restore_output"
+    for table in (source, output):
+        api.create_table(table, {"num_shards": 1})
+    original = api.get(f"/tables/{source}")["table_id"]
+    api.put(
+        f"/tables/{output}/artifacts/brief/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "related": {
+                    "query": {
+                        "table": source,
+                        "filter_query": {"field": "org", "term": {"$source": "/org"}},
+                    },
+                    "fields": ["title"],
+                    "max_documents": 10,
+                }
+            },
+        ),
+    )
+    marker = "Archived private source"
+    api.batch_write(source, {"inserts": {"item": {"org": "one", "title": marker}}})
+    path = f"/tables/{output}/documents/out?fields=body,_artifacts"
+
+    api.post(
+        f"/tables/{output}/indexes/brief_search",
+        {"type": "full_text", "sources": [{"artifact": "brief", "field": "statement"}]},
+    )
+    api.batch_write(
+        output,
+        {
+            "inserts": {"out": {"org": "one", "body": "public"}},
+            "sync_level": "enrichments",
+        },
+    )
+    query = {
+        "full_text_index": "brief_search",
+        "full_text_search": {"field": "statement", "match": "archived"},
+        "count": True,
+        "limit": 0,
+    }
+
+    def check_denied():
+        response = api.request_raw(
+            "POST", f"/tables/{output}/query", json=query, timeout=10
+        )
+        if response.status_code == 503:
+            return False
+        assert response.status_code == 403, response.text
+        assert marker not in response.text
+        visible = api.get(path)
+        assert visible["body"] == "public", visible
+        assert "brief" not in visible.get("_artifacts", {}), visible
+        return True
+
+    def indexed():
+        response = api.request_raw(
+            "POST", f"/tables/{output}/query", json=query, timeout=10
+        )
+        if response.status_code == 503:
+            return False
+        assert response.status_code == 200, response.text
+        return response.json()["responses"][0]["hits"]["total"]["value"] == 1
+
+    assert _wait_until(indexed), api.get(path)
+    assert marker in str(api.get(path))
+    archive = {
+        "backup_id": "artifact-restore",
+        "connection": E2E_BACKUP_CONNECTION,
+        "location": tmp_path.resolve().as_uri(),
+    }
+    backup = api.post("/backup", {**archive, "format": backup_format})
+    assert backup["status"] == "completed", backup
+    assert {t["name"] for t in backup["tables"]} == {source, output}
+    for table in [output] if skip_source else [output, source]:
+        api.delete(f"/tables/{table}")
+        assert _wait_until(
+            lambda: (
+                api.request_raw("GET", f"/tables/{table}", timeout=5).status_code == 404
+            )
+        )
+    accepted = api.post("/restore", {**archive, "restore_mode": "skip_if_exists"})
+    restored = _wait_for_restore_job(
+        api.get, accepted, debug_logs=api._server.debug_logs
+    )
+    assert restored["committed_table_count"] == 2 - int(skip_source), restored
+    assert restored["skipped_table_count"] == int(skip_source), restored
+    current = api.get(f"/tables/{source}")["table_id"]
+    assert (current == original) == skip_source
+
+    def check_binding():
+        if skip_source:
+            # Even the administrator cannot resolve the skipped source by name.
+            assert _wait_until(check_denied)
+        else:
+            assert _wait_until(indexed), api.get(path)
+            assert _wait_until(lambda: marker in str(api.get(path))), api.get(path)
+
+    check_binding()
+    api._server.restart()
+    check_binding()
+
+    reader = "archive_reader"
+    _create_user(api, reader, [(output, "read"), (source, "read")])
+    _as(api, reader, reader)
+    check_binding()
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    revoked = api.request_raw(
+        "DELETE",
+        f"/auth/v1/users/{reader}/permissions?resource={source}&resourceType=table",
+        timeout=10,
+    )
+    assert revoked.status_code == 204, revoked.text
+    _as(api, reader, reader)
+    assert _wait_until(check_denied)

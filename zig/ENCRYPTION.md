@@ -6351,6 +6351,17 @@ from older archives remains open for producers absent from both
 catalogs and for partial histories that span the introduction of
 audience recording.
 
+Four [authenticated standalone restore tests](e2e/antfly/test_context_sources_auth.py)
+checked a generated statement and its full-text count on the packaged
+macOS CLI. For both portable and native backups, restoring both tables
+gave the source a new identity and preserved authorized access across a
+restart. Revoking the reader’s source grant hid the statement and denied
+the count while leaving the public document readable. Skipping the source
+during restore blocked the same operations even for an administrator,
+including after restart. These cases cover current single-shard tables.
+Distributed restore and incomplete historical audiences need separate
+qualification.
+
 Before a rolling upgrade, list queued and running jobs with
 `GET /db/v1/restore/jobs`, following the pagination cursor. Use an
 operator identity authorized to see the affected jobs. For a staged
