@@ -41,6 +41,41 @@ test "retained read client search cohort bounds recovery fanout independently of
     try std.testing.expectEqual(@as(u64, 1 << 63 | 2), slots.load(.acquire));
 }
 
+pub fn retryStatementObservation(err: anyerror) bool {
+    return switch (err) {
+        error.ReadUnavailable, error.StorageBusy, error.RaftApplyWriterUnavailable => true,
+        else => false,
+    };
+}
+
+/// Used only between read-only attempts after releasing owner and Raft
+/// locks. Never wrap an append, a delivery or a transaction in this loop.
+pub const ObservationBudget = struct {
+    deadline: u64,
+    pause: u64 = std.time.ns_per_ms,
+
+    pub fn delay(self: *@This(), err: anyerror, now: u64) !u64 {
+        const wait = self.pause;
+        if (!retryStatementObservation(err) or wait > 4 * std.time.ns_per_ms or self.deadline -| now <= wait) return err;
+        self.pause *= 2;
+        return wait;
+    }
+};
+
+test "retained read client search cohort bounds coordinator recapture without renewing observation deadline" {
+    const ms = std.time.ns_per_ms;
+    var b = ObservationBudget{ .deadline = 10 * ms };
+    try std.testing.expectError(error.NotLeader, b.delay(error.NotLeader, 0));
+    try std.testing.expectError(error.TopologyChanged, b.delay(error.TopologyChanged, 0));
+    try std.testing.expectError(error.Canceled, b.delay(error.Canceled, 0));
+    try std.testing.expectEqual(ms, try b.delay(error.ReadUnavailable, 0));
+    try std.testing.expectEqual(2 * ms, try b.delay(error.StorageBusy, ms));
+    try std.testing.expectEqual(4 * ms, try b.delay(error.RaftApplyWriterUnavailable, 3 * ms));
+    try std.testing.expectError(error.ReadUnavailable, b.delay(error.ReadUnavailable, 7 * ms));
+    var short = ObservationBudget{ .deadline = ms };
+    try std.testing.expectError(error.ReadUnavailable, short.delay(error.ReadUnavailable, 0));
+}
+
 // Recovery has at most three passes over a validated, fixed-size roster.
 // Bound each call independently so a completed prefix of slow, healthy
 // participants cannot consume every retry before the last participant.

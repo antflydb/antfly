@@ -7504,7 +7504,7 @@ pub const DataServer = struct {
             const route = try self.alloc.dupe(u8, visit.range.start_key);
             errdefer self.alloc.free(route);
             job.* = .{ .server = self, .table = name, .group_id = visit.range.group_id, .route = route };
-            try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .run = runGroupSourceJob, .deinit = deinitGroupSourceJob });
+            try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .operation = "runGroupSourceJob", .run = runGroupSourceJob, .deinit = deinitGroupSourceJob });
             scheduled = true;
             return;
         }
@@ -7646,7 +7646,7 @@ pub const DataServer = struct {
         if (self.data_raft == null or runtime.durable_jobs.executesInline() or self.background_jobs_shutdown.load(.acquire)) return;
         if (self.dataRaftMonotonicNs() < self.statement_activation_retry_ns.load(.acquire) or self.statement_activation_busy.swap(true, .acq_rel)) return;
         errdefer self.statement_activation_busy.store(false, .release);
-        try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = self, .run = resumeStatementActivation, .deinit = finishStatementActivation });
+        try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = self, .operation = "resumeStatementActivation", .run = resumeStatementActivation, .deinit = finishStatementActivation });
     }
 
     fn finishStatementActivation(ptr: *anyopaque) void {
@@ -7668,7 +7668,7 @@ pub const DataServer = struct {
         if (self.data_raft == null or runtime.durable_jobs.executesInline() or self.background_jobs_shutdown.load(.acquire)) return;
         if (self.dataRaftMonotonicNs() < self.statement_retry_ns.load(.acquire) or self.statement_sweeping.swap(true, .acq_rel)) return;
         errdefer self.statement_sweeping.store(false, .release);
-        try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = self, .run = runStatementClose, .deinit = finishStatementClose });
+        try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = self, .operation = "runStatementClose", .run = runStatementClose, .deinit = finishStatementClose });
     }
 
     fn finishStatementClose(ptr: *anyopaque) void {
@@ -7791,7 +7791,13 @@ pub const DataServer = struct {
             defer desc.deinit(server.alloc);
             const binding = try owner.statementVerifier(group, job.table, desc, deadline).statementBinding();
             if (!std.meta.eql(binding.domain() orelse return error.InvalidTimelineOwner, job.incarnation)) return error.InvalidTimelineOwner;
-            const proof = try captureFrozenReadProof(server, group);
+            var budget = ObservationBudget{ .deadline = deadline };
+            const proof = while (true) {
+                break captureFrozenReadProof(server, group) catch |err| {
+                    try server.waitForStatementObservation(&budget, err);
+                    continue;
+                };
+            };
             var driver = TimelineRecoveryDriver{
                 .job = job,
                 .proof = proof,
@@ -7841,7 +7847,7 @@ pub const DataServer = struct {
         errdefer self.alloc.destroy(job);
         job.* = .{ .server = self, .slot = slot, .table = try self.alloc.dupe(u8, table), .id = id, .lineage = lineage, .incarnation = incarnation, .decision = decision, .retry_cut = retry_cut };
         errdefer self.alloc.free(job.table);
-        try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .run = TimelineRecoveryJob.run, .deinit = TimelineRecoveryJob.release });
+        try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .operation = "TimelineRecoveryJob.run", .run = TimelineRecoveryJob.run, .deinit = TimelineRecoveryJob.release });
     }
 
     const TimelineRecoveryDriver = struct {
@@ -7857,6 +7863,16 @@ pub const DataServer = struct {
         }
 
         fn check(self: *@This()) !void {
+            var budget = ObservationBudget{ .deadline = self.peers.deadline };
+            while (true) {
+                return self.checkOnce() catch |err| {
+                    try self.job.server.waitForStatementObservation(&budget, err);
+                    continue;
+                };
+            }
+        }
+
+        fn checkOnce(self: *@This()) !void {
             const server = self.job.server;
             if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
             if (platform_time.monotonicNs() >= self.peers.deadline) return error.Timeout;
@@ -7875,7 +7891,13 @@ pub const DataServer = struct {
 
         pub fn coordinator(self: *@This()) !@import("statement_entry.zig").ParticipantProbe {
             try self.beginOperation();
-            const result = try readStatementParticipant(self.job.server, self.peers.alloc, self.job.decision.groups[0], self.job.table, self.job.id, self.peers.fence, self.peers.deadline);
+            var budget = ObservationBudget{ .deadline = self.peers.deadline };
+            const result = while (true) {
+                break readStatementParticipant(self.job.server, self.peers.alloc, self.job.decision.groups[0], self.job.table, self.job.id, self.peers.fence, self.peers.deadline) catch |err| {
+                    try self.job.server.waitForStatementObservation(&budget, err);
+                    continue;
+                };
+            };
             try self.check();
             return result;
         }
@@ -7923,14 +7945,11 @@ pub const DataServer = struct {
         pub fn read(self: @This(), group: u64, id: [16]u8) !@import("statement_entry.zig").ParticipantProbe {
             // Each authenticated observation is read-only. Contention at
             // the final peer must not restart every earlier quorum read.
-            var pause: u64 = std.time.ns_per_ms;
+            var budget = ObservationBudget{ .deadline = self.deadline };
             while (true) {
                 if (platform_time.monotonicNs() >= self.deadline) return error.ReadUnavailable;
                 return self.observe(group, id) catch |err| {
-                    if (!retryStatementObservation(err) or pause > 4 * std.time.ns_per_ms or
-                        self.deadline -| platform_time.monotonicNs() <= pause) return err;
-                    try self.server.sleepDataRaftRetry(pause);
-                    pause *= 2;
+                    try self.server.waitForStatementObservation(&budget, err);
                     continue;
                 };
             }
@@ -7978,11 +7997,15 @@ pub const DataServer = struct {
         }
     };
 
-    fn retryStatementObservation(err: anyerror) bool {
-        return switch (err) {
-            error.ReadUnavailable, error.StorageBusy, error.RaftApplyWriterUnavailable => true,
-            else => false,
-        };
+    const retryStatementObservation = @import("statement_recovery.zig").retryStatementObservation;
+    const ObservationBudget = @import("statement_recovery.zig").ObservationBudget;
+
+    fn waitForStatementObservation(self: *DataServer, budget: *ObservationBudget, err: anyerror) !void {
+        const pause = try budget.delay(err, platform_time.monotonicNs());
+        if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
+        try self.sleepDataRaftRetry(pause);
+        if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
+        if (platform_time.monotonicNs() >= budget.deadline) return err;
     }
 
     // A null result denotes a verified terminal replay. No mutation has
@@ -8166,7 +8189,7 @@ pub const DataServer = struct {
             const name = try self.alloc.dupe(u8, table.name);
             errdefer self.alloc.free(name);
             job.* = .{ .server = self, .table = name, .group_id = visit.range.group_id, .declared_dag = table.routing_has_dag and visit.range.start_key.len == 0 };
-            try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .run = runGraphCleanupJob, .deinit = deinitGraphCleanupJob });
+            try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .operation = "runGraphCleanupJob", .run = runGraphCleanupJob, .deinit = deinitGraphCleanupJob });
             scheduled = true;
             return;
         }
@@ -8257,7 +8280,7 @@ pub const DataServer = struct {
         const job = try self.alloc.create(NativeRelationJob);
         errdefer self.alloc.destroy(job);
         job.* = .{ .server = self };
-        try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .run = runNativeRelationJob, .deinit = deinitNativeRelationJob });
+        try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .operation = "runNativeRelationJob", .run = runNativeRelationJob, .deinit = deinitNativeRelationJob });
         submitted = true;
     }
 
@@ -8646,7 +8669,7 @@ pub const DataServer = struct {
     };
 
     fn submitSchemaRecoveryJob(self: *DataServer, runtime: *backend_runtime_mod.BackendRuntime, job: *SchemaRecoveryJob) !void {
-        try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .run = runSchemaRecoveryJob, .deinit = deinitSchemaRecoveryJob });
+        try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .operation = "runSchemaRecoveryJob", .run = runSchemaRecoveryJob, .deinit = deinitSchemaRecoveryJob });
     }
 
     /// Scheduling only. Native audit and quorum/network waits run on the
@@ -9627,7 +9650,7 @@ pub const DataServer = struct {
             const name = try self.alloc.dupe(u8, table.name);
             errdefer self.alloc.free(name);
             job.* = .{ .server = self, .table = name, .group_id = visit.range.group_id };
-            try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .run = runContextMaintenanceJob, .deinit = deinitContextMaintenanceJob });
+            try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .operation = "runContextMaintenanceJob", .run = runContextMaintenanceJob, .deinit = deinitContextMaintenanceJob });
             scheduled = true;
             return;
         }
@@ -9720,7 +9743,7 @@ pub const DataServer = struct {
             const name = try self.alloc.dupe(u8, table.name);
             errdefer self.alloc.free(name);
             job.* = .{ .server = self, .table = name, .group_id = visit.range.group_id };
-            try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .run = runLeannReplicationJob, .deinit = deinitLeannReplicationJob });
+            try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .operation = "runLeannReplicationJob", .run = runLeannReplicationJob, .deinit = deinitLeannReplicationJob });
             scheduled = true;
             return;
         }
@@ -31861,6 +31884,7 @@ pub const DataServer = struct {
             .owner_id = owner_id,
             .class = .maintenance,
             .ptr = self,
+            .operation = "runTelemetryDelivery",
             .run = runTelemetryDelivery,
             .deinit = deinitTelemetryDelivery,
         }) catch |err| {
@@ -33254,6 +33278,7 @@ pub const DataServer = struct {
             .owner_id = owner_id,
             .class = .maintenance,
             .ptr = job,
+            .operation = "RetainedOwnerWarmup.run",
             .run = RetainedOwnerWarmup.run,
             .deinit = RetainedOwnerWarmup.deinit,
         });
@@ -33276,6 +33301,7 @@ pub const DataServer = struct {
             .owner_id = owner_id,
             .class = .maintenance,
             .ptr = self,
+            .operation = "runProvisionedCacheWarmupJob",
             .run = runProvisionedCacheWarmupJob,
             .deinit = deinitProvisionedCacheWarmupJob,
         });
@@ -34600,6 +34626,7 @@ pub const DataServer = struct {
             .owner_id = try self.dataServerBackgroundOwnerId(runtime),
             .class = .maintenance,
             .ptr = self,
+            .operation = "runChangefeedMaintenanceJob",
             .run = runChangefeedMaintenanceJob,
             .deinit = deinitChangefeedMaintenanceJob,
         });
@@ -34713,6 +34740,7 @@ pub const DataServer = struct {
             .owner_id = owner_id,
             .class = .maintenance,
             .ptr = self,
+            .operation = "runAutoBulkFinishJob",
             .run = runAutoBulkFinishJob,
             .deinit = deinitAutoBulkFinishJob,
         });
@@ -34735,6 +34763,7 @@ pub const DataServer = struct {
             .owner_id = owner_id,
             .class = .maintenance,
             .ptr = self,
+            .operation = "runRuntimeStatusRefreshJob",
             .run = runRuntimeStatusRefreshJob,
             .deinit = deinitRuntimeStatusRefreshJob,
         });
@@ -34768,6 +34797,7 @@ pub const DataServer = struct {
             .owner_id = owner_id,
             .class = .maintenance,
             .ptr = self,
+            .operation = "runProvisionedRootRefreshJob",
             .run = runProvisionedRootRefreshJob,
             .deinit = deinitProvisionedRootRefreshJob,
         });
@@ -34816,6 +34846,7 @@ pub const DataServer = struct {
             .owner_id = owner_id,
             .class = .maintenance,
             .ptr = self,
+            .operation = "runProvisionedStartupCatchUpJob",
             .run = runProvisionedStartupCatchUpJob,
             .deinit = deinitProvisionedStartupCatchUpJob,
         });
@@ -34878,6 +34909,7 @@ pub const DataServer = struct {
             .owner_id = owner_id,
             .class = .maintenance,
             .ptr = self,
+            .operation = "runProvisionedIndexRepairJob",
             .run = runProvisionedIndexRepairJob,
             .deinit = deinitProvisionedIndexRepairJob,
         });
@@ -35634,6 +35666,7 @@ pub const DataServer = struct {
             .owner_id = owner_id,
             .class = .maintenance,
             .ptr = refresh,
+            .operation = "runLocalGroupStatusRefreshJob",
             .run = runLocalGroupStatusRefreshJob,
             .deinit = deinitLocalGroupStatusRefreshJob,
         });

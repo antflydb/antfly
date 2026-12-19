@@ -53,6 +53,26 @@ cannot qualify this gate.
 
 ## Release evidence and remaining cases
 
+- December 18, main with bounded coordinator observation. Same 120-write
+  forced-scan procedure below. All 245 reads passed in 90.052 s (2.72/s,
+  read p99 6243 ms and batch p99 1094 ms). Sixteen exact scans overlapped
+  up to nine commits. All 343 acquisitions released. The 62 cohort and
+  two rerank tests passed. No catalog timeout was sampled, but there were
+  186 busy deferrals and 26 unavailable recovery reads. Three other
+  unavailable reads included owner installation. This is not evidence of
+  recovery convergence. Verify durable retirement after quiescence, with
+  fault injection and a fresh coordinator, before releasing.
+
+- Main `94e8bbaf7f` plus repair admission and operation labels, before
+  coordinator recapture. Use the activated procedure above with
+  `ANTFLY_HOURLY_FORCE_SCAN=1 ANTFLY_HOURLY_BATCHES=120 ANTFLY_STATEMENT_PHASES=1`
+  and select `-k distributed-120000`. All 241 reads passed in 84.233 s
+  (2.86/s, read p99 6378 ms, batch p99 1142 ms). Fifteen exact scans
+  overlapped up to nine commits. All 256 acquisitions released. The log
+  sampled 206 busy deferrals, no catalog timeouts and 34 background
+  `TimelineRecoveryJob.run` read failures. A busy result keeps the
+  scheduled group pending. Do not count it as completed repair.
+
 - December 18, main based on `edfd6d38df` with periodic dispatch and
   recovery admission changes. Activated 120k rows on 16 shards with
   `ANTFLY_HOURLY_BATCHES=400 ANTFLY_STATEMENT_PHASES=1`. All 400 writes
@@ -82,8 +102,8 @@ cannot qualify this gate.
   selection reset the connection after 129 writes. The data control
   loop reported fatal `ConcurrencyUnavailable` after maintenance
   admission failures. All 348 traced executions released their readers.
-  The logs do not identify the particular failed submission. Require a
-  full repeat after deferring periodic submissions under saturation,
+  The logs do not identify the particular failed submission. The
+  repeat above passed after deferring periodic submissions under saturation,
   skipping retained terminal probes and bounding recovery concurrency.
   Never retry a submitted batch to hide a transport failure.
 

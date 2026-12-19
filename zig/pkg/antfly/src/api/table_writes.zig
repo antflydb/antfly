@@ -14621,6 +14621,17 @@ pub const ProvisionedTableWriteSource = struct {
         }
     };
 
+    // Descriptor acquisition shares the repair scheduler's slice. If that
+    // slice expires during routing, retain the exact queue key as for a
+    // yield before lookup. A timeout inside an unexpired slice still fails.
+    fn repairAdmissionFailure(err: anyerror, budget: table_catalog.RoutingBudget, cancelled: bool) !StartupCatchUpResult {
+        if (err != error.CatalogRoutingSnapshotTimeout) return err;
+        if (cancelled) return error.Canceled;
+        const deadline = budget.deadline_ns orelse return err;
+        if (budget.nowNs() < deadline) return err;
+        return .{ .had_debt = true, .busy = true, .index_repair_pending = true };
+    }
+
     fn catchUpKernelOwnerGroup(
         self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
@@ -14654,7 +14665,7 @@ pub const ProvisionedTableWriteSource = struct {
         // the descriptor and before opening the owner. A batch can arrive
         // after group admission but before either expensive operation.
         options.yield_check = .{ .ptr = &repair_yield, .is_requested = StartupCatchUpYield.requested };
-        var observation = (try local_source.reconcileTableGroupLocalObserved(
+        var observation = (local_source.reconcileTableGroupLocalObserved(
             alloc,
             group_id,
             table_name,
@@ -14662,7 +14673,10 @@ pub const ProvisionedTableWriteSource = struct {
             metadata.advance_index_repairs,
             options,
             false,
-        )) orelse return error.StorageKernelOwnerUnavailable;
+        ) catch |err| {
+            if (!metadata.advance_index_repairs) return err;
+            return repairAdmissionFailure(err, self.catalog.budget(options.admission_deadline_ns), options.cancelled());
+        }) orelse return error.StorageKernelOwnerUnavailable;
         defer observation.deinit(alloc);
         if (observation.result.state == .busy) {
             // The compiled owner has a separate admission fence. Keep the
@@ -29221,6 +29235,19 @@ fn ensureGroupBatch(
     }
     try grouped.append(alloc, .{ .group_id = group_id });
     return &grouped.items[grouped.items.len - 1];
+}
+
+test "retained read client search cohort repair slice retains exact debt only on local deadline" {
+    const classify = ProvisionedTableWriteSource.repairAdmissionFailure;
+    const expired = table_catalog.RoutingBudget.init(0);
+    const timeout = error.CatalogRoutingSnapshotTimeout;
+    const deferred = try classify(timeout, expired, false);
+    try std.testing.expect(deferred.busy and deferred.had_debt and deferred.index_repair_pending);
+    try std.testing.expect(!deferred.made_progress and !deferred.index_repair_attempted);
+    try std.testing.expectError(error.Canceled, classify(timeout, expired, true));
+    try std.testing.expectError(timeout, classify(timeout, .init(null), false));
+    try std.testing.expectError(timeout, classify(timeout, .init(std.math.maxInt(u64)), false));
+    try std.testing.expectError(error.StorageFailure, classify(error.StorageFailure, expired, false));
 }
 
 test "retained read client search cohort raw fanout requires a timeline decision before submission" {
