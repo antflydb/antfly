@@ -180,7 +180,7 @@ fn findGguf(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![]u
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     if (args.len < 2) {
-        std.debug.print("usage: qwen4-ops <model dir> <prompt> [--backend native|metal|cuda] [--max-tokens N] [--no-warmup 1]\n", .{});
+        std.debug.print("usage: qwen4-ops <model dir> <prompt> [--backend native|metal|cuda] [--max-tokens N] [--no-load-warmup 1]\n", .{});
         return error.InvalidArguments;
     }
     const dir = args[0];
@@ -194,9 +194,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     // tensor the first time a forward pass touches it. Left alone, that
     // one-time residency cost lands inside the first prompt token's step and
     // dominates `prefill_s` (measured 102s of mostly weight upload for a
-    // 30-token CUDA prompt). `--no-warmup` restores the old, unwarmed timing
-    // for comparison.
-    var warmup = true;
+    // 30-token CUDA prompt). This does NOT make loading faster: it only moves
+    // the cost out of `prefill_s` into a separately reported `load_s`, so
+    // `prefill_s` reflects prompt compute. `--no-load-warmup` restores the
+    // old, unseparated timing (load cost folded into `prefill_s`).
+    var load_warmup = true;
     var i: usize = 2;
     while (i + 1 < args.len) : (i += 2) {
         if (std.mem.eql(u8, args[i], "--backend")) {
@@ -205,8 +207,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             one_step = try std.fmt.parseInt(usize, args[i + 1], 10);
         } else if (std.mem.eql(u8, args[i], "--max-tokens")) {
             max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10);
-        } else if (std.mem.eql(u8, args[i], "--no-warmup")) {
-            warmup = (try std.fmt.parseInt(u8, args[i + 1], 10)) == 0;
+        } else if (std.mem.eql(u8, args[i], "--no-load-warmup")) {
+            load_warmup = (try std.fmt.parseInt(u8, args[i + 1], 10)) == 0;
         } else return error.InvalidArguments;
     }
     const gguf_path = try findGguf(allocator, io, dir);
@@ -244,16 +246,20 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     defer seq.deinit(cb);
 
     const now = @import("antfly_platform").time.monotonicNs;
-    const warmup_started = now();
-    if (warmup and prompt_ids.len > 0) {
+    const load_started = now();
+    if (load_warmup and prompt_ids.len > 0) {
         // Every layer's weights are touched on any forward pass regardless of
         // the token or the experts it routes to (the packed MoE tensor is
         // fetched whole; routing only picks rows within it). One throwaway
         // step on an unrelated one-token sequence forces every lazy weight
-        // to materialize/upload now, so that cost lands here instead of
-        // inside the timed prefill below.
+        // to materialize/upload now, so that cost is reported here, as
+        // `load_s`, instead of being folded into the timed prefill below.
+        // This is accounting only: it does not reduce the one-time weight
+        // residency cost itself, it only labels it correctly as load/residency
+        // time rather than prompt compute. Time to first token for a cold
+        // model is unchanged.
         var warm_seq = qwen4.Sequence.init(cb, allocator, 1) catch |err| {
-            std.log.err("qwen4 ops: warmup sequence failed: {s}", .{@errorName(err)});
+            std.log.err("qwen4 ops: load warmup sequence failed: {s}", .{@errorName(err)});
             return err;
         };
         defer warm_seq.deinit(cb);
@@ -261,12 +267,12 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         warm_seq.frames = false;
         warm_seq.device_routes = seq.device_routes;
         const warm_logits = qwen4.step(cb, allocator, &constants, &warm_seq, prompt_ids[0]) catch |err| {
-            std.log.err("qwen4 ops: warmup step failed: {s}", .{@errorName(err)});
+            std.log.err("qwen4 ops: load warmup step failed: {s}", .{@errorName(err)});
             return err;
         };
         cb.free(warm_logits);
     }
-    const warmup_ns = now() - warmup_started;
+    const load_ns = now() - load_started;
     const started = now();
     var next: u32 = 0;
     for (prompt_ids[0..if (one_step != 0) @min(one_step, prompt_ids.len) else prompt_ids.len]) |id| {
@@ -287,10 +293,10 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         next = try qwen4.greedy(cb, allocator, logits);
     }
     const decode_ns = now() - prefilled;
-    std.debug.print("qwen4-ops: backend={s} prompt_tokens={d} warmup_s={d:.2} prefill_s={d:.2} decode_tok_per_s={d:.3}\nids:", .{
+    std.debug.print("qwen4-ops: backend={s} prompt_tokens={d} load_s={d:.2} prefill_s={d:.2} decode_tok_per_s={d:.3}\nids:", .{
         @tagName(backend),
         prompt_ids.len,
-        @as(f64, @floatFromInt(warmup_ns)) / 1e9,
+        @as(f64, @floatFromInt(load_ns)) / 1e9,
         @as(f64, @floatFromInt(prefill_ns)) / 1e9,
         @as(f64, @floatFromInt(out.items.len)) / (@as(f64, @floatFromInt(decode_ns)) / 1e9),
     });
