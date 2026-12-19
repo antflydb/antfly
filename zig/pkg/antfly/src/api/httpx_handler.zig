@@ -14534,16 +14534,15 @@ pub const AntflyApiHandler = struct {
         return if (options.opts.fields.len == 0)
             formatDocumentLookup(ctx, admission, owned.row.json, version)
         else blk: {
-            var decoded = try std.json.parseFromSlice(std.json.Value, a, owned.row.json, .{});
+            var scratch = @import("managed_point_operations.zig").sensitiveScratch(a);
+            const temp = if (decrypt) scratch.allocator() else a;
+            var decoded = try std.json.parseFromSlice(std.json.Value, temp, owned.row.json, .{});
             defer decoded.deinit();
             const document_query = @import("antfly_local_sources").storage_db_document_query;
-            var projected = try document_query.projectLookupView(a, decoded.value, options.opts);
-            defer document_query.deinitProjectionView(a, &projected);
-            const json = try std.json.Stringify.valueAlloc(a, projected, .{});
-            defer {
-                if (decrypt) std.crypto.secureZero(u8, json);
-                a.free(json);
-            }
+            var projected = try document_query.projectLookupView(temp, decoded.value, options.opts);
+            defer document_query.deinitProjectionView(temp, &projected);
+            const json = try std.json.Stringify.valueAlloc(temp, projected, .{});
+            defer temp.free(json);
             break :blk formatDocumentLookup(ctx, admission, json, version);
         };
     }
@@ -25054,7 +25053,8 @@ test "HTTP managed public document lookup and batch use the published encrypted 
             defer token.deinit();
             try std.testing.expectEqualStrings("clinician", token.value.principal);
             try std.testing.expectEqual(self.route.publication.grant_revision, token.value.auth_revision);
-            if (read.decrypt) try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "clinical", "reader" }), token.value.roles);
+            const expected: []const []const u8 = if (read.decrypt) &.{ "clinical", "reader" } else &.{"reader"};
+            try std.testing.expectEqualDeep(expected, token.value.roles);
             if (self.state == .missing_row) return .{ .status = 404, .body = try alloc.dupe(u8, "row not found") };
             const row: point.Row = .{
                 .json = if (read.decrypt)
@@ -25086,6 +25086,7 @@ test "HTTP managed public document lookup and batch use the published encrypted 
             defer token.deinit();
             try std.testing.expectEqualStrings("clinician", token.value.principal);
             try std.testing.expectEqual(self.route.publication.grant_revision, token.value.auth_revision);
+            try std.testing.expectEqualDeep(@as([]const []const u8, &.{"writer"}), token.value.roles);
             try std.testing.expect(request.delivery_tracker != null);
             const wire = metadata_http_routes.Routes;
             const failure = self.state == .ambiguous_write;

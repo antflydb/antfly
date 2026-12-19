@@ -112,14 +112,39 @@ pub const Port = struct {
     }
 };
 
+/// Keep request quotas on the backing allocator. Wipe entire parser arena
+/// blocks and superseded serialization buffers, including on parse errors.
+/// Only use for temporaries that cannot outlive the operation.
+pub fn sensitiveScratch(backing: std.mem.Allocator) local.sql_memory_budget {
+    return .{ .backing = backing, .limit = std.math.maxInt(usize), .erase_on_free = true };
+}
+
+test "managed point scratch wipes escaped values and incomplete grants" {
+    var bytes: [16384]u8 = @splat(0);
+    var pool = std.heap.FixedBufferAllocator.init(&bytes);
+    var scratch = sensitiveScratch(pool.allocator());
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, scratch.allocator(), "\"private\\u002dmarker\"", .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("private-marker", parsed.value.string);
+        try std.testing.expect(std.mem.indexOf(u8, &bytes, "private-marker") != null);
+    }
+    try std.testing.expect(std.mem.allEqual(u8, &bytes, 0));
+    const truncated = "{\"grant\":\"private\\u002dmarker\",";
+    try std.testing.expectError(error.InvalidCatalogMutation, executeWrite(null, pool.allocator(), truncated, .{}));
+    try std.testing.expect(std.mem.allEqual(u8, &bytes, 0));
+    try std.testing.expectError(error.InvalidCatalogMutation, execute(null, pool.allocator(), truncated, .{}));
+    try std.testing.expect(std.mem.allEqual(u8, &bytes, 0));
+}
+
 pub fn execute(port: ?Port, a: std.mem.Allocator, body: []const u8, context: Context) !?[]u8 {
     if (body.len == 0 or body.len > max_request_bytes) return error.InvalidCatalogMutation;
-    var request = std.json.parseFromSlice(Request, a, body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    var scratch = sensitiveScratch(a);
+    var request = std.json.parseFromSlice(Request, scratch.allocator(), body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidCatalogMutation,
     };
     defer request.deinit();
-    defer std.crypto.secureZero(u8, request.value.grant);
     try request.value.validate();
     try context.ensureActive();
     const read = port orelse return error.ReadUnavailable;
@@ -234,22 +259,13 @@ fn validateBinding(lookup: birth.PointRouteRequest, expected: Binding, grant: []
 
 pub fn executeWrite(port: ?WritePort, a: std.mem.Allocator, body: []const u8, context: Context) !WriteReceipt {
     if (body.len == 0 or body.len > max_write_request_bytes) return error.InvalidCatalogMutation;
-    var request = std.json.parseFromSlice(WriteRequest, a, body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    var scratch = sensitiveScratch(a);
+    var request = std.json.parseFromSlice(WriteRequest, scratch.allocator(), body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidCatalogMutation,
     };
     defer request.deinit();
     const input = request.value;
-    defer {
-        std.crypto.secureZero(u8, input.grant);
-        if (input.rows) |items| for (items) |item| {
-            if (item.json) |json| std.crypto.secureZero(u8, json);
-        };
-        if (input.row) |put| {
-            std.crypto.secureZero(u8, put.json);
-            std.crypto.secureZero(u8, put.private_base64);
-        }
-    }
     try validateBinding(input.lookup, input.expected, input.grant);
     if (input.operation) |operation| {
         if (input.condition == null or input.rows != null or !input.lookup.require_serving) return error.InvalidCatalogMutation;

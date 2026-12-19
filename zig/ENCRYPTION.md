@@ -7073,7 +7073,15 @@ replica also blocked file provisioning for the relational table until it
 was upgraded.
 
 A document point read with `decrypt=true` returns public fields and the
-protected leaves covered by the caller's current roles. An embedded
+protected leaves covered by the caller's current roles. The coordinator
+checks the full role set against the admission digest before signing a
+document grant. Public reads carry only the read role and writes carry only
+the write role. Decrypted reads also carry the caller's matching table
+decrypt roles, once each. The coordinator applies the requested field
+projection after the owner returns authorized leaves. Selecting fewer
+fields does not narrow that grant.
+
+An embedded
 relational point read projects public columns and the authorized private
 columns directly from the authenticated ordinal row. It decrypts those
 private columns and returns their entries in policy order. The Python SDK

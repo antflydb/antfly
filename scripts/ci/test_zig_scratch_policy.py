@@ -837,6 +837,27 @@ def function_flow(source, name):
 
 
 class QueryAuthorizationPolicy(unittest.TestCase):
+    def test_managed_document_grants_use_scoped_roles_and_erasing_scratch(self):
+        manager = (ROOT / "antfly-embedded/src/usermgr/user_manager.zig").read_text()
+        sign = function_flow(manager, "signRowPolicyRolesImpl")
+        admission = sign.index("sortedRoleDigest(admitted_roles)")
+        scope = sign.index("containsManagedRole(requested,role)", admission)
+        self.assertIn(".roles=role_views[0..role_count]", sign[scope:])
+
+        api = ROOT / "antfly/src/api"
+        ops = (api / "managed_point_operations.zig").read_text()
+        self.assertIn(".erase_on_free=true", function_flow(ops, "sensitiveScratch"))
+        for name, kind in (("execute", "Request"), ("executeWrite", "WriteRequest")):
+            flow = function_flow(ops, name)
+            self.assertIn("scratch=sensitiveScratch(a)", flow)
+            self.assertIn(f"parseFromSlice({kind},scratch.allocator(),body,", flow)
+            self.assertIn("deferrequest.deinit()", flow)
+        client = (api / "managed_point_client.zig").read_text()
+        exchange = function_flow(client, "exchange")
+        self.assertIn("scratch=ops.sensitiveScratch(a)", exchange)
+        self.assertIn("valueAlloc(scratch.allocator(),outgoing,", exchange)
+        self.assertIn("deferscratch.allocator().free(body)", exchange)
+
     def test_managed_reads_revalidate_before_release(self):
         server = (ROOT / "antfly/src/api/http_server.zig").read_text()
         for name in ("readResolvedManagedDocumentPoint", "readManagedSqlPoint"):

@@ -138,11 +138,9 @@ pub const Client = struct {
         outgoing.lookup.include_data_urls = false;
         outgoing.lookup.include_grant_authority = false;
         outgoing.lookup.sql_principal = null;
-        const body = try std.json.Stringify.valueAlloc(a, outgoing, .{});
-        defer {
-            std.crypto.secureZero(u8, body);
-            a.free(body);
-        }
+        var scratch = ops.sensitiveScratch(a);
+        const body = try std.json.Stringify.valueAlloc(scratch.allocator(), outgoing, .{});
+        defer scratch.allocator().free(body);
         if (body.len > (if (is_write) ops.max_write_request_bytes else ops.max_request_bytes))
             return if (is_write) error.ManagedWriteTooLarge else error.InvalidCatalogMutation;
         if (self.secret.len == 0 or self.issuer.len == 0) return error.SettingAuthorityUnavailable;

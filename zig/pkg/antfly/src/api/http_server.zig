@@ -46432,6 +46432,9 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 try std.testing.expectEqualStrings(if (access == .write) grant_roles.write_role else grant_roles.read_role, verified.value.sql_roles[0]);
                 try std.testing.expectEqual(@as(usize, if (decrypt) 2 else 1), verified.value.sql_roles.len);
                 if (decrypt) try std.testing.expectEqualStrings(self.expected_decrypt_role orelse grant_roles.decrypt_role, verified.value.sql_roles[1]);
+            } else {
+                const expected: []const []const u8 = if (access == .write) &.{"writer"} else if (decrypt) &.{ "clinical", "reader" } else &.{"reader"};
+                try std.testing.expectEqualDeep(expected, verified.value.roles);
             }
             try std.testing.expectError(error.Forbidden, authority.verify(alloc, "fedcba9876543210fedcba9876543210", issuer, scope, now, token));
         }
@@ -46712,12 +46715,18 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     try std.testing.expectError(error.Forbidden, agent_fence.checkAgent());
     try std.testing.expectEqual(@as(usize, 0), auth.manager.document_reads.count());
     try auth.manager.addRoleToUser("clinician", "clinical");
+    // The caller owns reader, writer and clinical. Two leaves share
+    // clinical, and a third requires a role the caller does not have.
+    fixture.route.grant_authority.?.decrypt_role = "";
+    fixture.route.grant_authority.?.decrypt_roles = &.{ "clinical", "billing", "clinical" };
     fixture.route.publication.grant_revision += 1;
     {
         var row = (try server.readManagedDocumentPoint(a, &identity, lookup, 8, true, .{})).?;
         defer row.deinit();
         try std.testing.expectEqualStrings("notes\x00\xff", row.row.private_value.?);
     }
+    fixture.route.grant_authority.?.decrypt_roles = &.{};
+    fixture.route.grant_authority.?.decrypt_role = "clinical";
     const producer: api_operation.RequestContext = .{ .forbid_managed_field_decryption = true };
     try std.testing.expectError(error.Forbidden, server.readManagedDocumentPoint(a, &identity, lookup, 8, true, producer));
     const receipt = try server.writeManagedDocumentPoint(a, &identity, lookup, null, .{});

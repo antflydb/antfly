@@ -1503,24 +1503,33 @@ pub const UserManager = struct {
         }.less);
         const admitted_roles = role_views[0..role_count];
         if (expected_roles) |digest| if (!std.meta.eql(digest, sortedRoleDigest(admitted_roles))) return error.Forbidden;
+        // Compare the complete admission digest above, then narrow the signed
+        // document grant in place. Preserve canonical role order and include
+        // a shared field role only once even if several leaves require it.
         if (managed) |grant| {
+            const legacy = [1][]const u8{grant.decrypt_role orelse ""};
+            const requested = if (grant.decrypt_role != null) &legacy else grant.decrypt_roles;
+            if (requested.len > @import("../storage/lite/protected_table_definition.zig").max_protected_fields or
+                containsManagedRole(requested, grant.required_role)) return error.Forbidden;
+            var has_required = false;
+            var has_decrypt = false;
+            role_count = 0;
             for (admitted_roles) |role| {
-                if (std.mem.eql(u8, role, grant.required_role)) break;
-            } else return error.Forbidden;
-            if (grant.decrypt_role) |required| {
-                if (!containsManagedRole(admitted_roles, required)) return error.Forbidden;
+                if (std.mem.eql(u8, role, grant.required_role)) {
+                    has_required = true;
+                } else if (containsManagedRole(requested, role)) {
+                    has_decrypt = true;
+                } else continue;
+                role_views[role_count] = role;
+                role_count += 1;
             }
-            if (grant.decrypt_roles.len != 0) {
-                for (grant.decrypt_roles) |required| {
-                    if (containsManagedRole(admitted_roles, required)) break;
-                } else return error.Forbidden;
-            }
+            if (!has_required or (requested.len != 0 and !has_decrypt)) return error.Forbidden;
         }
         return authority.sign(alloc, secret, issuer, .{
             .principal = authenticated_username,
             .policy_principal = if (delegation) |value| (if (value.invoker) null else value.owner) else null,
             .setting_principal = if (delegation != null and std.mem.startsWith(u8, credential_principal, "api-key:")) credential_principal else null,
-            .roles = admitted_roles,
+            .roles = role_views[0..role_count],
             .auth_revision = if (managed) |grant| grant.revision else self.role_revision,
         }, scope, now_seconds);
     }
