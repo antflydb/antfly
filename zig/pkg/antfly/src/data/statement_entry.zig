@@ -72,6 +72,17 @@ const Wire = struct {
     statement_rows: ?[]const u8,
 };
 
+// A distinct canonical wrapper lets admission fence the unapplied
+// suffix without decoding arbitrary row bodies. The stamp and action
+// must also match this wrapper at decode.
+const FreezeWire = struct { statement_freeze: Wire };
+const ReleaseWire = struct { statement_release: Wire };
+pub fn sealAction(data: []const u8) ?visibility.SealAction {
+    if (std.mem.startsWith(u8, data, "{\"statement_freeze\":")) return .freeze;
+    if (std.mem.startsWith(u8, data, "{\"statement_release\":")) return .release;
+    return null;
+}
+
 // Participant commands never contain a projected row batch. BEGIN and
 // PREPARE are private to the replicated owner until a durable decision.
 pub const Participant = struct {
@@ -430,10 +441,18 @@ fn encodeCommand(a: std.mem.Allocator, target: Target, command: Participant) ![]
     const body = try std.json.Stringify.valueAlloc(a, command, .{});
     defer a.free(body);
     if (body.len > max_bytes) return error.InvalidReplicatedBatch;
-    const header = try Stamp.encode(target.fence, .{ .participant = Participant.digest(body) });
+    return encodeBody(a, target, try Stamp.encode(target.fence, .{ .participant = Participant.digest(body) }), body, null);
+}
+
+fn encodeBody(a: std.mem.Allocator, target: Target, header: Stamp.Bytes, body: []const u8, action: ?visibility.SealAction) ![]u8 {
     const descriptor = try std.json.Stringify.valueAlloc(a, target.descriptor, .{});
     defer a.free(descriptor);
-    const bytes = try std.json.Stringify.valueAlloc(a, Wire{ .table = target.table, .batch = null, .statement_v1 = header, .descriptor_json = descriptor, .statement_rows = body }, .{ .emit_null_optional_fields = true });
+    const wire = Wire{ .table = target.table, .batch = null, .statement_v1 = header, .descriptor_json = descriptor, .statement_rows = body };
+    const options = std.json.Stringify.Options{ .emit_null_optional_fields = true };
+    const bytes = if (action) |control| switch (control) {
+        .freeze => try std.json.Stringify.valueAlloc(a, FreezeWire{ .statement_freeze = wire }, options),
+        .release => try std.json.Stringify.valueAlloc(a, ReleaseWire{ .statement_release = wire }, options),
+    } else try std.json.Stringify.valueAlloc(a, wire, options);
     errdefer a.free(bytes);
     if (bytes.len > max_bytes) return error.InvalidReplicatedBatch;
     return bytes;
@@ -468,13 +487,75 @@ pub fn applyMutation(db: anytype, fence: *const Fence, receipt: local.storage_db
     };
 }
 
+/// Replicated logical identity only. Each follower resolves its own
+/// physical incarnation under the descriptor lease at the applied index.
+pub const SealCommand = struct {
+    action: visibility.SealAction,
+    prior_cut: [32]u8,
+    predecessor: local.storage_db_apply_receipts.OrderedApplyReceipt,
+    seal: visibility.SourceSeal,
+    split: ?struct {
+        transition_id: u64,
+        attempt_epoch: u64,
+        destination_group_id: u64,
+        delta_sequence: u64,
+        destination_bounds: [32]u8,
+    } = null,
+
+    fn validate(self: SealCommand, group: u64) !void {
+        try self.seal.validate();
+        if (self.predecessor.term == 0 or self.predecessor.index == 0 or std.mem.allEqual(u8, &self.prior_cut, 0))
+            return error.InvalidTimelineRecord;
+        const expected = if (self.split) |cut| try visibility.SourceSeal.splitCopy(cut.destination_bounds, .{
+            .marker = .{ .transition_id = cut.transition_id, .attempt_epoch = cut.attempt_epoch, .source_group_id = group, .destination_group_id = cut.destination_group_id, .bootstrap_complete = true },
+            .sequence = cut.delta_sequence,
+        }) else @as([32]u8, @splat(0));
+        if (!std.meta.eql(self.seal.copy, expected)) return error.InvalidTimelineRecord;
+    }
+
+    pub fn encode(self: SealCommand, a: std.mem.Allocator, target: Target) ![]u8 {
+        try target.validate();
+        try self.validate(target.fence.route.group_id);
+        const body = try std.json.Stringify.valueAlloc(a, self, .{});
+        defer a.free(body);
+        return encodeBody(a, target, try Stamp.encode(target.fence, .{ .seal = Participant.digest(body) }), body, self.action);
+    }
+
+    fn parse(a: std.mem.Allocator, fence: *const Fence, digest: [32]u8, body: []const u8) !SealCommand {
+        if (body.len > 4096 or !std.meta.eql(Participant.digest(body), digest)) return error.InvalidTimelineRecord;
+        const command = try std.json.parseFromSlice(SealCommand, a, body, .{});
+        defer command.deinit();
+        try command.value.validate(fence.route.group_id);
+        return command.value;
+    }
+};
+
+pub fn applySeal(a: std.mem.Allocator, db: anytype, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, body: []const u8) !void {
+    const payload = try Stamp.decode(stamp, fence);
+    if (payload != .seal) return error.InvalidTimelineRecord;
+    const cmd = try SealCommand.parse(a, fence, payload.seal, body);
+    const ns = fence.route.identity_namespace;
+    const binding = db.statementBinding();
+    if (!binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id })) return error.InvalidTimelineOwner;
+    if (cmd.predecessor.term > receipt.term or cmd.predecessor.index >= receipt.index) return error.InvalidTimelinePosition;
+    _ = try db.applyOrderedTimelineSeal(.{
+        .owner = .{ .lineage = fence.statement_timeline.?.lineage, .incarnation = binding.domain() orelse return error.InvalidTimelineOwner },
+        .term = receipt.term,
+        .index = receipt.index,
+        .predecessor = cmd.predecessor.index,
+    }, cmd.predecessor.term, cmd.action, cmd.seal);
+}
+
 pub const Owned = struct {
+    seal: ?SealCommand = null,
+    seal_body: ?[]u8 = null,
     participant_body: ?[]u8 = null,
     committed_participant: bool = false,
     stamp: Stamp.Bytes,
     rows: ?batch.OwnedBatchRequest,
 
     pub fn deinit(self: *Owned, a: std.mem.Allocator) void {
+        if (self.seal_body) |body| a.free(body);
         if (self.participant_body) |body| a.free(body);
         if (self.rows) |*r| r.deinit(a);
         self.* = undefined;
@@ -483,7 +564,7 @@ pub const Owned = struct {
 
 fn check(payload: Stamp.Payload, rows: ?Request) !void {
     switch (payload) {
-        .participant => return error.UnsupportedTimelineEffect,
+        .participant, .seal => return error.UnsupportedTimelineEffect,
         .close => if (rows != null) return error.UnsupportedTimelineEffect,
         .rows => {
             const req = rows orelse return error.MissingTimelineRows;
@@ -957,6 +1038,7 @@ pub fn encode(a: std.mem.Allocator, target: Target, payload: Stamp.Payload, inco
 /// decoder still verifies every field and the independent binding.
 /// Noncanonical forms are rejected by the legacy envelope parser.
 pub fn looksLikeEntry(data: []const u8) bool {
+    if (sealAction(data) != null) return true;
     const prefix = "{\"table\":\"";
     if (!std.mem.startsWith(u8, data, prefix)) return false;
     // At most six encoded bytes per byte of a validated table name.
@@ -975,14 +1057,26 @@ pub fn looksLikeEntry(data: []const u8) bool {
 pub fn decode(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned {
     if (bytes.len > max_bytes) return error.InvalidReplicatedBatch;
     try target.validate();
-    var parsed = try std.json.parseFromSlice(Wire, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
-    defer parsed.deinit();
-    const wire = parsed.value;
+    const action = sealAction(bytes);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const options = std.json.ParseOptions{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" };
+    const wire = if (action) |kind| switch (kind) {
+        .freeze => (try std.json.parseFromSliceLeaky(FreezeWire, arena.allocator(), bytes, options)).statement_freeze,
+        .release => (try std.json.parseFromSliceLeaky(ReleaseWire, arena.allocator(), bytes, options)).statement_release,
+    } else try std.json.parseFromSliceLeaky(Wire, arena.allocator(), bytes, options);
     if (wire.batch != null or !std.mem.eql(u8, wire.table, target.table)) return error.InvalidReplicatedBatch;
     const payload = try Stamp.decode(&wire.statement_v1, target.fence);
     const descriptor = try std.json.Stringify.valueAlloc(a, target.descriptor, .{});
     defer a.free(descriptor);
     if (!std.mem.eql(u8, descriptor, wire.descriptor_json)) return error.InvalidTimelineOwner;
+    if ((action != null) != (payload == .seal)) return error.InvalidTimelineRecord;
+    if (payload == .seal) {
+        const body = wire.statement_rows orelse return error.InvalidTimelineRecord;
+        const seal = try SealCommand.parse(a, target.fence, payload.seal, body);
+        if (seal.action != action.?) return error.InvalidTimelineRecord;
+        return .{ .stamp = wire.statement_v1, .rows = null, .seal = seal, .seal_body = try a.dupe(u8, body) };
+    }
     if (payload == .participant) {
         const body = wire.statement_rows orelse return error.InvalidTimelineRecord;
         const phase = try Participant.parse(a, target.fence, payload.participant, body);
@@ -999,6 +1093,7 @@ pub fn decode(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned {
 pub fn apply(a: std.mem.Allocator, db: anytype, target: Target, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, bytes: []const u8, bypass: bool) !void {
     var owned = try decode(a, target, bytes);
     defer owned.deinit(a);
+    if (owned.seal_body) |body| return applySeal(a, db, target.fence, receipt, &owned.stamp, body);
     if (owned.participant_body) |body| return applyParticipant(a, db, target.table, target.fence, receipt, &owned.stamp, body);
     const rows = if (owned.rows) |value| value.req else null;
     try applyMutation(db, target.fence, receipt, &owned.stamp, rows, bypass);

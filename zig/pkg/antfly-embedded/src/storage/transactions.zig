@@ -10182,7 +10182,7 @@ test "docstore statement timeline successors carry only drained logical time acr
         }
         var txn = try store.beginWriteTxn();
         errdefer txn.abort();
-        _ = try visibility_receipts.stageSeal(&txn, freeze, .freeze, seal);
+        _ = try visibility_receipts.stageSeal(&txn, freeze, original.term, .freeze, seal);
         parents[0] = try range_visibility.drainedParent(&txn, owner);
         parents[1] = parents[0];
         try std.testing.expectError(error.InvalidTimelineOwner, visibility_receipts.stageSuccessor(&txn, entry, @splat(1), &parents, .{ .retained = 0 }));
@@ -10261,7 +10261,7 @@ test "docstore statement timeline reserves and resolves with real transaction in
         try std.testing.expect(try mgr.hasIntents(id));
         var txn = try store.beginWriteTxn();
         errdefer txn.abort();
-        try std.testing.expectError(error.TimelineDrainRequired, visibility_receipts.stageSeal(&txn, entry(3), .freeze, .{ .plan = @splat(5), .bounds = @splat(2) }));
+        try std.testing.expectError(error.TimelineDrainRequired, visibility_receipts.stageSeal(&txn, entry(3), entry(2).term, .freeze, .{ .plan = @splat(5), .bounds = @splat(2) }));
         try std.testing.expectError(error.TimelineDrainRequired, range_visibility.drainedParent(&txn, owner));
         _ = try visibility_receipts.stageVisibility(&txn, entry(3), .{ .close = T.tick(9) });
         try txn.commit();

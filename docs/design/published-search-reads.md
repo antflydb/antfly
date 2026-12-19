@@ -64,6 +64,14 @@ validation as separate gates.
 
 ## Release evidence and remaining cases
 
+- December 18, main `33c8a44b07` and `770431d828`. The 70 statement
+  apply and cohort checks and 137 data storage checks passed without
+  leaks, respectively. The native freeze survives remount. Release
+  requires the same plan and copy identity. The split projection requires
+  a persisted sequence, an exact destination acknowledgment and a
+  matching source receipt. These checks cover local transitions only.
+  The metadata leader still needs to order the table-wide transition.
+  Run `zig build antfly-statement-apply-test antfly-api-ranked-cohort-test antfly-data-storage-test -Dstrip=true -j1` in `zig`.
 - December 18, main `ffa26e8ccb`. The same 70 apply and cohort tests
   passed without leaks. A split destination rejects incomplete bootstrap,
   wrong attempt and wrong final delta sequence before installing the head.

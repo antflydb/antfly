@@ -36,6 +36,7 @@ pub const Receiver = struct {
 /// applied watermark before trusting its terminal release.
 pub const Observation = struct {
     applied_index: u64 = 0,
+    statement_sealed: bool = false,
     statement_installed: bool = false,
     statement_drain: ?[32]u8 = null,
     statement_target: ?[32]u8 = null,
@@ -73,6 +74,7 @@ fn drains(payload: []const u8) bool {
 
 pub fn checkWithInstall(alloc: std.mem.Allocator, observed: Observation, context: raft.ProposalAdmission.Context, permit: ?[]const u8) !void {
     var installing = false;
+    var changing_seal = false;
     // A retained drain fences immediately, even across leader change. It
     // becomes eligible for installation only after both apply watermarks
     // cover it and the local owner has issued the exact installation permit.
@@ -97,6 +99,8 @@ pub fn checkWithInstall(alloc: std.mem.Allocator, observed: Observation, context
     for (context.retained_entries[lower..]) |entry| {
         if (entry.entry_type != .normal) {
             pending_configuration = true;
+        } else if (@import("statement_entry.zig").sealAction(entry.data) != null) {
+            changing_seal = true;
         } else if (drains(entry.data)) {
             draining = true;
         } else if (installs(entry.data)) {
@@ -107,7 +111,7 @@ pub fn checkWithInstall(alloc: std.mem.Allocator, observed: Observation, context
     }
     for (context.proposed_entries) |entry| {
         if (entry.entry_type != .normal) {
-            if (fenced or installing or draining or uncertain) return error.MembershipChangeFenced;
+            if (fenced or installing or draining or uncertain or changing_seal or observed.statement_sealed) return error.MembershipChangeFenced;
             // The installation established decoder capability only for
             // the original members. Preserve removal and leaving joint
             // consensus, but never infer capability for an incoming node.
@@ -120,6 +124,8 @@ pub fn checkWithInstall(alloc: std.mem.Allocator, observed: Observation, context
                 .conf_change_v2 => if (!raft.ConfChangeV2.removalsOnly(entry.data)) return error.MembershipChangeFenced,
             };
             pending_configuration = true;
+        } else if (entry.data.len != 0 and changing_seal) {
+            return error.MembershipChangeFenced;
         } else if (installs(entry.data) or drains(entry.data)) {
             if (context.origin != .local or uncertain or observed.statement_installed or installing or fenced)
                 return error.MembershipChangeFenced;
@@ -144,6 +150,13 @@ pub fn checkWithInstall(alloc: std.mem.Allocator, observed: Observation, context
             return error.MembershipChangeFenced;
         } else if (observed.statement_installed) {
             if (context.origin != .local or uncertain or pending_configuration or fenced) return error.MembershipChangeFenced;
+            if (@import("statement_entry.zig").sealAction(entry.data)) |action| {
+                if (observed.statement_sealed != (action == .release) or lower != context.retained_entries.len)
+                    return error.MembershipChangeFenced;
+                if (comptime @hasField(raft.ProposalAdmission.Context, "request_id")) {
+                    if (context.request_id != null) return error.MembershipChangeFenced;
+                }
+            } else if (observed.statement_sealed) return error.MembershipChangeFenced;
             // Every stamped command was checked against the leader's
             // current route. Never inherit that authority for another
             // member of a batch or for a forwarded proposal.
@@ -293,6 +306,23 @@ test "membership reducer rejects acquire plus configuration in either batch orde
     try std.testing.expect(try needsObservation(std.testing.failing_allocator, context.proposed_entries));
     try std.testing.expectError(error.MembershipChangeFenced, check(alloc, installed, context));
     try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, installed, context, install));
+    const freeze = raft.Entry{ .index = 4, .data = @constCast("{\"statement_freeze\":{}}") };
+    const release = raft.Entry{ .index = 4, .data = @constCast("{\"statement_release\":{}}") };
+    var sealed = installed;
+    sealed.statement_sealed = true;
+    try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, sealed, context, stamped));
+    for ([_]raft.Entry{ freeze, release }) |pending_cut| {
+        context.retained_entries = &.{pending_cut};
+        try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, installed, context, stamped));
+    }
+    context.retained_entries = &.{};
+    context.proposed_entries = &.{freeze};
+    try checkWithInstall(alloc, installed, context, freeze.data);
+    try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, sealed, context, freeze.data));
+    context.proposed_entries = &.{release};
+    try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, installed, context, release.data));
+    try checkWithInstall(alloc, sealed, context, release.data);
+    context.proposed_entries = &.{proposal};
     try checkWithInstall(alloc, installed, context, stamped);
     context.origin = .forwarded;
     try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, installed, context, stamped));

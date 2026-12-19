@@ -216,6 +216,79 @@ pub const Receipt = struct {
     }
 };
 
+/// Derive the entire next cover from the current Raft receipt. A split
+/// changes the route epoch of surviving ranges too. Never accept a caller
+/// supplied replacement cover, or re-derive the activation generation from
+/// the current table generation. The caller owns next.ranges.
+pub const Split = struct {
+    transition: u64,
+    attempt: u64,
+    source: u64,
+    destination: Range,
+    start: []const u8,
+    boundary: []const u8,
+    end: []const u8,
+
+    pub const Prepared = struct {
+        plan: [32]u8,
+        prior_cut: [32]u8,
+        next: Intent,
+        source: u64,
+        destination: u64,
+        destination_bounds: [32]u8,
+        transition: u64,
+        attempt: u64,
+    };
+
+    pub fn prepare(self: Split, a: std.mem.Allocator, active: Receipt, current: Intent) !Prepared {
+        const prior = try current.digest(a);
+        if (!std.meta.eql(active, Receipt.from(current)) or current.ranges.len >= 4096 or
+            self.transition == 0 or self.attempt == 0 or
+            !std.mem.lessThan(u8, self.start, self.boundary) or
+            (self.end.len != 0 and !std.mem.lessThan(u8, self.boundary, self.end)))
+            return error.InvalidTableTransitionFence;
+        const digest = local.storage_statement_read_fence.RankedRead.rangeDigest;
+        if (!std.meta.eql(self.destination.bounds, digest(self.boundary, self.end)))
+            return error.InvalidTableTransitionFence;
+        var source_index: ?usize = null;
+        for (current.ranges, 0..) |r, i| {
+            if (r.group == self.destination.group or
+                (r.shard == self.destination.shard and r.range == self.destination.range))
+                return error.InvalidTableTransitionFence;
+            if (r.group == self.source) source_index = i;
+        }
+        const slot = source_index orelse return error.InvalidTableTransitionFence;
+        if (!std.meta.eql(current.ranges[slot].bounds, digest(self.start, self.end)))
+            return error.InvalidTableTransitionFence;
+        const ranges = try a.alloc(Range, current.ranges.len + 1);
+        errdefer a.free(ranges);
+        @memcpy(ranges[0 .. slot + 1], current.ranges[0 .. slot + 1]);
+        ranges[slot].bounds = digest(self.start, self.boundary);
+        ranges[slot + 1] = self.destination;
+        @memcpy(ranges[slot + 2 ..], current.ranges[slot + 1 ..]);
+        var next = current;
+        next.ranges = ranges;
+        const prepared = try next.digest(a);
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/statement-split/v1");
+        hash.update(&prior);
+        hash.update(&prepared);
+        for ([_]u64{ self.transition, self.attempt, self.source, self.destination.group }) |n| number(&hash, n);
+        var plan: [32]u8 = undefined;
+        hash.final(&plan);
+        return .{
+            .plan = plan,
+            .prior_cut = active.digest,
+            .next = next,
+            .source = self.source,
+            .destination = self.destination.group,
+            .destination_bounds = self.destination.bounds,
+            .transition = self.transition,
+            .attempt = self.attempt,
+        };
+    }
+};
+
 /// A read-barrier observation permits selecting a different signer for
 /// the same logical cut. It is never evidence of an installed baseline.
 pub const OwnerProof = struct {

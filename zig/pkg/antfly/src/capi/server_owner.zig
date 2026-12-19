@@ -6312,6 +6312,9 @@ pub fn storageOwnerStatementProgress(owner: ?*anyopaque, request: *const kernel_
             const sample = handle.db.probeMountedTimeline(request.lineage, if (request.operation == .replay_probe) request.bounds else null) catch |err| return storageOwnerStatusFromError(err);
             const observed = sample orelse return storageOwnerStatusFromError(error.StorageBusy);
             if (!std.meta.eql(observed.binding, binding)) return .invalid_argument;
+            // The ordinary probe ABI cannot carry the transition plan.
+            // Never present a frozen owner as eligible for new proposals.
+            if (request.operation == .probe and observed.progress.seal != null) return storageOwnerStatusFromError(error.StorageBusy);
             break :blk observed.progress;
         },
         .verify_install => blk: {
@@ -6361,6 +6364,11 @@ pub fn storageOwnerStatementAtRaftEntry(owner: ?*anyopaque, request: *const kern
     const fence = &expected.value;
     if (fence.route.group_id != handle.storage_owner_group_id) return .invalid_argument;
     const payload = Stamp.decode(&request.stamp, fence) catch |err| return storageOwnerStatusFromError(err);
+    if (payload == .seal) {
+        ordered.applySeal(handle.alloc, &handle.db, fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, entry.request_json.slice()) catch |err|
+            return storageOwnerStatusFromError(@import("../storage/server_db_adapter.zig").normalizeOrderedApplyError(err));
+        return .ok;
+    }
     if (payload == .participant) {
         ordered.applyParticipant(handle.alloc, &handle.db, entry.table_name.slice(), fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, entry.request_json.slice()) catch |err| {
             return storageOwnerStatusFromError(@import("../storage/server_db_adapter.zig").normalizeOrderedApplyError(err));

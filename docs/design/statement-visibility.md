@@ -1074,7 +1074,7 @@ Release the lock before inspecting transaction journals. A reservation,
 unretired decision, or unacknowledged delivery blocks handoff even when
 the visible rows already match.
 
-A drained owner records the ordered freeze with its predecessor, plan,
+A drained owner records the ordered freeze with the prior term and index, plan,
 original bounds and optional copy digest in the checksummed STF1 head.
 Freezing advances only the applied cursor. The row image and its safe
 interval stay readable. New row mutations, votes and idle closes are fenced
@@ -1082,6 +1082,30 @@ until a matching ordered release (STR1) or a verified successor replaces
 the head. A lost reply can be recovered after reopening. Release is valid
 only under the committed decision for that same plan. A stale seal by
 itself cannot authorize a child after rollback.
+
+Derive a split from the active Raft receipt and the original ordered
+range cover. Replace exactly one range by its left and right intervals.
+Preserve the activation lineage and the identities of all other ranges.
+Bind both complete preparations, the transition, the attempt and the
+source and destination groups in the plan digest. Obtain fresh authority
+after a placement change. Every survivor must advance its route fence,
+because the topology epoch covers the entire table. Deriving this plan
+does not grant permission to propose it.
+
+The group owner checks for uncommitted freezes and releases before
+admitting a new proposal, including after leader replacement. Followers
+persist any prefix before evaluating a freeze. This lets them read the
+same final delta and acknowledgment even when Raft groups entries
+differently across replicas. The raw projection retains the seal alongside
+the ordered position. Checkpoint transfer must verify the timeline, seal,
+and exact split evidence before installing the projection. Repair may only
+publish the projection after checking the native owner and matching seal.
+
+The Raft delegate verifies each replayed entry against its stored identity
+before dispatching it. Equal positions require the exact same seal bytes.
+A newer verified native head may already contain a subsequent release and
+another transaction. Replaying the older prefix must leave that head alone
+and cannot require the newer transaction to drain.
 
 The successor starts at the greatest logical assignment or close of every
 parent. A child receives no history before this instant. A retained parent

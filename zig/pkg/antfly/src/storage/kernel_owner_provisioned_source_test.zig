@@ -4501,6 +4501,21 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         defer a.free(bytes);
         try std.testing.expectError(error.InvalidTimelinePosition, source.applyPreparedStatementAtRaftEntry(a, 22, target, .{ .term = 1, .index = 3 }, bytes, terminal));
         try source.applyPreparedStatementAtRaftEntry(a, 21, target, .{ .term = 1, .index = 3 }, bytes, terminal);
+        // Exercise a surviving range on a table-wide topology change.
+        // Neither a freeze nor a release assigns a new document timestamp.
+        var change = ordered.SealCommand{
+            .action = .freeze,
+            .prior_cut = @splat(8),
+            .predecessor = .{ .term = 1, .index = 3 },
+            .seal = .{ .plan = @splat(9), .bounds = imports.storage_statement_read_fence.RankedRead.rangeDigest("", ""), .copy = @splat(0) },
+        };
+        for (4..6) |index| {
+            const encoded = try change.encode(a, target);
+            defer a.free(encoded);
+            for (0..2) |_| try source.applyPreparedStatementAtRaftEntry(a, 21, target, .{ .term = 2, .index = index }, encoded, terminal);
+            change.action = .release;
+            change.predecessor = .{ .term = 2, .index = index };
+        }
         // A close-only historical mount has no prepared graph catalog.
         // Drive the production control worker through the transition.
         try source.startApplyControl(std.testing.io);
@@ -4524,7 +4539,7 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
             } },
         });
         defer a.free(prepare);
-        for ([_][]const u8{ begin, prepare }, 4..) |command, index| {
+        for ([_][]const u8{ begin, prepare }, 6..) |command, index| {
             for (0..2) |_| {
                 var applied = for (0..2000) |_| {
                     const result = source.applyReturningStatementAtRaftEntry(a, 21, target, .{ .term = 2, .index = index }, command, terminal) catch |err| switch (err) {
@@ -4541,11 +4556,34 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
             }
         }
     }
+    {
+        // Recover the prefix after the later PREPARE reached native
+        // storage but before the host recorded its apply watermark.
+        const ordered = @import("../data/statement_entry.zig");
+        const target: ordered.Target = .{
+            .table = "docs",
+            .fence = &fence,
+            .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+        };
+        var replica = try client.Owner.open(open);
+        defer replica.deinit();
+        const change = ordered.SealCommand{
+            .action = .freeze,
+            .prior_cut = @splat(8),
+            .predecessor = .{ .term = 1, .index = 3 },
+            .seal = .{ .plan = @splat(9), .bounds = imports.storage_statement_read_fence.RankedRead.rangeDigest("", "") },
+        };
+        const encoded = try change.encode(a, target);
+        defer a.free(encoded);
+        var decoded = try ordered.decode(a, target, encoded);
+        defer decoded.deinit(a);
+        try applyTimelineFixtureEntry(&replica, route, decoded.stamp, decoded.seal_body.?, 2, 4);
+    }
     var reopened = try client.Owner.open(open);
     defer reopened.deinit();
     const recovered = try reopened.timelineOwner("docs", 21);
     const probe = (try observe(recovered, timeline.lineage)) orelse return error.ExpectedTimeline;
-    try std.testing.expectEqual(5, probe.progress.position.index);
+    try std.testing.expectEqual(7, probe.progress.position.index);
     try std.testing.expect((try recovered.participant(timeline.lineage, @splat(82))).phase == .absent);
     const recovered_vote = try recovered.participant(timeline.lineage, @splat(81));
     try std.testing.expect(recovered_vote.phase == .prepared and recovered_vote.certified == 0);
@@ -4559,9 +4597,9 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
     const rejected = try imports.api_internal_batch.encodeBatchRequest(a, collision);
     defer a.free(rejected);
     const conflict_stamp = try Stamp.encode(&fence, .{ .rows = .{ .lineage = timeline.lineage, .physical = 19, .dependency = T.tick(13) } });
-    for (0..2) |_| try std.testing.expectError(error.IntentConflict, applyTimelineFixtureEntry(&reopened, route, conflict_stamp, rejected, 2, 6));
+    for (0..2) |_| try std.testing.expectError(error.IntentConflict, applyTimelineFixtureEntry(&reopened, route, conflict_stamp, rejected, 2, 8));
     const conflict = try observe(recovered, timeline.lineage) orelse return error.ExpectedTimeline;
-    try std.testing.expectEqual(6, conflict.progress.position.index);
+    try std.testing.expectEqual(8, conflict.progress.position.index);
     try std.testing.expectEqual(probe.progress.last, conflict.progress.last);
     try std.testing.expectEqual(probe.progress.closed, conflict.progress.closed);
     try std.testing.expectEqualDeep(recovered_vote, try recovered.participant(timeline.lineage, @splat(81)));

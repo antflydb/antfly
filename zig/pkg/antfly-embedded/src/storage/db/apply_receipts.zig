@@ -92,11 +92,20 @@ fn stageCommand(txn: anytype, entry: visibility.Entry, command: visibility.Comma
     return writeMarker(txn, marker);
 }
 
-pub fn stageSeal(txn: anytype, entry: visibility.Entry, action: visibility.SealAction, seal: visibility.SourceSeal) !OrderedApplyDisposition {
+pub fn stageSeal(txn: anytype, entry: visibility.Entry, prior_term: u64, action: visibility.SealAction, seal: visibility.SourceSeal) !OrderedApplyDisposition {
     const marker = OrderedApplyReceipt{ .term = entry.term, .index = entry.index };
     const prior = (try readOrderedApplyReceiptTxn(txn)) orelse return error.MissingTimelineBaseline;
     const disposition = try orderedApplyDisposition(prior, marker);
-    try visibility.stageSeal(txn, entry, action, seal, disposition == .already_applied);
+    // The Raft delegate verified the exact persisted command identity
+    // before dispatch. A crash can leave the native head several commands
+    // ahead of its watermark, even past a release and a new prepare. Do
+    // not require the later head to be drained or hold this old seal.
+    if (prior.index > marker.index) {
+        if (prior.term < marker.term) return error.InvalidTimelinePosition;
+        try visibility.verifyHead(txn, entry.owner, prior);
+        return .already_applied;
+    }
+    try visibility.stageSeal(txn, entry, prior_term, action, seal, disposition == .already_applied);
     if (disposition == .already_applied) return disposition;
     return writeMarker(txn, marker);
 }

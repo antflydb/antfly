@@ -3853,7 +3853,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer if (rows) |body| alloc.free(body);
         var lease = try self.acquireOrderedApplyLease(alloc, group_id, target.table, target.descriptor, rows != null or decoded.participant_body != null, position);
         defer lease.deinit();
-        lease.owner().statementAtRaftEntry(target.table, fence, decoded.stamp, decoded.participant_body orelse rows orelse "", position.term, position.index) catch |err| {
+        lease.owner().statementAtRaftEntry(target.table, fence, decoded.stamp, decoded.seal_body orelse decoded.participant_body orelse rows orelse "", position.term, position.index) catch |err| {
             if (err == error.IntentConflict) lease.entry.apply_handoff_until_ns.store(0, .release);
             if (decoded.rows) |r| {
                 if (err == error.HistoryFull or terminal_failure(err, r.req)) lease.entry.apply_handoff_until_ns.store(0, .release);

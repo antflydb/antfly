@@ -189,7 +189,7 @@ const State = struct {
     // advances the lower bound of the visible row image.
     row_since: Time,
     seal: ?SourceSeal = null,
-    const seal_size = size + 104;
+    const seal_size = size + 112;
     const size = 148;
     const successor_size = size + @sizeOf(SuccessorRecord);
     const position_size = 132;
@@ -231,7 +231,7 @@ const State = struct {
         return bytes;
     }
 
-    fn encodeSeal(s: State, action: SealAction, seal: SourceSeal) [seal_size]u8 {
+    fn encodeSeal(s: State, prior_term: u64, action: SealAction, seal: SourceSeal) [seal_size]u8 {
         var bytes: [seal_size]u8 = undefined;
         bytes[0 .. size - 8].* = s.encode()[0 .. size - 8].*;
         bytes[0..4].* = if (action == .freeze) "STF1".* else "STR1".*;
@@ -239,7 +239,8 @@ const State = struct {
         bytes[148..180].* = seal.plan;
         bytes[180..212].* = seal.bounds;
         bytes[212..244].* = seal.copy;
-        std.mem.writeInt(u64, bytes[244..], std.hash.XxHash64.hash(0, bytes[0..244]), .big);
+        std.mem.writeInt(u64, bytes[244..252], prior_term, .big);
+        std.mem.writeInt(u64, bytes[252..], std.hash.XxHash64.hash(0, bytes[0..252]), .big);
         return bytes;
     }
 
@@ -271,7 +272,9 @@ const State = struct {
         if (b.len == seal_size) {
             const prior = std.mem.readInt(u64, b[140..148], .big);
             if (prior == 0 or prior >= s.entry.index or s.debts != 0) return error.InvalidTimelineRecord;
-            if (s.seal) |seal| try seal.validate();
+            const term = std.mem.readInt(u64, b[244..252], .big);
+            if (term == 0 or term > s.entry.term) return error.InvalidTimelineRecord;
+            try (SourceSeal{ .plan = b[148..180].*, .bounds = b[180..212].*, .copy = b[212..244].* }).validate();
         }
         if ((s.debts == 0) != (@backingInt(s.oldest) == 0) or @backingInt(s.oldest) > @backingInt(s.last))
             return error.InvalidTimelineRecord;
@@ -662,19 +665,19 @@ pub fn drainedParent(txn: anytype, owner: Owner) !Progress {
 /// A seal advances the applied cursor only. Existing readers and their
 /// row/close intervals are unaffected. Release is a separate ordered
 /// decision for an unchanged owner, including a cancelled handoff.
-pub fn stageSeal(txn: anytype, entry: Entry, action: SealAction, seal: SourceSeal, duplicate: bool) !void {
+pub fn stageSeal(txn: anytype, entry: Entry, prior_term: u64, action: SealAction, seal: SourceSeal, duplicate: bool) !void {
     try seal.validate();
     if (entry.predecessor == 0 or entry.index <= entry.predecessor) return error.InvalidTimelinePosition;
     const parent = try drainedParent(txn, entry.owner);
     const bytes = (try raw(txn, &state_key)) orelse return error.MissingTimelineBaseline;
     var state = try State.decode(bytes, entry.owner);
     state.entry = entry;
-    const encoded = state.encodeSeal(action, seal);
+    const encoded = state.encodeSeal(prior_term, action, seal);
     if (duplicate) {
         if (!std.mem.eql(u8, bytes, &encoded)) return error.InvalidTimelinePosition;
         return;
     }
-    if (parent.position.index != entry.predecessor or parent.position.term > entry.term)
+    if (parent.position.index != entry.predecessor or parent.position.term != prior_term or prior_term > entry.term)
         return error.InvalidTimelinePosition;
     switch (action) {
         .freeze => if (parent.seal != null) return error.TimelineSealed,

@@ -108,6 +108,14 @@ pub const SnapshotBuilder = struct {
 };
 
 pub fn encodeCommittedEntries(alloc: std.mem.Allocator, entries: []const @import("raft_engine").core.Entry) ![]u8 {
+    return encodeEntries(alloc, entries);
+}
+
+pub fn encodeDecodedEntries(alloc: std.mem.Allocator, entries: []const DecodedCommittedEntry) ![]u8 {
+    return encodeEntries(alloc, entries);
+}
+
+fn encodeEntries(alloc: std.mem.Allocator, entries: anytype) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
 

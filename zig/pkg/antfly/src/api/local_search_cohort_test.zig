@@ -137,7 +137,21 @@ test "retained read client search cohort successor preserves the parent clock on
     defer path.cleanup();
     var db = try db_mod.DB.open(std.testing.allocator, path.path(), .{ .identity_namespace = .{ .table_id = 7, .shard_id = 22, .range_id = 22 }, .start_optional_runtimes = false, .start_index_workers = false });
     defer db.close();
-    const owner = visibility.Owner{ .incarnation = db.statementBinding().domain().?, .lineage = @splat(3) };
+    const imports = @import("antfly_local_sources");
+    const ordered = @import("../data/statement_entry.zig");
+    const realm: [32]u8 = @splat('b');
+    const timeline = try imports.common_topology_records.TableRecord.StatementTimeline.derive(realm, 7, 3);
+    const fence = imports.metadata_catalog_route_contract.CatalogRouteFence{
+        .metadata_group_id = 1,
+        .metadata_incarnation = realm,
+        .catalog_revision = 10,
+        .table_id = 7,
+        .topology_epoch = 7,
+        .statement_timeline = timeline,
+        .route = .{ .group_id = 21, .range_id = 21, .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+    };
+    const target = ordered.Target{ .table = "docs", .fence = &fence, .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } } };
+    const owner = visibility.Owner{ .incarnation = db.statementBinding().domain().?, .lineage = timeline.lineage };
     const entry = visibility.Entry{ .owner = owner, .term = 2, .index = 8, .predecessor = 0 };
 
     try db.updateRange(.{ .start = "m", .end = "" });
@@ -158,7 +172,23 @@ test "retained read client search cohort successor preserves the parent clock on
         const prior = visibility.Owner{ .lineage = owner.lineage, .incarnation = source.statementBinding().domain().? };
         const initial = try source.applyOrderedTimelineBaseline(.{ .owner = prior, .term = 8, .index = 97, .predecessor = 0 }, T.tick(14), original);
         try std.testing.expectError(error.InvalidTimelineOwner, db.applyOrderedTimelineSuccessor(entry, bounds, &.{initial.progress}, receiver));
-        parent = (try source.applyOrderedTimelineSeal(.{ .owner = prior, .term = 9, .index = 100, .predecessor = 97 }, .freeze, seal)).progress;
+        const command = ordered.SealCommand{
+            .action = .freeze,
+            .predecessor = initial.progress.position,
+            .prior_cut = @splat(9),
+            .seal = seal,
+            .split = .{ .transition_id = 4, .attempt_epoch = 2, .destination_group_id = 22, .delta_sequence = 19, .destination_bounds = bounds },
+        };
+        var stale = command;
+        stale.predecessor.term -= 1;
+        const stale_bytes = try stale.encode(std.testing.allocator, target);
+        defer std.testing.allocator.free(stale_bytes);
+        try std.testing.expectError(error.InvalidTimelinePosition, ordered.apply(std.testing.allocator, &source, target, .{ .term = 9, .index = 100 }, stale_bytes, false));
+        const encoded = try command.encode(std.testing.allocator, target);
+        defer std.testing.allocator.free(encoded);
+        try std.testing.expect(ordered.looksLikeEntry(encoded));
+        try ordered.apply(std.testing.allocator, &source, target, .{ .term = 9, .index = 100 }, encoded, false);
+        parent = try source.captureOrderedTimelineParent(prior, original);
         try std.testing.expectEqual(initial.progress.last, parent.last);
         try std.testing.expectEqual(initial.progress.closed, parent.closed);
     }
@@ -168,17 +198,22 @@ test "retained read client search cohort successor preserves the parent clock on
         const freeze = visibility.Entry{ .owner = parent.owner, .term = 9, .index = 100, .predecessor = 97 };
         const recovered = try source.captureOrderedTimelineParent(parent.owner, original);
         try std.testing.expectEqualDeep(parent, recovered);
-        try std.testing.expectEqualDeep(parent, (try source.applyOrderedTimelineSeal(freeze, .freeze, seal)).progress);
+        try std.testing.expectEqualDeep(parent, (try source.applyOrderedTimelineSeal(freeze, 8, .freeze, seal)).progress);
+        try std.testing.expectError(error.InvalidTimelinePosition, source.applyOrderedTimelineSeal(freeze, 7, .freeze, seal));
         try std.testing.expect(recovered.idleClose(30) == null);
         try std.testing.expectError(error.TimelineSealed, recovered.propose(30, T.tick(1)));
         try std.testing.expectError(error.TimelineSealed, source.applyOrderedTimelineClose(.{ .term = 10, .index = 101 }, parent.owner, T.tick(18)));
         var foreign = seal;
         foreign.plan = @splat(13);
-        try std.testing.expectError(error.InvalidTimelinePosition, source.applyOrderedTimelineSeal(freeze, .freeze, foreign));
+        try std.testing.expectError(error.InvalidTimelinePosition, source.applyOrderedTimelineSeal(freeze, 8, .freeze, foreign));
         const release = visibility.Entry{ .owner = parent.owner, .term = 10, .index = 102, .predecessor = 100 };
-        try std.testing.expectError(error.InvalidTimelineOwner, source.applyOrderedTimelineSeal(release, .release, foreign));
-        const resumed = try source.applyOrderedTimelineSeal(release, .release, seal);
-        try std.testing.expectEqualDeep(resumed, try source.applyOrderedTimelineSeal(release, .release, seal));
+        try std.testing.expectError(error.InvalidTimelineOwner, source.applyOrderedTimelineSeal(release, 9, .release, foreign));
+        const resumed = try source.applyOrderedTimelineSeal(release, 9, .release, seal);
+        try std.testing.expectEqualDeep(resumed, try source.applyOrderedTimelineSeal(release, 9, .release, seal));
+        try std.testing.expectEqualDeep(resumed, try source.applyOrderedTimelineSeal(freeze, 8, .freeze, seal));
+        var future = freeze;
+        future.term = 11;
+        try std.testing.expectError(error.InvalidTimelinePosition, source.applyOrderedTimelineSeal(future, 8, .freeze, seal));
         try std.testing.expect(resumed.progress.seal == null);
         try source.applyOrderedTimelineClose(.{ .term = 10, .index = 103 }, parent.owner, T.tick(18));
     }

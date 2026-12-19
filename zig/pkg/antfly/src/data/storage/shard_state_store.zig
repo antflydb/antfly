@@ -1039,6 +1039,10 @@ pub fn installNativeSnapshotStreamIntoEmptyStore(
         const receipts = @import("antfly_local_sources").storage_db_apply_receipts;
         const head = try receipts.readOrderedApplyReceiptTxn(&native_txn) orelse return error.InvalidTimelinePosition;
         if (!std.meta.eql(head, cut.effect)) return error.InvalidTimelinePosition;
+        const owner = (try receipts.visibility.recoveryOwner(&native_txn)) orelse return error.MissingTimelineBaseline;
+        if (!std.meta.eql(owner.lineage, cut.lineage)) return error.InvalidTimelineOwner;
+        const progress = try receipts.visibility.Progress.load(&native_txn, owner);
+        if (!std.meta.eql(progress.seal, cut.seal)) return error.InvalidTimelineOwner;
     }
     try installSnapshotProjectionIntoEmptyStore(store, alloc, group_id, snapshot, &.{});
     try reconcileAuthoritativeGroupDocumentsPaged(store, native_source, alloc, group_id, snapshot.byte_range, external_metadata_writes, 512, 4 * 1024 * 1024);
@@ -1180,6 +1184,8 @@ fn validateGroupStateSnapshotEntryBounds(
     var statement_drain: ?[32]u8 = null;
     var statement_bound = false;
     var statement_position = false;
+    var statement_seal: ?statement_visibility.SourceSeal = null;
+    var statement_bounds: [32]u8 = undefined;
     var previous_control_order: ?u8 = null;
     var previous_delta_sequence: u64 = 0;
     var spool_count: u32 = 0;
@@ -1233,8 +1239,12 @@ fn validateGroupStateSnapshotEntryBounds(
                 if (!std.meta.eql(parsed.value.logical_digest, statement_drain orelse return error.InvalidGroupStateSnapshot))
                     return error.InvalidGroupStateSnapshot;
                 statement_bound = true;
+                statement_bounds = parsed.value.bounds;
             },
-            .statement_effect => statement_position = true,
+            .statement_effect => {
+                statement_position = true;
+                statement_seal = try decodeStatementSeal(control.value);
+            },
             .raft_batch_protocol => protocol_version = std.mem.readInt(u16, control.value[0..2], .little),
             .split_state => state_entry = control,
             .delta_sequence => sequence = std.mem.readInt(u64, control.value[0..8], .little),
@@ -1303,6 +1313,15 @@ fn validateGroupStateSnapshotEntryBounds(
     var terminal: ?AppliedSplitTerminal = null;
     defer if (terminal) |value| freeSplitTerminal(alloc, value);
     if (terminal_entry) |entry| terminal = decodeSplitTerminalAlloc(alloc, entry.value) catch return error.InvalidGroupStateSnapshot;
+
+    if (statement_seal) |frozen| {
+        if (!statement_bound or !std.meta.eql(frozen.bounds, statement_bounds)) return error.InvalidGroupStateSnapshot;
+        if (state) |active| {
+            const explicit = decodeSplitAcknowledgement((acknowledgement_entry orelse return error.InvalidGroupStateSnapshot).value, null) catch return error.InvalidGroupStateSnapshot;
+            const expected = splitCopyAtCut(group_id, active, byte_range.start, byte_range.end, statement_bounds, explicit, sequence orelse return error.InvalidGroupStateSnapshot) catch return error.InvalidGroupStateSnapshot;
+            if (!std.meta.eql(frozen.copy, expected)) return error.InvalidGroupStateSnapshot;
+        } else if (!std.mem.allEqual(u8, &frozen.copy, 0)) return error.InvalidGroupStateSnapshot;
+    }
 
     const acknowledgement_identity: ?SplitAcknowledgementIdentity = if (state) |active| .{
         .transition_id = active.transition_id,
@@ -1384,31 +1403,58 @@ const StatementPosition = @import("antfly_local_sources").storage_db_apply_recei
 // apply. Election no-ops and membership entries deliberately leave it alone.
 // The immutable installation record remains byte-identical across snapshots.
 pub fn stageStatementEffect(alloc: std.mem.Allocator, group: u64, effect: StatementPosition, writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair)) !void {
+    return stageStatementHead(alloc, group, effect, null, writes);
+}
+
+pub fn stageStatementHead(alloc: std.mem.Allocator, group: u64, effect: StatementPosition, seal: ?statement_visibility.SourceSeal, writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair)) !void {
     if (effect.term == 0 or effect.index == 0) return error.InvalidTimelinePosition;
     const key = try std.fmt.allocPrint(alloc, effect_key_format, .{group});
     errdefer alloc.free(key);
-    const value = try alloc.alloc(u8, 16);
+    const value = try alloc.alloc(u8, if (seal == null) 16 else 112);
     errdefer alloc.free(value);
+    if (seal) |cut| {
+        try cut.validate();
+        value[16..48].* = cut.plan;
+        value[48..80].* = cut.bounds;
+        value[80..112].* = cut.copy;
+    }
     std.mem.writeInt(u64, value[0..8], effect.term, .little);
     std.mem.writeInt(u64, value[8..16], effect.index, .little);
     try writes.append(alloc, .{ .key = key, .value = value });
 }
 
+fn decodeStatementSeal(value: []const u8) !?statement_visibility.SourceSeal {
+    if (value.len == 16) return null;
+    if (value.len != 112) return error.InvalidGroupStateSnapshot;
+    const seal = statement_visibility.SourceSeal{ .plan = value[16..48].*, .bounds = value[48..80].*, .copy = value[80..112].* };
+    try seal.validate();
+    return seal;
+}
+
 fn decodeStatementEffect(value: []const u8) !StatementPosition {
-    if (value.len != 16) return error.InvalidGroupStateSnapshot;
+    _ = try decodeStatementSeal(value);
     const term = std.mem.readInt(u64, value[0..8], .little);
     const index = std.mem.readInt(u64, value[8..16], .little);
     if (term == 0 or index == 0) return error.InvalidTimelinePosition;
     return .{ .term = term, .index = index };
 }
 
+pub const StatementHead = struct {
+    position: StatementPosition,
+    seal: ?statement_visibility.SourceSeal,
+};
+
 pub fn statementEffectTxn(txn: *docstore.DocStore.Txn, group: u64) !StatementPosition {
+    return (try statementHeadTxn(txn, group)).position;
+}
+
+pub fn statementHeadTxn(txn: *docstore.DocStore.Txn, group: u64) !StatementHead {
     var buf: [160]u8 = undefined;
     const bytes = txn.get(try std.fmt.bufPrint(&buf, effect_key_format, .{group})) catch |err| switch (err) {
         error.NotFound => return error.InvalidTimelinePosition,
         else => return err,
     };
-    return decodeStatementEffect(bytes);
+    return .{ .position = try decodeStatementEffect(bytes), .seal = try decodeStatementSeal(bytes) };
 }
 
 fn decodeStatementDrain(bytes: []const u8) ![32]u8 {
@@ -1525,7 +1571,9 @@ pub fn stageOrderedStatementRoute(store: *docstore.DocStore, alloc: std.mem.Allo
 /// the snapshot bytes and is only compared under the old group's lease.
 pub const StatementCut = struct {
     route: []const u8,
+    lineage: [16]u8,
     effect: StatementPosition,
+    seal: ?statement_visibility.SourceSeal = null,
 };
 
 pub fn snapshotStatementCut(a: std.mem.Allocator, group: u64, snapshot: GroupStateSnapshotStream, applied: u64) !?StatementCut {
@@ -1548,7 +1596,13 @@ pub fn snapshotStatementCut(a: std.mem.Allocator, group: u64, snapshot: GroupSta
                     (effect.index == install.index and effect.term != install.term))
                     return error.InvalidTimelinePosition;
                 if (snapshot.native_primary == null) return error.NativeSnapshotRequired;
-                return .{ .route = bytes, .effect = effect };
+                const seal = try decodeStatementSeal(control.value);
+                if (seal) |frozen| {
+                    if (!std.meta.eql(frozen.bounds, parsed.value.bounds) or effect.index == install.index)
+                        return error.InvalidTimelineOwner;
+                }
+                const timeline = parsed.value.fence.statement_timeline orelse return error.InvalidTimelineOwner;
+                return .{ .route = bytes, .lineage = timeline.lineage, .effect = effect, .seal = seal };
             },
             else => {},
         }
@@ -1572,7 +1626,9 @@ pub fn requireRetainedStatementCut(store: *docstore.DocStore, group: u64, previo
         error.NotFound => return,
         else => return err,
     };
-    const old = try statementEffectTxn(&txn, group);
+    const current = try statementHeadTxn(&txn, group);
+    const old = current.position;
+    if (cut.effect.index == old.index and !std.meta.eql(current.seal, cut.seal)) return error.InvalidTimelineOwner;
     if (cut.effect.term < old.term or
         (cut.effect.index <= previous_applied and !std.meta.eql(cut.effect, old)))
         return error.InvalidTimelinePosition;
@@ -1622,6 +1678,33 @@ pub const SplitSealRequest = struct {
     destination_bounds: [32]u8,
 };
 
+pub fn prepareSplitSealTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group: u64, prepared: @import("../../metadata/storage/statement_activation.zig").Split.Prepared, predecessor: StatementPosition, ack: SplitAcknowledgement) !statement_visibility.SourceSeal {
+    if (group != prepared.source or prepared.destination != ack.destination_group_id or
+        prepared.transition != ack.transition_id or prepared.attempt != ack.attempt_epoch)
+        return error.ConflictingSplitTransition;
+    return splitSealTxn(txn, alloc, group, .{
+        .plan = prepared.plan,
+        .prior_cut = prepared.prior_cut,
+        .predecessor = predecessor,
+        .ack = ack,
+        .destination_bounds = prepared.destination_bounds,
+    });
+}
+
+fn splitCopyAtCut(group: u64, state: AppliedSplitState, start: []const u8, end: []const u8, bounds: [32]u8, ack: SplitAcknowledgement, sequence: u64) ![32]u8 {
+    if (state.phase != .splitting and state.phase != .finalizing) return error.SplitInProgress;
+    try validateSplitIdentity(state, ack.transition_id, ack.attempt_epoch, ack.destination_group_id, null);
+    if (sequence != ack.delta_sequence) return error.InvalidSplitDeltaSequence;
+    const digest = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest;
+    if (!std.mem.eql(u8, end, state.split_key) or !std.mem.lessThan(u8, start, state.split_key) or
+        (state.original_range_end.len != 0 and !std.mem.lessThan(u8, state.split_key, state.original_range_end)) or
+        !std.meta.eql(bounds, digest(start, state.original_range_end))) return error.InvalidTimelineOwner;
+    return statement_visibility.SourceSeal.splitCopy(digest(state.split_key, state.original_range_end), .{
+        .marker = .{ .transition_id = state.transition_id, .attempt_epoch = state.attempt_epoch, .source_group_id = group, .destination_group_id = state.new_shard_id, .bootstrap_complete = true },
+        .sequence = sequence,
+    });
+}
+
 /// Resolve the cut in one raw transaction, under the group writer. The
 /// caller checks projection-root continuity before proposing the cut and
 /// must compare the native predecessor again inside ordered apply.
@@ -1646,19 +1729,12 @@ pub fn splitSealTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group
     if (sequence.len != 8 or std.mem.readInt(u64, sequence[0..8], .little) != ack.delta_sequence)
         return error.InvalidSplitDeltaSequence;
     const left = try range_state.decodeRangeBorrowed(try txn.get(try groupRangeKeyAlloc(a, group)));
-    const read = @import("antfly_local_sources").storage_statement_read_fence.RankedRead;
-    if (!std.mem.eql(u8, left.end, state.split_key) or !std.mem.lessThan(u8, left.start, state.split_key) or
-        (state.original_range_end.len != 0 and !std.mem.lessThan(u8, state.split_key, state.original_range_end)) or
-        !std.meta.eql(route.value.bounds, read.rangeDigest(left.start, state.original_range_end)) or
-        !std.meta.eql(request.destination_bounds, read.rangeDigest(state.split_key, state.original_range_end)))
-        return error.InvalidTimelineOwner;
+    const digest = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest;
+    if (!std.meta.eql(request.destination_bounds, digest(state.split_key, state.original_range_end))) return error.InvalidTimelineOwner;
     const seal = statement_visibility.SourceSeal{
         .plan = request.plan,
         .bounds = route.value.bounds,
-        .copy = try statement_visibility.SourceSeal.splitCopy(request.destination_bounds, .{
-            .marker = .{ .transition_id = state.transition_id, .attempt_epoch = state.attempt_epoch, .source_group_id = group, .destination_group_id = state.new_shard_id, .bootstrap_complete = true },
-            .sequence = ack.delta_sequence,
-        }),
+        .copy = try splitCopyAtCut(group, state, left.start, left.end, route.value.bounds, durable, std.mem.readInt(u64, sequence[0..8], .little)),
     };
     try seal.validate();
     return seal;
@@ -5215,6 +5291,27 @@ test "shard state snapshot recovers the installed statement route after owner re
         }, .{ .baseline = @fromBackingInt(1 << 89) });
         try txn.commit();
     }
+    {
+        // An unrelated database can have exactly the same Raft position.
+        // Reject it before writing any controls into the empty target.
+        const foreign_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/other-lineage", .{target_tmp.sub_path}, 0);
+        defer a.free(foreign_path);
+        var foreign = try docstore.DocStore.open(a, foreign_path.ptr, .{});
+        defer foreign.close();
+        const receipts = @import("antfly_local_sources").storage_db_apply_receipts;
+        {
+            var txn = try foreign.beginWriteTxn();
+            errdefer txn.abort();
+            _ = try receipts.stageVisibility(&txn, .{
+                .owner = .{ .lineage = @splat(8), .incarnation = @splat(7) },
+                .term = route.installed.term,
+                .index = route.installed.index,
+                .predecessor = 0,
+            }, .{ .baseline = @fromBackingInt(1 << 89) });
+            try txn.commit();
+        }
+        try std.testing.expectError(error.InvalidTimelineOwner, installNativeSnapshotStreamIntoEmptyStore(&target, a, 91, stream, &foreign, &.{}));
+    }
     try installNativeSnapshotStreamIntoEmptyStore(&target, a, 91, stream, &primary, &.{});
     var writes: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
     defer freeOwnedWrites(a, &writes);
@@ -5241,8 +5338,56 @@ test "shard state snapshot recovers the installed statement route after owner re
             for (removed.items) |key| a.free(key);
             removed.deinit(a);
         }
+        const activation = @import("../../metadata/storage/statement_activation.zig");
+        var destination = intent.ranges[0];
+        destination.group = 92;
+        destination.shard = 22;
+        destination.range = 22;
+        destination.primary_root = 10;
+        destination.bounds = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest("doc:m", "");
+        const split = activation.Split{ .source = 91, .transition = 7001, .attempt = 1, .destination = destination, .start = "", .boundary = "doc:m", .end = "" };
+        const active = activation.Receipt.from(intent);
+        const prepared = try split.prepare(a, active, intent);
+        defer a.free(prepared.next.ranges);
+        try std.testing.expectEqualDeep(timeline, try prepared.next.timeline());
+        try std.testing.expect(!std.meta.eql(active.digest, prepared.next.logicalDigest()));
+        try std.testing.expectError(error.InvalidTableTransitionFence, split.prepare(a, activation.Receipt.from(prepared.next), intent));
+        var altered = split;
+        altered.start = "doc:a";
+        try std.testing.expectError(error.InvalidTableTransitionFence, altered.prepare(a, active, intent));
+        altered = split;
+        altered.attempt += 1;
+        const retry = try altered.prepare(a, active, intent);
+        defer a.free(retry.next.ranges);
+        try std.testing.expect(!std.meta.eql(retry.plan, prepared.plan));
+        {
+            // The route epoch changes for the entire table. Carry a
+            // surviving neighbor through the split without changing its
+            // namespace, bounds or placement.
+            const digest = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest;
+            var neighbor = destination;
+            neighbor.group = 93;
+            neighbor.shard = 23;
+            neighbor.range = 23;
+            neighbor.primary_root = 11;
+            neighbor.bounds = digest("", "doc:a");
+            var parent = intent.ranges[0];
+            parent.bounds = digest("doc:a", "");
+            var before = intent;
+            before.ranges = &.{ neighbor, parent };
+            var operation = split;
+            operation.start = "doc:a";
+            const result = try operation.prepare(a, activation.Receipt.from(before), before);
+            defer a.free(result.next.ranges);
+            try std.testing.expectEqualDeep(neighbor, result.next.ranges[0]);
+            try std.testing.expectEqualDeep(digest("doc:a", "doc:m"), result.next.ranges[1].bounds);
+            try std.testing.expectEqualDeep(destination, result.next.ranges[2]);
+            try std.testing.expect(!std.meta.eql(prepared.plan, result.plan));
+            operation.destination.group = neighbor.group;
+            try std.testing.expectError(error.InvalidTableTransitionFence, operation.prepare(a, activation.Receipt.from(before), before));
+        }
         const request = SplitSealRequest{
-            .plan = @splat(9),
+            .plan = prepared.plan,
             .prior_cut = recovered.value.logical_digest,
             .predecessor = recovered.value.installed,
             .ack = .{ .transition_id = 7001, .attempt_epoch = 1, .destination_group_id = 92, .delta_sequence = 0 },
@@ -5254,27 +5399,57 @@ test "shard state snapshot recovers the installed statement route after owner re
             .{ .acknowledge_split = request.ack },
         }, &staged, &removed);
         try putOwnedBatch(&source, a, staged.items, removed.items);
-        var txn = try source.beginWriteTxn();
-        defer txn.abort();
-        const seal = try splitSealTxn(&txn, a, 91, request);
-        try std.testing.expectEqualDeep(bounds, seal.bounds);
-        var stale = request;
-        stale.predecessor.index += 1;
-        try std.testing.expectError(error.InvalidTimelinePosition, splitSealTxn(&txn, a, 91, stale));
-        stale = request;
-        stale.destination_bounds = bounds;
-        try std.testing.expectError(error.InvalidTimelineOwner, splitSealTxn(&txn, a, 91, stale));
-        stale = request;
-        stale.ack.attempt_epoch += 1;
-        try std.testing.expectError(error.ConflictingSplitTransition, splitSealTxn(&txn, a, 91, stale));
-        const seq_key = try groupSplitDeltaSeqKeyAlloc(a, 91);
-        defer a.free(seq_key);
-        var seq: [8]u8 = undefined;
-        std.mem.writeInt(u64, &seq, 43, .little);
-        try txn.put(seq_key, &seq);
-        try std.testing.expectError(error.InvalidSplitDeltaSequence, splitSealTxn(&txn, a, 91, request));
-        try txn.delete(seq_key);
-        try std.testing.expectError(error.NotFound, splitSealTxn(&txn, a, 91, request));
+        {
+            var txn = try source.beginWriteTxn();
+            defer txn.abort();
+            try std.testing.expectError(error.ConflictingSplitTransition, prepareSplitSealTxn(&txn, a, 91, retry, request.predecessor, request.ack));
+            const seal = try prepareSplitSealTxn(&txn, a, 91, prepared, request.predecessor, request.ack);
+            try std.testing.expectEqualDeep(bounds, seal.bounds);
+            var stale = request;
+            stale.predecessor.index += 1;
+            try std.testing.expectError(error.InvalidTimelinePosition, splitSealTxn(&txn, a, 91, stale));
+            stale = request;
+            stale.destination_bounds = bounds;
+            try std.testing.expectError(error.InvalidTimelineOwner, splitSealTxn(&txn, a, 91, stale));
+            stale = request;
+            stale.ack.attempt_epoch += 1;
+            try std.testing.expectError(error.ConflictingSplitTransition, splitSealTxn(&txn, a, 91, stale));
+            const seq_key = try groupSplitDeltaSeqKeyAlloc(a, 91);
+            defer a.free(seq_key);
+            var seq: [8]u8 = undefined;
+            std.mem.writeInt(u64, &seq, 43, .little);
+            try txn.put(seq_key, &seq);
+            try std.testing.expectError(error.InvalidSplitDeltaSequence, splitSealTxn(&txn, a, 91, request));
+            try txn.delete(seq_key);
+            try std.testing.expectError(error.NotFound, splitSealTxn(&txn, a, 91, request));
+        }
+        try @import("raft_apply_store.zig").checkStatementSeal(&source, &recovered.value, request);
+        // The raw head now contains the split seal. The same ACK and
+        // sequence required at apply must survive checkpoint transfer.
+        const inspect = struct {
+            fn check(txn: *docstore.DocStore.Txn, allocator: std.mem.Allocator) !void {
+                var data: std.Io.Writer.Allocating = .init(allocator);
+                defer data.deinit();
+                try writeNativeSnapshotPrefixTxn(txn, allocator, 91, &data.writer, 1, null);
+                try data.writer.writeAll("x");
+                const checkpoint = try GroupStateSnapshotStream.init(data.written());
+                try validateGroupStateSnapshotStream(allocator, 91, checkpoint);
+            }
+        }.check;
+        var frozen = try source.beginWriteTxn();
+        defer frozen.abort();
+        try inspect(&frozen, a);
+        const seq = try groupSplitDeltaSeqKeyAlloc(a, 91);
+        defer a.free(seq);
+        var next: [8]u8 = undefined;
+        std.mem.writeInt(u64, &next, 43, .little);
+        try frozen.put(seq, &next);
+        try std.testing.expectError(error.InvalidGroupStateSnapshot, inspect(&frozen, a));
+        try frozen.put(seq, &@as([8]u8, @splat(0)));
+        const ack_key = try groupSplitAcknowledgementKeyAlloc(a, 91);
+        defer a.free(ack_key);
+        try frozen.delete(ack_key);
+        try std.testing.expectError(error.InvalidGroupStateSnapshot, inspect(&frozen, a));
     }
     try @import("raft_apply_store.zig").checkStatementSuffix(&target, snapshot, &primary, &recovered.value, intent);
 }
