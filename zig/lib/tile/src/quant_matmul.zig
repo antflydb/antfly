@@ -384,6 +384,48 @@ pub fn renderCudaFamily(comptime descs: []const Matmul) []const u8 {
     }
 }
 
+/// A whole `[out_dim, in_dim]` matrix dequantized into a row-major half
+/// plane through the tile stagers, for a vendor GEMM over prompt-sized rows
+/// (the plane holds exactly the halves `antfly_qmm_tile` multiplies).
+pub const Plane = struct {
+    name: []const u8,
+    format: Format,
+};
+
+/// CUDA plane entry `(weight, plane, out_dim, in_dim)`: grid `(ceil(out /
+/// 64), in_dim / 32)`, 128 threads; block `(x, y)` stages weight rows `64 x
+/// ..` over values `32 y ..` and stores them.
+pub fn renderCudaPlaneEntry(comptime desc: Plane) []const u8 {
+    const stager = switch (desc.format) {
+        .q4_0 => "antfly_qmm_q4_0",
+        .q4_k => "antfly_qmm_q4_k",
+        .q6_k => "antfly_qmm_q6_k",
+    };
+    return fmt(
+        \\extern "C" __global__ void {0s}(const unsigned char *weight, __half *plane, unsigned out_dim, unsigned in_dim) {{
+        \\    __shared__ __align__(32) __half wt[32 * 64];
+        \\    const unsigned first_o = blockIdx.x * 64u, k0 = blockIdx.y * 32u, tid = threadIdx.x;
+        \\    if (in_dim == 0u || in_dim % {2d}u != 0u || first_o >= out_dim || k0 >= in_dim) return;
+        \\    {1s}::stage(wt, weight, first_o, out_dim, in_dim, k0, tid);
+        \\    __syncthreads();
+        \\    for (unsigned e = tid; e < 2048u; e += 128u) {{
+        \\        const unsigned k = e >> 6, col = e & 63u;
+        \\        if (first_o + col < out_dim) plane[(unsigned long long)(first_o + col) * in_dim + k0 + k] = wt[e];
+        \\    }}
+        \\}}
+        \\
+    , .{ desc.name, stager, desc.format.blockValues() });
+}
+
+/// Standalone CUDA source of the plane entries.
+pub fn renderCudaPlaneSource(comptime descs: []const Plane) []const u8 {
+    comptime {
+        var out: []const u8 = "#include <cuda_fp16.h>\n" ++ cuda_helpers;
+        for (descs) |d| out = out ++ renderCudaPlaneEntry(d);
+        return out;
+    }
+}
+
 /// Expert grouping for the grouped form (`route_group` kernels rendered with
 /// it): count routes per expert, lay out each expert's tiles of up to 64
 /// rows, and scatter route indices into expert order.
@@ -427,4 +469,10 @@ test "quant matmul renders dense and grouped entries" {
     try std.testing.expect(std.mem.indexOf(u8, source, "antfly_qmm_tile<antfly_qmm_q6_k_half, float, true>") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "antfly_qmm_tile<antfly_qmm_q4_0, half, false>") != null);
     try std.testing.expectEqual(@as(usize, 2 + 4), maxTiles(130, 4));
+}
+
+test "quant matmul renders plane entries over the tile stagers" {
+    const source = comptime renderCudaPlaneSource(&.{.{ .name = "antfly_q6_k_plane_f16", .format = .q6_k }});
+    try std.testing.expect(std.mem.indexOf(u8, source, "antfly_q6_k_plane_f16(const unsigned char *weight, __half *plane") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "antfly_qmm_q6_k::stage(wt, weight, first_o, out_dim, in_dim, k0, tid);") != null);
 }

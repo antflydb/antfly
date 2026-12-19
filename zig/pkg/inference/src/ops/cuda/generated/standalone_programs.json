@@ -927,5 +927,25 @@
     "hidden": 0,
     "wide": 0,
     "bf16": false
+  },
+  {
+    "family": "quant_plane_f16",
+    "file": "quant_plane_f16.ptx",
+    "entry": "antfly_q4_k_plane_f16",
+    "producer": "quant_plane_f16.cu",
+    "exports": [
+      "antfly_q4_k_plane_f16",
+      "antfly_q6_k_plane_f16"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
   }
 ]

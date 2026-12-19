@@ -29,3 +29,12 @@ pub const entries = [_]quant_matmul.Matmul{
 };
 
 pub const source_0 = quant_matmul.renderCudaFamily(&entries);
+
+/// K-quant matrices as F16 planes for the vendor GEMM over prompt-sized
+/// rows (standalone image `quant_plane_f16`).
+pub const plane_entries = [_]quant_matmul.Plane{
+    .{ .name = "antfly_q4_k_plane_f16", .format = .q4_k },
+    .{ .name = "antfly_q6_k_plane_f16", .format = .q6_k },
+};
+
+pub const plane_source = quant_matmul.renderCudaPlaneSource(&plane_entries);
