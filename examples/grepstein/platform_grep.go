@@ -135,51 +135,158 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 		return errors.New("unsupported GrepAF generation")
 	}
 	fallback, _ := selectPipeline(suffix)
-	var c explorerCollection
-	for _, col := range cs {
-		if col.Profile == "pdf" {
-			if c.ID != "" {
-				return errors.New("one PDF binding required")
-			}
-			c = col
-		}
+	type entry struct {
+		collection explorerCollection
+		fallback   corpusPipeline
 	}
-	if c.ID == "" {
+	var pdfID string
+	entries := map[string]entry{}
+	var order []string
+	for _, c := range cs {
+		name := c.ID
+		p := originalPipeline
+		if c.Profile == "pdf" {
+			pdfID = c.ID
+			name = "pdf"
+			p = fallback
+		}
+		if name == "all" || name == "grepstein" || !explorerCollectionID.MatchString(name) || (name == "pdf" && c.Profile != "pdf") {
+			return errors.New("invalid public binding")
+		}
+		if _, ok := entries[name]; ok {
+			return errors.New("duplicate public binding")
+		}
+		if c.TextIndex != "" && c.TextIndex != "document_search" && c.TextIndex != p.text {
+			v2, _ := selectPipeline("v2")
+			if c.Profile == "pdf" || c.TextIndex != v2.text {
+				return errors.New("GrepAF generation must match text index")
+			}
+			p = v2
+		}
+		if c.TextIndex == "" && p.text != corpusTextIndex {
+			return errors.New("missing GrepAF text index")
+		}
+		entries[name] = entry{c, p}
+		order = append(order, name)
+	}
+	if _, ok := entries["pdf"]; !ok {
 		return errors.New("missing PDF binding")
 	}
-	if c.TextIndex != "document_search" && c.TextIndex != fallback.text && !(c.TextIndex == "" && fallback.text == corpusTextIndex) {
-		return errors.New("GrepAF generation must match PDF text index")
-	}
-	// Resolve per request so promotions and restores also change the native
-	// physical bindings. Never mutate a shared binding between traversals.
-	binding := func(w http.ResponseWriter, r *http.Request) (corpusPipeline, bool) {
-		if c.TextIndex != "document_search" {
-			return fallback, true
-		}
-		raw, err := corpusRequestWithContext(r.Context(), client, "GET", c.tableURL+"/index-aliases/document_search", nil)
-		var alias struct{ Index string }
-		if err == nil && json.Unmarshal(raw, &alias) == nil {
-			v2, _ := selectPipeline("v2")
-			for _, candidate := range []corpusPipeline{originalPipeline, v2} {
-				if alias.Index == candidate.text {
-					return candidate, true
-				}
-			}
-		}
-		http.Error(w, "Serving generation unavailable", 503)
-		return corpusPipeline{}, false
-	}
 	m.HandleFunc("GET /v1/grep.json", func(w http.ResponseWriter, r *http.Request) {
-		p, ok := binding(w, r)
-		if !ok {
-			return
+		id := r.URL.Query().Get("collection")
+		if id == "" || id == pdfID {
+			id = "pdf"
 		}
-		profile, _ := processingProfile("pdf")
-		config := nativePipelineGrepConfig(platformURL+"/v1", "pdf", profile, p)
+		names := order
+		if id != "all" {
+			names = []string{id}
+		}
+		var config map[string]any
+		var tables []any
+		for _, name := range names {
+			e, ok := entries[name]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			p, ok := publicPipeline(w, r, client, e.collection, e.fallback)
+			if !ok {
+				return
+			}
+			profile, err := processingProfile(e.collection.Profile)
+			if err != nil {
+				http.Error(w, "Profile unavailable", 503)
+				return
+			}
+			config = nativePipelineGrepConfig(platformURL+"/v1", name, profile, p)
+			table := config["tables"].([]any)[0].(map[string]any)
+			tables = append(tables, table)
+		}
+		config["tables"] = tables
 		config["page_size"] = 20
 		sendJSON(w, config)
 	})
-	m.HandleFunc("GET /v1/tables/pdf/indexes/{index}", func(w http.ResponseWriter, r *http.Request) {
+	for _, name := range order {
+		e := entries[name]
+		registerTraversal(m, client, name, e.collection, e.fallback)
+	}
+	return nil
+}
+func publicPipeline(w http.ResponseWriter, r *http.Request, client *http.Client, c explorerCollection, fallback corpusPipeline) (corpusPipeline, bool) {
+	// Resolve per request so promotions and restores also change the native
+	// physical bindings. Never mutate a shared binding between traversals.
+
+	if c.TextIndex != "document_search" {
+		return fallback, true
+	}
+	raw, err := corpusRequestWithContext(r.Context(), client, "GET", c.tableURL+"/index-aliases/document_search", nil)
+	var alias struct{ Index string }
+	if err == nil && json.Unmarshal(raw, &alias) == nil {
+		v2, _ := selectPipeline("v2")
+		for _, candidate := range []corpusPipeline{originalPipeline, v2} {
+			if alias.Index == candidate.text {
+				return candidate, true
+			}
+		}
+	}
+	http.Error(w, "Serving generation unavailable", 503)
+	return corpusPipeline{}, false
+}
+
+// Nested transcript spans may overlap. Publish the timing envelope only,
+// preserving canonical unit timestamps and never forwarding raw span objects.
+func addPublicTiming(out, provenance map[string]any) {
+	delete(out, "transcript_spans")
+	spans, _ := provenance["transcript_spans"].([]any)
+	var first, last int64
+	first = -1
+	parse := func(v any) int64 {
+		switch n := v.(type) {
+		case json.Number:
+			if i, err := n.Int64(); err == nil {
+				return i
+			}
+		case float64:
+			if n == float64(int64(n)) {
+				return int64(n)
+			}
+		}
+		return -1
+	}
+	for _, v := range spans {
+		span := object(v)
+		a, b := parse(span["start_ms"]), parse(span["end_ms"])
+		if a < 0 || b <= a {
+			continue
+		}
+		if first < 0 || a < first {
+			first = a
+		}
+		last = max(last, b)
+	}
+	if first < 0 {
+		return
+	}
+	if out["start_time_ms"] == nil {
+		out["start_time_ms"] = first
+	}
+	if out["end_time_ms"] == nil {
+		out["end_time_ms"] = last
+	}
+}
+
+func registerTraversal(m *http.ServeMux, client *http.Client, name string, c explorerCollection, fallback corpusPipeline) {
+	binding := func(w http.ResponseWriter, r *http.Request) (corpusPipeline, bool) {
+		return publicPipeline(w, r, client, c, fallback)
+	}
+	fields := []string{"page_number", "page_label", "page_bbox", "page_rotation", "char_start", "char_end"}
+	if c.Profile == "transcription" {
+		fields = []string{"transcript_spans", "start_time_ms", "end_time_ms", "speaker", "char_start", "char_end"}
+	}
+	if c.Profile == "images" {
+		fields = []string{"page_number", "char_start", "char_end"}
+	}
+	m.HandleFunc("GET /v1/tables/"+name+"/indexes/{index}", func(w http.ResponseWriter, r *http.Request) {
 		p, ok := binding(w, r)
 		if !ok {
 			return
@@ -214,7 +321,7 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 		status["sources"] = sources
 		sendJSON(w, map[string]any{"config": map[string]any{"type": "full_text", "field": "text", "sources": []any{map[string]string{"artifact": artifact}}}, "status": map[string]any{"readiness": status}})
 	})
-	m.HandleFunc("POST /v1/tables/pdf/query", func(w http.ResponseWriter, r *http.Request) {
+	m.HandleFunc("POST /v1/tables/"+name+"/query", func(w http.ResponseWriter, r *http.Request) {
 		var q grepRequest
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10))
 		dec.DisallowUnknownFields()
@@ -227,6 +334,13 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 			return
 		}
 		body, kind := q.plan(p)
+		if kind == p.units || kind == p.chunks {
+			projection := []string{"text"}
+			for _, f := range fields {
+				projection = append(projection, "provenance."+f)
+			}
+			body["fields"] = projection
+		}
 		if body == nil {
 			http.Error(w, "Unsupported traversal", 400)
 			return
@@ -246,6 +360,7 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 			Errors    json.RawMessage
 			Responses []struct {
 				Status   int
+				Errors   json.RawMessage
 				Error    json.RawMessage
 				Live     bool   `json:"live_read"`
 				Snapshot string `json:"remote_snapshot"`
@@ -261,7 +376,7 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 			http.Error(w, "Traversal rejected", group.Status)
 			return
 		}
-		if group.Status != 200 || hasQueryErrors(batch.Errors) || hasQueryErrors(group.Error) || group.Hits.Hits == nil || len(group.Hits.Hits) > q.Limit {
+		if group.Status != 200 || hasQueryErrors(batch.Errors) || hasQueryErrors(group.Errors) || hasQueryErrors(group.Error) || group.Hits.Hits == nil || len(group.Hits.Hits) > q.Limit {
 			http.Error(w, "Incomplete traversal", 502)
 			return
 		}
@@ -302,7 +417,12 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 						http.Error(w, "Incomplete member projection", 502)
 						return
 					}
-					item["_source"] = map[string]any{"text": text, "provenance": publicFields(object(s["provenance"]), "page_number", "page_label", "page_bbox", "page_rotation", "char_start", "char_end")}
+					provenance := object(s["provenance"])
+					location := publicFields(provenance, fields...)
+					if c.Profile == "transcription" {
+						addPublicTiming(location, provenance)
+					}
+					item["_source"] = map[string]any{"text": text, "provenance": location}
 				}
 				item["hierarchy"] = info
 			}
@@ -310,12 +430,11 @@ func registerGrep(m *http.ServeMux, client *http.Client, cs []explorerCollection
 		}
 		sendJSON(w, map[string]any{"responses": []any{map[string]any{"status": 200, "remote_snapshot": group.Snapshot, "hits": map[string]any{"hits": group.Hits.Hits}}}})
 	})
-	return nil
 }
 
 func registerDocs(m *http.ServeMux) {
 	paths := map[string]any{}
-	for _, path := range []string{"collections", "search", "original", "document", "page-regions", "grep.json", "tables/pdf/indexes/{index}", "tables/pdf/query"} {
+	for _, path := range []string{"coverage", "coverage/{collection}", "releases", "releases/{release}", "collections", "search", "original", "document", "page-regions", "grep.json", "tables/{collection}/indexes/{index}", "tables/{collection}/query"} {
 		method := "get"
 		op := map[string]any{"responses": map[string]any{"200": map[string]string{"description": "Successful response"}, "429": map[string]string{"description": "Retry after the specified delay"}}}
 		params := []any{}
@@ -323,6 +442,10 @@ func registerDocs(m *http.ServeMux) {
 			params = append(params, map[string]any{"name": name, "in": in, "required": required, "schema": map[string]string{"type": "string"}})
 		}
 		switch path {
+		case "coverage/{collection}":
+			add("collection", "path", true)
+		case "releases/{release}":
+			add("release", "path", true)
 		case "search":
 			op["description"] = "Full text searches one passage for all words. Use double quotes for phrases, uppercase AND, OR and NOT, parentheses and trailing * for prefixes of at least two characters. The response includes has_more when another page can be requested (pages 1–50). A false value indicates the end of results or the page limit. Slots are shared across independently ranked collections. Optional hierarchy.matches[]._highlights.text fragments use UTF-8 byte offsets within the passage and half-open spans within the fragment."
 			op["responses"].(map[string]any)["400"] = map[string]string{"description": "Invalid search syntax or parameters. The response body contains a correction hint."}
@@ -336,9 +459,13 @@ func registerDocs(m *http.ServeMux) {
 					add(k, "query", k == "id" || k == "collection" || path == "page-regions")
 				}
 			}
-		case "tables/pdf/indexes/{index}":
+		case "grep.json":
+			add("collection", "query", false)
+		case "tables/{collection}/indexes/{index}":
+			add("collection", "path", true)
 			add("index", "path", true)
-		case "tables/pdf/query":
+		case "tables/{collection}/query":
+			add("collection", "path", true)
 			method = "post"
 			op["requestBody"] = map[string]any{"required": true, "content": map[string]any{"application/json": map[string]any{"schema": map[string]string{"type": "object"}}}}
 		}
@@ -351,7 +478,7 @@ func registerDocs(m *http.ServeMux) {
 	m.HandleFunc("GET /docs", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'")
-		io.WriteString(w, `<!doctype html><title>Grepstein API</title><style>body{max-width:54rem;margin:5rem auto;font:18px/1.6 system-ui;color:#204e40;background:#f8f7f3}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>Grepstein API</h1><a href="/openapi.json">OpenAPI</a> · <a href="/v1/collections">Collections</a> · <a href="/v1/grep.json">Download grep.json</a><p>Run grepaf --table-config grep.json PATTERN to search PDF text. Custom filters are disabled.</p><h2>Try GET /v1/search</h2><p>Full text requires all words in a passage. Try <code>"Eric Trump"</code>, <code>Eric OR Trump</code> or <code>("Palm Beach" OR Manhattan) AND flight*</code>. Use uppercase operators and at least two characters before *.</p><p>Up to 20 matches shared across collections per page. Pages 1–50. Rankings may change during updates. Use an id and collection with /v1/document or /v1/original. Include the source version and original page number for corrections or /v1/page-regions.</p><form><input name="q" required maxlength="2048" placeholder="Search text"><input name="collection" value="all"><select name="mode"><option>text</option><option>semantic</option></select><input name="page" value="1" type="number" min="1" max="50"><button>Run</button></form><pre></pre><script src="/docs.js"></script>`)
+		io.WriteString(w, `<!doctype html><title>Grepstein API</title><style>body{max-width:54rem;margin:5rem auto;font:18px/1.6 system-ui;color:#204e40;background:#f8f7f3}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>Grepstein API</h1><a href="/openapi.json">OpenAPI</a> · <a href="/v1/collections">Collections</a> · <a href="/v1/grep.json">Download grep.json</a><p>Run grepaf --table-config grep.json PATTERN to search PDF text. <a href="/v1/grep.json?collection=all">All collections</a> includes every configured media profile. Custom filters are disabled.</p><h2>Try GET /v1/search</h2><p>Full text requires all words in a passage. Try <code>"Eric Trump"</code>, <code>Eric OR Trump</code> or <code>("Palm Beach" OR Manhattan) AND flight*</code>. Use uppercase operators and at least two characters before *.</p><p>Up to 20 matches shared across collections per page. Pages 1–50. Rankings may change during updates. Use an id and collection with /v1/document or /v1/original. Include the source version and original page number for corrections or /v1/page-regions.</p><form><input name="q" required maxlength="2048" placeholder="Search text"><input name="collection" value="all"><select name="mode"><option>text</option><option>semantic</option></select><input name="page" value="1" type="number" min="1" max="50"><button>Run</button></form><pre></pre><script src="/docs.js"></script>`)
 	})
 	m.HandleFunc("GET /docs.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")

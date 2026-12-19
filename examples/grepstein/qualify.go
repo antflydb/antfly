@@ -24,6 +24,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -139,6 +140,8 @@ func (q *pageQualitySummary) counts(pages int) (pageQualitySummary, error) {
 }
 
 type extractionQualification struct {
+	Unverified         int                `json:"unverified_records,omitempty"`
+	Checked            int                `json:"checked_records,omitempty"`
 	Quality            pageQualitySummary `json:"page_quality"`
 	ReviewRecords      int                `json:"needs_review_records"`
 	UnknownRecords     int                `json:"unknown_quality_records"`
@@ -209,6 +212,9 @@ func qualifyCorpusWithConcurrency(ctx context.Context, client *http.Client, tabl
 	return qualifyPipeline(ctx, client, tableURL, state, concurrency, originalPipeline, true)
 }
 func qualifyPipeline(ctx context.Context, client *http.Client, tableURL, state string, concurrency int, pipeline corpusPipeline, checkIndexes bool) (q extractionQualification, resultErr error) {
+	return inspectPipeline(ctx, client, tableURL, state, concurrency, pipeline, checkIndexes, false)
+}
+func inspectPipeline(ctx context.Context, client *http.Client, tableURL, state string, concurrency int, pipeline corpusPipeline, checkIndexes, audit bool) (q extractionQualification, resultErr error) {
 	started := time.Now()
 	q = extractionQualification{UnitsArtifact: pipeline.units, At: started.UTC().Format(time.RFC3339), Concurrency: concurrency}
 	defer func() { q.Seconds = time.Since(started).Seconds() }()
@@ -290,6 +296,11 @@ func qualifyPipeline(ctx context.Context, client *http.Client, tableURL, state s
 			}
 			result, err := qualifyCorpusRecord(workerCtx, client, tableURL, record, profile, pipeline.units)
 			counts.Lock()
+			q.Checked++
+			if audit && err != nil {
+				q.Unverified++
+				err = nil
+			}
 			q.Records += result.Records
 			q.Pages += result.Pages
 			q.Units += result.Units
@@ -327,15 +338,18 @@ func qualifyPipeline(ctx context.Context, client *http.Client, tableURL, state s
 	if fmt.Sprintf("%x", seal.Sum(nil)) != publication.SHA256 {
 		return q, fmt.Errorf("publication changed during qualification")
 	}
-	if q.Records == 0 {
+	if q.Checked == 0 {
 		return q, fmt.Errorf("empty extraction inventory")
 	}
-	q.Complete = true
+	q.Complete = q.Unverified == 0
 	return q, nil
 }
 
 // Each worker proves both the current source and its native extraction evidence.
 func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, unitsArtifact string) (q extractionQualification, resultErr error) {
+	return qualifyRecordExport(ctx, client, tableURL, record, profile, unitsArtifact, nil)
+}
+func qualifyRecordExport(ctx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, unitsArtifact string, export *recordExport) (q extractionQualification, resultErr error) {
 	source, _ := record.Document["url"].(string)
 	version, _ := record.Document["version"].(string)
 	uri, parseErr := url.Parse(source)
@@ -362,7 +376,12 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 	if profile.Evidence == pdfPageEvidence && (!okFirst || !okLast || first < 1 || last < first || first != float64(int(first)) || last != float64(int(last))) {
 		return q, fmt.Errorf("%s: invalid PDF page inventory", record.ID)
 	}
-	current, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"?fields=url,version", nil)
+	sourceURL := tableURL + "/documents/" + url.PathEscape(record.ID) + "?fields=url,version"
+	checkReviews := export != nil && profile.Evidence == pdfPageEvidence
+	if checkReviews {
+		sourceURL += ",metadata.page_start,metadata.page_end,ocr_reviews.v" + reviewHash([]byte(version))
+	}
+	current, err := corpusRequestWithContext(ctx, client, "GET", sourceURL, nil)
 	if err != nil {
 		return q, fmt.Errorf("%s: %w", record.ID, err)
 	}
@@ -375,6 +394,13 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 	}
 	if doc["url"] != source || doc["version"] != version {
 		return q, fmt.Errorf("%s: current source differs from the sealed publication", record.ID)
+	}
+	if checkReviews {
+		export.first = int(first)
+		export.corrections, err = publishedCorrections(doc, version, int(first), int(last))
+		if err != nil {
+			return q, err
+		}
 	}
 	raw, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"/artifacts/"+unitsArtifact+"?detail=raw", nil)
 	if err != nil {
@@ -468,7 +494,10 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 	if profile.Evidence == groundedImageEvidence && (*artifact.Units != 1 || *coverage.Attempted != 1) {
 		return q, fmt.Errorf("%s: image requires exactly one completed native reader unit", record.ID)
 	}
-	segments, err := qualifyProducerUnits(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact)
+	if export != nil {
+		export.generation = artifact.Generation
+	}
+	segments, err := walkProducerUnits(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact, export)
 	if err != nil {
 		return q, err
 	}
@@ -496,7 +525,7 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 	if after.Units == nil || *after.Units != *artifact.Units || after.Manifest != artifact.Manifest || after.Generation != artifact.Generation || after.Source != source || after.Merge != "converged" || after.LastError != "" {
 		return q, fmt.Errorf("%s: native extraction changed during qualification", record.ID)
 	}
-	current, err = corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"?fields=url,version", nil)
+	current, err = corpusRequestWithContext(ctx, client, "GET", sourceURL, nil)
 	if err != nil {
 		return q, err
 	}
@@ -509,6 +538,15 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 	}
 	if finalDoc["url"] != source || finalDoc["version"] != version {
 		return q, fmt.Errorf("%s: source changed during native unit qualification", record.ID)
+	}
+	if checkReviews {
+		latest, err := publishedCorrections(finalDoc, version, int(first), int(last))
+		if err != nil {
+			return q, err
+		}
+		if !maps.Equal(export.corrections, latest) {
+			return q, fmt.Errorf("%s: published reviews changed during export", record.ID)
+		}
 	}
 	if profile.Evidence == pdfPageEvidence {
 		q.Pages = *artifact.Units
