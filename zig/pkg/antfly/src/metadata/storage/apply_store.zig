@@ -19984,6 +19984,39 @@ test "standalone metadata migration and listeners are failure atomic" {
     try std.testing.expect(!observer.saw_uncommitted);
 }
 
+test "schema validation publication rejects foreign classical enrollments in snapshots and standby checkpoints" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const path = try std.fmt.allocPrint(scratch, ".zig-cache/tmp/{s}/classical-enrollment", .{tmp.sub_path});
+    var store = try ApplyStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    const group = group_ids.main_metadata_group_id;
+    const cluster = "0123456789abcdef0123456789abcdef".*;
+    const key_pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(17));
+    const signer: store_root_enrollment.Identity = .{ .metadata_incarnation = cluster, .node_id = 1, .store_id = 1, .root_incarnation = 2, .public_key = key_pair.public_key.toBytes() };
+    var key_buf: [128]u8 = undefined;
+    const key = try store_root_enrollment.key(&key_buf, group, signer.store_id, signer.root_incarnation);
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = cluster });
+    var txn = try store.store.beginWriteTxn();
+    defer txn.abort();
+    try txn.put(key, try std.json.Stringify.valueAlloc(scratch, signer, .{}));
+    _ = try store.buildMetadataSnapshotTxn(scratch, &txn, group, null);
+    try std.testing.expect(!try store.validateHotStandbyRootEnrollments(&txn));
+    var foreign = signer;
+    foreign.metadata_incarnation = @splat('f');
+    try txn.put(key, try std.json.Stringify.valueAlloc(scratch, foreign, .{}));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, store.buildMetadataSnapshotTxn(scratch, &txn, group, null));
+    try std.testing.expectError(error.InvalidMetadataHACheckpoint, store.validateHotStandbyRootEnrollments(&txn));
+    try txn.put(key, try std.json.Stringify.valueAlloc(scratch, signer, .{}));
+    try txn.delete(try metadataIncarnationKeyForGroup(&key_buf, group));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, store.buildMetadataSnapshotTxn(scratch, &txn, group, null));
+    try std.testing.expectError(error.InvalidMetadataHACheckpoint, store.validateHotStandbyRootEnrollments(&txn));
+}
+
 test "standalone metadata HA preserves incremental jobs outbox recovery and full checkpoint authority" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -21663,9 +21696,10 @@ pub const ApplyStore = struct {
 
     fn writeHotStandbyCheckpointTxn(self: *ApplyStore, io: std.Io, path: []const u8, txn: *docstore.DocStore.Txn) !metadata_hot_standby.CheckpointArtifact {
         const policies = try self.hotStandbyProofPolicies(txn);
-        var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
+        var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
         defer file.close(io);
         var writer: metadata_hot_standby.CheckpointWriter = .{ .file = file, .io = io };
+        defer std.crypto.secureZero(u8, &writer.buffer);
         try writer.write(policies.checkpointMagic());
         var cursor = try txn.openCursor();
         defer cursor.close();
@@ -70583,20 +70617,25 @@ fn validateSnapshotRootEnrollment(alloc: std.mem.Allocator, group: u64, row: any
     try id.validate();
     var buf: [256]u8 = undefined;
     if (!std.mem.eql(u8, row.key, try store_root_enrollment.key(&buf, group, id.store_id, id.root_incarnation))) return error.InvalidMetadataSnapshot;
-    const raw = try ApplyStore.relationOptional(values, try store_root_enrollment.pqKey(&buf, group, id.store_id, id.root_incarnation));
-    const pinned = try ApplyStore.relationOptional(values, try store_root_enrollment.nativeRestorePqRequiredKey(&buf, group, id.store_id, id.root_incarnation));
-    const pq_id = id.pq_key_id orelse {
-        if (raw != null or pinned != null) return error.InvalidMetadataSnapshot;
-        return;
-    };
-    _ = try @import("../hybrid_proof.zig").enrolledKey(pq_id, raw);
+    // Live enrollment always checks the metadata incarnation. Recovery must
+    // enforce the same boundary even for a root that predates PQ activation.
     const cluster_raw = try ApplyStore.relationOptional(values, try metadataIncarnationKeyForGroup(&buf, group)) orelse return error.InvalidMetadataSnapshot;
     if (!std.meta.eql((try decodeMetadataIncarnationRecord(cluster_raw)).incarnation, id.metadata_incarnation)) return error.InvalidMetadataSnapshot;
+    // Consume borrowed key bytes before the next lookup on the transaction.
+    const raw = try ApplyStore.relationOptional(values, try store_root_enrollment.pqKey(&buf, group, id.store_id, id.root_incarnation));
+    if (id.pq_key_id) |pq_id| {
+        _ = try @import("../hybrid_proof.zig").enrolledKey(pq_id, raw);
+    } else if (raw != null) return error.InvalidMetadataSnapshot;
+    const pinned = try ApplyStore.relationOptional(values, try store_root_enrollment.nativeRestorePqRequiredKey(&buf, group, id.store_id, id.root_incarnation));
+    const pq_id = id.pq_key_id orelse {
+        if (pinned != null) return error.InvalidMetadataSnapshot;
+        return;
+    };
+    if (pinned) |required| if (!std.mem.eql(u8, &pq_id, required)) return error.InvalidMetadataSnapshot;
     const floor = try ApplyStore.relationOptional(values, try ApplyStore.topologyActivationKeyForGroup(&buf, group)) orelse return error.InvalidMetadataSnapshot;
     var activation = try std.json.parseFromSlice(topology_protocol.Activation, alloc, floor, .{});
     defer activation.deinit();
     const min_version = if (pinned != null) ProofPolicy.native_restore.version() else topology_protocol.pq_store_root_version;
-    if (pinned) |required| if (!std.mem.eql(u8, &pq_id, required)) return error.InvalidMetadataSnapshot;
     if (activation.value.version < min_version or activation.value.version > topology_protocol.current_version or
         activation.value.member_count == 0 or std.mem.allEqual(u8, &activation.value.membership_fingerprint, 0) or
         !std.meta.eql(activation.value.incarnation, id.metadata_incarnation)) return error.InvalidMetadataSnapshot;
@@ -79957,6 +79996,13 @@ test "schema validation publication fences new admission but preserves exact rep
             var txn = try store.store.beginWriteTxn();
             defer txn.abort();
             try txn.put(key, frame.slice());
+            // The snapshot writer rejects an unattested signer before the
+            // installer has a chance to detect the orphaned preparation.
+            try std.testing.expectError(error.InvalidMetadataSnapshot, store.buildMetadataSnapshotTxn(a, &txn, group, null));
+            const signer = proofs[0].proof.identity;
+            var enrollment_buf: [128]u8 = undefined;
+            const enrollment_key = try store_root_enrollment.key(&enrollment_buf, group, signer.store_id, signer.root_incarnation);
+            try txn.put(enrollment_key, try std.json.Stringify.valueAlloc(a, signer, .{}));
             break :blk try store.buildMetadataSnapshotTxn(a, &txn, group, null);
         };
         const good = blk: {

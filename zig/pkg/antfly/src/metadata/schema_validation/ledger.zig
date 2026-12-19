@@ -2219,7 +2219,27 @@ test "schema validation publication root adoption preserves acknowledgements ato
     var second: roots.Request = undefined;
     var first_receipt: @import("receipt.zig").Request = undefined;
     var accepted: barriers.Owner = undefined;
-    const original_ack = try TestProofs.signed(prepared.head, prepared.owners[1], TestProofs.ready(prepared.owners[1]));
+    // A predecessor of the current signing root issued the first durable
+    // ready ACK. Two physical image replacements must retain that verifier.
+    const signing = local.storage_db_root_signing_identity;
+    const enrollment = @import("../store_root_enrollment.zig");
+    const retained_proofs = @import("retained.zig");
+    const seed: [32]u8 = @splat(8);
+    const predecessor: signing.State = .{ .seed = seed, .root_incarnation = 6, .public_key = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes() };
+    const pq_seed: [32]u8 = @splat(27);
+    const public = (try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
+    const pq: signing.PqIdentity = .{ .seed = pq_seed, .root_incarnation = predecessor.root_incarnation, .key_id = signing.pqKeyId(&public) };
+    const successor = try TestProofs.identity(prepared.head);
+    var prior = successor;
+    prior.root_incarnation = predecessor.root_incarnation;
+    prior.public_key = predecessor.public_key;
+    prior.pq_key_id = pq.key_id;
+    var original_ack = try TestProofs.signed(prepared.head, prepared.owners[1], TestProofs.ready(prepared.owners[1]));
+    original_ack.raft.proof.identity = prior;
+    original_ack.raft.proof = try original_ack.raft.proof.sign(predecessor, try original_ack.raft.evidenceDigest());
+    try original_ack.raft.countersign(predecessor, &pq);
+    var address: [192]u8 = undefined;
+    const verifier = try enrollment.pqKey(&address, lookup.group, prior.store_id, prior.root_incarnation);
     {
         var store = try local.storage_docstore.DocStore.open(a, path, .{});
         defer store.close();
@@ -2227,6 +2247,13 @@ test "schema validation publication root adoption preserves acknowledgements ato
         {
             var write = try store.beginWriteTxn();
             errdefer write.abort();
+            var buf: [192]u8 = undefined;
+            for ([_]enrollment.Identity{ prior, successor }) |id| {
+                const bytes = try std.json.Stringify.valueAlloc(a, id, .{});
+                defer a.free(bytes);
+                try write.put(try enrollment.key(&buf, lookup.group, id.store_id, id.root_incarnation), bytes);
+            }
+            try write.put(verifier, &public);
             try begin(a, &write, &prepared, &preps, &.{input}, &context);
             _ = try acknowledge(&write, lookup, 1, prepared.head.revision, original_ack, &context);
             try write.commit();
@@ -2361,6 +2388,26 @@ test "schema validation publication root adoption preserves acknowledgements ato
         try std.testing.expectEqual(@as(u64, 2), recovered.owners[1].root_epoch);
         try std.testing.expectEqual(accepted.initialRoot(), recovered.owners[1].initialRoot());
         try verifyGroup(a, &read, lookup.group, &context);
+    }
+    // Replay the checkpoint decoder on the cold ledger, including the
+    // historical hybrid receipt and the successor's classical observations.
+    {
+        var write = try store.beginWriteTxn();
+        defer write.abort();
+        var buf: [192]u8 = undefined;
+        const key = try historyKey(lookup, 1, .ready, accepted.proofs[@backingInt(barriers.Stage.ready)]).encode(&buf);
+        const archived = try a.dupe(u8, try write.get(key));
+        defer a.free(archived);
+        const version = try retained_proofs.verifyRecord(a, &write, lookup.group, .proof_history, archived);
+        try std.testing.expectEqual(@import("../hybrid_proof.zig").Policy.schema_validation.version(), version);
+        var damaged = try roots.HistoricalProofRecord.decode(archived);
+        damaged.signed.raft.schema_validation_mldsa87.?[0] ^= 1;
+        const changed = try roots.HistoricalProofRecord.init(damaged);
+        try std.testing.expectError(error.InvalidCatalogRecord, retained_proofs.verifyRecord(a, &write, lookup.group, .proof_history, changed.slice()));
+        try write.delete(verifier);
+        try std.testing.expectError(error.InvalidCatalogRecord, retained_proofs.verifyRecord(a, &write, lookup.group, .proof_history, archived));
+        const current = try write.get(try storageKey(lookup, .proof, 1, .ready).encode(&buf));
+        try std.testing.expectEqual(@import("../topology_protocol.zig").schema_validation_publication_version, try retained_proofs.verifyRecord(a, &write, lookup.group, .proof, current));
     }
     // An archive is mandatory recovery evidence, not an optional cache.
     {
