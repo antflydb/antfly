@@ -69,6 +69,15 @@ validation as separate gates.
 
 ### Main qualification checkpoints
 
+- [x] On main at `932e36213e` with the stricter activation probe,
+  run the procedure above with `ANTFLY_HOURLY_RETIREMENT=1` on December 19.
+  All five hourly cases passed with 411 concurrent reads, no mixed batches,
+  no histogram errors and 96 retired transactions (zero pending). Before
+  activation there were 19 HTTP 503 probes across the five cases. Admission
+  took up to 3.223 s. After activation no read returned 503. The 120,000-row
+  case reached 3.63 reads/s and 2.887 s read p99 with four readers on 16
+  shards. Owner replacement passed separately in 25.74 s. Twenty rotations
+  in the large case do not resolve the earlier sustained timeout.
 - [x] Reopen a pending split and reject signed parents after rollback.
   Eight metadata checks and 137 data storage checks passed on December 18
   after `87c7a10cec` with `zig build antfly-statement-frontier-test antfly-data-storage-test -Dstrip=true -j1`.

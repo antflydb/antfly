@@ -215,6 +215,60 @@ def test_pending_rotation_observes_rows_and_replay_without_resubmitting():
     assert (api.writes, api.lookups, api.checks) == (1, 3, 2)
 
 
+def activated_read(response, shards):
+    """Only a pending migration may delay the first qualified statement."""
+    if response.status_code == 503:
+        return "http_503"
+    assert response.status_code == 200, ("activation HTTP error", response.status_code)
+    payload = response.json()
+    result = payload.get("responses", [payload])[0]
+    if result.get("status") == 503:
+        return "query_503"
+    assert result.get("status") == 200, ("activation query error", result.get("status"))
+    instant = result.get("profile", {}).get("statement_read_time")
+    if instant is None:
+        return "legacy"
+    assert isinstance(instant, str) and instant.isdecimal()
+    assert 0 < int(instant) < 2**128 - 1
+    assert result["revision_token"].startswith("rev3_")
+    observations = result.get("shard_reads") or []
+    assert len(observations) == len({row["group_id"] for row in observations}) == shards
+    return "active"
+
+
+def test_activation_requires_a_complete_statement():
+    class Probe:
+        status_code = 200
+        result = {"status": 200}
+
+        def json(self):
+            return {"responses": [self.result]}
+
+    probe = Probe()
+    assert activated_read(probe, 2) == "legacy"
+    probe.status_code = 503
+    assert activated_read(probe, 2) == "http_503"
+    probe.status_code = 500
+    with pytest.raises(AssertionError, match="activation HTTP"):
+        activated_read(probe, 2)
+    probe.status_code = 200
+    probe.result["status"] = 503
+    assert activated_read(probe, 2) == "query_503"
+    probe.result["status"] = 500
+    with pytest.raises(AssertionError, match="activation query"):
+        activated_read(probe, 2)
+    probe.result.update(
+        status=200,
+        profile={"statement_read_time": "103"},
+        revision_token="rev3_example",
+        shard_reads=[{"group_id": 1}, {"group_id": 1}],
+    )
+    with pytest.raises(AssertionError):
+        activated_read(probe, 2)
+    probe.result["shard_reads"][1]["group_id"] = 2
+    assert activated_read(probe, 2) == "active"
+
+
 def retirement_counts(events):
     commits = {key for key, event in events if event == "commit"}
     retired = {key for key, event in events if event == "retire"}
@@ -398,7 +452,9 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
     if qualified:
         # Admission happens on the metadata maintenance worker. Wait for
         # the actual reader proof before beginning the measured workload.
-        deadline = time.monotonic() + 90
+        started = time.monotonic()
+        deadline = started + 90
+        probes = Counter()
         while True:
             response = api.s.post(
                 api.url + table + "/query",
@@ -417,21 +473,26 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                 },
                 timeout=10,
             )
-            payload = response.json() if response.status_code == 200 else {}
-            result = payload.get("responses", [payload])[0]
-            if result.get("profile", {}).get("statement_read_time") is not None:
-                break
-            assert time.monotonic() < deadline, (
+            state = activated_read(response, shards)
+            probes[state] += 1
+            now = time.monotonic()
+            assert now < deadline, (
                 "timeline not active",
                 Counter(
                     re.findall(
                         r"\berr=(?:error\.)?([A-Za-z][A-Za-z0-9_]*)", api.debug_logs()
                     )
                 ).most_common(8),
-                response.status_code,
-                result.get("status"),
+                dict(probes),
             )
-            time.sleep(0.25)
+            if state == "active":
+                print(
+                    f"hourly activated shards={shards} seconds={now - started:.3f}"
+                    f" probes={dict(probes)}",
+                    flush=True,
+                )
+                break
+            time.sleep(min(0.25, deadline - now))
     hours = [f"2026-12-01T{h:02}:00:00Z" for h in range(24)]
     prefixes = ["\x07", "\x1d", "*", "7", "K", "T", "m", "y", "Ö", "ѐ", "愛", "𐌰"]
     if mode == "empty_ranges":
