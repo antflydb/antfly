@@ -7987,23 +7987,32 @@ pub const DataServer = struct {
         // Qualification traces only confirmed coordinator entries. A seal
         // proves delivery, but only the next coordinator ACK proves all
         // followers retired. Never use the trace as a visibility input.
-        fn traceConfirmed(self: @This(), table: []const u8) void {
+        fn traceConfirmed(self: @This(), table: []const u8, req: antfly.db.types.BatchRequest) void {
             if (comptime @hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0) {
                 // The storage name is a random physical binding. It cannot
                 // be compared to the logical qualification table name.
                 if (std.c.getenv("ANTFLY_HOURLY_RETIREMENT\x00") == null) return;
+                if (req.transaction) |txn| if (txn == .prepare) {
+                    const prior = self.participant orelse return;
+                    if (prior.ordinal == 0 and prior.count > 1) traceEvent(table, txn.prepare.txn_id, "prepare");
+                    return;
+                };
                 const plan = self.decision orelse return;
                 if (plan.ordinal != 0 or plan.purge != null or plan.count < 2) return;
                 const event: []const u8 = if (plan.completion) |prior|
                     if (prior.certified == 0) "seal" else "retire"
                 else if (plan.logical != null) "commit" else "abort";
-                var key = std.crypto.hash.Blake3.init(.{});
-                key.update(table);
-                key.update(&plan.id);
-                var tag: [16]u8 = undefined;
-                key.final(&tag);
-                std.debug.print("statement_terminal id={s} event={s}\n", .{ std.fmt.bytesToHex(tag, .lower), event });
+                traceEvent(table, plan.id, event);
             }
+        }
+
+        fn traceEvent(table: []const u8, id: [16]u8, event: []const u8) void {
+            var key = std.crypto.hash.Blake3.init(.{});
+            key.update(table);
+            key.update(&id);
+            var tag: [16]u8 = undefined;
+            key.final(&tag);
+            std.debug.print("statement_terminal id={s} event={s}\n", .{ std.fmt.bytesToHex(tag, .lower), event });
         }
 
         fn refreshDecision(self: *@This(), next: @This()) !void {
@@ -23152,7 +23161,7 @@ pub const DataServer = struct {
                     .table_name = table_name,
                 }) catch return error.RaftBatchWriteOutcomeUnknown;
                 if (proposal_req.sync_level != .propose) {
-                    if (stamped) |sample| sample.traceConfirmed(table_name);
+                    if (stamped) |sample| sample.traceConfirmed(table_name, proposal_req);
                 }
                 // The applied packet's outcomes are this write's (guards fail
                 // the entry on any change since preparation).

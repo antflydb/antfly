@@ -53,6 +53,16 @@ cannot qualify this gate.
 
 ## Release evidence and remaining cases
 
+- December 18, main based on `de4482505e` with prepare tracing. Run the
+  same 16-shard tagged crash fixture below with
+  `ANTFLY_HOURLY_CRASH_DECISION=prepare`. The test confirmed a lost
+  connection after the 12th prepare with only 11 commits. Following
+  replacement, 57 alternating materialized and exact reads saw the prior
+  batch while the vote remained unresolved. Recovery aborted, sealed and
+  retired that exact transaction under the real five-minute cutoff. Both
+  paths agreed after resolution. The writer did not resubmit. The same
+  binary passed both commit and seal crashes with 12 retirements each.
+
 - December 18, main `c749d6b19d` binary and crash fixture. With
   `ANTFLY_HOURLY_RETIREMENT=1` run `-k tagged-960-16` separately with
   `ANTFLY_HOURLY_CRASH_DECISION=commit` and `=seal`. Both runs passed.
@@ -62,7 +72,7 @@ cannot qualify this gate.
   then starts fresh processes on the same disks. Both runs observed all
   12 retirements without resubmission. Materialized and exact reads saw
   the new tag at the same cut. This covers process replacement on one
-  host. Multi-node failover and crash before decision remain open.
+  host. Multi-node failover remains open.
 
 - December 18, main `dcaef4a96b` plus the qualification trace. Set
   `ANTFLY_HOURLY_RETIREMENT=1` with the activated fixture. Select

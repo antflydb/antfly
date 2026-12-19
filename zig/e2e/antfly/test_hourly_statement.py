@@ -966,7 +966,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
     if qualified and tagged and crash:
         # Stop only the disposable local fixture. Verify the intended cut
         # from the complete trace before starting either process again.
-        assert crash in {"commit", "seal"}
+        assert crash in {"prepare", "commit", "seal"}
         marker = b" event=" + crash.encode("ascii")
         assert os.getenv("ANTFLY_HOURLY_RETIREMENT") == "1"
         assert os.getenv("ANTFLY_E2E_DISABLE_PROCESS_REUSE") == "1"
@@ -1001,15 +1001,46 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                 pytest.fail("no coordinator decision observed")
             trace.seek(start)
             evidence = trace.read()
-            assert evidence.count(b" event=commit") == 1
+            assert evidence.count(b" event=commit") == int(crash != "prepare")
+            assert b" event=abort" not in evidence
             assert evidence.count(b" event=seal") == int(crash == "seal")
             assert b" event=retire" not in evidence
             with pytest.raises(requests.ConnectionError):
                 pending.result(timeout=10)
         api.s.close()
         api.resume_server()
-        require_retirement(api, rounds + 1)
-        committed = rounds
+        if crash == "prepare":
+            # An unresolved vote must not turn into a commit or change
+            # either histogram. Keep the real five-minute expiry policy.
+            prepared = re.findall(
+                rb"statement_terminal id=([0-9a-f]{32}) event=prepare", evidence
+            )
+            assert len(prepared) == 1
+            key = b"statement_terminal id=" + prepared[0] + b" event="
+            deadline = time.monotonic() + 420
+            checks = 0
+            with server.data_log_path.open("rb") as trace:
+                trace.seek(start)
+                history = b""
+                while True:
+                    history += trace.read()
+                    assert key + b"commit" not in history
+                    if key + b"retire" in history:
+                        assert key + b"abort" in history and key + b"seal" in history
+                        break
+                    if time.monotonic() >= deadline:
+                        pytest.fail("prepared transaction did not abort and retire")
+                    visible = read(api.s, minimum=final_cut, compound=checks % 2 == 1)
+                    assert successful(visible), visible
+                    checks += 1
+                    if checks % 10 == 0:
+                        print(f"hourly prepared reads={checks}", flush=True)
+                    time.sleep(5)
+            assert checks > 0
+            print(f"hourly prepared reads={checks} aborted and retired")
+        else:
+            require_retirement(api, rounds + 1)
+            committed = rounds
         recovered = {}
         result = read(api.s, restrict=True, proof=recovered, minimum=final_cut)
         assert successful(result), result
