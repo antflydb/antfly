@@ -247,7 +247,17 @@ def validate_matrix(main, defaults, candidate):
     match_native(main, candidate)
     trials = [main, candidate]
     if defaults is None:
-        check(main["rows"] == N, "2M requires PR defaults")
+        # Linux-only checkpoint policies have no native treatment. Compare
+        # the two shipping binaries directly, keeping opt-in controls mandatory.
+        check(
+            main["rows"] == N
+            or (
+                main["rows"] == 2_000_000
+                and candidate["arm"] == "shipping"
+                and not candidate["flags"]
+            ),
+            "2M opt-in treatments require PR defaults",
+        )
     else:
         match_native(main, defaults)
         check(
@@ -302,7 +312,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("main", type=Path)
     parser.add_argument(
-        "defaults", type=Path, nargs="?", help="PR control, optional at 5M"
+        "defaults",
+        type=Path,
+        nargs="?",
+        help="PR control, required for 2M opt-in treatments",
     )
     parser.add_argument("candidate", type=Path)
     print(
