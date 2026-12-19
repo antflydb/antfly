@@ -1464,18 +1464,23 @@ Measured gaps that remain (M4 Max and GB10, warm):
 | Model, work | Ours | llama.cpp |
 |---|---|---|
 | Qwen3 0.6B Q4_K_M, Metal prefill 3k / 12k | 2.2 s / 11.3 s | 0.41 s / 3.1 s |
-| Qwen3 0.6B Q4_K_M, CUDA decode | 82 tok/s | 350 tok/s |
+| Qwen3 0.6B Q4_K_M, CUDA decode | 172 tok/s | 350 tok/s |
 | Qwen3 0.6B Q4_K_M, CUDA prefill 3.6k | 0.62 s | 0.2 s |
 | A4B, Metal prefill 3k | 6.4 s | 2.3 s |
 | A4B, Metal image TTFT | 1.52 s | 0.76 s |
 | Qwen4, Metal decode | 46 tok/s | 68 tok/s |
 
-On CUDA, Qwen3 GGUF decode costs 12 ms a token in every mode (planned,
-legacy replay, eager). The Q4_K/Q6_K tile kernels reach 65 and 100 GB/s
-standalone, about 4 ms of that; the rest is launch count, about 560 nodes a
-token. An f32 row GEMV was slower (70 tok/s). The lever is a Q4_K×q8_1
-dp4a projection, like the Gemma q8_1 kernels, plus fused norm-quantize
-steps.
+On CUDA, Qwen3 GGUF decode cost 12 ms a token in every mode (planned,
+legacy replay, eager), and the time was on the device: with a stream
+synchronize after every launch, 7 ms of it sat in the 70 one-row Q4_K
+projections a token that took the encoders' tensor-core kernel, which
+unpacks the whole matrix for one row (102 us a call against 33 us for the
+per-row tile kernel). One-row Q4_K projections now stay on the tile
+kernels unless `ANTFLY_CUDA_QMATMUL_VARIANT` names a variant, which gives
+172 tok/s on a short prompt and 116 after a 3,600-token one (84 and 69
+before) with the same token ids. Forcing the q8_1 integer row GEMV on
+every projection is slower (68 tok/s, a quantize launch per projection)
+and changes the ids. What remains is launch count, about 455 a token.
 
 ## Inkling 2 on ComputeBackend ops
 
