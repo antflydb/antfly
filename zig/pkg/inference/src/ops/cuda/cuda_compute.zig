@@ -1357,6 +1357,7 @@ pub const RuntimeStats = struct {
     launch_attention_gqa_prefill_mma: usize = 0,
     launch_attention_gqa_prefill_mma_m32: usize = 0,
     launch_attention_gqa_prefill_paged_f16_d256: usize = 0,
+    launch_attention_gqa_prefill_paged_tiles: usize = 0,
     launch_attention_gqa_prefill_tiled_f16_exact: usize = 0,
     launch_attention_gqa_prefill_tiled_f16_exact_hd256: usize = 0,
     launch_attention_gqa_prefill_tiled_f16_exact_hd512: usize = 0,
@@ -26023,7 +26024,9 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
                     );
                     self.dispatch_stats.note(self.allocator, .linear_no_bias, .q4_0, .q4_simt, .none, tcUnavailableReason(), rows, in_dim, out_dim, 0);
                 },
-                .Q4_K => if (mxbaiQ4TiledVariant(rows, in_dim, out_dim)) |variant| {
+                .Q4_K => if (try tryKQuantPlaneGemm(self, .q4_k, device, input_tensor, weight_tensor.buffer, rows, in_dim, out_dim)) {
+                    self.dispatch_stats.note(self.allocator, .linear_no_bias, .q4_k, .dense_lt, .none, .none, rows, in_dim, out_dim, 0);
+                } else if (mxbaiQ4TiledVariant(rows, in_dim, out_dim)) |variant| {
                     if (try launchQ4KTcHmmaNoBias(self, variant, device, input_tensor.buffer, weight_tensor, rows, in_dim, out_dim)) {
                         self.dispatch_stats.note(self.allocator, .linear_no_bias, .q4_k, .q4_tc_hmma, .none, .none, rows, in_dim, out_dim, 0);
                     } else {
@@ -26031,10 +26034,6 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
                         self.dispatch_stats.note(self.allocator, .linear_no_bias, .q4_k, .q4_simt, .none, tcFallbackReason(weight_tensor, variant, .q4_k_hmma), rows, in_dim, out_dim, 0);
                     }
                 } else {
-                    if (try tryKQuantPlaneGemm(self, .q4_k, device, input_tensor, weight_tensor.buffer, rows, in_dim, out_dim)) {
-                        self.dispatch_stats.note(self.allocator, .linear_no_bias, .q4_k, .dense_lt, .none, .none, rows, in_dim, out_dim, 0);
-                        return;
-                    }
                     if (try launchQuantMmRows(self, .q4_k, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim)) {
                         self.dispatch_stats.note(self.allocator, .linear_no_bias, .q4_k, .q4_simt, .none, tcUnavailableReason(), rows, in_dim, out_dim, 0);
                         return;
@@ -29742,7 +29741,12 @@ fn launchQuantMmRows(self: *CudaCompute, format: kernels_mod.KernelModule.Routed
 /// a resident mirror of every weight.
 fn tryKQuantPlaneGemm(self: *CudaCompute, format: quant_plane_mod.Format, dst: buffer_mod.DeviceBuffer, input: *const CudaTensor, weight: buffer_mod.DeviceBuffer, rows: usize, in_dim: usize, out_dim: usize) !bool {
     if (!kQuantPlaneGemmSelected(self, rows, in_dim)) return false;
-    var plane = try allocDeviceBuffer(self, try checkedMul(try checkedMul(out_dim, in_dim), @sizeOf(u16)));
+    const plane_bytes = try checkedMul(try checkedMul(out_dim, in_dim), @sizeOf(u16));
+    if (plane_bytes > k_quant_plane_max_bytes) return false;
+    var plane = allocDeviceBufferOrdinaryWithPolicy(self, plane_bytes, .optional) catch |err| switch (err) {
+        error.CudaMemoryLimitExceeded, error.ResourceLimitExceeded => return false,
+        else => return err,
+    };
     defer releaseDeviceBuffer(self, &plane);
     try self.quant_plane.dequantize(&self.ctx, format, plane, weight, out_dim, in_dim);
     if (!try tryCublasLtF16Linear(self, dst, input, plane, rows, in_dim, out_dim)) return false;
@@ -29750,11 +29754,14 @@ fn tryKQuantPlaneGemm(self: *CudaCompute, format: quant_plane_mod.Format, dst: b
     return true;
 }
 
-/// Rows from which the plane GEMM replaces the matrix tiles; opt-in (it
-/// measured level with the tiles on Qwen3-0.6B). Prepared routes decline
-/// these shapes, so they run the direct projection.
+/// A transient plane above this stays on the matrix tiles.
+const k_quant_plane_max_bytes: usize = 64 * 1024 * 1024;
+
+/// Rows from which the plane GEMM replaces the matrix tiles
+/// (`ANTFLY_INFERENCE_CUDA_KQUANT_PLANE_MIN_ROWS`, 0 turns it off). Prepared
+/// routes decline these shapes, so they run the direct projection.
 fn kQuantPlaneGemmSelected(self: *const CudaCompute, rows: usize, in_dim: usize) bool {
-    const min_rows = platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_KQUANT_PLANE_MIN_ROWS") orelse 0;
+    const min_rows = platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_KQUANT_PLANE_MIN_ROWS") orelse 256;
     return min_rows != 0 and rows >= min_rows and in_dim % 256 == 0 and self.cooperative_decode_rows == 0 and
         !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active and
         quant_plane_mod.supportsDevice(&self.ctx.info) and canUseF16TensorCoreWeights(self);
@@ -31854,6 +31861,10 @@ fn noteGqaAttentionLaunch(self: *CudaCompute, comptime compressed_paged: bool, l
             self.stats.launch_attention += 1;
             self.stats.launch_attention_gqa_prefill_paged_f16_d256 += 1;
         },
+        .prefill_paged_tiles => {
+            self.stats.launch_attention += 1;
+            self.stats.launch_attention_gqa_prefill_paged_tiles += 1;
+        },
         .prefill_mma_m32 => {
             self.stats.launch_attention += 1;
             self.stats.launch_attention_gqa_prefill_mma_m32 += 1;
@@ -32016,6 +32027,7 @@ fn gqaDenseAttention(
             .prefill_mma => "antfly_gqa_attention_prefill_mma_f32",
             .prefill_mma_m32 => "antfly_gqa_attention_prefill_mma_m32_f32",
             .prefill_paged_f16_d256 => "antfly_paged_causal_prefill_f16_d256",
+            .prefill_paged_tiles => if (head_dim == 256) "antfly_paged_causal_prefill_f16_d256_m64n64" else "antfly_paged_causal_prefill_f16_d128_m128n64",
             .prefill_tiled_f16_exact => if (self.kernels.attention_match_repeat) (if (head_dim == 256) "antfly_gqa_repeat_prefill_exact_hd256_f32" else "antfly_gqa_repeat_prefill_exact_hd512_f32") else "antfly_gqa_attention_prefill_tiled_f16_exact_f32",
             .prefill_tiled_f16_warp => "antfly_gqa_attention_prefill_tiled_f16_warp_f32",
             .prefill_flash_f16_sm89 => if (head_dim == 256)

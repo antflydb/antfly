@@ -1208,6 +1208,7 @@ pub const GqaAttentionRequest = struct {
 };
 
 const paged_prefill = @import("../../tile/cuda_standalone.zig").paged_causal_prefill;
+const paged_causal_tiles = @import("paged_causal_tiles.zig");
 const PagedPrefillProgram = @import("embedded_module.zig").EmbeddedPrograms(struct {
     pub const programs = .{ .causal = @import("embedded_module.zig").profile(paged_prefill) };
 });
@@ -1290,6 +1291,7 @@ pub const GqaAttentionLaunchKind = enum {
     prefill_mma,
     prefill_mma_m32,
     prefill_paged_f16_d256,
+    prefill_paged_tiles,
     prefill_tiled_f16_exact,
     prefill_tiled_f16_warp,
     prefill_flash_f16_sm89,
@@ -1806,7 +1808,7 @@ fn requiredGqaFlashPrefillRejectionReason(
     };
 }
 
-const gqa_prefill_route_log_word_count = 2;
+const gqa_prefill_route_log_word_count = 3;
 
 const GqaPrefillRouteLogSlot = struct {
     word: usize,
@@ -1831,6 +1833,7 @@ fn gqaPrefillRouteLogSlot(kind: GqaAttentionLaunchKind, head_dim: usize) ?GqaPre
         .prefill_tiled_f16_warp => 5,
         .prefill_flash_f16_sm89 => 6,
         .prefill_paged_f16_d256 => 7,
+        .prefill_paged_tiles => 8,
         else => return null,
     };
     if (head_dim == 0 or head_dim > 512 or head_dim % 32 != 0) return null;
@@ -1888,6 +1891,7 @@ fn gqaPrefillLaunchName(kind: GqaAttentionLaunchKind) ?[]const u8 {
         .prefill_mma => "prefill-mma",
         .prefill_mma_m32 => "prefill-mma-m32",
         .prefill_paged_f16_d256 => "prefill-paged-f16-d256",
+        .prefill_paged_tiles => "prefill-paged-tiles",
         .prefill_tiled_f16_exact => "prefill-tiled-f16-exact",
         .prefill_tiled_f16_warp => "prefill-tiled-f16-warp",
         .prefill_flash_f16_sm89 => "prefill-flash-f16-sm89",
@@ -2923,10 +2927,7 @@ pub const KernelModule = struct {
     // per decoded token and getenv is a linear scan of environ.
     gqa_score_prework_mode: GeneratedGqaScorePreworkMode = .automatic,
     gqa_score_prework_consumer_mode: GeneratedGqaScorePreworkConsumerMode = .serial,
-    gqa_prefill_route_log_words: [gqa_prefill_route_log_word_count]std.atomic.Value(u64) = .{
-        std.atomic.Value(u64).init(0),
-        std.atomic.Value(u64).init(0),
-    },
+    gqa_prefill_route_log_words: [gqa_prefill_route_log_word_count]std.atomic.Value(u64) = @splat(.init(0)),
     gqa_flash_prefill_telemetry_word: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// The mma prefill kernels need 64-95KB dynamic smem, above the 48KB
     /// default; CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES is raised
@@ -2934,6 +2935,8 @@ pub const KernelModule = struct {
     gqa_prefill_mma_smem_opted_in: [2]bool = @splat(false),
     gqa_prefill_mma_m32_smem_opted_in: [2]bool = @splat(false),
     paged_prefill_program: PagedPrefillProgram = .{},
+    paged_causal_tiles: paged_causal_tiles.Module = .{},
+    paged_causal_tiles_enabled: bool = false,
     paged_prefill_state: enum { cold, ready, disabled } = .disabled,
     gqa_prefill_flash_e4b_smem_functions: [2]driver_mod.CUfunction = .{ null, null },
     gqa_attention_decode_f16_warp_stage1_f32: driver_mod.CUfunction = null,
@@ -4270,6 +4273,7 @@ pub const KernelModule = struct {
         if (ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and ctx.info.driver_version >= 13000 and
             !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_TILED_CAUSAL_PREFILL"))
             loaded.paged_prefill_state = .cold;
+        loaded.paged_causal_tiles_enabled = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PAGED_CAUSAL_TILES", true);
         loaded.gqa_score_prework_mode = gqa_score_prework_mode;
         loaded.gqa_score_prework_consumer_mode = gqa_score_prework_consumer_mode;
         loaded.gliner25_attention = gliner25_attention;
@@ -4335,6 +4339,7 @@ pub const KernelModule = struct {
         if (self.paged_prefill_program.function(.causal) != null or self.paged_prefill_program.pending_modules[0] != null)
             self.paged_prefill_program.deinit(ctx);
         self.paged_prefill_state = .disabled;
+        self.paged_causal_tiles.deinit(ctx);
         self.gqa_attention_generated_workspace.free(ctx);
         self.gqa_attention_decode_splitk_online_workspace.free(ctx);
         if (self.runtime_jit_module_count > 0) ctx.makeCurrent() catch {};
@@ -10919,6 +10924,23 @@ pub const KernelModule = struct {
         return true;
     }
 
+    /// A whole-prefix causal prefill over 16-token F16 pages as the
+    /// `lib/tile` tensor-core tiles.
+    fn launchPagedCausalTiles(self: *KernelModule, ctx: *context_mod.CudaContext, r: *const GqaAttentionRequest) !bool {
+        if (!self.paged_causal_tiles_enabled or !paged_causal_tiles.supportsDevice(&ctx.info)) return false;
+        if (r.batch != 1 or r.q_seq_len < 16 or r.kv_seq_len < r.q_seq_len or r.query_position_offset != r.kv_seq_len - r.q_seq_len or
+            r.kv_position_offset != 0 or r.sliding_window != 0 or r.mask_len != 0 or r.bias_mode != 0 or r.decode_scalars.ptr != 0 or
+            r.format != 2 or r.value_format != 2 or r.page_size_tokens != 16) return false;
+        const stride = r.num_kv_heads * r.head_dim * @sizeOf(u16);
+        if (r.key_row_bytes != stride or r.base_key_row_bytes != stride or r.value_row_bytes != stride) return false;
+        const request: paged_causal_tiles.Request = .{ .output = r.dst, .query = r.q, .keys = r.k, .values = r.v, .page_ids = r.block_table, .page_count = r.block_count, .rows = r.q_seq_len, .heads = r.num_heads, .kv_heads = r.num_kv_heads, .head_dim = r.head_dim, .capacity = r.physical_token_capacity, .query_start = r.query_position_offset };
+        if (!paged_causal_tiles.eligible(&request)) return false;
+        if (self.paged_causal_tiles.needsPreparation(r.head_dim) and ctx.debug_graph_capture_active) return false;
+        try self.paged_causal_tiles.launch(ctx, &request);
+        self.noteGqaPrefillRouteActive(.prefill_paged_tiles, r.batch, r.q_seq_len, r.num_heads, r.num_kv_heads, r.head_dim);
+        return true;
+    }
+
     fn pairedF16PrefillLayout(ctx: *const context_mod.CudaContext, r: *const GqaAttentionRequest) bool {
         return ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and
             r.batch == 1 and r.q_seq_len >= 16 and r.kv_seq_len != 0 and r.kv_seq_len <= 4096 and
@@ -11251,6 +11273,8 @@ pub const KernelModule = struct {
         try ctx.makeCurrent();
         if (launch_kind == .prefill_mma_m32 and try self.launchTiledCausalPrefill(ctx, r, &arguments))
             return .{ .kind = .prefill_paged_f16_d256, .splitk_online_fallback = splitk_online_fallback };
+        if (launch_kind == .prefill_mma and prefill_profile == .automatic and try self.launchPagedCausalTiles(ctx, r))
+            return .{ .kind = .prefill_paged_tiles, .splitk_online_fallback = splitk_online_fallback };
         if ((r.format == 0 or r.format == 2) and
             r.base_key_row_bytes == r.key_row_bytes and
             fastGqaDecodeEligible(r.batch, r.q_seq_len, r.num_heads, r.num_kv_heads, r.head_dim, r.mask_len, r.bias_mode))
@@ -22540,10 +22564,7 @@ test "CUDA GQA prefill telemetry distinguishes mixed Gemma head geometries" {
     try std.testing.expect(gqaPrefillRouteLogSlot(.prefill_fast, 255) == null);
     try std.testing.expect(gqaPrefillRouteLogSlot(.prefill_fast, 544) == null);
 
-    var words: [gqa_prefill_route_log_word_count]std.atomic.Value(u64) = .{
-        std.atomic.Value(u64).init(0),
-        std.atomic.Value(u64).init(0),
-    };
+    var words: [gqa_prefill_route_log_word_count]std.atomic.Value(u64) = @splat(.init(0));
     try std.testing.expect(claimGqaPrefillRouteLog(&words, .prefill_fast, 256));
     try std.testing.expect(!claimGqaPrefillRouteLog(&words, .prefill_fast, 256));
     try std.testing.expect(claimGqaPrefillRouteLog(&words, .prefill_fast, 512));
@@ -24945,6 +24966,212 @@ fn checkPagedCausalPrefillFixture(
         try slice.copyToHost(ctx, std.mem.sliceAsBytes(&guard));
         try std.testing.expectEqual(@as([4]f32, @splat(-777)), guard);
     }
+}
+
+test "CUDA causal paged tiles match the 16-row prefill kernel over shuffled pages" {
+    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
+    var ctx = context_mod.CudaContext.initDefault() catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer ctx.deinit();
+    if (!paged_causal_tiles.supportsDevice(&ctx.info)) return error.SkipZigTest;
+    var module = try KernelModule.load(&ctx);
+    defer module.unload(&ctx);
+    module.gqa_prefill_profile = .automatic;
+    const allocator = std.testing.allocator;
+    const heads = 16;
+    const kv_heads = 8;
+    const dim = 128;
+    const Buffer = buffer_mod.DeviceBuffer;
+    // A whole prefix, then a chunk that continues a longer one.
+    for ([_][2]usize{ .{ 205, 0 }, .{ 77, 256 } }) |case| {
+        const rows = case[0];
+        const query_start = case[1];
+        const total = query_start + rows;
+        const page_count = (total + 15) / 16;
+        const capacity = (page_count + 3) * 16;
+        const words = rows * heads * dim;
+        const cache_words = capacity * kv_heads * dim;
+        var prng = std.Random.DefaultPrng.init(0x5eed + rows);
+        const random = prng.random();
+        const host_query = try allocator.alloc(f32, words);
+        defer allocator.free(host_query);
+        for (host_query) |*v| v.* = random.float(f32) * 2 - 1;
+        const host_keys = try allocator.alloc(f16, cache_words);
+        defer allocator.free(host_keys);
+        const host_values = try allocator.alloc(f16, cache_words);
+        defer allocator.free(host_values);
+        for (host_keys, host_values) |*k, *v| {
+            k.* = @floatCast(random.float(f32) * 2 - 1);
+            v.* = @floatCast(random.float(f32) * 2 - 1);
+        }
+        const pages = try allocator.alloc(u32, page_count);
+        defer allocator.free(pages);
+        for (pages, 0..) |*id, i| id.* = @intCast(page_count + 2 - i);
+
+        var query = try Buffer.alloc(&ctx, words * 4);
+        defer query.free(&ctx);
+        try query.copyFromHost(&ctx, std.mem.sliceAsBytes(host_query));
+        var key = try Buffer.alloc(&ctx, cache_words * 2);
+        defer key.free(&ctx);
+        try key.copyFromHost(&ctx, std.mem.sliceAsBytes(host_keys));
+        var value = try Buffer.alloc(&ctx, cache_words * 2);
+        defer value.free(&ctx);
+        try value.copyFromHost(&ctx, std.mem.sliceAsBytes(host_values));
+        var table = try Buffer.alloc(&ctx, page_count * 4);
+        defer table.free(&ctx);
+        try table.copyFromHost(&ctx, std.mem.sliceAsBytes(pages));
+
+        var results: [2][]f32 = undefined;
+        var filled: usize = 0;
+        defer for (results[0..filled]) |r| allocator.free(r);
+        for ([_]bool{ true, false }) |tiles| {
+            var output = try Buffer.alloc(&ctx, (words + 8) * 4);
+            defer output.free(&ctx);
+            try module.launchFillF32(&ctx, output, words + 8, -777);
+            const request = GqaAttentionRequest{
+                .dst = try output.borrowRange(16, words * 4),
+                .q = query,
+                .k = key,
+                .v = value,
+                .batch = 1,
+                .q_seq_len = rows,
+                .kv_seq_len = total,
+                .query_position_offset = query_start,
+                .total_sequence_len = total,
+                .num_heads = heads,
+                .num_kv_heads = kv_heads,
+                .head_dim = dim,
+                .block_table = table,
+                .block_count = page_count,
+                .page_size_tokens = 16,
+                .physical_token_capacity = capacity,
+                .key_row_bytes = kv_heads * dim * @sizeOf(f16),
+                .base_key_row_bytes = kv_heads * dim * @sizeOf(f16),
+                .value_row_bytes = kv_heads * dim * @sizeOf(f16),
+                .format = 2,
+                .value_format = 2,
+            };
+            module.paged_causal_tiles_enabled = tiles;
+            const result = try module.launchGqaAttentionDecodeTurboquantF32(&ctx, &request);
+            try std.testing.expectEqual(if (tiles) GqaAttentionLaunchKind.prefill_paged_tiles else GqaAttentionLaunchKind.prefill_mma, result.kind);
+            try ctx.synchronize();
+            const host = try allocator.alloc(f32, words + 8);
+            errdefer allocator.free(host);
+            try output.copyToHost(&ctx, std.mem.sliceAsBytes(host));
+            for ([_]usize{ 0, 1, 2, 3, words + 4, words + 5, words + 6, words + 7 }) |guard| try std.testing.expectEqual(@as(f32, -777), host[guard]);
+            results[filled] = host;
+            filled += 1;
+        }
+        var worst: f32 = 0;
+        for (results[0][4 .. words + 4], results[1][4 .. words + 4]) |a, b| worst = @max(worst, @abs(a - b));
+        try std.testing.expect(worst < 2e-3);
+        // The first row attends only its own position.
+        if (query_start == 0) {
+            const physical = @as(usize, pages[0]) * 16;
+            for (0..heads) |head| for (0..dim) |d| {
+                const expected: f32 = host_values[(physical * kv_heads + head / (heads / kv_heads)) * dim + d];
+                try std.testing.expectApproxEqAbs(expected, results[0][4 + head * dim + d], 1e-3);
+            };
+        }
+    }
+}
+
+test "CUDA causal paged tiles at head dim 256 match the 64-row paged prefill image" {
+    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
+    var ctx = context_mod.CudaContext.initDefault() catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer ctx.deinit();
+    if (ctx.info.compute_major != 12 or ctx.info.compute_minor != 1 or ctx.info.driver_version < 13000) return error.SkipZigTest;
+    var module = try KernelModule.load(&ctx);
+    defer module.unload(&ctx);
+    module.gqa_prefill_profile = .mma;
+    const allocator = std.testing.allocator;
+    const heads = 16;
+    const kv_heads = 4;
+    const dim = 256;
+    const rows = 2100;
+    const page_count = (rows + 15) / 16;
+    const capacity = (page_count + 3) * 16;
+    const words = rows * heads * dim;
+    const cache_words = capacity * kv_heads * dim;
+    const Buffer = buffer_mod.DeviceBuffer;
+    var prng = std.Random.DefaultPrng.init(0x256);
+    const random = prng.random();
+    const host_query = try allocator.alloc(f32, words);
+    defer allocator.free(host_query);
+    for (host_query) |*v| v.* = random.float(f32) * 2 - 1;
+    const host_cache = try allocator.alloc(f16, cache_words * 2);
+    defer allocator.free(host_cache);
+    for (host_cache) |*v| v.* = @floatCast(random.float(f32) * 2 - 1);
+    const pages = try allocator.alloc(u32, page_count);
+    defer allocator.free(pages);
+    for (pages, 0..) |*id, i| id.* = @intCast(page_count + 2 - i);
+
+    var query = try Buffer.alloc(&ctx, words * 4);
+    defer query.free(&ctx);
+    try query.copyFromHost(&ctx, std.mem.sliceAsBytes(host_query));
+    var key = try Buffer.alloc(&ctx, cache_words * 2);
+    defer key.free(&ctx);
+    try key.copyFromHost(&ctx, std.mem.sliceAsBytes(host_cache[0..cache_words]));
+    var value = try Buffer.alloc(&ctx, cache_words * 2);
+    defer value.free(&ctx);
+    try value.copyFromHost(&ctx, std.mem.sliceAsBytes(host_cache[cache_words..]));
+    var table = try Buffer.alloc(&ctx, page_count * 4);
+    defer table.free(&ctx);
+    try table.copyFromHost(&ctx, std.mem.sliceAsBytes(pages));
+    var outputs: [2]Buffer = undefined;
+    outputs[0] = try Buffer.alloc(&ctx, words * 4);
+    defer outputs[0].free(&ctx);
+    outputs[1] = try Buffer.alloc(&ctx, words * 4);
+    defer outputs[1].free(&ctx);
+
+    const request = GqaAttentionRequest{
+        .dst = outputs[0],
+        .q = query,
+        .k = key,
+        .v = value,
+        .batch = 1,
+        .q_seq_len = rows,
+        .kv_seq_len = rows,
+        .total_sequence_len = rows,
+        .num_heads = heads,
+        .num_kv_heads = kv_heads,
+        .head_dim = dim,
+        .block_table = table,
+        .block_count = page_count,
+        .page_size_tokens = 16,
+        .physical_token_capacity = capacity,
+        .key_row_bytes = kv_heads * dim * @sizeOf(f16),
+        .base_key_row_bytes = kv_heads * dim * @sizeOf(f16),
+        .value_row_bytes = kv_heads * dim * @sizeOf(f16),
+        .format = 2,
+        .value_format = 2,
+    };
+    const tiles: paged_causal_tiles.Request = .{ .output = outputs[1], .query = query, .keys = key, .values = value, .page_ids = table, .page_count = page_count, .rows = rows, .heads = heads, .kv_heads = kv_heads, .head_dim = dim, .capacity = capacity, .query_start = 0 };
+    var elapsed: [2]u64 = .{ std.math.maxInt(u64), std.math.maxInt(u64) };
+    for (0..6) |_| {
+        var start = platform.time.monotonicNs();
+        const result = try module.launchGqaAttentionDecodeTurboquantF32(&ctx, &request);
+        try ctx.synchronize();
+        elapsed[0] = @min(elapsed[0], platform.time.monotonicNs() - start);
+        try std.testing.expectEqual(GqaAttentionLaunchKind.prefill_paged_f16_d256, result.kind);
+        start = platform.time.monotonicNs();
+        try module.paged_causal_tiles.launch(&ctx, &tiles);
+        try ctx.synchronize();
+        elapsed[1] = @min(elapsed[1], platform.time.monotonicNs() - start);
+    }
+    std.debug.print("paged causal prefill d256 rows={d}: image {d} us, tiles {d} us\n", .{ rows, elapsed[0] / 1000, elapsed[1] / 1000 });
+    const host = try allocator.alloc(f32, words * 2);
+    defer allocator.free(host);
+    try outputs[0].copyToHost(&ctx, std.mem.sliceAsBytes(host[0..words]));
+    try outputs[1].copyToHost(&ctx, std.mem.sliceAsBytes(host[words..]));
+    var worst: f32 = 0;
+    for (host[0..words], host[words..]) |a, b| worst = @max(worst, @abs(a - b));
+    try std.testing.expect(worst < 2e-3);
 }
 
 test "CUDA typed gather and scatter preserve exact index widths strides and guards" {

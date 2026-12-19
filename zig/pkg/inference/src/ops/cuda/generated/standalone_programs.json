@@ -947,5 +947,25 @@
     "hidden": 0,
     "wide": 0,
     "bf16": false
+  },
+  {
+    "family": "paged_causal_prefill_f16_m128n64",
+    "file": "paged_causal_prefill_f16_m128n64.ptx",
+    "entry": "antfly_paged_causal_prefill_f16_d128_m128n64",
+    "producer": "paged_causal_prefill_f16_m128n64.cu",
+    "exports": [
+      "antfly_paged_causal_prefill_f16_d128_m128n64",
+      "antfly_paged_causal_prefill_f16_d256_m64n64"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
   }
 ]

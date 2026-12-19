@@ -1361,9 +1361,24 @@ projections, and the prompt prefills in 1.6 s with the same ids: attention
 prefills the same 3614 tokens in 0.2 s.
 
 `quant_matmul` also has plane entries that dequantize a Q4_K or Q6_K matrix
-to F16 for a cuBLASLt GEMM
-(`ANTFLY_INFERENCE_CUDA_KQUANT_PLANE_MIN_ROWS=<rows>`, off by default). On
-this prompt it takes the FFN to 0.33 s and QKV to 0.33 s, level overall.
+to a transient F16 plane for a cuBLASLt GEMM. A per-kernel profile showed
+most prompt-sized Q4_K projections still ran the tensor-core tiles built
+for encoder shapes, at 2 ms a call. Projections of 256 rows or more now
+take the plane first (`ANTFLY_INFERENCE_CUDA_KQUANT_PLANE_MIN_ROWS=<rows>`,
+0 turns it off; planes above 64 MiB, or ones the device cannot hold, keep
+the quantized kernels).
+
+Attention had the same shape problem: the paged F16 prefill kernel used
+16-row tiles, about 10 ms a layer. `lib/tile` now describes causal paged
+tiles of 128 query-head rows by 64 keys, where the heads of a group share
+the staged keys and values and the queries, softmax state and output stay
+in registers (`paged_causal_prefill_f16_m128n64`,
+`ANTFLY_INFERENCE_CUDA_PAGED_CAUSAL_TILES=0` restores the 16-row kernel).
+A layer takes about 0.5 ms. With both, the prompt prefills in 0.62 s with
+the same ids; without the plane it is 0.98 s and without the tiles 1.09 s.
+At head dimension 256 the image holds a 64-row entry with queries in shared
+memory. It matches the existing 64-row paged prefill image but is slower
+(1.28 against 1.05 ms at 2100 rows), so that image keeps the shape.
 
 On CUDA, A4B's qualified 16 GiB envelope held the resident weights (15.4
 GB, dense included) and a 1 GiB KV cache, about 2200 tokens, so a
@@ -1442,7 +1457,7 @@ Measured gaps that remain (M4 Max and GB10, warm):
 |---|---|---|
 | Qwen3 0.6B Q4_K_M, Metal prefill 3k / 12k | 2.2 s / 11.3 s | 0.41 s / 3.1 s |
 | Qwen3 0.6B Q4_K_M, CUDA decode | 82 tok/s | 350 tok/s |
-| Qwen3 0.6B Q4_K_M, CUDA prefill 3.6k | 1.6 s | 0.2 s |
+| Qwen3 0.6B Q4_K_M, CUDA prefill 3.6k | 0.62 s | 0.2 s |
 | A4B, Metal prefill 3k | 6.4 s | 2.3 s |
 | A4B, Metal image TTFT | 1.52 s | 0.76 s |
 | Qwen4, Metal decode | 46 tok/s | 68 tok/s |
