@@ -109,7 +109,7 @@ class PipelineTest(unittest.TestCase):
             async def launch(*cmd, **kwargs):
                 proc = await spawn("/bin/cat", **kwargs)
                 children.append(proc)
-                if "22:30" in cmd:
+                if "ANTFLY_A4B_PIPELINE_STAGE=22:30" in cmd:
                     suffix_started.set()
                 return proc
 
@@ -224,10 +224,10 @@ class PipelineTest(unittest.TestCase):
             model.write_bytes(b"fixture")
             worker = root / "worker"
             worker.write_text("""#!/usr/bin/env python3
-import hashlib, struct, sys
+import hashlib, os, struct, sys
 r, w = sys.stdin.buffer, sys.stdout.buffer
 args = sys.argv
-lo, hi = map(int, args[args.index('--a4b-pipeline-stage') + 1].split(':'))
+lo, hi = map(int, os.environ['ANTFLY_A4B_PIPELINE_STAGE'].split(':'))
 limit = int(args[args.index('--max-tokens') + 1])
 for flag, value in [('--combined-budget-mb','40960'),('--host-budget-mb','8192'),('--scratch-budget-mb','512')]:
     assert args[args.index(flag) + 1] == value
@@ -235,7 +235,7 @@ if '--a4b-text-device-kv' in args:
     assert lo == 1 and hi == 15 and '--video' not in args and '--image' not in args
 if '--a4b-media-device-kv' in args:
     assert lo == 1 and hi == 15 and '--video' in args
-expected = '16000' if lo == 1 and '--a4b-text-device-kv' in args and 'streamed' in args else '20480'
+expected = '16000' if lo == 1 and '--a4b-text-device-kv' in args and os.environ.get('ANTFLY_A4B_RESIDENCY') == 'streamed' else '20480'
 assert args.count('--backend-budget-mb') == 1 and args[args.index('--backend-budget-mb') + 1] == expected
 raw = '--raw-prompt' in args
 assert args[1] == 'generate' and '--disable-thinking' in args
@@ -625,13 +625,13 @@ else:
     assert '--raw-prompt' in sys.argv
 assert sys.argv[sys.argv.index('--kv-budget-mb') + 1] == '5120'
 assert sys.argv[sys.argv.index('--prefill-chunk-size') + 1] == '7'
-begin, end = map(int, sys.argv[sys.argv.index('--a4b-pipeline-stage') + 1].split(':'))
+begin, end = map(int, os.environ['ANTFLY_A4B_PIPELINE_STAGE'].split(':'))
 assert (os.environ.get('ANTFLY_METAL_ENABLE_A4B_SUFFIX_DEVICE_KV') == '1') == ('--video' in sys.argv and begin == 1)
 if '--video' in sys.argv and not begin:
-    assert sys.argv[sys.argv.index('--a4b-residency-mode') + 1] == 'streamed'
-    assert sys.argv[sys.argv.index('--a4b-memory-budget-mb') + 1] == '6144'
+    assert os.environ['ANTFLY_A4B_RESIDENCY'] == 'streamed'
+    assert os.environ['ANTFLY_A4B_MEMORY_BUDGET_MB'] == '6144'
 else:
-    assert sys.argv[sys.argv.index('--a4b-residency-mode') + 1] == 'resident'
+    assert os.environ['ANTFLY_A4B_RESIDENCY'] == 'resident'
 for flag in ('ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH', 'ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE'):
     expected = None if '--video' in sys.argv and not begin else '1'
     assert os.environ.get(flag) == expected

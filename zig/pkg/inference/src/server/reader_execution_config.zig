@@ -73,7 +73,7 @@ pub fn Features(comptime Hooks: type) type {
         /// Select only model/backend combinations with a complete execution
         /// and admission contract; partial feature switches do not form modes.
         pub fn selectProfile(cfg: gpt_model_mod.Config, backend: runtime.kv.pool.BackendKind, cuda_requested: bool, metal_qualified: bool, metal_requested: bool) Profile {
-            if (!cfg.hasQwen35VisionArchitectureContract() or !cfg.qwen35_device_only_state or
+            if (!cfg.hasQwen35VisionArchitectureContract() or !cfg.recurrent_device_only_state or
                 (cfg.hidden_size != 1024 and cfg.hidden_size != 2560)) return .conservative;
             if (backend == .cuda and cuda_requested)
                 return if (cfg.hidden_size == 1024) .cuda_lighton08 else .cuda_lighton4b;
@@ -265,7 +265,7 @@ pub fn Features(comptime Hooks: type) type {
         }
         pub fn packedSharedFrameEligible(features: @This(), cfg: gpt_model_mod.Config) bool {
             return features.packed_mixed and features.single_frame and
-                features.shared_decoder_scratch and cfg.qwen35_device_only_state and
+                features.shared_decoder_scratch and cfg.recurrent_device_only_state and
                 cfg.hasQwen35VisionArchitectureContract() and
                 features.prefill_stream_layers == 0 and features.stream_first_layers == 0 and
                 !features.prefill_activation_pool and !features.gpu_greedy_stream;
@@ -333,7 +333,7 @@ test "LightOnOCR3 supported reader profiles isolate models backends and conserva
     const F = Features(Hooks);
     for ([_][]const u8{ @embedFile("../models/testdata/lightonocr3/config.json"), @embedFile("../models/testdata/lightonocr3/config-4b.json") }) |json| {
         var cfg = try gpt_model_mod.parseConfig(std.testing.allocator, json);
-        cfg.qwen35_device_only_state = true;
+        cfg.recurrent_device_only_state = true;
         cfg.qwen35_metal_resident_vision = true;
         const large = cfg.hidden_size == 2560;
         try std.testing.expectEqual(if (large) F.Profile.cuda_lighton4b else F.Profile.cuda_lighton08, F.selectProfile(cfg, .cuda, true, true, true));
@@ -341,7 +341,7 @@ test "LightOnOCR3 supported reader profiles isolate models backends and conserva
         try std.testing.expectEqual(F.Profile.conservative, F.selectProfile(cfg, .native, true, true, true));
         try std.testing.expectEqual(F.Profile.conservative, F.selectProfile(cfg, .cuda, false, true, true));
         try std.testing.expectEqual(F.Profile.conservative, F.selectProfile(cfg, .metal, true, false, true));
-        cfg.qwen35_device_only_state = false;
+        cfg.recurrent_device_only_state = false;
         try std.testing.expectEqual(F.Profile.conservative, F.selectProfile(cfg, .cuda, true, true, true));
     }
     try std.testing.expectEqual(F.Profile.conservative, F.selectProfile(.{}, .cuda, true, true, true));
@@ -357,7 +357,7 @@ test "LightOnOCR3 conservative reader leaves Metal prepared capacity unconfigure
         }
     };
     const F = Features(Hooks);
-    const cfg = gpt_model_mod.Config{ .qwen35_device_only_state = true, .qwen35_metal_resident_vision = true };
+    const cfg = gpt_model_mod.Config{ .recurrent_device_only_state = true, .qwen35_metal_resident_vision = true };
     // Metal accepts only 16, 32 or 64 prepared rows. The default profile
     // must not configure capacity it never uses.
     try std.testing.expectEqual(@as(?usize, null), F.forProfile(.conservative, cfg, 1).preparedRowCapacity());
@@ -380,7 +380,7 @@ test "LightOnOCR3 solo page plan includes the shared peaks a waiting page keeps 
         }
     };
     const F = Features(Hooks);
-    const cfg = gpt_model_mod.Config{ .qwen35_device_only_state = true, .qwen35_metal_resident_vision = true };
+    const cfg = gpt_model_mod.Config{ .recurrent_device_only_state = true, .qwen35_metal_resident_vision = true };
     const throughput = F.forProfile(.metal_lighton08, cfg, 16);
     const page = runtime.tier.memory.AdmissionAmounts{ .backend_scratch_bytes = 66 * 1024 * 1024 };
     const shared_peaks: usize = 1460 * 1024 * 1024;
@@ -410,7 +410,7 @@ test "LightOnOCR3 selected reader profiles retain admission ownership row caps a
     };
     const F = Features(Hooks);
     for ([_]F.Profile{ .metal_lighton08, .metal_lighton4b, .cuda_lighton08, .cuda_lighton4b }) |profile| {
-        const cfg = gpt_model_mod.Config{ .qwen35_device_only_state = true, .qwen35_metal_resident_vision = true };
+        const cfg = gpt_model_mod.Config{ .recurrent_device_only_state = true, .qwen35_metal_resident_vision = true };
         const selected = F.forProfile(profile, cfg, 999);
         const cuda = profile == .cuda_lighton08 or profile == .cuda_lighton4b;
         try std.testing.expectEqual(if (cuda) @as(u8, 128) else 64, selected.scheduling_rows);
@@ -555,14 +555,14 @@ test "LightOnOCR3 configured execution selects CUDA reader profile without envir
     const F = Features(struct {});
     for ([_][]const u8{ @embedFile("../models/testdata/lightonocr3/config.json"), @embedFile("../models/testdata/lightonocr3/config-4b.json") }) |json| {
         var cfg = try gpt_model_mod.parseConfig(std.testing.allocator, json);
-        cfg.qwen35_device_only_state = true;
+        cfg.recurrent_device_only_state = true;
         const enabled = F.resolveWithPolicy(cfg, .cuda, true, 2, false);
         try std.testing.expect(!enabled.verify_greedy_pair);
         try std.testing.expect(enabled.prepared);
         try std.testing.expectEqual(@as(u16, 2), enabled.scheduling_rows);
         try std.testing.expectEqual(@as(u8, 1), enabled.vision_batch_items);
         try std.testing.expect(!F.resolveWithPolicy(cfg, .cuda, false, 2, false).prepared);
-        cfg.qwen35_device_only_state = false;
+        cfg.recurrent_device_only_state = false;
         try std.testing.expect(!F.resolveWithPolicy(cfg, .cuda, true, 2, false).prepared);
     }
 }

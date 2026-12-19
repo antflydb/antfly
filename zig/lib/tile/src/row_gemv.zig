@@ -60,17 +60,25 @@ pub const Format = enum {
     q4_0,
     q4_k,
     q6_k,
+    /// Block-scaled E2M1 repacked by `repackNvfp4`: 32 values in 16 bytes
+    /// (even index in the low nibble), then the E4M3 scales of its two
+    /// 16-value halves. A per-expert outer scale multiplies the output.
+    nvfp4,
+    /// Block-scaled E4M3 repacked by `repackMxfp8`: 32 values, then their
+    /// E8M0 scale.
+    mxfp8,
 
     pub fn blockBytes(f: Format) usize {
         return switch (f) {
-            .q4_0 => 18,
+            .q4_0, .nvfp4 => 18,
             .q4_k => 144,
             .q6_k => 210,
+            .mxfp8 => 33,
         };
     }
     pub fn blockValues(f: Format) usize {
         return switch (f) {
-            .q4_0 => 32,
+            .q4_0, .nvfp4, .mxfp8 => 32,
             .q4_k, .q6_k => 256,
         };
     }
@@ -79,7 +87,12 @@ pub const Format = enum {
             .q4_0 => "antfly_row_q4_0",
             .q4_k => "antfly_row_q4_k",
             .q6_k => "antfly_row_q6_k",
+            .nvfp4 => "antfly_row_nvfp4",
+            .mxfp8 => "antfly_row_mxfp8",
         };
+    }
+    fn blockScaled(f: Format) bool {
+        return f == .nvfp4 or f == .mxfp8;
     }
 };
 
@@ -90,6 +103,12 @@ pub const RowGemv = struct {
     rows: u32 = 2,
     /// Two weight matrices against one staged input.
     pair: bool = false,
+    /// One projection per route through its expert's rows of a stacked
+    /// `[experts * source_out_dim, in]` matrix (the grid's second axis is
+    /// the route); each route reads input row `route / routes_per_input`
+    /// (its own row when that is zero), or with `shared_input` row 0.
+    routed: bool = false,
+    shared_input: bool = false,
 };
 
 /// Dialect words the shared source is written in.
@@ -100,6 +119,7 @@ fn dialect(comptime lang: Lang) type {
         const uchar = if (lang == .metal) "uchar" else "unsigned char";
         const ushort = if (lang == .metal) "ushort" else "unsigned short";
         const uint = if (lang == .metal) "uint" else "unsigned int";
+        const ulong = if (lang == .metal) "ulong" else "unsigned long long";
         const schar = if (lang == .metal) "char" else "signed char";
         const func = if (lang == .metal) "static inline" else "static __device__ __forceinline__";
         const inl = if (lang == .metal) "__attribute__((always_inline)) inline" else "static __device__ __forceinline__";
@@ -111,7 +131,7 @@ fn dialect(comptime lang: Lang) type {
             return if (lang == .metal) fmt("float(as_type<half>({s}))", .{e}) else fmt("__half2float(__ushort_as_half({s}))", .{e});
         }
         fn sum(comptime e: []const u8) []const u8 {
-            return if (lang == .metal) fmt("simd_sum({s})", .{e}) else fmt("antfly_row_warp_sum({s})", .{e});
+            return if (lang == .metal) fmt("simd_sum({s})", .{e}) else fmt("antfly_row_gemv_warp_sum({s})", .{e});
         }
     };
 }
@@ -215,10 +235,54 @@ fn decoders(comptime lang: Lang) []const u8 {
     });
 }
 
+/// Block-scaled decoders: each lane of a pair takes one 16-value half of a
+/// 32-value block, accumulating with `fma` before its block scale. The
+/// element decoders are `block_scaled.zig`'s formulas under this source's own
+/// names.
+fn blockScaledDecoders(comptime lang: Lang) []const u8 {
+    const w = dialect(lang);
+    return @import("block_scaled.zig").decoders(if (lang == .metal) .metal else .cuda, "antfly_row_decode_") ++ template.render(
+        \\struct antfly_row_nvfp4 {
+        \\    enum : {{uint}} { block_bytes = 18u, block_values = 32u, pieces = 2u };
+        \\    struct staged { float y[16]; };
+        \\    {{func}} staged stage({{dev}}const float *x, {{uint}} piece) {
+        \\        staged s;
+        \\        for ({{uint}} i = 0u; i < 16u; ++i) s.y[i] = x[16u * piece + i];
+        \\        return s;
+        \\    }
+        \\    {{func}} float dot({{thr}}const staged &s, {{dev}}const {{uchar}} *block, {{uint}} piece) {
+        \\        {{dev}}const {{uchar}} *q = block + 8u * piece;
+        \\        float acc = 0.0f;
+        \\        for ({{uint}} j = 0u; j < 8u; ++j) {
+        \\            acc = {{fma}}(s.y[2u * j], antfly_row_decode_e2m1(q[j] & 15u), acc);
+        \\            acc = {{fma}}(s.y[2u * j + 1u], antfly_row_decode_e2m1(q[j] >> 4), acc);
+        \\        }
+        \\        return acc * antfly_row_decode_e4m3(block[16u + piece]);
+        \\    }
+        \\};
+        \\struct antfly_row_mxfp8 {
+        \\    enum : {{uint}} { block_bytes = 33u, block_values = 32u, pieces = 2u };
+        \\    struct staged { float y[16]; };
+        \\    {{func}} staged stage({{dev}}const float *x, {{uint}} piece) {
+        \\        staged s;
+        \\        for ({{uint}} i = 0u; i < 16u; ++i) s.y[i] = x[16u * piece + i];
+        \\        return s;
+        \\    }
+        \\    {{func}} float dot({{thr}}const staged &s, {{dev}}const {{uchar}} *block, {{uint}} piece) {
+        \\        {{dev}}const {{uchar}} *q = block + 16u * piece;
+        \\        float acc = 0.0f;
+        \\        for ({{uint}} i = 0u; i < 16u; ++i) acc = {{fma}}(s.y[i], antfly_row_decode_e4m3(q[i]), acc);
+        \\        return acc * antfly_row_decode_e8m0(block[32u]);
+        \\    }
+        \\};
+        \\
+    , .{ .uint = w.uint, .uchar = w.uchar, .func = w.func, .dev = w.dev, .thr = w.thr, .fma = if (lang == .metal) "fma" else "fmaf" });
+}
+
 fn schedules(comptime lang: Lang) []const u8 {
     const w = dialect(lang);
     const warp_sum = if (lang == .cuda)
-        \\static __device__ __forceinline__ float antfly_row_warp_sum(float v) {
+        \\static __device__ __forceinline__ float antfly_row_gemv_warp_sum(float v) {
         \\    for (int offset = 16; offset > 0; offset >>= 1) v += __shfl_xor_sync(0xffffffffu, v, offset);
         \\    return v;
         \\}
@@ -260,8 +324,26 @@ fn schedules(comptime lang: Lang) []const u8 {
         \\    }
         \\}
         \\
+        \\// Route `route` of a routed projection: expert `ids[route]`'s rows from
+        \\// `row_offset` of its `source_out_dim`, against input row
+        \\// `route / routes_per_input` (`route` when zero; row 0 with SharedInput),
+        \\// into output row `route`. Each output is the plain schedule's
+        \\// arithmetic on that expert's 2D slice. A route id past `expert_count`
+        \\// writes zeros.
+        \\template<typename D, {{uint}} Rows, bool SharedInput> {{inl}} void antfly_quant_row_gemv_routed({{dev}}const float *x, {{dev}}const {{uchar}} *w, {{dev}}float *y, {{dev}}const {{uint}} *ids, {{uint}} row_blocks, {{uint}} out_dim, {{uint}} source_out_dim, {{uint}} row_offset, {{uint}} expert_count, {{uint}} routes_per_input, {{uint}} group, {{uint}} route, {{uint}} lane) {
+        \\    const {{uint}} expert = ids[route]; {{dev}}float *yr = y + ({{ulong}})route * out_dim;
+        \\    if (expert >= expert_count) {
+        \\        if (lane == 0u) for ({{uint}} r = 0u; r < Rows; ++r) if (group * Rows + r < out_dim) yr[group * Rows + r] = 0.0f;
+        \\        return;
+        \\    }
+        \\    const {{ulong}} first_row = ({{ulong}})expert * source_out_dim + row_offset;
+        \\    const {{uint}} input_row = SharedInput ? 0u : (routes_per_input != 0u ? route / routes_per_input : route);
+        \\    antfly_quant_row_gemv<D, Rows>(x + ({{ulong}})input_row * row_blocks * D::block_values, w + first_row * row_blocks * D::block_bytes, yr, row_blocks, out_dim, group, lane);
+        \\}
+        \\
     , .{
         .uint = w.uint,
+        .ulong = w.ulong,
         .uchar = w.uchar,
         .inl = w.inl,
         .dev = w.dev,
@@ -281,6 +363,20 @@ pub fn renderEntry(comptime desc: RowGemv, comptime lang: Lang) []const u8 {
     comptime {
         const decoder = desc.format.decoder();
         const rows = fmt("{d}u", .{desc.rows});
+        if (desc.routed) return switch (lang) {
+            .metal => fmt(
+                \\kernel void {0s}(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint *expert_ids [[buffer(3)]], constant antfly_metal_linear_id_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {{
+                \\    antfly_quant_row_gemv_routed<{1s}, {2s}, {3s}>(input, weight, output, expert_ids, p.row_blocks, p.out_dim, p.source_out_dim, p.row_offset, p.expert_count, p.routes_per_input, tg.x, tg.y, uint(lane));
+                \\}}
+                \\
+            , .{ desc.name, decoder, rows, if (desc.shared_input) "true" else "false" }),
+            .cuda => fmt(
+                \\extern "C" __global__ void {0s}(const float *input, const unsigned char *weight, float *output, const unsigned int *expert_ids, unsigned int row_blocks, unsigned int out_dim, unsigned int source_out_dim, unsigned int row_offset, unsigned int expert_count, unsigned int routes_per_input) {{
+                \\    antfly_quant_row_gemv_routed<{1s}, {2s}, {3s}>(input, weight, output, expert_ids, row_blocks, out_dim, source_out_dim, row_offset, expert_count, routes_per_input, blockIdx.x, blockIdx.y, threadIdx.x);
+                \\}}
+                \\
+            , .{ desc.name, decoder, rows, if (desc.shared_input) "true" else "false" }),
+        };
         return switch (lang) {
             .metal => if (desc.pair) fmt(
                 \\kernel void {0s}(device const float *input [[buffer(0)]], device const uchar *weight_a [[buffer(1)]], device const uchar *weight_b [[buffer(2)]], device float *output_a [[buffer(3)]], device float *output_b [[buffer(4)]], constant antfly_metal_linear_params &p [[buffer(5)]], ushort lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {{
@@ -312,6 +408,12 @@ pub fn renderEntry(comptime desc: RowGemv, comptime lang: Lang) []const u8 {
 pub fn renderFamily(comptime descs: []const RowGemv, comptime lang: Lang) []const u8 {
     comptime {
         var out: []const u8 = renderHelpers(lang);
+        // Block-scaled decoders only where an entry reads them, so the other
+        // families' sources stay as they are.
+        for (descs) |desc| if (desc.format.blockScaled()) {
+            out = out ++ blockScaledDecoders(lang);
+            break;
+        };
         for (descs) |desc| out = out ++ renderEntry(desc, lang);
         return out;
     }
@@ -320,10 +422,157 @@ pub fn renderFamily(comptime descs: []const RowGemv, comptime lang: Lang) []cons
 /// A standalone source for compiling outside the runtime library.
 pub fn renderSource(comptime descs: []const RowGemv, comptime lang: Lang) []const u8 {
     const header = switch (lang) {
-        .metal => "#include <metal_stdlib>\nusing namespace metal;\nstruct antfly_metal_linear_params { uint rows, in_dim, out_dim, row_blocks, weight_offset, second_weight_offset; };\n",
+        .metal => "#include <metal_stdlib>\nusing namespace metal;\nstruct antfly_metal_linear_params { uint rows, in_dim, out_dim, row_blocks, weight_offset, second_weight_offset; };\nstruct antfly_metal_linear_id_params { uint rows, in_dim, out_dim, row_blocks, source_out_dim, row_offset, expert_count, routes_per_input; };\n",
         .cuda => "#include <cuda_fp16.h>\n",
     };
     return header ++ renderFamily(descs, lang);
+}
+
+pub fn decodeE2m1(code: u8) f32 {
+    const magnitude = [8]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6 };
+    const value = magnitude[code & 7];
+    return if (code & 8 == 0) value else -value;
+}
+
+pub fn decodeE4m3(code: u8) f32 {
+    const mag = code & 127;
+    if (mag == 127) return std.math.nan(f32);
+    const exp: u32 = mag >> 3;
+    const fraction: u32 = mag & 7;
+    const value: f32 = if (exp == 0) @as(f32, @floatFromInt(fraction)) / 512.0 else @bitCast(((exp + 120) << 23) | (fraction << 20));
+    return if (code & 128 != 0) -value else value;
+}
+
+pub fn decodeE8m0(code: u8) f32 {
+    if (code == 255) return std.math.nan(f32);
+    return @bitCast(if (code == 0) @as(u32, 0x00400000) else @as(u32, code) << 23);
+}
+
+/// NVFP4 values `[rows, k / 2]` and E4M3 scales `[rows, k / 16]` as
+/// `.nvfp4` blocks (`rows * k / 32 * 18` bytes).
+pub fn repackNvfp4(values: []const u8, scales: []const u8, rows: usize, k: usize, out: []u8) !void {
+    if (k % 32 != 0 or values.len != rows * k / 2 or scales.len != rows * k / 16 or out.len != rows * k / 32 * 18) return error.InvalidShape;
+    for (0..rows) |r| for (0..k / 32) |b| {
+        const block = out[(r * (k / 32) + b) * 18 ..][0..18];
+        @memcpy(block[0..16], values[r * k / 2 + b * 16 ..][0..16]);
+        block[16] = scales[r * k / 16 + 2 * b];
+        block[17] = scales[r * k / 16 + 2 * b + 1];
+    };
+}
+
+/// MXFP8 values `[rows, k]` and E8M0 scales `[rows, k / 32]` as `.mxfp8`
+/// blocks (`rows * k / 32 * 33` bytes).
+pub fn repackMxfp8(values: []const u8, scales: []const u8, rows: usize, k: usize, out: []u8) !void {
+    if (k % 32 != 0 or values.len != rows * k or scales.len != rows * k / 32 or out.len != rows * k / 32 * 33) return error.InvalidShape;
+    for (0..rows) |r| for (0..k / 32) |b| {
+        const block = out[(r * (k / 32) + b) * 33 ..][0..33];
+        @memcpy(block[0..32], values[r * k + b * 32 ..][0..32]);
+        block[32] = scales[r * k / 32 + b];
+    };
+}
+
+fn blockScaledValue(format: Format, block: []const u8, i: usize) f32 {
+    return switch (format) {
+        .nvfp4 => decodeE2m1((block[i / 2] >> @intCast(4 * (i & 1))) & 15) * decodeE4m3(block[16 + i / 16]),
+        .mxfp8 => decodeE4m3(block[i]) * decodeE8m0(block[32]),
+        else => unreachable,
+    };
+}
+
+/// Block-scaled reference in f64 over repacked blocks.
+pub fn referenceBlockScaled(format: Format, weight: []const u8, x: []const f32, out_dim: usize, out: []f64) void {
+    const blocks = x.len / 32;
+    const bytes = format.blockBytes();
+    for (0..out_dim) |r| {
+        var total: f64 = 0;
+        for (0..blocks) |b| {
+            const block = weight[(r * blocks + b) * bytes ..][0..bytes];
+            for (0..32) |i| total += @as(f64, blockScaledValue(format, block, i)) * x[b * 32 + i];
+        }
+        out[r] = total;
+    }
+}
+
+/// The schedule's block-scaled arithmetic on the CPU (xor-butterfly lane sum).
+pub fn emulateBlockScaled(format: Format, weight: []const u8, x: []const f32, out_dim: usize, out: []f32) void {
+    const row_blocks = x.len / 32;
+    const bytes = format.blockBytes();
+    for (0..out_dim) |r| {
+        var lanes: [32]f32 = @splat(0);
+        for (&lanes, 0..) |*acc, lane| {
+            const piece = lane % 2;
+            var b = lane / 2;
+            while (b < row_blocks) : (b += 16) {
+                const block = weight[(r * row_blocks + b) * bytes ..][0..bytes];
+                var sum: f32 = 0;
+                for (0..16) |i| {
+                    const index = 16 * piece + i;
+                    const element: f32 = switch (format) {
+                        .nvfp4 => decodeE2m1((block[index / 2] >> @intCast(4 * (index & 1))) & 15),
+                        .mxfp8 => decodeE4m3(block[index]),
+                        else => unreachable,
+                    };
+                    sum = @mulAdd(f32, x[b * 32 + index], element, sum);
+                }
+                acc.* += sum * switch (format) {
+                    .nvfp4 => decodeE4m3(block[16 + piece]),
+                    .mxfp8 => decodeE8m0(block[32]),
+                    else => unreachable,
+                };
+            }
+        }
+        var offset: usize = 16;
+        while (offset > 0) : (offset >>= 1) {
+            var next = lanes;
+            for (&next, 0..) |*v, lane| v.* = lanes[lane] + lanes[lane ^ offset];
+            lanes = next;
+        }
+        out[r] = lanes[0];
+    }
+}
+
+test "row GEMV block-scaled schedules match the f64 projection" {
+    var prng = std.Random.DefaultPrng.init(23);
+    const random = prng.random();
+    const k = 256;
+    const rows = 5;
+    var x: [k]f32 = undefined;
+    for (&x) |*v| v.* = random.floatNorm(f32);
+    inline for (.{ Format.nvfp4, Format.mxfp8 }) |format| {
+        const nvfp4 = format == .nvfp4;
+        var values: [rows * k]u8 = undefined;
+        random.bytes(&values);
+        // E4M3 elements avoid the NaN code; scales stay near one.
+        if (!nvfp4) for (&values) |*v| {
+            if (v.* & 127 == 127) v.* &= 0xf7;
+        };
+        var scales: [rows * k / 16]u8 = undefined;
+        for (&scales) |*s| s.* = if (nvfp4) @intCast(48 + random.uintLessThan(u8, 16)) else @intCast(120 + random.uintLessThan(u8, 8));
+        var packed_weight: [rows * k / 32 * format.blockBytes()]u8 = undefined;
+        if (nvfp4)
+            try repackNvfp4(values[0 .. rows * k / 2], &scales, rows, k, &packed_weight)
+        else
+            try repackMxfp8(&values, scales[0 .. rows * k / 32], rows, k, &packed_weight);
+        var got: [rows]f32 = undefined;
+        var want: [rows]f64 = undefined;
+        emulateBlockScaled(format, &packed_weight, &x, rows, &got);
+        referenceBlockScaled(format, &packed_weight, &x, rows, &want);
+        for (got, want) |g, w| try std.testing.expectApproxEqRel(w, @as(f64, g), 1e-4);
+    }
+}
+
+test "row GEMV renders block-scaled decoders only where used" {
+    const plain = comptime renderFamily(&.{.{ .name = "antfly_q4_0_row_gemv_rows2", .format = .q4_0 }}, .cuda);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "antfly_row_nvfp4") == null);
+    inline for (.{ Lang.metal, Lang.cuda }) |lang| {
+        const source = comptime renderSource(&.{
+            .{ .name = "antfly_nvfp4_routed_row_gemv_rows2", .format = .nvfp4, .routed = true },
+            .{ .name = "antfly_mxfp8_routed_row_gemv_rows2", .format = .mxfp8, .routed = true },
+        }, lang);
+        try std.testing.expect(std.mem.indexOf(u8, source, "antfly_quant_row_gemv_routed<antfly_row_nvfp4, 2u, false>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, source, "antfly_row_decode_e8m0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, source, "$") == null);
+    }
 }
 
 /// Q4_0 reference in f64: `out[r] = sum_b d_b * sum_i (q_i - 8) * x_i`.
@@ -410,10 +659,12 @@ test "row GEMV renders both dialects" {
     const descs = [_]RowGemv{
         .{ .name = "antfly_q4_0_row_gemv_rows4", .format = .q4_0, .rows = 4 },
         .{ .name = "antfly_q4_k_pair_row_gemv_rows2", .format = .q4_k, .pair = true },
+        .{ .name = "antfly_q6_k_routed_row_gemv_rows2", .format = .q6_k, .routed = true },
     };
     inline for (.{ Lang.metal, Lang.cuda }) |lang| {
         const source = comptime renderSource(&descs, lang);
         try std.testing.expect(std.mem.indexOf(u8, source, "antfly_q4_0_row_gemv_rows4") != null);
         try std.testing.expect(std.mem.indexOf(u8, source, "antfly_quant_row_gemv_pair<antfly_row_q4_k, 2u>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, source, "antfly_quant_row_gemv_routed<antfly_row_q6_k, 2u, false>") != null);
     }
 }

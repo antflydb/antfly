@@ -97,7 +97,7 @@ const RuntimeContext = struct {
         );
         ctx.decode_runtime.configureForGptConfig(gpt_config);
         errdefer ctx.decode_runtime.deinit();
-        try ctx.decode_runtime.state.ensureQwen35LinearCache(gpt_config);
+        try ctx.decode_runtime.state.ensureRecurrentStateCache(gpt_config);
         if (cb.kind() == .native and kv_dtype == .f32) {
             const program_context = @import("../graph/execution.zig").Context{ .allocator = allocator, .cb = &ctx.cb, .gpt_config = &ctx.definition.configuration.value, .session = session };
             ctx.native_program_attempted = true;
@@ -120,9 +120,9 @@ const RuntimeContext = struct {
         // Recurrent storage belongs to this immutable model/runtime, not one
         // prefill call. Reset its contents while retaining the same warmed
         // host/device backing; KV and other request state keep their teardown.
-        const recurrent = self.decode_runtime.state.qwen35_linear_cache;
-        self.decode_runtime.state.qwen35_linear_cache = null;
-        errdefer self.decode_runtime.state.qwen35_linear_cache = recurrent;
+        const recurrent = self.decode_runtime.state.recurrent_state_cache;
+        self.decode_runtime.state.recurrent_state_cache = null;
+        errdefer self.decode_runtime.state.recurrent_state_cache = recurrent;
         try self.decode_runtime.deinitWithCleanup(current);
         self.decode_runtime = decode_state_runtime.DecodeStateRuntime.initPaged(
             self.allocator,
@@ -131,8 +131,8 @@ const RuntimeContext = struct {
             self.shared_moe_cache,
         );
         self.decode_runtime.configureForGptConfig(self.definition.configuration.value);
-        self.decode_runtime.state.qwen35_linear_cache = recurrent;
-        self.decode_runtime.state.resetQwen35LinearCache();
+        self.decode_runtime.state.recurrent_state_cache = recurrent;
+        self.decode_runtime.state.resetRecurrentStateCache();
         if (self.native_program) |program| try program.afterStateReset(current);
     }
 
@@ -534,11 +534,11 @@ test "native whole model recurrent state preserves chunked prefill decode and wa
     defer next.deinit(a);
     for (expected_next, try next.hostLogits(a)) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.00001);
     const context: *RuntimeContext = @ptrCast(@alignCast(decoder.ptr));
-    const cache = context.decode_runtime.state.qwen35_linear_cache orelse return error.MissingRetainedRecurrentState;
+    const cache = context.decode_runtime.state.recurrent_state_cache orelse return error.MissingRetainedRecurrentState;
     const conv = cache.layers[0].conv.ptr;
     const recurrent = cache.layers[0].recurrent.ptr;
     try decoder.reset();
-    const reset_cache = context.decode_runtime.state.qwen35_linear_cache.?;
+    const reset_cache = context.decode_runtime.state.recurrent_state_cache.?;
     try std.testing.expectEqual(cache.layers.ptr, reset_cache.layers.ptr);
     try std.testing.expectEqual(conv, reset_cache.layers[0].conv.ptr);
     try std.testing.expectEqual(recurrent, reset_cache.layers[0].recurrent.ptr);

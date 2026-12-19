@@ -517,7 +517,11 @@ pub const Pipeline = struct {
                 graph.prefill_continues = false;
                 remaining -= prefix;
             }
-            if (self.resident.model == .modelopt and self.ids.len < core.nvfp4_group_min_rows) {
+            // ANTFLY_QWEN4_DUMP=1 prints stage statistics, which needs the
+            // prefill to run rather than be captured.
+            if ((self.resident.model == .modelopt and self.ids.len < core.nvfp4_group_min_rows) or
+                @import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_DUMP"))
+            {
                 // This short, request-specific graph would execute only once.
                 try graph.forward(remaining);
                 break :blk try gpu.awaitToken(graph.predictions + self.ids.len * 4);

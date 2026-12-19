@@ -108,7 +108,9 @@ fn words(comptime lang: Lang) type {
         const params = if (metal) "constant antfly_metal_linear_id_params &p" else "unsigned int groups_unused";
         fn bits(comptime off: []const u8) []const u8 {
             return if (metal)
-                fmt("ushort bits = (ushort(weight[{0s} + 1u]) << 8) | ushort(weight[{0s}]); float d = float(as_type<half>(bits));", .{off})
+                // An 18-byte Q4_0 block keeps its scale 2-byte aligned: one
+                // half load reads the same bits as the two byte loads.
+                fmt("float d = float(*reinterpret_cast<const device half *>(weight + {0s}));", .{off})
             else
                 fmt("unsigned short bits = (unsigned short)(((unsigned short)weight[{0s} + 1u] << 8) | (unsigned short)weight[{0s}]); float d = __half2float(__ushort_as_half(bits));", .{off});
         }
@@ -250,7 +252,7 @@ pub const a4b_down_nq8 = RoutedGemv{ .name = "antfly_q4_0_linear_id_a4b_down_nq8
 pub fn renderSource(comptime descs: []const RoutedGemv, comptime lang: Lang) []const u8 {
     comptime {
         var out: []const u8 = switch (lang) {
-            .metal => "#include <metal_stdlib>\nusing namespace metal;\n#define ANTFLY_FOR_UNROLL _Pragma(\"unroll\") for\nstruct antfly_metal_linear_id_params { uint rows, in_dim, out_dim, row_blocks, expert_count, source_out_dim, row_offset, reserved; };\n#define ANTFLY_MSL_ABI_QUANT_EXPERT_SIMD(name) kernel void name(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint *expert_ids [[buffer(3)]], constant antfly_metal_linear_id_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n#define ANTFLY_MSL_ABI_QUANT_EXPERT_SIMD_GROUPS(name) kernel void name(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint *expert_ids [[buffer(3)]], constant antfly_metal_linear_id_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]], ushort groups [[simdgroups_per_threadgroup]]) {\n",
+            .metal => "#include <metal_stdlib>\nusing namespace metal;\n#define ANTFLY_FOR_UNROLL _Pragma(\"unroll\") for\nstruct antfly_metal_linear_id_params { uint rows, in_dim, out_dim, row_blocks, source_out_dim, row_offset, expert_count, routes_per_input; };\n#define ANTFLY_MSL_ABI_QUANT_EXPERT_SIMD(name) kernel void name(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint *expert_ids [[buffer(3)]], constant antfly_metal_linear_id_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n#define ANTFLY_MSL_ABI_QUANT_EXPERT_SIMD_GROUPS(name) kernel void name(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint *expert_ids [[buffer(3)]], constant antfly_metal_linear_id_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]], ushort groups [[simdgroups_per_threadgroup]]) {\n",
             .cuda => "#include <cuda_fp16.h>\n",
         };
         out = out ++ renderHelpers(lang);

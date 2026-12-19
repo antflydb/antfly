@@ -111,15 +111,72 @@ pub const A4bInferenceRequest = struct {
 /// The qualified CUDA lane owns the complete packed expert set. This value is
 /// the single source of truth for its implicit public request and must be used
 /// by device construction, resource admission, and CLI preflight alike.
-pub const qualified_cuda_a4b_memory_budget_mb: u32 = 16 * 1024;
+/// A4B's qualified CUDA envelope, for the A4B-specific listing estimates.
+pub const qualified_cuda_a4b_memory_budget_mb: u32 = qualified_a4b_geometries[0].cuda_resident_budget_mb;
 
-pub fn effectiveCudaA4bRequest(request: ?A4bInferenceRequest) A4bInferenceRequest {
+/// The non-KV part of a qualified envelope: resident experts, dense
+/// weights, overhead and reserve.
+fn residentNonKvMb(qualified_mb: u32) u64 {
+    const default_kv_mb = A4bInferenceConfig.kvBudgetBytesForBudget(@as(u64, qualified_mb) * 1024 * 1024) / (1024 * 1024);
+    return @as(u64, qualified_mb) - default_kv_mb;
+}
+
+/// A resident-expert request on CUDA against a qualified envelope of
+/// `qualified_mb`: no budget gets the envelope and resident placement; a KV
+/// budget alone sits on top of the envelope's non-KV part rather than
+/// inside it, which would starve the weights.
+pub fn effectiveResidentExpertRequest(request: ?A4bInferenceRequest, qualified_mb: u32) A4bInferenceRequest {
     var effective = request orelse A4bInferenceRequest{};
+    if (effective.memory_budget_mb == 0 and effective.kv_budget_mb != 0 and effective.residency_mode != .streamed)
+        effective.memory_budget_mb = @intCast(residentNonKvMb(qualified_mb) + effective.kv_budget_mb);
     if (effective.memory_budget_mb == 0)
-        effective.memory_budget_mb = qualified_cuda_a4b_memory_budget_mb;
+        effective.memory_budget_mb = qualified_mb;
     if (effective.residency_mode == .auto)
         effective.residency_mode = .resident;
     return effective;
+}
+
+/// A CUDA request without a budget gets its geometry's qualified envelope
+/// plus a larger KV cache where the device has room for it. The non-KV part
+/// is the envelope's, so only the cache grows: the default 1 GiB held
+/// prompts to about 2200 tokens.
+pub const resident_expert_max_kv_budget_mb: u32 = 8 * 1024;
+pub const resident_expert_device_headroom_mb: u32 = 4 * 1024;
+
+pub fn deviceSizedResidentExpertRequest(request: ?A4bInferenceRequest, geometry: A4bExpertGeometry, device_bytes: u64) ?A4bInferenceRequest {
+    const base = request orelse A4bInferenceRequest{};
+    const qualified_mb = geometry.cuda_resident_budget_mb;
+    if (qualified_mb == 0 or base.residency_mode == .streamed) return request;
+    const fixed_mb = residentNonKvMb(qualified_mb);
+    if (base.memory_budget_mb == 0 and base.kv_budget_mb != 0) return effectiveResidentExpertRequest(base, qualified_mb);
+    if (base.memory_budget_mb != 0 or device_bytes == 0) return request;
+    const default_kv_mb = @as(u64, qualified_mb) - fixed_mb;
+    const room_mb = device_bytes / (1024 * 1024) -| (fixed_mb + resident_expert_device_headroom_mb);
+    const kv_mb = @min(room_mb, resident_expert_max_kv_budget_mb);
+    if (kv_mb <= default_kv_mb) return request;
+    var sized = base;
+    sized.kv_budget_mb = @intCast(kv_mb);
+    sized.memory_budget_mb = @intCast(fixed_mb + kv_mb);
+    return sized;
+}
+
+test "resident-expert KV grows with device room and leaves the qualified non-KV envelope" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    const large = deviceSizedResidentExpertRequest(null, qualified_a4b_geometries[0], 128 * gib).?;
+    try std.testing.expectEqual(resident_expert_max_kv_budget_mb, large.kv_budget_mb);
+    try std.testing.expectEqual(qualified_cuda_a4b_memory_budget_mb - 1024 + resident_expert_max_kv_budget_mb, large.memory_budget_mb);
+    const config = try buildCudaA4bInferenceConfig(large, qualified_a4b_geometries[0]);
+    try std.testing.expectEqual(A4bResidencyMode.resident, config.residency_mode);
+    // A 24 GiB device keeps the qualified envelope's 1 GiB cache.
+    try std.testing.expect(deviceSizedResidentExpertRequest(null, qualified_a4b_geometries[0], 20 * gib) == null);
+    // An explicit KV budget keeps the non-KV envelope; explicit memory
+    // budgets and streamed requests are left alone.
+    const kv_only = deviceSizedResidentExpertRequest(.{ .kv_budget_mb = 4096 }, qualified_a4b_geometries[0], 128 * gib).?;
+    try std.testing.expectEqual(A4bResidencyMode.resident, (try buildCudaA4bInferenceConfig(.{ .kv_budget_mb = 4096 }, qualified_a4b_geometries[0])).residency_mode);
+    try std.testing.expectEqual(@as(u32, 4096), kv_only.kv_budget_mb);
+    try std.testing.expectEqual(qualified_cuda_a4b_memory_budget_mb - 1024 + 4096, kv_only.memory_budget_mb);
+    try std.testing.expectEqual(@as(u32, 9000), deviceSizedResidentExpertRequest(.{ .memory_budget_mb = 9000, .kv_budget_mb = 512 }, qualified_a4b_geometries[0], 128 * gib).?.memory_budget_mb);
+    try std.testing.expectEqual(@as(u32, 0), deviceSizedResidentExpertRequest(.{ .residency_mode = .streamed }, qualified_a4b_geometries[0], 128 * gib).?.kv_budget_mb);
 }
 
 /// The Metal envelope a request without a budget gets on a machine with room
@@ -161,6 +218,10 @@ pub const A4bExpertGeometry = struct {
     expert_intermediate_size: u32,
     /// Encoded Q4_0 bytes for gate, up, and down for one routed expert.
     encoded_expert_bytes: u64,
+    /// The CUDA memory envelope this geometry was qualified resident in
+    /// (every expert slot, dense weights, the default KV and reserve); 0
+    /// when none was. The request defaults and graph replay key on it.
+    cuda_resident_budget_mb: u32 = 0,
 };
 
 /// This is deliberately a single-entry qualification table. Supporting a
@@ -172,7 +233,16 @@ pub const qualified_a4b_geometries = [_]A4bExpertGeometry{.{
     .hidden_size = a4b_qualification.hidden_size,
     .expert_intermediate_size = a4b_qualification.expert_intermediate_size,
     .encoded_expert_bytes = a4b_qualification.encoded_expert_bytes,
+    .cuda_resident_budget_mb = 16 * 1024,
 }};
+
+/// The largest qualified CUDA resident envelope, for defaults applied before
+/// a model's geometry is known.
+pub fn maxQualifiedCudaResidentBudgetMb() u32 {
+    var largest: u32 = 0;
+    for (qualified_a4b_geometries) |geometry| largest = @max(largest, geometry.cuda_resident_budget_mb);
+    return largest;
+}
 
 pub const A4bInferenceConfig = struct {
     residency_mode: A4bResidencyMode,
@@ -228,18 +298,39 @@ pub const A4bInferenceConfig = struct {
 };
 
 pub const A4bConfigError = error{
-    A4bBudgetTooSmall,
-    A4bResidentBudgetTooSmall,
+    /// The envelope cannot hold the minimum expert cache beside the dense
+    /// weights, KV and reserve: a configuration that can never load.
+    ExpertBudgetTooSmall,
+    /// Full residency was asked for and the envelope cannot hold every
+    /// expert slot: a configuration that can never load.
+    ResidentExpertBudgetTooSmall,
     A4bUnsupportedArtifact,
     A4bUnsupportedGeometry,
     A4bInvalidLoadWorkers,
     A4bInvalidLoadStagingBudget,
 };
 
+/// The qualification table's entry for a model's expert shape (with its
+/// qualified envelopes), or null.
+pub fn qualifiedGeometry(geometry: A4bExpertGeometry) ?A4bExpertGeometry {
+    for (qualified_a4b_geometries) |candidate| {
+        var shape = candidate;
+        shape.cuda_resident_budget_mb = geometry.cuda_resident_budget_mb;
+        if (std.meta.eql(shape, geometry)) return candidate;
+    }
+    return null;
+}
+
 pub fn isQualifiedA4bGeometry(geometry: A4bExpertGeometry) bool {
-    return for (qualified_a4b_geometries) |candidate| {
-        if (std.meta.eql(candidate, geometry)) break true;
-    } else false;
+    return qualifiedGeometry(geometry) != null;
+}
+
+/// The message that comes with a budget a configuration can never meet:
+/// the expert geometry and the bytes it needs against the bytes it has.
+fn noteExpertShortfall(comptime what: []const u8, geometry: A4bExpertGeometry, required: u64, available: u64) void {
+    std.log.warn("resident experts: " ++ what ++ " for {d} layers x {d} experts (top {d}, hidden {d}, {d} bytes per expert): needs {d} bytes, the envelope has {d}", .{
+        geometry.moe_layer_count, geometry.expert_count, geometry.top_k, geometry.hidden_size, geometry.encoded_expert_bytes, required, available,
+    });
 }
 
 /// Freeze the public request into a backend-neutral, fail-closed load-time
@@ -247,13 +338,14 @@ pub fn isQualifiedA4bGeometry(geometry: A4bExpertGeometry) bool {
 /// reserves fit; there is no partially resident public mode.
 pub fn buildA4bInferenceConfig(
     request: A4bInferenceRequest,
-    geometry: A4bExpertGeometry,
+    detected: A4bExpertGeometry,
 ) A4bConfigError!A4bInferenceConfig {
-    if (!isQualifiedA4bGeometry(geometry)) return error.A4bUnsupportedGeometry;
+    const geometry = qualifiedGeometry(detected) orelse return error.A4bUnsupportedGeometry;
     if (request.memory_budget_mb != 0 and
         request.memory_budget_mb < A4bInferenceConfig.min_memory_budget_mb)
     {
-        return error.A4bBudgetTooSmall;
+        noteExpertShortfall("memory budget below the streamed floor", geometry, @as(u64, A4bInferenceConfig.min_memory_budget_mb) * 1024 * 1024, @as(u64, request.memory_budget_mb) * 1024 * 1024);
+        return error.ExpertBudgetTooSmall;
     }
     if (request.load_workers > A4bInferenceConfig.max_load_workers)
         return error.A4bInvalidLoadWorkers;
@@ -282,15 +374,19 @@ pub fn buildA4bInferenceConfig(
         A4bInferenceConfig.default_safety_reserve_bytes
     else
         @as(u64, request.scratch_reserve_mb) * 1024 * 1024;
-    if (reserve_bytes < A4bInferenceConfig.default_safety_reserve_bytes)
-        return error.A4bBudgetTooSmall;
+    if (reserve_bytes < A4bInferenceConfig.default_safety_reserve_bytes) {
+        noteExpertShortfall("scratch reserve below the safety reserve", geometry, A4bInferenceConfig.default_safety_reserve_bytes, reserve_bytes);
+        return error.ExpertBudgetTooSmall;
+    }
     const available = budget_bytes -| A4bInferenceConfig.static_overhead_bytes -|
         kv_budget_bytes -| reserve_bytes;
     const per_slot_bytes = @as(u64, geometry.moe_layer_count) * arena_bytes;
     // The minimum slot count must still fit after carving out a caller's KV
     // reservation. Clamping it up would overcommit the model envelope.
-    if ((request.kv_budget_mb != 0 or request.scratch_reserve_mb != 0) and available / per_slot_bytes < A4bInferenceConfig.min_expert_cache_slots)
-        return error.A4bBudgetTooSmall;
+    if ((request.kv_budget_mb != 0 or request.scratch_reserve_mb != 0) and available / per_slot_bytes < A4bInferenceConfig.min_expert_cache_slots) {
+        noteExpertShortfall("minimum expert cache does not fit", geometry, per_slot_bytes * A4bInferenceConfig.min_expert_cache_slots, available);
+        return error.ExpertBudgetTooSmall;
+    }
     const slots: u8 = @intCast(std.math.clamp(
         available / per_slot_bytes,
         @as(u64, A4bInferenceConfig.min_expert_cache_slots),
@@ -321,7 +417,10 @@ pub fn buildA4bInferenceConfig(
     config.residency_mode = switch (request.residency_mode) {
         .auto => if (full_resident) .resident else .streamed,
         .streamed => .streamed,
-        .resident => if (full_resident) .resident else return error.A4bResidentBudgetTooSmall,
+        .resident => if (full_resident) .resident else {
+            noteExpertShortfall("full residency does not fit", geometry, config.fullResidencyFloorBytes(), budget_bytes);
+            return error.ResidentExpertBudgetTooSmall;
+        },
     };
     return config;
 }
@@ -330,7 +429,8 @@ pub fn buildCudaA4bInferenceConfig(
     request: ?A4bInferenceRequest,
     geometry: A4bExpertGeometry,
 ) A4bConfigError!A4bInferenceConfig {
-    return buildA4bInferenceConfig(effectiveCudaA4bRequest(request), geometry);
+    const qualified = qualifiedGeometry(geometry) orelse return error.A4bUnsupportedGeometry;
+    return buildA4bInferenceConfig(effectiveResidentExpertRequest(request, qualified.cuda_resident_budget_mb), qualified);
 }
 
 test "A4B explicit KV reservation fits inside the resident or streamed envelope" {
@@ -338,7 +438,7 @@ test "A4B explicit KV reservation fits inside the resident or streamed envelope"
     const config = try buildA4bInferenceConfig(.{ .residency_mode = .resident, .memory_budget_mb = 18432, .kv_budget_mb = 2304 }, geometry);
     try std.testing.expectEqual(@as(u64, 2304 * 1024 * 1024), config.kv_budget_bytes);
     try std.testing.expect(config.fullResidencyFloorBytes() <= config.memory_budget_bytes);
-    try std.testing.expectError(error.A4bBudgetTooSmall, buildA4bInferenceConfig(.{ .residency_mode = .streamed, .memory_budget_mb = 2048, .kv_budget_mb = 2048 }, geometry));
+    try std.testing.expectError(error.ExpertBudgetTooSmall, buildA4bInferenceConfig(.{ .residency_mode = .streamed, .memory_budget_mb = 2048, .kv_budget_mb = 2048 }, geometry));
 }
 
 test "A4B explicit scratch reserve stays inside the model envelope" {
@@ -348,8 +448,8 @@ test "A4B explicit scratch reserve stays inside the model envelope" {
     try std.testing.expectEqual(@as(u64, 256 * mib), config.safety_reserve_bytes);
     try std.testing.expectEqual(A4bResidencyMode.resident, config.residency_mode);
     try std.testing.expect(config.fullResidencyFloorBytes() <= config.memory_budget_bytes);
-    try std.testing.expectError(error.A4bBudgetTooSmall, buildA4bInferenceConfig(.{ .scratch_reserve_mb = 16 }, g));
-    try std.testing.expectError(error.A4bBudgetTooSmall, buildA4bInferenceConfig(.{ .scratch_reserve_mb = 2048 }, g));
+    try std.testing.expectError(error.ExpertBudgetTooSmall, buildA4bInferenceConfig(.{ .scratch_reserve_mb = 16 }, g));
+    try std.testing.expectError(error.ExpertBudgetTooSmall, buildA4bInferenceConfig(.{ .scratch_reserve_mb = 2048 }, g));
 }
 
 test "A4B inference contract is qualified and budget derived" {
@@ -397,7 +497,7 @@ test "CUDA A4B effective policy defaults to the qualified resident envelope" {
     }, geometry);
     try std.testing.expectEqual(A4bResidencyMode.streamed, explicit_streamed.residency_mode);
     try std.testing.expectError(
-        error.A4bResidentBudgetTooSmall,
+        error.ResidentExpertBudgetTooSmall,
         buildCudaA4bInferenceConfig(.{ .memory_budget_mb = 2048 }, geometry),
     );
 }
@@ -405,11 +505,11 @@ test "CUDA A4B effective policy defaults to the qualified resident envelope" {
 test "A4B inference contract fails closed" {
     const geometry = qualified_a4b_geometries[0];
     try std.testing.expectError(
-        error.A4bBudgetTooSmall,
+        error.ExpertBudgetTooSmall,
         buildA4bInferenceConfig(.{ .memory_budget_mb = 2047 }, geometry),
     );
     try std.testing.expectError(
-        error.A4bResidentBudgetTooSmall,
+        error.ResidentExpertBudgetTooSmall,
         buildA4bInferenceConfig(.{ .residency_mode = .resident }, geometry),
     );
     try std.testing.expectError(

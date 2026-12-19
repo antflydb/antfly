@@ -7022,7 +7022,7 @@ pub const Node = struct {
             promptCacheBackendEligible(self.config.prompt_cache.mode, backend_kind);
         const use_metal_whole_model = build_options.enable_metal and
             model.session.backend() == .metal and
-            graph_mod.metal_executor.supportsSession(model.session) and
+            graph_mod.metal_executor.liveExecutorServes(model.session) and
             !generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config) and
             !prompt_cache_requested and
             !generateMessagesHaveMedia(messages);
@@ -10556,8 +10556,8 @@ pub const Node = struct {
         var cfg = session_factory.getGptConfig(model.session) orelse return error.UnsupportedGeneratorProvider;
         cfg.compact_qwen35_kv = metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_COMPACT_KV");
         const backend: runtime.kv.pool.BackendKind = if (model.session.backend() == .cuda) .cuda else .metal;
-        cfg.qwen35_device_only_state = cfg.hasQwen35VisionArchitectureContract() and
-            ((backend == .cuda and cfg.qwen35_device_only_state) or
+        cfg.recurrent_device_only_state = cfg.hasQwen35VisionArchitectureContract() and
+            ((backend == .cuda and cfg.recurrent_device_only_state) or
                 (metal_runtime.appleSimdgroupDeviceDefault() and metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_DEVICE_RECURRENT_STATE")));
         // Resident vision has its own fail-closed execution contract. A single
         // ordinary Metal page need not enable batched decoder or frame tuning.
@@ -11233,7 +11233,7 @@ pub const Node = struct {
         };
         // Charge CUDA histories and side weights to the device envelope, and
         // omit host matrices that this explicitly selected core cannot use.
-        if (backend == .cuda) cfg.qwen35_device_only_state = true;
+        if (backend == .cuda) cfg.recurrent_device_only_state = true;
         const kv_dtype = first.control.reader_cache_dtype orelse session_factory.recommendedKvDTypeForSession(model.session, backend);
         var group_control = executor_microbatch.ExecutionControl{ .items = items };
         const control = self.bindExecutionControl(items[0].control.io, .{ .ptr = &group_control, .check_fn = executor_microbatch.ExecutionControl.check });
@@ -16083,6 +16083,30 @@ pub const Node = struct {
         return coordinator.acquire(admission);
     }
 
+    /// Concurrent requests of a planned-step model: up to this many share a
+    /// decode step.
+    const planned_batch_max_requests = 4;
+
+    fn acquirePlannedBatchGenerateLease(
+        self: *const Node,
+        coordinator: *runtime.scheduler.native_generate.NativeGenerateCoordinator,
+        admission: runtime.scheduler.native_generate.Admission,
+    ) !runtime.scheduler.native_generate.Lease {
+        var policy = self.config.generation_batching.schedulerPolicy();
+        policy.allow_mixed_sequence_lengths = true;
+        policy.max_step_items = planned_batch_max_requests;
+        policy.max_active_requests_for_batching = planned_batch_max_requests;
+        policy.max_decode_wait_us = @max(self.config.generation_batching.max_decode_wait_us, 200);
+        policy.max_step_prefill_items = 1;
+        policy.decode_coalesce_rows = policy.max_step_items;
+        policy.decode_coalesce_ready_only = true;
+        policy.decode_coalesce_after_turn = true;
+        policy.event_waits = true;
+        policy.contention_wait_us = 100;
+        coordinator.setPolicy(policy);
+        return coordinator.acquire(admission);
+    }
+
     fn acquireCooperativeGenerateLease(
         self: *const Node,
         coordinator: *runtime.scheduler.native_generate.NativeGenerateCoordinator,
@@ -19022,7 +19046,7 @@ pub const Node = struct {
             session_factory.recommendedKvDTypeForSession(model.session, backend_kind);
         const auto_metal_whole_model = !selected_kv and shouldAutoUseMetalWholeModelGenerate(
             model.session.backend(),
-            graph_mod.metal_executor.supportsSession(model.session),
+            graph_mod.metal_executor.liveExecutorServes(model.session),
             generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config),
             config.prompt_cache_enabled,
             config.speculation_requested,
@@ -19150,6 +19174,20 @@ pub const Node = struct {
                 config.prompt_cache_enabled,
                 generateMessagesHaveMedia(effective_messages),
             );
+        // Models a planned decode step serves batch concurrent requests on
+        // Metal: admission is shared, setup, steps and cleanup take
+        // the model's step lane, and the scheduler hands decode steps of
+        // several sequences to one planned forward (`planned_batch.zig`).
+        // Opt-in (ANTFLY_INFERENCE_PLANNED_BATCH=1); exclusive requests
+        // otherwise. On CUDA the scheduled step fails concurrent requests
+        // with InvalidBatchDecodeState, so CUDA keeps its cooperative path.
+        const planned_cooperative = !cooperative_cuda and native_transfer == null and !selected_kv and backend_kind == .metal and
+            effective_compiled_partition_backend == null and !backend_selection.graph_mode_requested and !graphModeEnabled() and
+            effective_draft_model_name == null and auto_draft_sibling == null and !config.speculation_requested and
+            !config.prompt_cache_enabled and !generateMessagesHaveMedia(effective_messages) and
+            @import("../architectures/gpt.zig").plainKvServes(&gpt_config) and
+            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLANNED_BATCH", false);
+        const cooperative = cooperative_cuda or planned_cooperative;
         if (cooperative_cuda and self.config.generation_batching.mode == .on and self.config.generation_batching.max_step_items > model.session.executionCapabilities().max_batch_rows)
             return ctx.status(400).json(.{ .@"error" = "UNQUALIFIED_COOPERATIVE_BATCH", .message = "Requested row count exceeds the backend cooperative decode-batching capability" });
         const native_isolated = native_transfer == null and canIsolateGeneration(backend_kind, effective_compiled_partition_backend != null, effective_draft_model_name != null or auto_draft_sibling != null, config.prompt_cache_enabled, want_stream);
@@ -19161,10 +19199,10 @@ pub const Node = struct {
             0;
         const generation_slot = model.generation_admission.acquireWithWork(
             execution_control,
-            !cooperative_cuda and !native_isolated,
+            !cooperative and !native_isolated,
             runtime.scheduler.generation_admission.Limits.forRequests(
                 self.config.max_concurrent_requests,
-                if (cooperative_cuda) self.config.cooperative_execution.max_active_requests else null,
+                if (cooperative_cuda) self.config.cooperative_execution.max_active_requests else if (planned_cooperative) planned_batch_max_requests else null,
             ),
             .{ .prefill_tokens = prompt_tokens - queued_cached_tokens, .decode_tokens = @intCast(configured_max_tokens) },
         ) catch |err| {
@@ -19186,6 +19224,8 @@ pub const Node = struct {
             };
             native_generate_lease = (if (cooperative_cuda)
                 self.acquireCooperativeGenerateLease(coordinator, admission, model.session.executionCapabilities())
+            else if (planned_cooperative)
+                self.acquirePlannedBatchGenerateLease(coordinator, admission)
             else
                 self.acquireNativeGenerateLease(coordinator, admission)) catch |err| blk: {
                 // A discovered drafter is an optimization: give back its extra
@@ -19512,7 +19552,7 @@ pub const Node = struct {
             };
             budget_component_count = 2;
         }
-        const isolated_generation = cooperative_cuda or (native_transfer == null and canIsolateGeneration(backend_kind, effective_compiled_partition_backend != null, draft_model_for_generation != null, config.prompt_cache_enabled, want_stream));
+        const isolated_generation = cooperative or (native_transfer == null and canIsolateGeneration(backend_kind, effective_compiled_partition_backend != null, draft_model_for_generation != null, config.prompt_cache_enabled, want_stream));
         var admission_prefill_ceiling = generationPrefillAdmissionCeiling(
             prompt_tokens,
             config.prefill_chunk_size,
@@ -19521,7 +19561,7 @@ pub const Node = struct {
             else
                 self.config.generation_batching.schedulerPolicy().max_idle_prefill_chunk_size,
             if (native_generate_lease) |lease| lease.prefill_chunk_size else null,
-            isolated_generation and !cooperative_cuda,
+            isolated_generation and !cooperative,
         );
         if (selected_kv) admission_prefill_ceiling = @min(admission_prefill_ceiling, runtime.kv.selection.defaults.prefill_chunk_rows);
         const speculative_budget_bonus: usize = if (draft_model_for_generation != null and
@@ -19779,7 +19819,7 @@ pub const Node = struct {
         const ExecutionScope = @import("../ops/execution_scope.zig").Scope;
         var setup_scope: ?ExecutionScope = null;
         defer if (setup_scope) |*scope| scope.deinit();
-        if (cooperative_cuda) {
+        if (cooperative) {
             setup_scope = ExecutionScope.acquire(execution_control, .{
                 .mutex = model.nativeGenerationMutex(),
                 .lane = &model.native_generation_step_lane,
@@ -19821,7 +19861,8 @@ pub const Node = struct {
         defer if (draft_kv_manager) |*manager| manager.deinit();
 
         var cb = (blk: {
-            if (comptime build_options.enable_cuda) if (cooperative_cuda) break :blk session_factory.getCoordinatedCudaComputeBackend(model.session, &run_budget, generation_slot.owner_id);
+            if (comptime build_options.enable_cuda) if (cooperative and backend_kind == .cuda) break :blk session_factory.getCoordinatedCudaComputeBackend(model.session, &run_budget, generation_slot.owner_id);
+            if (comptime build_options.enable_metal) if (planned_cooperative and backend_kind == .metal) break :blk session_factory.getCoordinatedMetalComputeBackend(model.session);
             if (comptime build_options.enable_cuda) if (prepared_generation) |prepared| break :blk prepared.acquireBackend(0, execution_allocator, &run_budget);
             if (publication_cleanup) |*owner| break :blk @import("../execution/architecture_session.zig").getComputeBackendWithBudgetAndCleanup(model.session, execution_allocator, &run_budget, .{ .boundary = owner.epoch() });
             break :blk session_factory.getComputeBackendWithBudget(model.session, execution_allocator, &run_budget);
@@ -19833,13 +19874,17 @@ pub const Node = struct {
         };
         var cb_live = true;
         defer if (cb_live) {
-            var cleanup_scope: ?ExecutionScope = if (cooperative_cuda and setup_scope == null)
+            var cleanup_scope: ?ExecutionScope = if (cooperative and setup_scope == null)
                 ExecutionScope.acquireCleanup(ctx.io, .{ .mutex = model.nativeGenerationMutex(), .lane = &model.native_generation_step_lane, .interactive = true })
             else
                 null;
             defer if (cleanup_scope) |*scope| scope.deinit();
             if (cleanup_scope) |*scope| scope.bindCleanup(cb);
-            if (native_host_state) |owned| {
+            // The cooperative Metal compute is shared: its last request
+            // retires it, and no request deinitializes the borrowed view.
+            if (planned_cooperative and backend_kind == .metal) {
+                session_factory.releaseCoordinatedMetalComputeBackend(model.session);
+            } else if (native_host_state) |owned| {
                 cb.deinitWithCleanup(.{ .boundary = owned.cleanupOwner().epoch(), .operation = cb.operationToken() });
             } else if (publication_cleanup) |*owner| {
                 cb.deinitWithCleanup(.{ .boundary = owner.epoch(), .operation = cb.operationToken() });
@@ -19927,7 +19972,7 @@ pub const Node = struct {
         else
             null;
         defer if (kv_storage) |*storage| {
-            var cleanup_scope: ?ExecutionScope = if (cooperative_cuda and setup_scope == null)
+            var cleanup_scope: ?ExecutionScope = if (cooperative and setup_scope == null)
                 ExecutionScope.acquireCleanup(ctx.io, .{ .mutex = model.nativeGenerationMutex(), .lane = &model.native_generation_step_lane, .interactive = true })
             else
                 null;
@@ -19948,7 +19993,7 @@ pub const Node = struct {
         // GPU writes, cache lookup/publication and cleanup additionally own the
         // model execution scope: lock order is model execution, then cache KV.
         if (prompt_cache) |cache| decode_state.kv_lock = &cache.mutex;
-        if (cooperative_cuda) {
+        if (cooperative) {
             decode_state.execution_backend = cb;
             decode_state.execution_control = execution_control;
         }
@@ -19959,7 +20004,7 @@ pub const Node = struct {
         }
         var decode_state_live = true;
         defer if (decode_state_live) {
-            var cleanup_scope: ?ExecutionScope = if (cooperative_cuda and setup_scope == null)
+            var cleanup_scope: ?ExecutionScope = if (cooperative and setup_scope == null)
                 ExecutionScope.acquireCleanup(ctx.io, .{ .mutex = model.nativeGenerationMutex(), .lane = &model.native_generation_step_lane, .interactive = true })
             else
                 null;
@@ -20096,8 +20141,8 @@ pub const Node = struct {
             .execution_lock = if (isolated_generation) model.nativeGenerationMutex() else null,
             .generation_admission = &model.generation_admission,
             .request_started_ns = generation_request_started_ns,
-            .execution_gate = if (cooperative_cuda) &model.native_generation_step_lane else null,
-            .execution_contention_wait_ns = if (cooperative_cuda) 100 * std.time.ns_per_us else 0,
+            .execution_gate = if (cooperative) &model.native_generation_step_lane else null,
+            .execution_contention_wait_ns = if (cooperative) 100 * std.time.ns_per_us else 0,
             .draft_cb = if (draft_cb) |cb_value| cb_value else null,
             .draft_diagnostics_binding = if (draft_model_for_generation) |draft| draft.session.invocation_diagnostics else null,
             .draft_gpt_config = draft_gpt_config,
@@ -53862,7 +53907,7 @@ test "LightOnOCR3 cohorts reserve one serialized vision peak and every retained 
 }
 
 test "LightOnOCR3 shared decoder envelope retains independent page state and outputs" {
-    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .qwen35_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
+    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
     const decoder = runtime.tier.memory.AdmissionAmounts{ .backend_kv_bytes = 1234, .backend_scratch_bytes = 64 * 1024 * 1024 };
     const vision = runtime.tier.memory.AdmissionAmounts{ .host_scratch_bytes = 9012, .backend_scratch_bytes = 3456 };
     var ordinary = Node.LightOnCohortMemory{};
@@ -53892,7 +53937,7 @@ test "LightOnOCR3 shared decoder envelope retains independent page state and out
 }
 
 test "LightOnOCR3 batched prefill reserves its complete shared peak and independent page state" {
-    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .qwen35_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
+    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
     const decoder = runtime.tier.memory.AdmissionAmounts{ .backend_kv_bytes = 1234, .backend_scratch_bytes = 64 * 1024 * 1024 };
     const vision = runtime.tier.memory.AdmissionAmounts{ .host_scratch_bytes = 9012, .backend_scratch_bytes = 3456 };
     var single = Node.LightOnCohortMemory{ .share_decoder_scratch = true, .decoder_rows = 64 };
@@ -54028,13 +54073,13 @@ test "LightOnOCR3 device recurrent admission preserves GPU state KV and per-page
     var ordinary = Node.LightOnCohortMemory{};
     try ordinary.add(cfg, 432, 256, decoder, vision);
     var resident_cfg = cfg;
-    resident_cfg.qwen35_device_only_state = true;
+    resident_cfg.recurrent_device_only_state = true;
     var resident = Node.LightOnCohortMemory{};
     try resident.add(resident_cfg, 432, 256, decoder, vision);
     // Only omitted CPU arrays change. Device histories, side weights, KV,
     // queued inputs, descriptors and outputs stay charged for every page.
     const omitted_cpu = @as(usize, 24) * ((2 * 16 + 32) * 128 * 4 * 4 + 32 * 128 * 128 * 4);
-    const descriptors_and_output = 32 * @sizeOf(@import("../architectures/gpt.zig").Qwen35LinearLayerState) + 248320 * @sizeOf(f32);
+    const descriptors_and_output = 32 * @sizeOf(@import("../architectures/gpt.zig").RecurrentLayerState) + 248320 * @sizeOf(f32);
     try std.testing.expectEqual(ordinary.amounts.host_scratch_bytes + descriptors_and_output, resident.amounts.host_scratch_bytes + omitted_cpu);
     try std.testing.expectEqual(ordinary.amounts.backend_scratch_bytes, resident.amounts.backend_scratch_bytes);
     try std.testing.expectEqual(ordinary.amounts.backend_kv_bytes, resident.amounts.backend_kv_bytes);
@@ -54417,7 +54462,7 @@ test "LightOnOCR3 queued phase priority drains counts and preserves decode-depen
 }
 
 test "LightOnOCR3 mixed decoder envelope admits the prefill and physical decode rows together" {
-    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .qwen35_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
+    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
     const decoder = runtime.tier.memory.AdmissionAmounts{ .backend_kv_bytes = 1234, .backend_scratch_bytes = 64 * 1024 * 1024 };
     var ordinary = Node.LightOnCohortMemory{ .share_decoder_scratch = true, .decoder_rows = 64 };
     var mixed = Node.LightOnCohortMemory{ .share_decoder_scratch = true, .decoder_rows = 64, .packed_mixed = true };
@@ -54453,7 +54498,7 @@ test "LightOnOCR3 mixed decoder envelope admits the prefill and physical decode 
 
 test "LightOnOCR3 chunk groups retain complete pages and admit both bounded working sets" {
     const memory = runtime.tier.memory;
-    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_attention_heads = 16, .num_key_value_heads = 4, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .compact_qwen35_kv = true, .qwen35_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
+    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_attention_heads = 16, .num_key_value_heads = 4, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .compact_qwen35_kv = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
     for ([_]usize{ 432, 554, 662 }) |prompt| {
         const full = try memory.estimateGptGeneration(.metal, .f16, cfg, prompt, 256, prompt);
         const decoder = try memory.AdmissionAmounts.fromEstimate(full);
@@ -54491,7 +54536,7 @@ test "LightOnOCR3 chunk groups retain complete pages and admit both bounded work
 
 test "LightOnOCR3 packed shared frame excludes split and retained-prefill lifetimes" {
     const Features = Node.LightOnStreamContext.ExecutionFeatures;
-    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4, .qwen35_device_only_state = true, .num_attention_heads = 16, .attention_head_dim = 256, .rope_partial_factor = 0.25, .mrope_interleaved = true, .mrope_section = .{ 11, 11, 10 }, .image_token_index = 100, .boi_token_index = 101, .eoi_token_index = 102, .vision_patch_size = 16, .vision_embed_dim = 1280, .vision_num_hidden_layers = 24, .vision_num_attention_heads = 16, .vision_spatial_merge_size = 2, .vision_temporal_patch_size = 2, .vision_num_position_embeddings = 2304, .vision_out_hidden_size = 2560 };
+    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4, .recurrent_device_only_state = true, .num_attention_heads = 16, .attention_head_dim = 256, .rope_partial_factor = 0.25, .mrope_interleaved = true, .mrope_section = .{ 11, 11, 10 }, .image_token_index = 100, .boi_token_index = 101, .eoi_token_index = 102, .vision_patch_size = 16, .vision_embed_dim = 1280, .vision_num_hidden_layers = 24, .vision_num_attention_heads = 16, .vision_spatial_merge_size = 2, .vision_temporal_patch_size = 2, .vision_num_position_embeddings = 2304, .vision_out_hidden_size = 2560 };
     const eligible = Features{ .packed_mixed = true, .single_frame = true, .shared_decoder_scratch = true };
     try std.testing.expect(eligible.packedSharedFrameEligible(cfg));
     var changed = eligible;
@@ -54513,7 +54558,7 @@ test "LightOnOCR3 packed shared frame excludes split and retained-prefill lifeti
     changed.single_frame = false;
     try std.testing.expect(!changed.packedSharedFrameEligible(cfg));
     var host_state = cfg;
-    host_state.qwen35_device_only_state = false;
+    host_state.recurrent_device_only_state = false;
     try std.testing.expect(!eligible.packedSharedFrameEligible(host_state));
     try std.testing.expect(!eligible.packedSharedFrameEligible(.{}));
     changed = eligible;
@@ -54524,7 +54569,7 @@ test "LightOnOCR3 packed shared frame excludes split and retained-prefill lifeti
 
 test "LightOnOCR3 packed output admission retains complete projected inputs and page state" {
     const memory = runtime.tier.memory;
-    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .qwen35_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
+    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
     const decoder = memory.AdmissionAmounts{ .backend_kv_bytes = 1234, .backend_scratch_bytes = 64 * 1024 * 1024, .host_scratch_bytes = 5678 };
     const vision = memory.AdmissionAmounts{ .host_scratch_bytes = 9012, .backend_scratch_bytes = 3456 };
     for ([_]usize{ 432, 554, 662 }) |prompt| {
@@ -54576,7 +54621,7 @@ test "LightOnOCR3 CUDA bounded vision charges full shared peaks without widening
 }
 
 test "LightOnOCR3 CUDA sixteen prefix admission keeps all per page state and reserves both working sets" {
-    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_attention_heads = 16, .num_key_value_heads = 4, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .compact_qwen35_kv = true, .qwen35_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
+    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_attention_heads = 16, .num_key_value_heads = 4, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .compact_qwen35_kv = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
     const decoder = runtime.tier.memory.AdmissionAmounts{ .backend_kv_bytes = 123456, .backend_scratch_bytes = 64 * 1024 * 1024 };
     var group = Node.LightOnCohortMemory{ .backend = .cuda, .share_decoder_scratch = true, .decoder_rows = 128, .packed_mixed = true, .max_prefill_batch_items = 16, .prefill_query_chunk_rows = 256 };
     if (!cudaLightOnBatchProfileEnabled() or !platform.env.getenvBool("ANTFLY_LIGHTONOCR3_CUDA_WIDE_MICROBATCHES")) {
@@ -58478,7 +58523,7 @@ test "audio read HTTP leaf shares request admission and releases work on decode 
 
 test "LightOnOCR3 serial and cohort CUDA admission charge persistent recurrent state exactly once" {
     var cfg = try gpt_model_mod.parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config-4b.json"));
-    cfg.qwen35_device_only_state = true;
+    cfg.recurrent_device_only_state = true;
     const memory = runtime.tier.memory;
     const estimate = try memory.estimateGptGeneration(.cuda, .f16, cfg, 128, 64, 128);
     const decoder = try memory.AdmissionAmounts.fromEstimate(estimate);
@@ -60540,7 +60585,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             defer probe.observe_gate = false;
             try domain.controller.configureResourceBudget(.{ .context = &probe, .try_reserve = Probe.reserve, .retain = Probe.retain, .release = Probe.release });
             var cfg = session_factory.getGptConfig(session) orelse return error.MissingActualReaderConfig;
-            cfg.qwen35_device_only_state = true;
+            cfg.recurrent_device_only_state = true;
             try std.testing.expect(cfg.hasQwen35VisionArchitectureContract());
             try std.testing.expectEqual(@as(usize, 1024), cfg.hidden_size);
             try std.testing.expectEqual(@as(usize, 128), cfg.intermediate_size);
@@ -60654,7 +60699,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
                 state[row].qwen3vl_mrope_position_delta = if (scalar) -5 else 0;
                 state[row].qwen3vl_text_only = true;
                 state_count += 1;
-                state[row].ensureQwen35LinearCache(cfg) catch |err| return failure(err, graph_enabled, "cold_state");
+                state[row].ensureRecurrentStateCache(cfg) catch |err| return failure(err, graph_enabled, "cold_state");
             }
             var executor = Executor{ .context = .{ .allocator = allocator, .cb = cb, .gpt_config = &cfg, .session = session, .kv_dtype = dtype, .execution_control = factory.control }, .pad_token = 0, .continuation = factory.control, .access = .{ .mutex = &actual.step_mutex, .pause = &actual.execution_pause, .gate = if (actual.gate_events) &actual.step_gate else null, .io = std.testing.io, .control = factory.control, .contention_wait_ns = actual.execution_gate_wait_ns }, .prepared_lighton_decode = features.prepared, .packed_prefill_items = features.packed_prefill_items, .prepared_qwen_prefill_chunk_rows = features.prepared_prefill_chunk_rows, .packed_shared_frame = features.packed_shared_frame, .single_frame_lighton_decode = features.single_frame, .gpu_token_burst_lighton_decode = features.gpu_token_burst, .verify_greedy_pair = features.verify_greedy_pair, .gpu_token_burst_width = features.gpu_token_burst_width, .gpu_greedy_stream_lighton_decode = features.gpu_greedy_stream, .lighton_cuda_execution_id = actual.execution_id };
             actual.configureGraphAdmission(&executor);
@@ -60920,7 +60965,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             const terminal_profile = try page[0].cudaProfileSnapshot(actual);
             try std.testing.expectEqual(compute.stats.profile_collection_failures, terminal_profile.profile_collection_failures);
             actual.unlockStep();
-            for (state[0..rows]) |*value| try std.testing.expect(value.sequence_id == null and value.qwen35_linear_cache == null);
+            for (state[0..rows]) |*value| try std.testing.expect(value.sequence_id == null and value.recurrent_state_cache == null);
             executor.endEpoch();
             epoch_live = false;
             probe.primary = null;
@@ -61233,7 +61278,7 @@ test "CUDA actual standalone generation original admission and optional attentio
             // publication/admission. Preserve that exact default and its full
             // original generation envelope; no extra persistent-state bank.
             const placement = Arch.getRecurrentExecution(session) orelse return error.MissingActualRecurrentPlacement;
-            try std.testing.expect(placement.placement == .cuda and cfg.qwen35_device_only_state);
+            try std.testing.expect(placement.placement == .cuda and cfg.recurrent_device_only_state);
             try std.testing.expect(cfg.hasQwen35VisionArchitectureContract());
             try session.installOwnedExecutionGate(allocator);
             var scheduler = @import("../runtime/embedding_scheduler.zig").Scheduler{};
@@ -61323,8 +61368,8 @@ test "CUDA actual standalone generation original admission and optional attentio
             // Match executePreparedQwen3VlPrefill's resetRecurrentPrompt BEFORE
             // its optional batch hook. This low-level batch entry assumes the
             // independently owned paged states were prepared by that caller.
-            try state.ensureQwen35LinearCache(cfg);
-            state.resetQwen35LinearCache();
+            try state.ensureRecurrentStateCache(cfg);
+            state.resetRecurrentStateCache();
             var pipeline = generation.NativeGenerationPipeline{ .allocator = allocator, .io = std.testing.io, .session = session, .cb = cb, .gpt_config = cfg, .kv_dtype = dtype, .tokenizer = hf.tokenizer(), .decode_state = &state, .execution_control = control, .execution_cleanup_owner = if (locked) |request| request.cleanupOwner() else &raw_cleanup };
             defer pipeline.deinit();
             const Gpt = @import("../architectures/gpt.zig");
@@ -61343,7 +61388,7 @@ test "CUDA actual standalone generation original admission and optional attentio
             for (rows[0]) |value| try std.testing.expect(std.math.isFinite(value));
             const calls = compute.lighton.recurrent.bf16_prefill.?.attention.?.calls - before_calls;
             try std.testing.expect(calls > 0);
-            if (managed) for (state.qwen35_linear_cache.?.layers, 0..) |layer, index| if (cfg.layerUsesQwen35LinearAttention(index)) {
+            if (managed) for (state.recurrent_state_cache.?.layers, 0..) |layer, index| if (cfg.layerUsesQwen35LinearAttention(index)) {
                 try std.testing.expect(layer.device_only and layer.cuda_device.ctx != null and layer.cuda_device.admission == null and layer.cuda_device.temporary_budget == null);
             };
             try std.testing.expect(!probe.failure);
@@ -61405,7 +61450,7 @@ test "Native generation cold recurrent state uses same additive primary actual F
             var session = try session_factory.createNativeSession(a, model_path);
             defer session.close();
             const cfg = session_factory.getGptConfig(session) orelse return error.MissingActualGenerationConfig;
-            try std.testing.expect(session.backend() == .native and cfg.isQwen35() and !cfg.qwen35_device_only_state);
+            try std.testing.expect(session.backend() == .native and cfg.isQwen35() and !cfg.recurrent_device_only_state);
             try session.installOwnedExecutionGate(a);
             var probe = Probe{ .gate = session.execution_gate };
             defer std.testing.expect(!probe.failure) catch @panic("Native recurrent supplier observed actual held Model gate");
@@ -61452,16 +61497,16 @@ test "Native generation cold recurrent state uses same additive primary actual F
             defer cb.deinitWithCleanup(current);
             var state = generation.NativeDecodeState.initContiguous(a);
             defer state.deinitWithCleanup(current) catch platform.inference_process_supervisor.restartWorker();
-            if (host) |owned| try owned.adopt(&state, cfg, current) else try state.ensureQwen35LinearCache(cfg);
-            const layers = state.qwen35_linear_cache.?.layers.ptr;
-            const recurrent = state.qwen35_linear_cache.?.layers[0].recurrent.ptr;
-            var context = Gpt.DecodeContext{ .total_sequence_len = 4, .query_sequence_len = 4, .kv_sequence_len = 4, .qwen35_linear_cache = &state.qwen35_linear_cache.? };
+            if (host) |owned| try owned.adopt(&state, cfg, current) else try state.ensureRecurrentStateCache(cfg);
+            const layers = state.recurrent_state_cache.?.layers.ptr;
+            const recurrent = state.recurrent_state_cache.?.layers[0].recurrent.ptr;
+            var context = Gpt.DecodeContext{ .total_sequence_len = 4, .query_sequence_len = 4, .kv_sequence_len = 4, .recurrent_state_cache = &state.recurrent_state_cache.? };
             const first = try Gpt.forward(&cb, a, cfg, &.{ 1, 2, 3, 4 }, 1, 4, &context);
             errdefer a.free(first);
             if (reference) |expected| try std.testing.expectEqualSlices(f32, expected, first);
-            state.resetQwen35LinearCache();
-            try std.testing.expectEqual(layers, state.qwen35_linear_cache.?.layers.ptr);
-            try std.testing.expectEqual(recurrent, state.qwen35_linear_cache.?.layers[0].recurrent.ptr);
+            state.resetRecurrentStateCache();
+            try std.testing.expectEqual(layers, state.recurrent_state_cache.?.layers.ptr);
+            try std.testing.expectEqual(recurrent, state.recurrent_state_cache.?.layers[0].recurrent.ptr);
             const second = try Gpt.forward(&cb, a, cfg, &.{ 1, 2, 3, 4 }, 1, 4, &context);
             defer a.free(second);
             try std.testing.expectEqualSlices(f32, first, second);

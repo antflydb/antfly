@@ -111,7 +111,7 @@ const layouts = [_]Layout{
         .{ .uint32 = "defer_monotonic_max" },
     } },
     .{ .name = "linear_id", .groups = &.{
-        .{ .uint32 = "rows in_dim out_dim row_blocks source_out_dim row_offset expert_count reserved" },
+        .{ .uint32 = "rows in_dim out_dim row_blocks source_out_dim row_offset expert_count routes_per_input" },
     } },
     .{ .name = "a4b_down_reduce", .groups = &.{
         .{ .uint32 = "has_expert_scale reserved0 reserved1 reserved2" },

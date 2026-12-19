@@ -65,6 +65,23 @@ pub fn ensureCudaGlinerModernBertGgufEligible(
     }
 }
 
+/// A dense causal GGUF decoder on CUDA: every quantized tensor has a CUDA
+/// projection, embedding and head kernel (Q4_0, Q4_K, Q6_K, Q8_0). Other
+/// quantizations (Q5_0, Q5_K, ...) have no linear kernel and are refused at
+/// load rather than at the first projection.
+pub fn ensureCudaCausalGgufEligible(report: GgufInspectionReport) !void {
+    for (report.all_tensor_types) |entry| {
+        if (!entry.tensor_type.isQuantized()) continue;
+        switch (entry.tensor_type) {
+            .known => |kind| switch (kind) {
+                .Q4_0, .Q4_K, .Q6_K, .Q8_0 => {},
+                else => return error.UnsupportedCudaArchitecture,
+            },
+            else => return error.UnsupportedCudaArchitecture,
+        }
+    }
+}
+
 pub fn resolveCudaA4bInferenceConfigForModelListing(
     allocator: std.mem.Allocator,
     model_path: []const u8,
@@ -89,17 +106,21 @@ pub fn resolveCudaA4bGptInferenceConfig(
     request: ?backend_contracts.A4bInferenceRequest,
     artifact_qualified: bool,
 ) !?backend_contracts.A4bInferenceConfig {
-    // Apply the CUDA defaults (16 GiB envelope, resident placement) before
+    // Apply the CUDA defaults (the qualified envelope, resident placement) before
     // the geometry pre-pass. Validating the raw request first rejects an
     // explicit `residency_mode: resident` without `memory_budget_mb` against
     // the streamed floor, so the documented default could never apply.
-    const effective = backend_contracts.effectiveCudaA4bRequest(request);
+    const effective = backend_contracts.effectiveResidentExpertRequest(request, backend_contracts.maxQualifiedCudaResidentBudgetMb());
     const detected = (try resolveA4bGptInferenceConfig(
         gpt_config,
         if (request != null) effective else null,
         artifact_qualified,
     )) orelse return null;
-    return try backend_contracts.buildCudaA4bInferenceConfig(request, detected.geometry);
+    // Tests resolve against the qualified envelope; the device sizing has its
+    // own test in backend_contracts.
+    const device_bytes: u64 = if (@import("builtin").is_test) 0 else @import("../backends/backends.zig").cudaDeviceMemoryBytes(.cuda);
+    const sized = backend_contracts.deviceSizedResidentExpertRequest(request, backend_contracts.qualifiedGeometry(detected.geometry) orelse detected.geometry, device_bytes);
+    return try backend_contracts.buildCudaA4bInferenceConfig(sized, detected.geometry);
 }
 
 pub fn cudaProfileForArch(
@@ -150,7 +171,7 @@ pub fn cudaProfileForArch(
             .qwen3 => if (task == .generic and model_manifest.isLastTokenDecoderEmbedder())
                 .qwen3_embedding
             else if (task == .generic and model_manifest.model_type == .generator and
-                model_manifest.nativeWeightArtifactKind() == .safetensors and
+                (model_manifest.nativeWeightArtifactKind() == .safetensors or model_manifest.usesGgufWeights()) and
                 denseCausalTransformerGeometrySupported(cfg))
                 .causal_transformer
             else
@@ -721,6 +742,12 @@ pub fn prepareWithOptions(
         defer if (report_opt) |*report| report.deinit();
         if (report_opt) |report| try ensureCudaGlinerModernBertGgufEligible(model_manifest, report);
     }
+    if (model_manifest.usesGgufWeights() and model_manifest.model_type == .generator) {
+        var report_opt = try inspectGgufModelForListing(allocator, model_path, model_manifest);
+        defer if (report_opt) |*report| report.deinit();
+        if (report_opt) |report| if (std.mem.eql(u8, report.architecture, "qwen3"))
+            try ensureCudaCausalGgufEligible(report);
+    }
     const a4b_inference = if (required_profile_override == null)
         try resolveCudaA4bInferenceConfigForModelListing(
             allocator,
@@ -1286,8 +1313,8 @@ test "CUDA causal transformer profile distinguishes generation from embedding an
     try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest) == null);
     manifest.model_type = .generator;
     manifest.safetensors_path = null;
-    manifest.gguf_path = "unqualified.gguf";
-    try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest) == null);
+    manifest.gguf_path = "model.gguf";
+    try std.testing.expectEqual(CudaCapabilityProfile.causal_transformer, cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest).?);
     manifest.safetensors_path = "weights.safetensors";
     manifest.gguf_path = null;
     cfg.num_key_value_heads = 3;

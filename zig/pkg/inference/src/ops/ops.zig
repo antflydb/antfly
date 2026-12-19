@@ -50,6 +50,46 @@ pub const DepthwiseGatedDeltaRequest = struct {
     kernel: u32,
     eps: f32,
 };
+/// One Gated DeltaNet step over `rows` new tokens (Qwen 3.5's linear
+/// attention) with its causal-conv history (`conv_state`,
+/// `[conv_dim, kernel]`, the last `kernel` inputs per channel) and recurrent
+/// state (`recurrent_state`, `[value_heads, key_head_dim, value_head_dim]`)
+/// carried in tensors and updated in place. Zero-filled states are a fresh
+/// sequence. Returns the gated-normalized core output `[rows, value_dim]`.
+/// One Gated DeltaNet step over `rows` tokens. The state before the step
+/// is read from `conv_in`/`recurrent_in` and the state after it written to
+/// `conv_out`/`recurrent_out`: with distinct operands the inputs survive, so
+/// running the same step again gives the same result.
+pub const GatedDeltaStepRequest = struct {
+    mixed: CT,
+    z: CT,
+    beta: CT,
+    a: CT,
+    conv_weight: CT,
+    a_log: CT,
+    dt_bias: CT,
+    norm_weight: CT,
+    conv_in: CT,
+    conv_out: CT,
+    recurrent_in: CT,
+    recurrent_out: CT,
+    rows: usize,
+    key_heads: usize,
+    value_heads: usize,
+    key_head_dim: usize,
+    value_head_dim: usize,
+    kernel: usize,
+    eps: f32,
+    /// Which key head value head `h` reads: `h / (value_heads / key_heads)`
+    /// (Qwen 3.5) or `h % key_heads` (Qwen4).
+    head_map: HeadMap = .grouped,
+    /// The output gate on the normalized core: `z * sigmoid(z)` (Qwen 3.5)
+    /// or `sigmoid(z)` (Qwen4).
+    gate: Gate = .silu,
+
+    pub const HeadMap = enum { grouped, tiled };
+    pub const Gate = enum { silu, sigmoid };
+};
 pub const kernel_descriptor = @import("kernel_descriptor.zig");
 pub const physical_storage = @import("physical_storage.zig");
 pub const DecoderWorkspace = @import("kernel_backend.zig").DecoderWorkspace;
@@ -1011,6 +1051,15 @@ pub const DebertaEmbeddingsRequest = struct {
 
 /// Fused MoE forward: route selection + expert compute + scatter-add,
 /// entirely on GPU with no CPU round-trips for routing.
+/// How router logits choose and weight experts (`lib/tile` `route_select`).
+pub const RouteScoring = enum(u8) {
+    /// Top-k of `scale * logit`, weighted by the softmax over the selection.
+    softmax,
+    /// Top-k of `sigmoid(logit) + bias`, weighted by the selected sigmoids
+    /// normalized to `route_scale`.
+    biased_sigmoid,
+};
+
 pub const MoeForwardFusedRequest = struct {
     layer_index: usize,
     input: CT, // [total, hidden_size]
@@ -1026,9 +1075,11 @@ pub const MoeForwardFusedRequest = struct {
     top_k: usize,
     router_logit_scale: f32 = 1.0,
     activation: DecoderRuntimeActivationKind,
+    scoring: RouteScoring = .softmax,
+    /// Per-expert selection bias (`biased_sigmoid`).
+    route_bias: ?CT = null,
+    route_scale: f32 = 1.0,
 };
-
-pub const RunMoeBlockRequest = MoeForwardFusedRequest;
 
 /// One token's routes as device tensors: `ids` holds `total * top_k` expert
 /// indices (32-bit), `weights` their router weights, in route order.
@@ -1047,9 +1098,12 @@ pub const MoeSelectRoutesTensorRequest = struct {
     top_k: usize,
     router_logit_scale: f32 = 1.0,
     /// Per-expert output scale. Both halves receive it and a backend applies
-    /// it exactly once, where its kernels always have: CUDA folds it into the
-    /// route weights, Metal into the routed sum.
+    /// it exactly once: CUDA folds it into the route weights, Metal applies
+    /// it in the routed sum.
     expert_scale: ?CT = null,
+    scoring: RouteScoring = .softmax,
+    route_bias: ?CT = null,
+    route_scale: f32 = 1.0,
 };
 
 /// The routed experts of `MoeForwardFusedRequest` reading routes chosen by
@@ -1069,6 +1123,200 @@ pub const MoeRoutedExpertsRequest = struct {
     num_experts: usize,
     top_k: usize,
     activation: DecoderRuntimeActivationKind,
+    /// Block-scaled experts with capped SwiGLU: `w1` holds the interleaved
+    /// gate/up values and `w2` the down values (`w3` and `activation` are
+    /// unused); `input` and the output are BF16 rows. NVFP4 is E2M1 with an
+    /// E4M3 scale per 16 plus a per-expert amax and a shared denominator;
+    /// MXFP8 is E4M3 with an E8M0 scale per 32. Flat fields keep the request
+    /// recordable as a plan node.
+    block_scaled_format: ?BlockScaledFormat = null,
+    gate_up_scales: ?CT = null,
+    gate_up_amax: ?CT = null,
+    gate_up_denominator: ?CT = null,
+    down_scales: ?CT = null,
+    down_amax: ?CT = null,
+    down_denominator: ?CT = null,
+    /// SwiGLU with `gate_cap * tanh(gate / gate_cap)`, and the same on up.
+    gate_cap: f32 = 0,
+    up_cap: f32 = 0,
+    /// Apply the route weight after the down projection instead of to the
+    /// activation.
+    weight_after_projection: bool = false,
+};
+
+pub const BlockScaledFormat = enum { nvfp4, mxfp8 };
+
+/// Depth mix of a residual stack ("attention residuals"). For each row, every
+/// source (the `sources - 1` earlier blocks, then `last` plus `addend`) is
+/// scored `dot(x, query / sqrt(width)) / rms(x)` (rms with `epsilon`); the
+/// output is the softmax-over-sources weighted sum of `x / rms(x)`. F32 rows
+/// out, or with `gamma` the RMS-normalized product with `gamma` (BF16 rows,
+/// `norm_epsilon`). Sources are BF16. Block `i` of `blocks` is slot
+/// `(block_indices >> 4 * i) & 15` of a `[slots, rows, width]` stack.
+pub const ResidualDepthMixRequest = struct {
+    blocks: ?CT = null,
+    block_indices: u32 = 0x76543210,
+    last: CT,
+    addend: ?CT = null,
+    query: CT,
+    sources: u32,
+    rows: u32,
+    width: u32,
+    epsilon: f32,
+    gamma: ?CT = null,
+    norm_epsilon: f32 = 0,
+};
+
+/// Causal depthwise convolution over four taps per channel, carrying the last
+/// three rows across calls: row `t` of the output is
+/// `output_scale * sum_k weight[k] * x[t - 3 + k]`, where rows before the
+/// first input row come from `history` (`valid_history` of them are real; the
+/// rest read as zero). BF16 throughout; `next_history` holds the newest three
+/// rows for the next call.
+/// With `dynamic_taps` (`[rows, channels / head_size, 4]` BF16) each head's
+/// taps for each row are added to `weight`'s. With `head_norm`, each
+/// `head_size` group of the output is RMS-normalized (`epsilon`), and when
+/// `clip > 0` its L2 norm is capped at `clip`.
+pub const CausalTapConvRequest = struct {
+    input: CT,
+    weight: CT,
+    history: CT,
+    dynamic_taps: ?CT = null,
+    rows: u32,
+    channels: u32,
+    head_size: u32 = 0,
+    valid_history: u32,
+    output_scale: f32,
+    head_norm: bool = false,
+    clip: f32 = 0,
+    epsilon: f32 = 1,
+};
+
+pub const CausalTapConvResult = struct {
+    output: CT,
+    next_history: CT,
+};
+
+/// A gated low-rank residual controller. The message is the two-source depth
+/// mix of the bank blocks (`bank_first`, `bank_second`) against `query`; the
+/// pair `[rms_normalize(destination), rms_normalize(message)]` projects down
+/// to `rank` (`down`, `[rank, 2 * width]` BF16) and up to gain and forget
+/// gates (`gates`, `[2, width, rank]` BF16, F32 out); the output is
+/// `rms_norm((1 - tanh(forget)) * destination + tanh(gain) * message) * gamma`
+/// (BF16 rows). `destination` and the message are F32 rows.
+pub const GatedResidualRequest = struct {
+    destination: CT,
+    bank_first: CT,
+    bank_second: CT,
+    query: CT,
+    down: CT,
+    gates: CT,
+    gamma: CT,
+    rows: u32,
+    width: u32,
+    rank: u32,
+    epsilon: f32,
+};
+
+/// Per-head RMS norm over BF16 rows `[rows, heads * dim]`, optionally
+/// weighted by `gamma` (`[heads * dim]`). With `clip > 0` each head's L2 norm
+/// is capped at `clip` instead. Rows at absolute position `position + r`
+/// beyond `log_floor` are further scaled by `1 + log_alpha * log(p / log_floor)`
+/// (length-aware query scaling; `log_floor` 0 turns it off). BF16 out.
+pub const LogScaledHeadNormRequest = struct {
+    input: CT,
+    gamma: ?CT = null,
+    rows: u32,
+    heads: u32,
+    dim: u32,
+    position: u32,
+    log_floor: u32 = 0,
+    log_alpha: f32 = 0,
+    clip: f32 = 0,
+    epsilon: f32,
+};
+
+/// `out[i] = rms_norm(table[ids[i]]) * gamma` over BF16 rows of `width`
+/// (`table_rows` rows), BF16 out: an embedding lookup with its norm.
+pub const IndexedRowRmsRequest = struct { table: CT, gamma: CT, ids: []const u32, table_rows: u32, width: u32, epsilon: f32 };
+
+/// A `[rows, cols]` view of `tensor`'s elements from element `first`, of the
+/// tensor's own element type, sharing (and retaining) its storage.
+pub const ElementViewRequest = struct { tensor: CT, first: usize, rows: u32, cols: u32 };
+
+/// Copy `count` elements of `src` from element `src_first` to `dst` from
+/// `dst_first`, in stream order. Both tensors have the same element type.
+pub const CopyElementsRequest = struct { dst: CT, dst_first: usize, src: CT, src_first: usize, count: usize };
+
+/// `out = input @ weight^T` for BF16 rows `[rows, in_width]` and a BF16
+/// weight `[out_width, in_width]` (rows past `out_width` are ignored), as
+/// BF16 or, with `f32_output`, F32. A positive `softcap` applies
+/// `softcap * tanh(x / softcap)` to F32 outputs.
+pub const Bf16LinearRequest = struct {
+    input: CT,
+    weight: CT,
+    rows: u32,
+    in_width: u32,
+    out_width: u32,
+    f32_output: bool = false,
+    softcap: f32 = 0,
+};
+
+/// Pages one paged-attention step reads and writes: rows
+/// `visible_start .. visible_end` live in pages `first_page ..` of the
+/// sequence's page table, and the step's own rows end the range.
+pub const PagedKvRange = @import("../runtime/kv/hybrid_paged.zig").StagedRange;
+pub const PagedKvPlaneFormat = @import("../runtime/kv/hybrid_paged.zig").PlaneFormat;
+pub const PagedRelativeQuery = @import("paged_relative_attention.zig").Query;
+
+/// One causal attention step over paged K/V with relative-position logits,
+/// per-head sinks and an output gate (`head_dim` 128).
+///
+/// The step's projected key and value rows first pass a 4-tap causal
+/// convolution (static `*_taps` weights, optional per-row `*_dynamic_taps`,
+/// the previous three rows in `*_history`) and a per-head RMS norm (keys
+/// clipped at `key_clip`), and land in `key_pages`/`value_pages` at
+/// positions `attention.start ..` through `page_ids`. Attention then reads
+/// rows `range.visible_start ..` back, windowed when `attention.window` is
+/// nonzero. `relative` carries `[rows * q_heads, relative_extent]` logits
+/// added by distance. The result carries the attended heads and the next
+/// three-row histories.
+pub const PagedRelativeAttentionRequest = struct {
+    query: CT,
+    relative: ?CT = null,
+    sinks: CT,
+    gates: CT,
+    key: CT,
+    value: CT,
+    key_taps: CT,
+    value_taps: CT,
+    key_dynamic_taps: ?CT = null,
+    value_dynamic_taps: ?CT = null,
+    key_history: ?CT = null,
+    value_history: ?CT = null,
+    key_pages: CT,
+    value_pages: CT,
+    page_ids: CT,
+    range: PagedKvRange,
+    format: PagedKvPlaneFormat = .bf16,
+    attention: PagedRelativeQuery,
+    conv_output_scale: f32,
+    key_clip: f32,
+    epsilon: f32,
+};
+
+pub const PagedRelativeAttentionResult = struct {
+    output: CT,
+    next_key_history: CT,
+    next_value_history: CT,
+};
+
+/// `previous + a + b` over BF16 rows, `previous` optional; BF16 out.
+pub const ResidualSum3Request = struct {
+    previous: ?CT = null,
+    a: CT,
+    b: CT,
+    values: u32,
 };
 
 /// Prepare the page-backed packed projections consumed by the qualified A4B
@@ -3390,6 +3638,8 @@ pub const ComputeBackend = struct {
         /// Full-sequence zero-state recurrence: packed Q/K/V, sigmoid beta,
         /// and exponential decay. Outputs F32 before gated normalization.
         depthwiseGatedDelta: ?*const fn (ctx: *anyopaque, request: *const DepthwiseGatedDeltaRequest) anyerror!CT = null,
+        /// `GatedDeltaStepRequest`: a step that carries its states in place.
+        gatedDeltaStep: ?*const fn (ctx: *anyopaque, request: *const GatedDeltaStepRequest) anyerror!?CT = null,
 
         /// `[channels, time_steps, freq_bins]` -> `[time_steps, freq_bins * channels]`
         /// (the Gemma 4 audio conv-stack flatten).
@@ -3748,20 +3998,33 @@ pub const ComputeBackend = struct {
         /// logits. Returns flat row-major arrays of length rows * top_k.
         moeSelectRoutes: ?*const fn (ctx: *anyopaque, layer_index: usize, logits: CT, rows: usize, num_experts: usize, top_k: usize, logit_scale: f32, allocator: std.mem.Allocator) anyerror!?MoeRouteSelection = null,
 
-        /// Fused MoE forward: route selection + expert compute + scatter-add,
-        /// entirely on GPU with no CPU round-trips for routing. Backends that
-        /// don't support this return null, and the caller falls back to the
-        /// existing CPU-orchestrated path.
-        moeForwardFused: ?*const fn (ctx: *anyopaque, request: *const MoeForwardFusedRequest) anyerror!?CT = null,
-
         /// Execute a routed-expert decoder block. This is the MoE analogue of
         /// the dense/gated decoder-block contracts and should only exist where
         /// routed-expert execution is structurally distinct.
-        runMoeBlock: ?*const fn (ctx: *anyopaque, request: *const RunMoeBlockRequest) anyerror!?CT = null,
         /// Device-only routing for plans: `moeSelectRoutesTensor` then
         /// `moeRoutedExperts`, with the routes as explicit tensors.
         moeSelectRoutesTensor: ?*const fn (ctx: *anyopaque, request: *const MoeSelectRoutesTensorRequest) anyerror!?MoeRoutes = null,
         moeRoutedExperts: ?*const fn (ctx: *anyopaque, request: *const MoeRoutedExpertsRequest) anyerror!?CT = null,
+        /// Residual stack depth mix (`ResidualDepthMixRequest`).
+        residualDepthMix: ?*const fn (ctx: *anyopaque, request: *const ResidualDepthMixRequest) anyerror!?CT = null,
+        /// Causal four-tap convolution with carried history (`CausalTapConvRequest`).
+        causalTapConv: ?*const fn (ctx: *anyopaque, request: *const CausalTapConvRequest) anyerror!?CausalTapConvResult = null,
+        /// Gated low-rank residual controller (`GatedResidualRequest`).
+        gatedResidual: ?*const fn (ctx: *anyopaque, request: *const GatedResidualRequest) anyerror!?CT = null,
+        /// Per-head RMS norm with length-aware scaling (`LogScaledHeadNormRequest`).
+        logScaledHeadNorm: ?*const fn (ctx: *anyopaque, request: *const LogScaledHeadNormRequest) anyerror!?CT = null,
+        /// Normalized embedding rows (`IndexedRowRmsRequest`).
+        indexedRowRms: ?*const fn (ctx: *anyopaque, request: *const IndexedRowRmsRequest) anyerror!?CT = null,
+        /// Element view of a device tensor (`ElementViewRequest`).
+        elementView: ?*const fn (ctx: *anyopaque, request: *const ElementViewRequest) anyerror!?CT = null,
+        /// Device element copy (`CopyElementsRequest`); false when declined.
+        copyElements: ?*const fn (ctx: *anyopaque, request: *const CopyElementsRequest) anyerror!bool = null,
+        /// BF16-weight projection (`Bf16LinearRequest`).
+        bf16Linear: ?*const fn (ctx: *anyopaque, request: *const Bf16LinearRequest) anyerror!?CT = null,
+        /// Causal paged relative attention step (`PagedRelativeAttentionRequest`).
+        pagedRelativeAttention: ?*const fn (ctx: *anyopaque, request: *const PagedRelativeAttentionRequest) anyerror!?PagedRelativeAttentionResult = null,
+        /// Three-way BF16 residual sum (`ResidualSum3Request`).
+        residualSum3: ?*const fn (ctx: *anyopaque, request: *const ResidualSum3Request) anyerror!?CT = null,
 
         /// Synchronously make the qualified layer-0 mapped expert projections
         /// GPU-visible during model preparation. Backends return null when the
@@ -5548,13 +5811,6 @@ pub const ComputeBackend = struct {
         return null;
     }
 
-    pub fn moeForwardFused(self: *const ComputeBackend, request: *const MoeForwardFusedRequest) !?CT {
-        if (self.vtable.moeForwardFused) |fused| {
-            return fused(self.ptr, request);
-        }
-        return null;
-    }
-
     pub fn moeSelectRoutes(
         self: *const ComputeBackend,
         layer_index: usize,
@@ -6423,6 +6679,12 @@ pub const ComputeBackend = struct {
 
     pub fn depthwiseGatedDelta(self: *const ComputeBackend, request: *const DepthwiseGatedDeltaRequest) !?CT {
         const op = self.vtable.depthwiseGatedDelta orelse return null;
+        try self.checkExecutionControl();
+        return try op(self.ptr, request);
+    }
+
+    pub fn gatedDeltaStep(self: *const ComputeBackend, request: *const GatedDeltaStepRequest) !?CT {
+        const op = self.vtable.gatedDeltaStep orelse return null;
         try self.checkExecutionControl();
         return try op(self.ptr, request);
     }
@@ -7916,6 +8178,56 @@ pub const ComputeBackend = struct {
         return op(self.ptr, request);
     }
 
+    pub fn residualDepthMix(self: *const ComputeBackend, request: *const ResidualDepthMixRequest) !?CT {
+        const op = self.vtable.residualDepthMix orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn causalTapConv(self: *const ComputeBackend, request: *const CausalTapConvRequest) !?CausalTapConvResult {
+        const op = self.vtable.causalTapConv orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn gatedResidual(self: *const ComputeBackend, request: *const GatedResidualRequest) !?CT {
+        const op = self.vtable.gatedResidual orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn logScaledHeadNorm(self: *const ComputeBackend, request: *const LogScaledHeadNormRequest) !?CT {
+        const op = self.vtable.logScaledHeadNorm orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn indexedRowRms(self: *const ComputeBackend, request: *const IndexedRowRmsRequest) !?CT {
+        const op = self.vtable.indexedRowRms orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn elementView(self: *const ComputeBackend, request: *const ElementViewRequest) !?CT {
+        const op = self.vtable.elementView orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn copyElements(self: *const ComputeBackend, request: *const CopyElementsRequest) !bool {
+        const op = self.vtable.copyElements orelse return false;
+        return op(self.ptr, request);
+    }
+
+    pub fn bf16Linear(self: *const ComputeBackend, request: *const Bf16LinearRequest) !?CT {
+        const op = self.vtable.bf16Linear orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn pagedRelativeAttention(self: *const ComputeBackend, request: *const PagedRelativeAttentionRequest) !?PagedRelativeAttentionResult {
+        const op = self.vtable.pagedRelativeAttention orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn residualSum3(self: *const ComputeBackend, request: *const ResidualSum3Request) !?CT {
+        const op = self.vtable.residualSum3 orelse return null;
+        return op(self.ptr, request);
+    }
+
     /// Routes on the device, then the routed experts, both recordable. Null
     /// when the backend has either half missing or declines.
     pub fn moeDeviceRouted(self: *const ComputeBackend, request: *const MoeForwardFusedRequest) !?CT {
@@ -7928,6 +8240,9 @@ pub const ComputeBackend = struct {
             .top_k = request.top_k,
             .router_logit_scale = request.router_logit_scale,
             .expert_scale = request.expert_scale,
+            .scoring = request.scoring,
+            .route_bias = request.route_bias,
+            .route_scale = request.route_scale,
         })) orelse return null;
         defer self.free(routes.ids);
         defer self.free(routes.weights);
@@ -7947,13 +8262,6 @@ pub const ComputeBackend = struct {
             .top_k = request.top_k,
             .activation = request.activation,
         });
-    }
-
-    pub fn runMoeBlock(self: *const ComputeBackend, request: *const RunMoeBlockRequest) !?CT {
-        if (self.vtable.runMoeBlock) |op| {
-            return op(self.ptr, request);
-        }
-        return null;
     }
 
     pub fn prewarmA4bMappedLayer0(

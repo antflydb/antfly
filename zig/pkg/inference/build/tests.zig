@@ -545,7 +545,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     var microbatch_imports = suite.tests.root_module.import_table.iterator();
     while (microbatch_imports.next()) |entry| microbatch_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
     microbatch_root.link_libc = true;
-    // Native ARM macOS peaks: Debug Metal 5,225,381,888 bytes,
+    // Native ARM macOS peaks: Debug Metal 5,827,739,648 bytes,
     // ReleaseSafe CPU 5,713,297,408 bytes and Metal
     // 7,442,055,168 bytes, ReleaseFast CPU 5,376,081,920 bytes and Metal
     // 6,102,368,256 bytes.
@@ -555,7 +555,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
         ctx.target.result.os.tag == .macos and ctx.target.result.cpu.arch == .aarch64 and
         ctx.backend.enable_native and !ctx.backend.enable_cuda and !ctx.backend.enable_pjrt;
     const microbatch_compile_mib: usize = if (measured_microbatch_macos and ctx.optimize == .debug and ctx.backend.enable_metal)
-        5504
+        6144
     else if (measured_microbatch_macos and ctx.optimize == .safe)
         if (ctx.backend.enable_metal) 7808 else 6016
     else if (measured_microbatch_macos and ctx.optimize == .fast)
@@ -588,9 +588,10 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     if (ctx.target.result.os.tag == .linux or ctx.target.result.os.tag == .macos) {
         const fixture = b.addExecutable(.{
             .name = "inference-cancellation-fixture",
-            // The CPU fixture reached 4.74 GB after the runtime I/O migration.
-            // Keep headroom so parallel builds reserve its observed footprint.
-            .max_rss = @as(usize, if (ctx.hasAccelerator()) 7 else 6) * 1024 * 1024 * 1024,
+            // The CPU fixture reached 4.74 GB after the runtime I/O migration,
+            // and the Debug Metal fixture 9,414,246,400 bytes. Keep headroom
+            // so parallel builds reserve its observed footprint.
+            .max_rss = @as(usize, if (ctx.hasAccelerator()) 10 else 6) * 1024 * 1024 * 1024,
             .root_module = b.createModule(.{
                 .root_source_file = ctx.path("tests/cancellation_fixture.zig"),
                 .target = ctx.target,

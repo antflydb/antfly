@@ -851,11 +851,31 @@ pub fn Graph(comptime Gpu: type) type {
             try d.kernel(if (d.model.* == .modelopt) .embed_bf16 else .embed, 8, rows, 256, &.{ try d.weight(null, "token_embd.weight"), d.tokens, d.pos, d.buf(.res) });
         }
 
+        /// `ANTFLY_QWEN4_DUMP=1` on an uncaptured forward: row 0's stage
+        /// statistics, in the format of `qwen4_ops`'s trace.
+        fn dump(d: *Decode, layer: u32, label: []const u8, ptr: DevicePtr, width: usize) !void {
+            if (comptime !@hasDecl(Gpu, "debugRead")) return;
+            if (!@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_DUMP")) return;
+            var values: [8192]f32 = undefined;
+            const row = @import("antfly_platform").env.getenvUsize("ANTFLY_QWEN4_DUMP_ROW") orelse 0;
+            if (row >= d.r) return;
+            try d.gpu.debugRead(ptr + row * width * @sizeOf(f32), values[0..width]);
+            var sum: f64 = 0;
+            var squares: f64 = 0;
+            for (values[0..width]) |v| {
+                sum += v;
+                squares += @as(f64, v) * v;
+            }
+            std.debug.print("qwen4 trace: layer={d} {s} n={d} sum={e:.6} l2={e:.6} nonfinite=0 first={any}\n", .{ layer, label, width, sum, @sqrt(squares), values[0..4] });
+        }
+
         /// False where a prefill chunk that continues stops early.
         fn layerStage(d: *Decode, l: u32, rows: u32) !bool {
             d.r = rows;
             if (l == 1) try d.ple(l);
+            try d.dump(l, "res", d.buf(.res), 8192);
             try d.mix(l, "hc_attn", d.buf(.res), rows);
+            try d.dump(l, "attn_mixed", d.buf(.mixed), 2048);
             if (l == 39 and d.prefill_continues) {
                 // Only retained FP8 prompts span multiple graphs. Later chunks
                 // read this layer's KV and pooled index, never its activations.
@@ -868,13 +888,16 @@ pub fn Graph(comptime Gpu: type) type {
             try d.projectAttentionInputs(l);
             if (l % 4 == 3) try d.attentionState(l) else try d.recurrentState(l);
             try d.projectAttentionOutput(l);
+            try d.dump(l, "mixer_out", d.buf(.update), 2048);
             const last_only = l == 39 and rows > 1;
             const skip: DevicePtr = if (last_only) rows - 1 else 0;
             const res = d.buf(.res) + skip * 8192 * 4;
             d.r = if (last_only) 1 else rows;
             try d.add(res, d.buf(.update) + skip * 2048 * 4, d.buf(.low) + skip * 260 * 4, d.r);
             try d.mix(l, "hc_ffn", res, d.r);
+            if (!last_only) try d.dump(l, "ffn_mixed", d.buf(.mixed), 2048);
             try d.moe(l);
+            if (!last_only) try d.dump(l, "moe_out", d.moeOutput(), 2048);
             try d.add(res, d.moeOutput(), d.buf(.low), d.r);
             return true;
         }

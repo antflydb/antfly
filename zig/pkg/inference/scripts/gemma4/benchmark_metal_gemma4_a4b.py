@@ -63,6 +63,13 @@ A4B_RUNTIME = re.compile(
 MAX_RSS = re.compile(r"^\s*(\d+)\s+maximum resident set size\s*$", re.MULTILINE)
 
 
+import sys as _sys
+from pathlib import Path as _Path
+
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+import a4b_env  # noqa: E402
+
+
 def _sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
@@ -360,6 +367,7 @@ def _run_sample(
             "whole-model",
         )
     with log_path.open("w") as log_file:
+        command, environment = a4b_env.split(command, environment)
         completed = subprocess.run(
             command,
             env=environment,

@@ -25,10 +25,10 @@
 
 kernel void antfly_q4_0_linear_id(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint *expert_ids [[buffer(3)]], constant antfly_metal_linear_id_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
     if (tg.y >= p.rows) return;
-    project_q4_indexed_row(input, weight, output, p, tg.y, p.reserved ? tg.y / p.reserved : tg.y, expert_ids[tg.y], lane, sgitg, tg);
+    project_q4_indexed_row(input, weight, output, p, tg.y, p.routes_per_input ? tg.y / p.routes_per_input : tg.y, expert_ids[tg.y], lane, sgitg, tg);
 }
 
 kernel void q4_0_routed_short_projection(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint2 *short_rows [[buffer(3)]], constant antfly_metal_linear_id_params &p [[buffer(4)]], device const uint *routes [[buffer(5)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
     const uint2 pair = short_rows[tg.y];
-    project_q4_indexed_row(input, weight, output, p, pair.x, p.reserved ? routes[pair.x] / p.reserved : pair.x, pair.y, lane, sgitg, tg);
+    project_q4_indexed_row(input, weight, output, p, pair.x, p.routes_per_input ? routes[pair.x] / p.routes_per_input : pair.x, pair.y, lane, sgitg, tg);
 }

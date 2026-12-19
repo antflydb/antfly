@@ -3,8 +3,9 @@
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
 //
-// https://www.apache.org/licenses/LICENSE-2.0
+//     http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -21,27 +22,15 @@
 #include <math.h>
 #include <stdint.h>
 #include "row_program.cuh"
+#include "block_scaled_formats.cuh"
 
 namespace antfly_nvfp4 {
 
-__device__ inline float e4m3(uint32_t code) {
-    const uint32_t mag = code & 127u;
-    const uint32_t exp = mag >> 3;
-    const uint32_t fraction = mag & 7u;
-    if (mag == 127u) return __uint_as_float(0x7fc00000u);
-    const float value = exp == 0u
-        ? (float)fraction * (1.0f / 512.0f)
-        : __uint_as_float(((exp + 120u) << 23) | (fraction << 20));
-    return code & 128u ? -value : value;
-}
+__device__ inline float e4m3(uint32_t code) { return antfly_decode_e4m3(code); }
 
 // E2M1 values are exact multiples of one half. Sum each 16-element inner
 // product as integers before applying the two block scales and the factor 1/4.
-__device__ inline int e2m1_twice(uint32_t code) {
-    const uint32_t mag = code & 7u;
-    const int value = mag < 4u ? (int)mag : (2 + (int)(mag & 1u)) << ((mag >> 1) - 1);
-    return code & 8u ? -value : value;
-}
+__device__ inline int e2m1_twice(uint32_t code) { return antfly_decode_e2m1_twice(code); }
 
 __device__ inline uint8_t encode_e2m1(float x) {
     const float v = fabsf(x);

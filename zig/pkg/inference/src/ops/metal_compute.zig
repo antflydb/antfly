@@ -186,7 +186,7 @@ const QuantizedStorage = weight_source_mod.QuantizedStorage;
 
 /// Request-owned Qwen3.5 recurrent buffers and immutable F32 side weights.
 /// Reset invalidates logical history; the next GPU invocation clears it.
-pub const Qwen35LinearState = if (build_options.enable_metal) struct {
+pub const MetalRecurrentState = if (build_options.enable_metal) struct {
     conv: [2]?MetalTensor = @splat(null),
     recurrent: ?MetalTensor = null,
     weights: [4]?MetalTensor = @splat(null),
@@ -241,13 +241,13 @@ fn resolveA4bMappedMoeRoute(
 }
 
 fn a4bExpertSlotArenaEnabled() bool {
-    if (getenvBool("ANTFLY_METAL_DISABLE_A4B_EXPERT_SLOT_ARENA")) return false;
+    if (@import("../util/resident_experts.zig").scheduleOff("expert_slot_arena")) return false;
     return getenvBool("ANTFLY_METAL_ENABLE_A4B_EXPERT_SLOT_ARENA");
 }
 
 fn a4bExpertSlotCheckpointReplayEnabled() bool {
     if (!a4bExpertSlotArenaEnabled() or
-        getenvBool("ANTFLY_METAL_DISABLE_A4B_EXPERT_SLOT_CHECKPOINT_REPLAY"))
+        @import("../util/resident_experts.zig").scheduleOff("expert_slot_checkpoint_replay"))
     {
         return false;
     }
@@ -383,19 +383,8 @@ fn residentExpertsFastPathEnabled(self: *const MetalCompute) bool {
     return resident_experts.fastPathFor(self.residentExperts());
 }
 
-pub fn residentExpertsFeatureEnabled(
-    self: *const MetalCompute,
-    comptime enable_name: [*:0]const u8,
-    comptime disable_name: [*:0]const u8,
-) bool {
-    return resident_experts.featureFor(self.residentExperts(), enable_name, disable_name);
-}
-
-pub fn a4bExplicitCandidateEnabled(
-    comptime enable_name: [*:0]const u8,
-    comptime disable_name: [*:0]const u8,
-) bool {
-    return getenvBool(enable_name) and !getenvBool(disable_name);
+pub fn residentExpertsFeatureEnabled(self: *const MetalCompute, comptime property: []const u8) bool {
+    return resident_experts.featureFor(self.residentExperts(), property);
 }
 
 fn donatedSlotAttentionOnFrameEnabled() bool {
@@ -1467,7 +1456,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         } else .{ .mapped = self.modelEmbeddingMap(mapped) };
         return metal_runtime.decoderRuntimeModelNative16EmbeddingLookup(bf16, self.provider_impl, bytes, source, key, ids, total, dim, rows);
     }
-    fn immutableModelValueIdentity(entry: *gpu_hosted_store_mod.LazyWeightEntry) u64 {
+    pub fn immutableModelValueIdentity(entry: *gpu_hosted_store_mod.LazyWeightEntry) u64 {
         const existing = entry.prepared_value_identity.load(.acquire);
         if (existing != 0) return existing;
         const candidate = nextPreparedValueIdentity();
@@ -1498,14 +1487,20 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// A value identity for slots kept on the shared provider across
     /// requests: a session projector's source, or an immutable model
     /// weight's published value (one monotonic namespace). A model weight
-    /// qualifies only for a mirrored slot: the slot then holds its own F16
-    /// copy, where an unmirrored slot's binding ends with the request's
-    /// weight handle.
+    /// qualifies only when the slot holds its own copy: a mirrored slot's F16
+    /// copy, or the private tensor an unmirrored slot builds from F32 data.
+    /// Native dense or quantized bytes may be bound without a copy, so that
+    /// binding ends with the request's weight handle.
     fn providerSlotIdentity(buf: *const Buf, dense_mirror: bool) ?u64 {
         if (buf.mutable_state) return null;
         if (buf.session_projector_source) return buf.cache_identity;
-        if (dense_mirror and !buf.owned and buf.lazy_entry != null) return immutableModelValueIdentity(buf.lazy_entry.?);
-        return null;
+        if (buf.owned or buf.lazy_entry == null) return null;
+        // Unmirrored slots on the provider are opt-in: request-scoped slot
+        // accounting (GLiNER, Whisper's prepared schedule) expects them on
+        // the request.
+        const owns_copy = dense_mirror or (buf.native_dense_bytes == null and buf.quantized_storage == null and
+            buf.runtime_quantized_storage == null and getenvBool("ANTFLY_METAL_PROVIDER_UNMIRRORED_SLOTS"));
+        return if (owns_copy) immutableModelValueIdentity(buf.lazy_entry.?) else null;
     }
     pub fn parameterCacheReusable(identity: ?ParameterIdentity) bool {
         const value = identity orelse return false;
@@ -2017,6 +2012,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     lighton_activation_pool_enabled: bool = false,
     lighton_shared_core_weights_enabled: bool = false,
     lighton_shared_core_weights: std.AutoHashMapUnmanaged(usize, MetalTensor) = .empty,
+    /// F32 device copies of `gatedDeltaStep`'s side weights, by the model
+    /// value's immutable identity: a step reads them every token.
+    gated_delta_step_weights: std.AutoHashMapUnmanaged(u64, MetalTensor) = .empty,
+    /// Device copies of host-side embedding tables gathered at device token
+    /// ids, by the model value's identity: without one, every pipelined
+    /// decode step uploads the whole table.
+    device_embedding_tables: std.AutoHashMapUnmanaged(u64, MetalTensor) = .empty,
     lighton_shared_core_weight_bytes: usize = 0,
     lighton_shared_core_weight_hits: usize = 0,
     lighton_shared_core_weight_misses: usize = 0,
@@ -3646,6 +3648,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (!owns(cb)) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return metal_runtime_mod.antfly_metal_configure_vision_row_norm(self.provider_impl.raw_decode_runtime, @intFromBool(enabled)) == 0;
+    }
+
+    pub fn setVisionMppProjections(cb: *const ops.ComputeBackend, enabled: bool) bool {
+        if (!owns(cb)) return false;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        return metal_runtime_mod.antfly_metal_configure_vision_mpp_projections(self.provider_impl.raw_decode_runtime, @intFromBool(enabled)) == 0;
     }
 
     pub fn setGroupedFlashPrefill(cb: *const ops.ComputeBackend, enabled: bool) bool {
@@ -6748,6 +6756,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var core_weight_it = self.lighton_shared_core_weights.valueIterator();
         while (core_weight_it.next()) |weight| weight.deinit();
         self.lighton_shared_core_weights.deinit(self.allocator);
+        var step_weight_it = self.gated_delta_step_weights.valueIterator();
+        while (step_weight_it.next()) |weight| weight.deinit();
+        self.gated_delta_step_weights.deinit(self.allocator);
+        var table_it = self.device_embedding_tables.valueIterator();
+        while (table_it.next()) |table| table.deinit();
+        self.device_embedding_tables.deinit(self.allocator);
         self.deinitWeightCaches();
         var unit_it = self.unit_rms_weight_device_cache.iterator();
         // These are actual per-receiver tensors (the direct graph L2 tail may
@@ -7868,6 +7882,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             if (provider.projector_linear_slots.get(projector)) |entry| {
                 if (entry.declaration == provider.privateSlotDeclaration(.linear, entry.slot) and
                     !metal_runtime.preparedBindingRetired(provider, .linear, entry.slot)) return entry.slot;
+                if (getenvBool("ANTFLY_METAL_TRACE_SLOT_CACHE")) std.log.info("metal_slot_cache: stale slot={d} declaration={d} current={d} retired={}", .{
+                    entry.slot,
+                    entry.declaration,
+                    provider.privateSlotDeclaration(.linear, entry.slot),
+                    metal_runtime.preparedBindingRetired(provider, .linear, entry.slot),
+                });
                 _ = provider.projector_linear_slots.remove(projector);
             }
             try provider.projector_linear_slots.ensureUnusedCapacity(std.heap.c_allocator, 1);
@@ -8284,25 +8304,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         down_bytes: usize,
     };
 
-    fn qualifiedMoeSlotLayout(request: *const ops.RunMoeBlockRequest) ?MoeSlotLayout {
-        if (request.hidden_size % 32 != 0 or request.inter_size % 32 != 0) return null;
-        const gate_row_bytes = std.math.mul(usize, request.hidden_size / 32, 18) catch return null;
-        const down_row_bytes = std.math.mul(usize, request.inter_size / 32, 18) catch return null;
-        const gate_bytes = std.math.mul(usize, request.inter_size, gate_row_bytes) catch return null;
-        const down_bytes = std.math.mul(usize, request.hidden_size, down_row_bytes) catch return null;
-        const twice_gate = std.math.mul(usize, gate_bytes, 2) catch return null;
-        const encoded_bytes = std.math.add(usize, twice_gate, down_bytes) catch return null;
-        const stride = std.mem.alignForward(usize, encoded_bytes, backend_contracts.A4bInferenceConfig.expert_arena_alignment);
-        return .{
-            .gate_offset = 0,
-            .up_offset = gate_bytes,
-            .down_offset = twice_gate,
-            .expert_stride = stride,
-            .gate_bytes = gate_bytes,
-            .down_bytes = down_bytes,
-        };
-    }
-
     fn packedMoeQ4Storage(tensor: CT, expert_count: usize) ?*const QuantizedStorage {
         const buf = toBuf(tensor);
         const storage = buf.quantized_storage orelse buf.runtime_quantized_storage orelse return null;
@@ -8530,27 +8531,26 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         );
     }
 
-    fn groupedQ4RoutedPrefill(self: *MetalCompute, request: *const ops.RunMoeBlockRequest) !?CT {
-        if (request.total < 2 or request.hidden_size != 2816 or
+    /// The tuned A4B grouped prefill schedule over routes chosen by the
+    /// generic selector (bound in place of its route slots), or null when the
+    /// geometry, formats or route binding do not fit it.
+    fn groupedQ4RoutedExperts(self: *MetalCompute, request: *const ops.MoeRoutedExpertsRequest) !?CT {
+        if (!moeTunedSchedulesEnabled() or request.total < 2 or request.hidden_size != 2816 or
             request.inter_size != 704 or request.num_experts != 128 or request.top_k != 8 or
             request.activation != .gelu_new) return null;
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
-        const streamed_request = if (self.data.a4b_inference) |config|
-            config.residency_mode == .streamed
-        else
-            false;
+        const streamed_request = if (self.data.a4b_inference) |config| config.residency_mode == .streamed else false;
         if (metal_runtime.antfly_metal_use_grouped_q4_routed_prefill(runtime, request.total, streamed_request) == 0) return null;
         if (metal_runtime.antfly_metal_supports_grouped_q4_routed_prefill(runtime) == 0) return null;
         const expert_scale = request.expert_scale orelse return null;
-        const trace_host = getenvBool("ANTFLY_INFERENCE_METAL_TRACE_ROUTED_PREFILL_HOST");
-        const start = if (trace_host) monotonicNowNs() else 0;
         const gate = (try self.ensurePackedMoeLinearDescriptor(request.w1, 2816, 704)) orelse return null;
         const up = (try self.ensurePackedMoeLinearDescriptor(request.w3, 2816, 704)) orelse return null;
         const down = (try self.ensurePackedMoeLinearDescriptor(request.w2, 704, 2816)) orelse return null;
-        const descriptors_ready = if (trace_host) monotonicNowNs() else 0;
         if (gate.format != .q4_0 or up.format != .q4_0 or down.format != .q4_0) return null;
-        const logits = toBuf(request.router_logits).metal_tensor orelse return null;
-        if (!logits.isDevice()) return null;
+        const ids = toBuf(request.route_ids).metal_tensor orelse return null;
+        const weights = toBuf(request.route_weights).metal_tensor orelse return null;
+        const route_count = request.total * request.top_k;
+        if (!ids.isDevice() or !weights.isDevice() or ids.elemCount() != route_count or weights.elemCount() != route_count) return null;
         const cb = self.computeBackend();
         var frame = try @import("../execution/submission.zig").Scope.begin(&cb);
         defer frame.deinit();
@@ -8559,15 +8559,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer self.retireTemporaryWorkspaceValue(&input);
         var scale = try self.ownedDeviceMetalTensorFromCt(expert_scale);
         defer self.retireTemporaryWorkspaceValue(&scale);
-        const inputs_ready = if (trace_host) monotonicNowNs() else 0;
-        if (!metal_runtime.decoderRuntimeSelectMoeRoutesBufferedDevice(self.provider_impl, request.layer_index, logits, request.total, 128, 8, request.router_logit_scale)) return error.A4bMetalRouteUnavailable;
-        const routes_encoded = if (trace_host) monotonicNowNs() else 0;
+        try ids.retainForActiveFrame();
+        try weights.retainForActiveFrame();
+        if (!metal_runtime.bindMoeRoutes(self.provider_impl, ids, weights, route_count)) return null;
+        defer metal_runtime.restoreMoeRoutes(self.provider_impl);
         var out = try metal_runtime.groupedQ4RoutedFfn(self.provider_impl, .{ gate, up, down }, request.total, request.activation, input, scale);
         errdefer self.retireFailedWorkspaceTensor(&out);
-        if (trace_host) std.debug.print(
-            "metal_routed_prefill_host: layer={d} rows={d} descriptors_ns={d} inputs_ns={d} route_encode_ns={d} ffn_encode_ns={d}\n",
-            .{ request.layer_index, request.total, descriptors_ready -| start, inputs_ready -| descriptors_ready, routes_encoded -| inputs_ready, monotonicNowNs() -| routes_encoded },
-        );
         try frame.finish();
         return try self.ctFromOwnedMetalTensor(out);
     }
@@ -8575,17 +8572,23 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// The resident mapped route for one token of a qualified A4B model, or
     /// null: the device-route ops serve only that contract.
     fn deviceRoutedA4bConfig(self: *MetalCompute, layer_index: usize, total: usize, num_experts: usize, top_k: usize) ?backend_contracts.A4bInferenceConfig {
+        if (!moeTunedSchedulesEnabled()) return null;
         const config = self.data.a4b_inference orelse return null;
         if (total != 1 or layer_index >= config.geometry.moe_layer_count or
             num_experts != config.geometry.expert_count or top_k != config.geometry.top_k) return null;
         const resident = residentExpertsFeatureEnabled(
             self,
-            "ANTFLY_METAL_ENABLE_A4B_RESIDENT_MAPPED_MOE",
-            "ANTFLY_METAL_DISABLE_A4B_RESIDENT_MAPPED_MOE",
+            "resident_mapped_moe",
         );
         const route = resolveA4bMappedMoeRoute(config, layer_index, false, resident) catch return null;
         if (route != .resident) return null;
         return config;
+    }
+
+    /// ANTFLY_INFERENCE_MOE_TUNED_SCHEDULES=0 runs every MoE through the
+    /// generic routed experts (to measure a model's tuned schedule).
+    fn moeTunedSchedulesEnabled() bool {
+        return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_MOE_TUNED_SCHEDULES", true);
     }
 
     fn deviceRouteDecline(comptime op: []const u8, comptime reason: []const u8) void {
@@ -8608,10 +8611,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        _ = self.deviceRoutedA4bConfig(request.layer_index, request.total, request.num_experts, request.top_k) orelse {
-            deviceRouteDecline("select", "not-resident-a4b");
-            return null;
-        };
+        _ = self.deviceRoutedA4bConfig(request.layer_index, request.total, request.num_experts, request.top_k) orelse
+            return self.selectRoutesTensorPlain(request);
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         const logits = toBuf(request.router_logits).metal_tensor orelse {
             deviceRouteDecline("select", "logits-not-device");
@@ -8660,11 +8661,506 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return .{ .ids = ids_ct, .weights = try self.ctFromOwnedMetalTensor(weights) };
     }
 
+    /// Routes for any MoE without the resident A4B bundle (`lib/tile`
+    /// `route_select`): softmax or biased-sigmoid scoring, any expert count.
+    fn selectRoutesTensorPlain(self: *MetalCompute, request: *const ops.MoeSelectRoutesTensorRequest) !?ops.MoeRoutes {
+        if (request.top_k == 0 or request.top_k > 8 or request.top_k > request.num_experts or
+            (request.scoring == .biased_sigmoid and request.route_bias == null))
+        {
+            deviceRouteDecline("select", "plain-shape");
+            return null;
+        }
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const logits = toBuf(request.router_logits).metal_tensor orelse {
+            deviceRouteDecline("select", "logits-not-device");
+            return null;
+        };
+        if (!logits.isDevice() or logits.elemCount() != request.total * request.num_experts) {
+            deviceRouteDecline("select", "logits-shape");
+            return null;
+        }
+        var bias: ?MetalTensor = null;
+        defer if (bias) |*value| self.retireTemporaryWorkspaceValue(value);
+        if (request.route_bias) |bias_ct| bias = try self.ownedDeviceMetalTensorFromCt(bias_ct);
+        // Metal applies a per-expert scale in the routed experts' reduction
+        // (the order its tuned schedules use), not in the weights.
+        const route_count = request.total * request.top_k;
+        const dims = [_]i32{ @intCast(request.total), @intCast(request.top_k) };
+        var ids = try MetalTensor.deviceAllocatePhysicalWithAllocator(self.allocator, @ptrCast(runtime), route_count * @sizeOf(u32), .private, &dims, false);
+        ids.dtype = .i32;
+        var ids_live = true;
+        defer if (ids_live) self.retireTemporaryWorkspaceValue(&ids);
+        var weights = try MetalTensor.deviceAllocatePhysicalWithAllocator(self.allocator, @ptrCast(runtime), route_count * @sizeOf(f32), .private, &dims, false);
+        var weights_live = true;
+        defer if (weights_live) self.retireTemporaryWorkspaceValue(&weights);
+        const frame_owned = try self.beginDeviceRouteFrame();
+        const selected = metal_runtime.decoderRuntimeRouteSelectDevice(self.provider_impl, request.scoring, logits, bias, null, ids, weights, request.total, request.num_experts, request.top_k, request.router_logit_scale, request.route_scale);
+        try self.endDeviceRouteFrame(frame_owned);
+        if (!selected) {
+            deviceRouteDecline("select", "plain-selector");
+            return null;
+        }
+        ids_live = false;
+        const ids_ct = try self.ctFromOwnedMetalTensor(ids);
+        errdefer freeOp(@ptrCast(self), ids_ct);
+        setIntegerBounds(toBuf(ids_ct), .{ .minimum = 0, .maximum = @intCast(request.num_experts - 1) }, true);
+        weights_live = false;
+        return .{ .ids = ids_ct, .weights = try self.ctFromOwnedMetalTensor(weights) };
+    }
+
+    /// The routed experts of any packed Q4_0/Q4_K/Q6_K MoE, the routes read
+    /// on the device: gate and up through the routed row GEMV (each token's
+    /// routes against its own input row), the gated activation, down per
+    /// route, then each token's route-weighted sum with the optional
+    /// per-expert scale.
+    const grouped_routed_min_tokens = 16;
+
+    fn routedExpertsPlain(self: *MetalCompute, request: *const ops.MoeRoutedExpertsRequest) !?CT {
+        const k = request.top_k;
+        const route_count = request.total * k;
+        if (request.total == 0 or k == 0 or k > 8 or (route_count > 65535 and request.total < grouped_routed_min_tokens) or
+            (request.activation != .silu and request.activation != .gelu_new))
+        {
+            deviceRouteDecline("experts", "plain-shape");
+            return null;
+        }
+        const ids = toBuf(request.route_ids).metal_tensor orelse return null;
+        const weights = toBuf(request.route_weights).metal_tensor orelse return null;
+        if (!ids.isDevice() or !weights.isDevice() or ids.elemCount() != route_count or weights.elemCount() != route_count) {
+            deviceRouteDecline("experts", "plain-routes");
+            return null;
+        }
+        const gate = (try self.ensurePackedMoeLinearDescriptor(request.w1, request.hidden_size, request.inter_size)) orelse return null;
+        const up = (try self.ensurePackedMoeLinearDescriptor(request.w3, request.hidden_size, request.inter_size)) orelse return null;
+        const down = (try self.ensurePackedMoeLinearDescriptor(request.w2, request.inter_size, request.hidden_size)) orelse return null;
+        for ([_]metal_runtime.PackedMoeLinearDescriptor{ gate, up, down }) |d| if (d.format != .q4_0 and d.format != .q4_k and d.format != .q6_k) {
+            deviceRouteDecline("experts", "plain-format");
+            return null;
+        };
+        var input = try self.ownedDeviceMetalTensorFromCt(request.input);
+        defer self.retireTemporaryWorkspaceValue(&input);
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try ids.retainForActiveFrame();
+        try weights.retainForActiveFrame();
+        // Few tokens: a row GEMV per route. More: the grouped matrix tiles,
+        // whose expert grouping amortizes over 64-row tiles.
+        const grouped = request.total >= grouped_routed_min_tokens;
+        const token_input: metal_runtime.RouteInput = if (request.total == 1) .shared else .{ .grouped = k };
+        const project = struct {
+            fn run(compute: *MetalCompute, use_grouped: bool, d: metal_runtime.PackedMoeLinearDescriptor, x: MetalTensor, route_ids: MetalTensor, routes: usize, per_input: metal_runtime.RouteInput, in_dim: usize, out_dim: usize) !?MetalTensor {
+                if (use_grouped) return metal_runtime.decoderRuntimeApplyPackedMoeLinearGrouped(compute.provider_impl, d, x, route_ids, routes, switch (per_input) {
+                    .grouped => |n| n,
+                    else => 0,
+                }, in_dim, out_dim);
+                return metal_runtime.decoderRuntimeApplyPackedMoeLinearDeviceIds(compute.provider_impl, d, x, route_ids, routes, per_input, in_dim, out_dim);
+            }
+        }.run;
+        const gate_out = (try project(self, grouped, gate, input, ids, route_count, token_input, request.hidden_size, request.inter_size)) orelse return null;
+        const gate_ct = try self.takeTensor(gate_out);
+        const cb = self.computeBackend();
+        defer cb.free(gate_ct);
+        const up_out = (try project(self, grouped, up, input, ids, route_count, token_input, request.hidden_size, request.inter_size)) orelse return null;
+        const up_ct = try self.takeTensor(up_out);
+        defer cb.free(up_ct);
+        const activated_ct = (try cb.activationMultiply(gate_ct, up_ct, request.activation)) orelse blk: {
+            const act = if (request.activation == .silu) try cb.silu(gate_ct) else try cb.geluNew(gate_ct);
+            defer cb.free(act);
+            break :blk try cb.multiply(act, up_ct);
+        };
+        defer cb.free(activated_ct);
+        var activated = try self.ownedDeviceMetalTensorFromCt(activated_ct);
+        defer self.retireTemporaryWorkspaceValue(&activated);
+        var down_out = (try project(self, grouped, down, activated, ids, route_count, .per_route, request.inter_size, request.hidden_size)) orelse return null;
+        defer self.retireTemporaryWorkspaceValue(&down_out);
+        var scale: ?MetalTensor = null;
+        defer if (scale) |*value| self.retireTemporaryWorkspaceValue(value);
+        if (request.expert_scale) |scale_ct| scale = try self.ownedDeviceMetalTensorFromCt(scale_ct);
+        const summed = (try metal_runtime.decoderRuntimeMoeRouteReduceDevice(self.provider_impl, down_out, weights, ids, scale, request.num_experts, request.total, k, request.hidden_size)) orelse return null;
+        return self.takeTensor(summed);
+    }
+
+    /// Block-scaled experts (NVFP4/MXFP8) with capped SwiGLU: the stages of
+    /// `RoutedBlockScaledFfn` on routes from any selector. BF16 rows in and
+    /// out.
+    fn routedExpertsBlockScaled(self: *MetalCompute, request: *const ops.MoeRoutedExpertsRequest, format: ops.BlockScaledFormat) !?CT {
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const route_count = request.total * request.top_k;
+        const ptr = struct {
+            fn of(ct: CT) ?*MetalTensor {
+                return if (toBuf(ct).metal_tensor) |*t| t else null;
+            }
+        }.of;
+        const ids = ptr(request.route_ids) orelse return null;
+        const weights = ptr(request.route_weights) orelse return null;
+        const input = ptr(request.input) orelse return null;
+        if (!ids.isDevice() or !weights.isDevice() or ids.elemCount() != route_count or weights.elemCount() != route_count or
+            input.dtype != .i16 or input.elemCount() != request.total * request.hidden_size)
+        {
+            deviceRouteDecline("experts", "block-scaled-shape");
+            return null;
+        }
+        const gate_up: metal_runtime.RoutedBlockScaledFfn.Weights = .{
+            .values = ptr(request.w1) orelse return null,
+            .scales = ptr(request.gate_up_scales orelse return null) orelse return null,
+            .amax = if (request.gate_up_amax) |t| ptr(t) orelse return null else null,
+            .denominator = if (request.gate_up_denominator) |t| ptr(t) orelse return null else null,
+        };
+        const down: metal_runtime.RoutedBlockScaledFfn.Weights = .{
+            .values = ptr(request.w2) orelse return null,
+            .scales = ptr(request.down_scales orelse return null) orelse return null,
+            .amax = if (request.down_amax) |t| ptr(t) orelse return null else null,
+            .denominator = if (request.down_denominator) |t| ptr(t) orelse return null else null,
+        };
+        const ffn: metal_runtime.RoutedBlockScaledFfn = .{
+            .rows = std.math.cast(u32, request.total) orelse return null,
+            .hidden = std.math.cast(u32, request.hidden_size) orelse return null,
+            .intermediate = std.math.cast(u32, request.inter_size) orelse return null,
+            .experts = std.math.cast(u32, request.num_experts) orelse return null,
+            .top_k = std.math.cast(u32, request.top_k) orelse return null,
+            .format = switch (format) {
+                .nvfp4 => .nvfp4,
+                .mxfp8 => .mxfp8,
+            },
+            .route_scale = 1,
+            .gate_cap = request.gate_cap,
+            .up_cap = request.up_cap,
+            .weight_after_projection = request.weight_after_projection,
+        };
+        const shape = ffn.scratchShape() catch {
+            deviceRouteDecline("experts", "block-scaled-geometry");
+            return null;
+        };
+        const Owned = struct {
+            tensors: [5]?MetalTensor = .{ null, null, null, null, null },
+            fn add(owned: *@This(), slot: usize, a: std.mem.Allocator, rt: *metal_runtime.RawMetalDecodeRuntime, dtype: metal_tensor_mod.DType, elements: usize, columns: usize) !*MetalTensor {
+                const dims = [_]i32{ std.math.cast(i32, elements / columns) orelse return error.InvalidShape, std.math.cast(i32, columns) orelse return error.InvalidShape };
+                owned.tensors[slot] = try MetalTensor.deviceAllocateTyped(a, @ptrCast(rt), dtype, .private, &dims);
+                return &owned.tensors[slot].?;
+            }
+        };
+        var owned: Owned = .{};
+        defer for (&owned.tensors) |*entry| if (entry.*) |*t| self.retireTemporaryWorkspaceValue(t);
+        const group_elements = try ffn.groupElements();
+        const scratch: metal_runtime.RoutedBlockScaledFfn.Workspace = .{
+            .selected = ids,
+            .weights = weights,
+            .gate_up = try owned.add(0, self.allocator, runtime, .i16, @intCast(shape.gate_up), 1),
+            .activated = try owned.add(1, self.allocator, runtime, .i16, @intCast(shape.activated), 1),
+            .projected = try owned.add(2, self.allocator, runtime, .i16, @intCast(shape.projected), 1),
+            .groups = if (group_elements != 0) try owned.add(3, self.allocator, runtime, .i32, group_elements, 1) else null,
+        };
+        const output = try owned.add(4, self.allocator, runtime, .i16, request.total * request.hidden_size, request.hidden_size);
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try ids.retainForActiveFrame();
+        try weights.retainForActiveFrame();
+        try ffn.encodeSelected(runtime, input, gate_up, down, scratch, output);
+        const result = owned.tensors[4].?;
+        owned.tensors[4] = null;
+        return self.takeTensor(result);
+    }
+
+    fn metalTensorOf(ct: CT) ?*MetalTensor {
+        return if (toBuf(ct).metal_tensor) |*t| t else null;
+    }
+
+    fn residualDepthMixOp(ctx: *anyopaque, request: *const ops.ResidualDepthMixRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (request.sources == 0 or request.sources > 8 or request.rows == 0 or request.width == 0) return null;
+        const last = metalTensorOf(request.last) orelse return null;
+        const query = metalTensorOf(request.query) orelse return null;
+        const blocks = if (request.blocks) |t| metalTensorOf(t) orelse return null else null;
+        if (request.sources > 1 and blocks == null) return null;
+        const addend = if (request.addend) |t| metalTensorOf(t) orelse return null else null;
+        const gamma = if (request.gamma) |t| metalTensorOf(t) orelse return null else null;
+        var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), if (gamma != null) .i16 else .f32, .private, &.{ @intCast(request.rows), @intCast(request.width) });
+        var live = true;
+        defer if (live) self.retireTemporaryWorkspaceValue(&output);
+        const mixer: metal_runtime.ResidualMixBf16 = .{
+            .rows = request.rows,
+            .width = request.width,
+            .sources = request.sources,
+            .epsilon = request.epsilon,
+            .norm_epsilon = request.norm_epsilon,
+            .block_indices = request.block_indices,
+        };
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try mixer.encode(runtime, .{ .blocks = blocks, .last = last, .add_last = addend, .query = query, .gamma = gamma }, &output);
+        live = false;
+        return self.takeTensor(output);
+    }
+
+    fn causalTapConvOp(ctx: *anyopaque, request: *const ops.CausalTapConvRequest) anyerror!?ops.CausalTapConvResult {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (request.valid_history > 3) return null;
+        const input = metalTensorOf(request.input) orelse return null;
+        const weight = metalTensorOf(request.weight) orelse return null;
+        const history = metalTensorOf(request.history) orelse return null;
+        var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{ @intCast(request.rows), @intCast(request.channels) });
+        var output_live = true;
+        defer if (output_live) self.retireTemporaryWorkspaceValue(&output);
+        var next = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{ 3, @intCast(request.channels) });
+        var next_live = true;
+        defer if (next_live) self.retireTemporaryWorkspaceValue(&next);
+        const dynamic = if (request.dynamic_taps) |t| metalTensorOf(t) orelse return null else null;
+        const convolution: metal_runtime.CausalDepthwise4Bf16 = .{
+            .rows = request.rows,
+            .channels = request.channels,
+            .valid_history = request.valid_history,
+            .output_scale = request.output_scale,
+            .clip = request.clip,
+            .epsilon = request.epsilon,
+            .normalize = request.head_norm,
+        };
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try convolution.encode(runtime, .{ .values = input, .weight = weight, .history = history, .dynamic_taps = dynamic }, &output, &next);
+        output_live = false;
+        const output_ct = try self.takeTensor(output);
+        errdefer freeOp(@ptrCast(self), output_ct);
+        next_live = false;
+        return .{ .output = output_ct, .next_history = try self.takeTensor(next) };
+    }
+
+    fn indexedRowRmsOp(ctx: *anyopaque, request: *const ops.IndexedRowRmsRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const table = metalTensorOf(request.table) orelse return null;
+        const gamma = metalTensorOf(request.gamma) orelse return null;
+        if (request.ids.len == 0 or request.ids.len > 512) return null;
+        var ids: [512]i32 = undefined;
+        for (request.ids, ids[0..request.ids.len]) |id, *slot| {
+            if (id >= request.table_rows) return error.InvalidTensorShape;
+            slot.* = @intCast(id);
+        }
+        var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{ @intCast(request.ids.len), @intCast(request.width) });
+        var live = true;
+        defer if (live) self.retireTemporaryWorkspaceValue(&output);
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try metal_runtime.indexedRowRmsBf16(runtime, ids[0..request.ids.len], request.table_rows, request.width, request.epsilon, table, gamma, &output, false);
+        live = false;
+        return self.takeTensor(output);
+    }
+
+    fn elementViewOp(ctx: *anyopaque, request: *const ops.ElementViewRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const tensor = metalTensorOf(request.tensor) orelse return null;
+        const size = tensor.dtype.byteSize();
+        const offset = try std.math.mul(usize, request.first, size);
+        const bytes = try std.math.mul(usize, @as(usize, request.rows) * request.cols, size);
+        if (offset > tensor.deviceByteLen() or bytes > tensor.deviceByteLen() - offset) return error.InvalidTensorShape;
+        const view = try tensor.retainedView(offset, bytes, &.{ @intCast(request.rows), @intCast(request.cols) });
+        return try self.ctFromOwnedMetalTensor(view);
+    }
+
+    fn copyElementsOp(ctx: *anyopaque, request: *const ops.CopyElementsRequest) anyerror!bool {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const dst = metalTensorOf(request.dst) orelse return false;
+        const src = metalTensorOf(request.src) orelse return false;
+        if (dst.dtype != src.dtype) return error.UnsupportedTensorType;
+        if (request.count == 0) return true;
+        const size = dst.dtype.byteSize();
+        const bytes = try std.math.mul(usize, request.count, size);
+        const shape = [_]i32{@intCast(request.count)};
+        var src_view = try src.retainedView(try std.math.mul(usize, request.src_first, size), bytes, &shape);
+        defer self.retireTemporaryWorkspaceValue(&src_view);
+        var dst_view = try dst.retainedView(try std.math.mul(usize, request.dst_first, size), bytes, &shape);
+        defer self.retireTemporaryWorkspaceValue(&dst_view);
+        try src_view.copyInto(&dst_view);
+        return true;
+    }
+
+    fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (request.softcap > 0 and !request.f32_output) return null;
+        const input = metalTensorOf(request.input) orelse return null;
+        const weight = metalTensorOf(request.weight) orelse return null;
+        var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), if (request.f32_output) .f32 else .i16, .private, &.{ @intCast(request.rows), @intCast(request.out_width) });
+        var live = true;
+        defer if (live) self.retireTemporaryWorkspaceValue(&output);
+        const projection: metal_runtime.DenseBf16Projection = .{
+            .rows = request.rows,
+            .input_width = request.in_width,
+            .output_width = request.out_width,
+            .softcap = request.softcap,
+        };
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try projection.encode(runtime, input, weight, &output);
+        live = false;
+        return self.takeTensor(output);
+    }
+
+    fn pagedRelativeAttentionOp(ctx: *anyopaque, request: *const ops.PagedRelativeAttentionRequest) anyerror!?ops.PagedRelativeAttentionResult {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const q = request.attention;
+        const channels = q.kv_heads * 128;
+        const optional = struct {
+            fn of(ct: ?CT) error{NotMetal}!?*MetalTensor {
+                const t = ct orelse return null;
+                return metalTensorOf(t) orelse error.NotMetal;
+            }
+        }.of;
+        const tensors = .{
+            metalTensorOf(request.query),      metalTensorOf(request.sinks),     metalTensorOf(request.gates),
+            metalTensorOf(request.key),        metalTensorOf(request.value),     metalTensorOf(request.key_taps),
+            metalTensorOf(request.value_taps), metalTensorOf(request.key_pages), metalTensorOf(request.value_pages),
+            metalTensorOf(request.page_ids),
+        };
+        inline for (tensors) |t| if (t == null) return null;
+        const relative = optional(request.relative) catch return null;
+        const key_dynamic = optional(request.key_dynamic_taps) catch return null;
+        const value_dynamic = optional(request.value_dynamic_taps) catch return null;
+        const key_history = optional(request.key_history) catch return null;
+        const value_history = optional(request.value_history) catch return null;
+        const attention: metal_runtime.PagedRelativeBf16Attention = .{ .query = q, .range = request.range, .format = request.format };
+        const scratch_elements = try attention.scratchElements();
+
+        const Owned = struct {
+            tensors: [4]?MetalTensor = @splat(null),
+            fn add(owned: *@This(), slot: usize, a: std.mem.Allocator, rt: *metal_runtime.RawMetalDecodeRuntime, dtype: metal_tensor_mod.DType, dims: []const i32) !*MetalTensor {
+                owned.tensors[slot] = try MetalTensor.deviceAllocateTyped(a, @ptrCast(rt), dtype, .private, dims);
+                return &owned.tensors[slot].?;
+            }
+        };
+        var owned: Owned = .{};
+        defer for (&owned.tensors) |*entry| if (entry.*) |*t| self.retireTemporaryWorkspaceValue(t);
+        const output = try owned.add(0, self.allocator, runtime, .i16, &.{ @intCast(q.rows), @intCast(q.q_heads * 128) });
+        const next_key = try owned.add(1, self.allocator, runtime, .i16, &.{ 3, @intCast(channels) });
+        const next_value = try owned.add(2, self.allocator, runtime, .i16, &.{ 3, @intCast(channels) });
+        const scratch = if (scratch_elements == 0) null else try owned.add(3, self.allocator, runtime, .f32, &.{scratch_elements});
+
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try metal_runtime.CausalPagedRelativeBf16.encodeRange(runtime, request.range, q, .{
+            .query = tensors[0].?,
+            .relative = relative,
+            .page_ids = tensors[9].?,
+            .sinks = tensors[1].?,
+            .gates = tensors[2].?,
+        }, .{ .key = tensors[7].?, .value = tensors[8].?, .format = request.format }, .{
+            .input = .{ .values = tensors[3].?, .weight = tensors[5].?, .history = key_history, .dynamic_taps = key_dynamic },
+            .next_history = next_key,
+        }, .{
+            .input = .{ .values = tensors[4].?, .weight = tensors[6].?, .history = value_history, .dynamic_taps = value_dynamic },
+            .next_history = next_value,
+        }, .{
+            .channels = channels,
+            .rows = q.rows,
+            .valid_history = @min(3, q.start),
+            .output_scale = request.conv_output_scale,
+            .clip = request.key_clip,
+            .epsilon = request.epsilon,
+        }, scratch, output);
+        const take = struct {
+            fn slot(compute: *MetalCompute, all: *Owned, index: usize) !CT {
+                const tensor = all.tensors[index].?;
+                all.tensors[index] = null;
+                return compute.takeTensor(tensor);
+            }
+        }.slot;
+        const output_ct = try take(self, &owned, 0);
+        errdefer freeOp(@ptrCast(self), output_ct);
+        const key_ct = try take(self, &owned, 1);
+        errdefer freeOp(@ptrCast(self), key_ct);
+        const value_ct = try take(self, &owned, 2);
+        return .{ .output = output_ct, .next_key_history = key_ct, .next_value_history = value_ct };
+    }
+
+    fn gatedResidualOp(ctx: *anyopaque, request: *const ops.GatedResidualRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const destination = metalTensorOf(request.destination) orelse return null;
+        const first = metalTensorOf(request.bank_first) orelse return null;
+        const second = metalTensorOf(request.bank_second) orelse return null;
+        const query = metalTensorOf(request.query) orelse return null;
+        const down = metalTensorOf(request.down) orelse return null;
+        const gates = metalTensorOf(request.gates) orelse return null;
+        const gamma = metalTensorOf(request.gamma) orelse return null;
+        const rows: i32 = @intCast(request.rows);
+        const width: i32 = @intCast(request.width);
+        const Owned = struct {
+            tensors: [5]?MetalTensor = @splat(null),
+            fn add(owned: *@This(), slot: usize, a: std.mem.Allocator, rt: *metal_runtime.RawMetalDecodeRuntime, dtype: metal_tensor_mod.DType, dims: []const i32) !*MetalTensor {
+                owned.tensors[slot] = try MetalTensor.deviceAllocateTyped(a, @ptrCast(rt), dtype, .private, dims);
+                return &owned.tensors[slot].?;
+            }
+        };
+        var owned: Owned = .{};
+        defer for (&owned.tensors) |*entry| if (entry.*) |*t| self.retireTemporaryWorkspaceValue(t);
+        const message = try owned.add(0, self.allocator, runtime, .f32, &.{ rows, width });
+        const pair = try owned.add(1, self.allocator, runtime, .i16, &.{ rows, 2 * width });
+        const rank = try owned.add(2, self.allocator, runtime, .i16, &.{ rows, @intCast(request.rank) });
+        const gate_values = try owned.add(3, self.allocator, runtime, .f32, &.{ rows, 2 * width });
+        const output = try owned.add(4, self.allocator, runtime, .i16, &.{ rows, width });
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        const bank: metal_runtime.ResidualMixBf16 = .{ .rows = request.rows, .width = request.width, .sources = 2, .epsilon = request.epsilon };
+        try bank.encode(runtime, .{ .blocks = first, .last = second, .query = query }, message);
+        const controller: metal_runtime.GatedResidualBf16 = .{ .rows = request.rows, .width = request.width, .rank = request.rank, .epsilon = request.epsilon };
+        try controller.encode(runtime, destination, message, .{ .down = down, .gates = gates, .gamma = gamma }, .{ .pair = pair, .rank = rank, .gates = gate_values }, output);
+        const result = owned.tensors[4].?;
+        owned.tensors[4] = null;
+        return self.takeTensor(result);
+    }
+
+    fn logScaledHeadNormOp(ctx: *anyopaque, request: *const ops.LogScaledHeadNormRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const input = metalTensorOf(request.input) orelse return null;
+        const gamma = if (request.gamma) |t| metalTensorOf(t) orelse return null else null;
+        var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{ @intCast(request.rows), @intCast(request.heads * request.dim) });
+        var live = true;
+        defer if (live) self.retireTemporaryWorkspaceValue(&output);
+        const norm: metal_runtime.HeadNormBf16 = .{
+            .rows = request.rows,
+            .heads = request.heads,
+            .dim = request.dim,
+            .position = request.position,
+            .log_floor = request.log_floor,
+            .clip = request.clip,
+            .epsilon = request.epsilon,
+            .log_alpha = request.log_alpha,
+        };
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try norm.encode(runtime, input, gamma, &output);
+        live = false;
+        return self.takeTensor(output);
+    }
+
+    fn residualSum3Op(ctx: *anyopaque, request: *const ops.ResidualSum3Request) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const a = metalTensorOf(request.a) orelse return null;
+        const b = metalTensorOf(request.b) orelse return null;
+        const previous = if (request.previous) |t| metalTensorOf(t) orelse return null else null;
+        var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{std.math.cast(i32, request.values) orelse return null});
+        var live = true;
+        defer if (live) self.retireTemporaryWorkspaceValue(&output);
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try metal_runtime.residualSumBf16(runtime, request.values, previous, a, b, &output);
+        live = false;
+        return self.takeTensor(output);
+    }
+
     fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (request.block_scaled_format) |format| return self.routedExpertsBlockScaled(request, format);
+        // Schedules: the tuned A4B mapped decode (one token, resident
+        // contract), the tuned A4B grouped prefill (its geometry), otherwise
+        // the generic routed experts.
         const config = self.deviceRoutedA4bConfig(request.layer_index, request.total, request.num_experts, request.top_k) orelse {
-            deviceRouteDecline("experts", "not-resident-a4b");
-            return null;
+            if (request.total > 1) if (try self.groupedQ4RoutedExperts(request)) |out| return out;
+            return self.routedExpertsPlain(request);
         };
         if (request.activation != .gelu_new or request.hidden_size != config.geometry.hidden_size or
             request.inter_size != config.geometry.expert_intermediate_size)
@@ -8690,8 +9186,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const down = (try self.ensurePackedMoeLinearDescriptor(request.w2, request.inter_size, request.hidden_size)) orelse return null;
         const fuse_gate_up = residentExpertsFeatureEnabled(
             self,
-            "ANTFLY_METAL_ENABLE_A4B_FUSED_GATE_UP",
-            "ANTFLY_METAL_DISABLE_A4B_FUSED_GATE_UP",
+            "fused_gate_up",
         ) and mappedMoeGateUpCanFuse(gate, up, request.inter_size);
         var input = try self.ownedDeviceMetalTensorFromCt(request.input);
         defer self.retireTemporaryWorkspaceValue(&input);
@@ -8728,502 +9223,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             deviceRouteDecline("experts", "mapped-forward");
             return null;
         };
-        return self.takeTensor(output);
-    }
-
-    fn runMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) anyerror!?CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (request.total > 1)
-            return self.groupedQ4RoutedPrefill(request);
-        const config = self.data.a4b_inference orelse return null;
-        const mapped_layer0 = getenvBool("ANTFLY_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_MOE");
-        const resident_mapped_requested = residentExpertsFeatureEnabled(
-            self,
-            "ANTFLY_METAL_ENABLE_A4B_RESIDENT_MAPPED_MOE",
-            "ANTFLY_METAL_DISABLE_A4B_RESIDENT_MAPPED_MOE",
-        );
-        const selected_page_mapped = getenvBool("ANTFLY_METAL_ENABLE_A4B_SELECTED_EXPERT_PAGE_MOE") and
-            !getenvBool("ANTFLY_METAL_DISABLE_A4B_SELECTED_EXPERT_PAGE_MOE");
-        const slot_arena = a4bExpertSlotArenaEnabled();
-        const contract_qualified = request.total == 1 and request.activation == .gelu_new and
-            request.layer_index < config.geometry.moe_layer_count and
-            request.hidden_size == config.geometry.hidden_size and
-            request.inter_size == config.geometry.expert_intermediate_size and
-            request.num_experts == config.geometry.expert_count and
-            request.top_k == config.geometry.top_k;
-        if (!contract_qualified) return null;
-        const mapped_route = try resolveA4bMappedMoeRoute(
-            config,
-            request.layer_index,
-            mapped_layer0,
-            resident_mapped_requested,
-        );
-        if (mapped_route == null and !selected_page_mapped and !slot_arena) return null;
-        const layout = qualifiedMoeSlotLayout(request) orelse return null;
-        if (layout.gate_bytes * 2 + layout.down_bytes != config.geometry.encoded_expert_bytes) return null;
-        const gate_storage = packedMoeQ4Storage(request.w1, request.num_experts) orelse return null;
-        const up_storage = packedMoeQ4Storage(request.w3, request.num_experts) orelse return null;
-        const down_storage = packedMoeQ4Storage(request.w2, request.num_experts) orelse return null;
-        const logits_buf = toBuf(request.router_logits);
-        const logits = logits_buf.metal_tensor orelse return null;
-        if (!logits.isDevice()) return null;
-
-        if (selected_page_mapped) {
-            self.timing_stats.a4b_moe_selected_page_attempts +|= 1;
-            const gate_source = metal_runtime.mappedMoeProjectionSource(
-                gate_storage,
-                request.hidden_size,
-                request.inter_size,
-                request.num_experts,
-            ) orelse {
-                self.timing_stats.a4b_moe_selected_page_failures +|= 1;
-                return error.A4bMetalRouteUnavailable;
-            };
-            const up_source = metal_runtime.mappedMoeProjectionSource(
-                up_storage,
-                request.hidden_size,
-                request.inter_size,
-                request.num_experts,
-            ) orelse {
-                self.timing_stats.a4b_moe_selected_page_failures +|= 1;
-                return error.A4bMetalRouteUnavailable;
-            };
-            const down_source = metal_runtime.mappedMoeProjectionSource(
-                down_storage,
-                request.inter_size,
-                request.hidden_size,
-                request.num_experts,
-            ) orelse {
-                self.timing_stats.a4b_moe_selected_page_failures +|= 1;
-                return error.A4bMetalRouteUnavailable;
-            };
-            const routes = (try moeSelectRoutesOp(
-                self,
-                request.layer_index,
-                request.router_logits,
-                request.total,
-                request.num_experts,
-                request.top_k,
-                request.router_logit_scale,
-                self.allocator,
-            )) orelse {
-                self.timing_stats.a4b_moe_selected_page_failures +|= 1;
-                return error.A4bMetalRouteUnavailable;
-            };
-            defer self.allocator.free(routes.expert_ids);
-            defer self.allocator.free(routes.route_weights);
-
-            var input = try self.ownedDeviceMetalTensorFromCt(request.input);
-            defer self.retireTemporaryWorkspaceValue(&input);
-            var scale: ?MetalTensor = null;
-            defer if (scale) |*value| value.deinit();
-            if (request.expert_scale) |scale_ct| scale = try self.ownedDeviceMetalTensorFromCt(scale_ct);
-            const fuse_gate_up = metal_runtime.mappedMoeProjectionSourcesCanFuse(
-                gate_source,
-                up_source,
-                request.inter_size,
-            );
-            const result = (try metal_runtime.decoderRuntimeMoeForwardQ4_0SelectedPagesDevice(
-                self.provider_impl,
-                request.layer_index,
-                gate_source,
-                up_source,
-                down_source,
-                routes.expert_ids,
-                input,
-                request.total,
-                request.hidden_size,
-                request.inter_size,
-                request.num_experts,
-                request.top_k,
-                request.activation,
-                fuse_gate_up,
-                scale,
-            )) orelse {
-                self.timing_stats.a4b_moe_selected_page_failures +|= 1;
-                return error.A4bMetalRouteDispatchFailed;
-            };
-            self.timing_stats.a4b_moe_selected_page_successes +|= 1;
-            self.timing_stats.a4b_moe_selected_page_logical_bytes +|= result.logical_weight_bytes;
-            self.timing_stats.a4b_moe_selected_page_mapped_bytes +|= result.mapped_page_bytes;
-            self.timing_stats.a4b_moe_selected_page_allocations +|= result.allocation_count;
-            return self.takeTensor(result.output);
-        }
-
-        if (mapped_route) |route| {
-            const gate_descriptor = (try self.ensurePackedMoeLinearDescriptor(
-                request.w1,
-                request.hidden_size,
-                request.inter_size,
-            )) orelse return error.A4bMetalRouteUnavailable;
-            const up_descriptor = (try self.ensurePackedMoeLinearDescriptor(
-                request.w3,
-                request.hidden_size,
-                request.inter_size,
-            )) orelse return error.A4bMetalRouteUnavailable;
-            const down_descriptor = (try self.ensurePackedMoeLinearDescriptor(
-                request.w2,
-                request.inter_size,
-                request.hidden_size,
-            )) orelse return error.A4bMetalRouteUnavailable;
-            const fuse_requested = switch (route) {
-                .resident => residentExpertsFeatureEnabled(
-                    self,
-                    "ANTFLY_METAL_ENABLE_A4B_FUSED_GATE_UP",
-                    "ANTFLY_METAL_DISABLE_A4B_FUSED_GATE_UP",
-                ),
-                .layer0 => false,
-            };
-            const fuse_gate_up = fuse_requested and mappedMoeGateUpCanFuse(
-                gate_descriptor,
-                up_descriptor,
-                request.inter_size,
-            );
-            self.noteA4bMappedMoeAttempt(route, fuse_gate_up);
-
-            self.timing_stats.a4b_moe_route_select_attempts += 1;
-            if (!metal_runtime.decoderRuntimeSelectMoeRoutesBufferedDevice(
-                self.provider_impl,
-                request.layer_index,
-                logits,
-                request.total,
-                request.num_experts,
-                request.top_k,
-                request.router_logit_scale,
-            )) {
-                self.timing_stats.a4b_moe_route_select_fallbacks += 1;
-                self.noteA4bMappedMoeFailure(route, fuse_gate_up);
-                return error.A4bMetalRouteUnavailable;
-            }
-            self.timing_stats.a4b_moe_route_select_successes += 1;
-
-            var input = try self.ownedDeviceMetalTensorFromCt(request.input);
-            defer self.retireTemporaryWorkspaceValue(&input);
-            var scale: ?MetalTensor = null;
-            defer if (scale) |*value| value.deinit();
-            if (request.expert_scale) |scale_ct| scale = try self.ownedDeviceMetalTensorFromCt(scale_ct);
-            const selected_expert_prefetch = route == .layer0 and
-                getenvBool("ANTFLY_METAL_ENABLE_A4B_LAYER0_SELECTED_EXPERT_PREFETCH");
-            if (selected_expert_prefetch) {
-                self.timing_stats.a4b_moe_mapped_layer0_selected_prefetch_attempts +|= 1;
-            }
-            const output = (try metal_runtime.decoderRuntimeMoeForwardQ4_0MappedDevice(
-                self.provider_impl,
-                request.layer_index,
-                gate_descriptor,
-                up_descriptor,
-                down_descriptor,
-                input,
-                request.total,
-                request.hidden_size,
-                request.inter_size,
-                request.num_experts,
-                request.top_k,
-                request.activation,
-                selected_expert_prefetch,
-                route.residencyPolicy(),
-                fuse_gate_up,
-                scale,
-            )) orelse {
-                if (selected_expert_prefetch) {
-                    self.timing_stats.a4b_moe_mapped_layer0_selected_prefetch_failures +|= 1;
-                }
-                self.noteA4bMappedMoeFailure(route, fuse_gate_up);
-                return error.A4bMetalRouteDispatchFailed;
-            };
-            if (selected_expert_prefetch) {
-                const selected_routes: u64 = @intCast(request.total * request.top_k);
-                self.timing_stats.a4b_moe_mapped_layer0_selected_prefetch_successes +|= 1;
-                self.timing_stats.a4b_moe_mapped_layer0_selected_prefetch_logical_bytes +|=
-                    selected_routes *| config.geometry.encoded_expert_bytes;
-            }
-            self.noteA4bMappedMoeSuccess(route, fuse_gate_up);
-            return self.takeTensor(output);
-        }
-        if (!slot_arena) return null;
-
-        self.timing_stats.a4b_moe_slot_arena_attempts += 1;
-        if (self.a4b_moe_checkpoint_active and !self.a4b_moe_synchronized_replay) {
-            self.timing_stats.a4b_moe_route_select_attempts += 1;
-            if (!metal_runtime.decoderRuntimeSelectMoeRoutesOptimisticDevice(
-                self.provider_impl,
-                request.layer_index,
-                logits,
-                request.total,
-                request.num_experts,
-                request.top_k,
-                request.router_logit_scale,
-            )) {
-                self.timing_stats.a4b_moe_route_select_fallbacks += 1;
-                self.timing_stats.a4b_moe_slot_arena_failures += 1;
-                return error.A4bMetalRouteUnavailable;
-            }
-            self.timing_stats.a4b_moe_route_select_successes += 1;
-            var input = try self.ownedDeviceMetalTensorFromCt(request.input);
-            defer self.retireTemporaryWorkspaceValue(&input);
-            var scale: ?MetalTensor = null;
-            defer if (scale) |*value| value.deinit();
-            if (request.expert_scale) |scale_ct| scale = try self.ownedDeviceMetalTensorFromCt(scale_ct);
-            const output = (try metal_runtime.decoderRuntimeMoeForwardQ4_0SlotsDevice(
-                self.provider_impl,
-                request.layer_index,
-                input,
-                request.total,
-                request.hidden_size,
-                request.inter_size,
-                request.num_experts,
-                request.top_k,
-                request.activation,
-                scale,
-            )) orelse {
-                self.timing_stats.a4b_moe_slot_arena_failures += 1;
-                return error.A4bMetalRouteDispatchFailed;
-            };
-            self.timing_stats.a4b_moe_slot_arena_successes += 1;
-            return self.takeTensor(output);
-        }
-        const trace_staging = getenvBool("ANTFLY_INFERENCE_METAL_TRACE_SLOT_STAGING");
-        const route_started = if (trace_staging) monotonicNowNs() else 0;
-        const routes = (try moeSelectRoutesOp(
-            self,
-            request.layer_index,
-            request.router_logits,
-            request.total,
-            request.num_experts,
-            request.top_k,
-            request.router_logit_scale,
-            self.allocator,
-        )) orelse {
-            self.timing_stats.a4b_moe_slot_arena_failures += 1;
-            return error.A4bMetalRouteUnavailable;
-        };
-        defer self.allocator.free(routes.expert_ids);
-        defer self.allocator.free(routes.route_weights);
-
-        const route_ready = if (trace_staging) monotonicNowNs() else 0;
-        if (!metal_runtime.decoderRuntimePrepareMoeQ4_0SlotArena(
-            self.provider_impl,
-            request.layer_index,
-            config.expert_cache_slots,
-            layout.expert_stride,
-            layout.gate_offset,
-            layout.up_offset,
-            layout.down_offset,
-            request.hidden_size,
-            request.inter_size,
-        )) {
-            self.timing_stats.a4b_moe_slot_arena_failures += 1;
-            return error.A4bMetalRouteUnavailable;
-        }
-        if (self.a4b_expert_slot_arena == null) {
-            self.a4b_expert_slot_arena = runtime_root.moe.expert_slot_arena.ExpertSlotArena.init(config.expert_cache_slots) catch {
-                self.timing_stats.a4b_moe_slot_arena_failures += 1;
-                return error.A4bMetalRouteUnavailable;
-            };
-        }
-        const arena = &self.a4b_expert_slot_arena.?;
-        const prior_layer = arena.snapshotLayer(request.layer_index) catch {
-            self.timing_stats.a4b_moe_slot_arena_failures += 1;
-            return error.A4bMetalRouteUnavailable;
-        };
-        const observation = arena.observeRoute(
-            request.layer_index,
-            request.num_experts,
-            routes.expert_ids[0..request.top_k],
-        ) catch {
-            self.timing_stats.a4b_moe_slot_arena_failures += 1;
-            return error.A4bMetalRouteUnavailable;
-        };
-
-        var misses: [runtime_root.moe.expert_slot_arena.max_route_width]MoeSlotMiss = undefined;
-        var miss_count: usize = 0;
-        for (routes.expert_ids[0..request.top_k], 0..) |expert, route_index| {
-            if (!observation.repaired[route_index]) continue;
-            misses[miss_count] = .{ .expert = expert, .slot = observation.route_slots[route_index] };
-            miss_count += 1;
-        }
-        std.debug.assert(miss_count == observation.miss_count);
-        const selected_misses = misses[0..miss_count];
-        const ordered_staging = getenvBool("ANTFLY_INFERENCE_METAL_ORDERED_SLOT_STAGING");
-        if (ordered_staging) std.sort.insertion(MoeSlotMiss, selected_misses, {}, MoeSlotMiss.lessThan);
-
-        var repaired_slots: [runtime_root.moe.expert_slot_arena.max_route_width]u32 = undefined;
-        const repaired_count = selected_misses.len;
-        const upload_len = std.math.mul(usize, repaired_count, layout.expert_stride) catch {
-            arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
-            return error.OutOfMemory;
-        };
-        const staging_started = if (trace_staging) monotonicNowNs() else 0;
-        const direct_staging = getenvBool("ANTFLY_INFERENCE_METAL_DIRECT_SLOT_STAGING");
-        const wide_range_staging = getenvBool("ANTFLY_INFERENCE_METAL_WIDE_EXPERT_RANGE_FILE_SLOT_STAGING");
-        const expert_range_staging = wide_range_staging or getenvBool("ANTFLY_INFERENCE_METAL_EXPERT_RANGE_FILE_SLOT_STAGING");
-        const expert_range_reader_limit: usize = if (wide_range_staging and repaired_count >= 4) 4 else 2;
-        var file_source: ?MoeStagingFile = blk: {
-            if (upload_len == 0 or (!expert_range_staging and !getenvBool("ANTFLY_INFERENCE_METAL_FILE_SLOT_STAGING"))) break :blk null;
-            const store = self.data.tensor_store orelse break :blk null;
-            const file = store.primaryGgufMapping() orelse break :blk null;
-            break :blk .{ .bytes = file.bytes, .fd = file.fd };
-        };
-        const staging_file = if (file_source) |*file| file else null;
-        const runtime = self.provider_impl.raw_decode_runtime.?;
-        const staging = if (direct_staging and upload_len != 0)
-            metal_runtime.antfly_metal_buffer_alloc_fresh(runtime, upload_len, 0)
-        else
-            null;
-        defer if (staging) |handle| metal_runtime.antfly_metal_buffer_release(handle);
-        const mapped = if (staging) |handle| metal_runtime.antfly_metal_buffer_contents(handle) else null;
-        const host = if (mapped == null and upload_len != 0)
-            self.allocator.alloc(u8, upload_len) catch |err| {
-                arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
-                return err;
-            }
-        else
-            null;
-        defer if (host) |bytes| self.allocator.free(bytes);
-        const upload: []u8 = if (mapped) |ptr|
-            @as([*]u8, @ptrCast(ptr))[0..upload_len]
-        else
-            host orelse &.{};
-        const parallel_staging = blk: {
-            if (repaired_count < 2 or (!expert_range_staging and !getenvBool("ANTFLY_INFERENCE_METAL_PARALLEL_FILE_SLOT_STAGING"))) break :blk false;
-            const file = staging_file orelse break :blk false;
-            const io = self.io orelse break :blk false;
-            const batch = MoeSlotPackBatch{
-                .layout = layout,
-                .hidden_size = request.hidden_size,
-                .inter_size = request.inter_size,
-                .misses = selected_misses,
-                .upload = upload,
-                .gate = gate_storage,
-                .up = up_storage,
-                .down = down_storage,
-            };
-            const filled = if (expert_range_staging)
-                batch.fillByExpertRange(file, io, expert_range_reader_limit)
-            else
-                batch.fillParallel(file, io);
-            break :blk filled catch |err| {
-                arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
-                return err;
-            };
-        };
-        if (!parallel_staging) {
-            for (selected_misses, 0..) |miss, index| {
-                const expert = miss.expert;
-                const base = index * layout.expert_stride;
-                copyPackedMoeQ4Projection(
-                    gate_storage,
-                    expert,
-                    request.hidden_size,
-                    request.inter_size,
-                    upload[base + layout.gate_offset ..][0..layout.gate_bytes],
-                    direct_staging or ordered_staging,
-                    staging_file,
-                ) catch |err| {
-                    arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
-                    return err;
-                };
-                copyPackedMoeQ4Projection(
-                    up_storage,
-                    expert,
-                    request.hidden_size,
-                    request.inter_size,
-                    upload[base + layout.up_offset ..][0..layout.gate_bytes],
-                    direct_staging or ordered_staging,
-                    staging_file,
-                ) catch |err| {
-                    arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
-                    return err;
-                };
-                copyPackedMoeQ4Projection(
-                    down_storage,
-                    expert,
-                    request.inter_size,
-                    request.hidden_size,
-                    upload[base + layout.down_offset ..][0..layout.down_bytes],
-                    direct_staging or ordered_staging,
-                    staging_file,
-                ) catch |err| {
-                    arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
-                    return err;
-                };
-                @memset(upload[base + layout.down_offset + layout.down_bytes .. base + layout.expert_stride], 0);
-            }
-        }
-        for (selected_misses, 0..) |miss, index| repaired_slots[index] = miss.slot;
-        const staging_packed = if (trace_staging) monotonicNowNs() else 0;
-        if (trace_staging) {
-            if (parallel_staging) {
-                std.debug.print("metal_slot_file_parallel: layer={d} misses={d}\n", .{ request.layer_index, repaired_count });
-                if (expert_range_staging) std.debug.print(
-                    "metal_slot_file_expert_ranges: layer={d} misses={d} reader_limit={d}\n",
-                    .{ request.layer_index, repaired_count, expert_range_reader_limit },
-                );
-            }
-            if (staging_file) |file| std.debug.print(
-                "metal_slot_file_staging: layer={d} bytes_read={d}\n",
-                .{ request.layer_index, file.bytes_read },
-            );
-        }
-        if (shouldPublishMoeSlotDirectory(
-            repaired_count,
-            self.a4b_moe_slot_directory_published[request.layer_index],
-        )) {
-            if (!self.publishMoeSlotDirectory(arena, request.layer_index, request.num_experts)) {
-                arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
-                self.a4b_moe_slot_directory_published[request.layer_index] = false;
-                self.timing_stats.a4b_moe_slot_map_publish_failures += 1;
-                self.timing_stats.a4b_moe_slot_arena_failures += 1;
-                return error.A4bMetalRouteUnavailable;
-            }
-            self.a4b_moe_slot_directory_published[request.layer_index] = true;
-            self.timing_stats.a4b_moe_slot_map_publications += 1;
-        }
-        const directory_ready = if (trace_staging) monotonicNowNs() else 0;
-        if (repaired_count != 0 and !metal_runtime.decoderRuntimeUploadMoeQ4_0Slots(
-            self.provider_impl,
-            request.layer_index,
-            repaired_slots[0..repaired_count],
-            upload,
-            layout.expert_stride,
-            if (mapped != null) staging else null,
-        )) {
-            arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
-            self.a4b_moe_slot_directory_published[request.layer_index] =
-                self.publishMoeSlotDirectory(arena, request.layer_index, request.num_experts);
-            self.timing_stats.a4b_moe_slot_arena_failures += 1;
-            return error.A4bMetalRouteDispatchFailed;
-        }
-        if (repaired_count != 0) self.timing_stats.a4b_moe_slot_upload_batches += 1;
-        self.timing_stats.a4b_moe_slot_uploads += repaired_count;
-        self.timing_stats.a4b_moe_slot_upload_bytes += upload.len;
-
-        if (trace_staging) std.debug.print(
-            "metal_slot_staging: layer={d} hits={d} misses={d} bytes={d} direct={} pack_ns={d} directory_ns={d} upload_ns={d} ordered={} route_select_ns={d} slot_prepare_ns={d}\n",
-            .{ request.layer_index, request.top_k - repaired_count, repaired_count, upload.len, mapped != null, staging_packed -| staging_started, directory_ready -| staging_packed, monotonicNowNs() -| directory_ready, ordered_staging, route_ready -| route_started, staging_started -| route_ready },
-        );
-
-        var input = try self.ownedDeviceMetalTensorFromCt(request.input);
-        defer self.retireTemporaryWorkspaceValue(&input);
-        var scale: ?MetalTensor = null;
-        defer if (scale) |*value| value.deinit();
-        if (request.expert_scale) |scale_ct| scale = try self.ownedDeviceMetalTensorFromCt(scale_ct);
-        const output = (try metal_runtime.decoderRuntimeMoeForwardQ4_0SlotsDevice(
-            self.provider_impl,
-            request.layer_index,
-            input,
-            request.total,
-            request.hidden_size,
-            request.inter_size,
-            request.num_experts,
-            request.top_k,
-            request.activation,
-            scale,
-        )) orelse {
-            self.timing_stats.a4b_moe_slot_arena_failures += 1;
-            return error.A4bMetalRouteDispatchFailed;
-        };
-        self.timing_stats.a4b_moe_slot_arena_successes += 1;
         return self.takeTensor(output);
     }
 
@@ -21405,6 +21404,32 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return !buf.mutable_state and (buf.weight_handle_name != null or buf.lazy_entry != null or buf.boundary_immutable_f32);
     }
 
+    /// A device copy of an immutable host-side model table, made once (up to
+    /// 2 GiB). Null for anything else, which keeps the per-call upload.
+    fn deviceEmbeddingTable(self: *MetalCompute, weight: CT, rows: i64, dim: usize) !?CT {
+        const source = toBuf(weight);
+        if (source.mutable_state or source.owned) return null;
+        const entry = source.lazy_entry orelse return null;
+        if (getenvBool("ANTFLY_METAL_DISABLE_DEVICE_EMBEDDING_TABLE")) return null;
+        const count = std.math.mul(usize, @intCast(rows), dim) catch return null;
+        if (count > (2 << 30) / @sizeOf(f32)) return null;
+        const identity = immutableModelValueIdentity(entry);
+        if (self.device_embedding_tables.getPtr(identity) == null) {
+            const raw = self.provider_impl.raw_decode_runtime orelse return null;
+            const cb = self.computeBackend();
+            const host = try cb.toFloat32(weight, self.allocator);
+            defer self.allocator.free(host);
+            if (getenvBool("ANTFLY_METAL_TRACE_DEVICE_EMBEDDING_TABLE")) std.log.info("device embedding table: miss identity={d} rows={d} dim={d} host={d} cached={d}", .{ identity, rows, dim, host.len, self.device_embedding_tables.count() });
+            if (host.len != count) return null;
+            var device = try MetalTensor.deviceAllocateFreshWithAllocator(self.allocator, @ptrCast(raw), count * @sizeOf(f32), .private, &.{ @intCast(rows), @intCast(dim) });
+            errdefer device.deinit();
+            try device.uploadBytes(std.mem.sliceAsBytes(host));
+            try self.device_embedding_tables.put(self.allocator, identity, device);
+        }
+        const cached = self.device_embedding_tables.getPtr(identity).?;
+        return try self.ctFromOwnedMetalTensor(try cached.retainedCopy());
+    }
+
     fn embeddingLookupTensorOp(ctx: *anyopaque, weight: CT, indices: CT, total: usize, dim: usize) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const source = toBuf(weight);
@@ -21429,6 +21454,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const shape = [_]i64{ rows, @intCast(dim) };
         const stored = source.logical_shape orelse return null;
         if (!std.mem.eql(i64, stored, &shape)) return null;
+        if (host_table) if (try self.deviceEmbeddingTable(weight, rows, dim)) |table| {
+            defer freeTemporaryWorkspaceCtOp(self, table);
+            const gathered = try primGatherOp(self, table, indices, 0, &shape);
+            defer freeTemporaryWorkspaceCtOp(self, gathered);
+            return try primReshapeOp(self, gathered, &.{ @intCast(total), @intCast(dim) });
+        };
         const gathered = try primGatherOp(self, weight, indices, 0, &shape);
         defer freeTemporaryWorkspaceCtOp(self, gathered);
         return try primReshapeOp(self, gathered, &.{ @intCast(total), @intCast(dim) });
@@ -21829,11 +21860,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     ) anyerror!?ops.RmsNormTripleResult {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const ordered_prefill = platform.env.getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_ORDERED_TRIPLE_RMS") and
-            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS");
+            !@import("../util/resident_experts.zig").scheduleOff("parallel_ffn_norms");
         if (!ordered_prefill and !residentExpertsFeatureEnabled(
             self,
-            "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
-            "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS",
+            "parallel_ffn_norms",
         )) return null;
         const input_buf = toBuf(input);
         const first_weight_buf = toBuf(first_weight);
@@ -21851,8 +21881,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (rows == 0 or (rows > 32 and (!ordered_prefill or rows > 896 or dim != 2816))) return null;
         if (rows <= 32 and !residentExpertsFeatureEnabled(
             self,
-            "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
-            "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS",
+            "parallel_ffn_norms",
         )) return null;
         var first_weight_mt = try self.ownedDeviceMetalTensorFromCt(first_weight);
         defer self.retireTemporaryWorkspaceValue(&first_weight_mt);
@@ -21880,8 +21909,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (!residentExpertsFeatureEnabled(
             self,
-            "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_POST_FUSION",
-            "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_POST_FUSION",
+            "parallel_ffn_post_fusion",
         ) or
             request.dim == 0) return null;
         const values = [_]CT{
@@ -22031,12 +22059,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn addScalarOp(ctx: *anyopaque, input: CT, scalar: f32) anyerror!?CT {
         const self: *const MetalCompute = @ptrCast(@alignCast(ctx));
-        if (!(residentExpertsFastPathEnabled(self) or
-            getenvBool("ANTFLY_METAL_ENABLE_A4B_NORM_WEIGHT_CACHE") or
-            getenvBool("ANTFLY_METAL_ENABLE_A4B_RMS_NORM_ADD_FUSION") or
-            getenvBool("ANTFLY_METAL_ENABLE_A4B_HEAD_NORM_ROPE_FUSION") or
-            getenvBool("ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_POST_FUSION")) or
-            getenvBool("ANTFLY_METAL_DISABLE_A4B_NORM_WEIGHT_CACHE")) return null;
+        if (!residentExpertsFastPathEnabled(self) or
+            @import("../util/resident_experts.zig").scheduleOff("norm_weight_cache")) return null;
         return addScalarCacheImpl(ctx, input, scalar);
     }
 
@@ -24808,8 +24832,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (!residentExpertsFeatureEnabled(
             self,
-            "ANTFLY_METAL_ENABLE_A4B_RMS_NORM_ADD_FUSION",
-            "ANTFLY_METAL_DISABLE_A4B_RMS_NORM_ADD_FUSION",
+            "rms_norm_add_fusion",
         )) return null;
         if (dim == 0 or disableRuntimeElementwise()) return null;
         const input_buf = toBuf(input);
@@ -26626,11 +26649,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // the row norm. Outside the A4B fast path only a frame that asked
         // for the parallel row kernels takes it, and only for a single row.
         const parallel_row = self.frame_parallel_row_kernels and rows == 1 and
-            !getenvBool("ANTFLY_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION");
+            !@import("../util/resident_experts.zig").scheduleOff("head_norm_rope_fusion");
         if (!parallel_row and !residentExpertsFeatureEnabled(
             self,
-            "ANTFLY_METAL_ENABLE_A4B_HEAD_NORM_ROPE_FUSION",
-            "ANTFLY_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION",
+            "head_norm_rope_fusion",
         )) return null;
         if (rows == 0 or total_dim == 0 or head_dim == 0 or
             total_dim % head_dim != 0 or rope_dim == 0 or rope_dim > head_dim or
@@ -33413,8 +33435,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             request.rows != 1 or
             !residentExpertsFeatureEnabled(
                 self,
-                "ANTFLY_METAL_ENABLE_A4B_SHARED_FFN_FUSION",
-                "ANTFLY_METAL_DISABLE_A4B_SHARED_FFN_FUSION",
+                "shared_ffn_fusion",
             )))
         {
             return null;
@@ -35600,24 +35621,18 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 attention.query_sequence_len,
             );
         }
-        const use_a4b_packed_qkv = layer.moe != null and a4bExplicitCandidateEnabled(
-            "ANTFLY_METAL_ENABLE_A4B_PACKED_QKV",
-            "ANTFLY_METAL_DISABLE_A4B_PACKED_QKV",
-        );
-        const use_a4b_kv_direct_write = layer.moe != null and a4bExplicitCandidateEnabled(
-            "ANTFLY_METAL_ENABLE_A4B_KV_DIRECT_WRITE",
-            "ANTFLY_METAL_DISABLE_A4B_KV_DIRECT_WRITE",
-        );
+        const use_a4b_packed_qkv = layer.moe != null and false;
+        const use_a4b_kv_direct_write = layer.moe != null and false;
         if (use_a4b_packed_qkv and !self.a4b_packed_qkv_reported) {
             std.debug.print(
-                "metal_a4b_packed_qkv: enabled=1 class=C rollback=ANTFLY_METAL_DISABLE_A4B_PACKED_QKV\n",
+                "metal_a4b_packed_qkv: enabled=1 class=C off=ANTFLY_A4B_SCHEDULE_OFF:packed_qkv\n",
                 .{},
             );
             self.a4b_packed_qkv_reported = true;
         }
         if (use_a4b_kv_direct_write and !self.a4b_kv_direct_write_reported) {
             std.debug.print(
-                "metal_a4b_kv_direct_write: enabled=1 class=C rollback=ANTFLY_METAL_DISABLE_A4B_KV_DIRECT_WRITE\n",
+                "metal_a4b_kv_direct_write: enabled=1 class=C off=ANTFLY_A4B_SCHEDULE_OFF:kv_direct_write\n",
                 .{},
             );
             self.a4b_kv_direct_write_reported = true;
@@ -37239,15 +37254,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer if (!embedding_ended) self.abortPlannedGraphScopeForSelf(embedding_scope);
         const device_token = request.phase == .step;
         const fuse_a4b_token_embedding_scale = request.contract == .gemma4_a4b_shared_kv and
-            a4bExplicitCandidateEnabled(
-                "ANTFLY_METAL_ENABLE_A4B_EMBED_SCALE_FUSE",
-                "ANTFLY_METAL_DISABLE_A4B_EMBED_SCALE_FUSE",
-            );
+            false;
         const fuse_token_embedding_scale = request.contract != .gemma4_a4b_shared_kv or
             fuse_a4b_token_embedding_scale;
         if (fuse_a4b_token_embedding_scale and !self.a4b_embed_scale_fuse_reported) {
             std.debug.print(
-                "metal_a4b_embed_scale_fuse: enabled=1 class=B rollback=ANTFLY_METAL_DISABLE_A4B_EMBED_SCALE_FUSE\n",
+                "metal_a4b_embed_scale_fuse: enabled=1 class=B off=ANTFLY_A4B_SCHEDULE_OFF:embed_scale_fuse\n",
                 .{},
             );
             self.a4b_embed_scale_fuse_reported = true;
@@ -38858,8 +38870,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }
         if (residentExpertsFeatureEnabled(
             self,
-            "ANTFLY_METAL_ENABLE_A4B_RESIDENT_MAPPED_MOE",
-            "ANTFLY_METAL_DISABLE_A4B_RESIDENT_MAPPED_MOE",
+            "resident_mapped_moe",
         )) {
             const config = self.data.a4b_inference orelse return owns_frame;
             if (config.residency_mode == .resident and
@@ -41892,6 +41903,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.allocUninitF32Shape = allocUninitF32ShapeOp;
         vt.copyRows2D = copyRows2DOp;
         vt.cacheWrite = cacheWriteOp;
+        vt.gatedDeltaStep = gated_delta_core.gatedDeltaStepOp;
         vt.pagedKvView = pagedKvViewOp;
         vt.cacheAttention = cacheAttentionOp;
         vt.cacheAppendAttention = cacheAppendAttentionOp;
@@ -42014,9 +42026,18 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.moeLinearNoBiasPair = moeLinearNoBiasPairOp;
         vt.moeScatterAdd = moeScatterAddOp;
         vt.moeSelectRoutes = moeSelectRoutesOp;
-        vt.runMoeBlock = runMoeBlockOp;
         vt.moeSelectRoutesTensor = moeSelectRoutesTensorOp;
         vt.moeRoutedExperts = moeRoutedExpertsOp;
+        vt.residualDepthMix = residualDepthMixOp;
+        vt.residualSum3 = residualSum3Op;
+        vt.causalTapConv = causalTapConvOp;
+        vt.gatedResidual = gatedResidualOp;
+        vt.logScaledHeadNorm = logScaledHeadNormOp;
+        vt.pagedRelativeAttention = pagedRelativeAttentionOp;
+        vt.bf16Linear = bf16LinearOp;
+        vt.elementView = elementViewOp;
+        vt.indexedRowRms = indexedRowRmsOp;
+        vt.copyElements = copyElementsOp;
         vt.prewarmA4bMappedLayer0 = prewarmA4bMappedLayer0Op;
         vt.splitLastDim3 = splitLastDim3Op;
         vt.linearPair = linearPairOp;
@@ -42167,6 +42188,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     pub const lightOnPackedCore = lightonocr_family.lightOnPackedCore;
     pub const gatedDeltaSideWeight = gated_delta_core.gatedDeltaSideWeight;
     pub const gatedDeltaLinearCore = gated_delta_core.gatedDeltaLinearCore;
+    pub const recurrentStateViews = gated_delta_core.stateViews;
     pub const QwenWorkspaceMetadata = qwen3_family.QwenWorkspaceMetadata;
     const executeQwen3DensePrefillFrame = qwen3_family.executeQwen3DensePrefillFrame;
 } else struct {
@@ -50860,22 +50882,6 @@ test "metal_compute: primitive tanh saturates large finite inputs" {
     }
 }
 
-test "metal_compute: qualified A4B slot layout is bounded and page aligned" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-
-    var request: ops.RunMoeBlockRequest = undefined;
-    request.hidden_size = 2816;
-    request.inter_size = 704;
-    const layout = MetalCompute.qualifiedMoeSlotLayout(&request) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(usize, 0), layout.gate_offset);
-    try std.testing.expectEqual(@as(usize, 1_115_136), layout.gate_bytes);
-    try std.testing.expectEqual(@as(usize, 2_230_272), layout.down_offset);
-    try std.testing.expectEqual(@as(usize, 1_115_136), layout.down_bytes);
-    try std.testing.expectEqual(@as(usize, 3_358_720), layout.expert_stride);
-    try std.testing.expectEqual(@as(usize, 0), layout.expert_stride % (16 * 1024));
-    try std.testing.expectEqual(@as(usize, 806_092_800), layout.expert_stride * 8 * 30);
-}
-
 test "metal_compute: streamed A4B policy rejects implicit mapped residency" {
     const geometry = backend_contracts.qualified_a4b_geometries[0];
     const streamed = try backend_contracts.buildA4bInferenceConfig(.{
@@ -58475,9 +58481,6 @@ test "Metal unknown prepared parameters refresh once per explicit invocation and
         if (metal_runtime_mod.hasActiveFrame(runtime) or metal_runtime_mod.hasSubmittedFrame(runtime)) metal_runtime_mod.flushActiveFrame(runtime) catch @panic("prepared scope test completion failed");
         if (queued) |value| cb.free(value);
     }
-    if (getenvBool("ANTFLY_METAL_ENABLE_A4B_UNRETAINED_COMMAND_BUFFER") and !getenvBool("ANTFLY_METAL_DISABLE_A4B_UNRETAINED_COMMAND_BUFFER")) {
-        if (metal_runtime_mod.antfly_metal_slot_mutation_needs_drain(runtime) == 0) return error.ExpectedActualUnretainedPreparedFrame;
-    }
     queued = (try cb.decoderRuntimeApplyLinear(&.{ .slot = slot, .input = input, .in_dim = 64, .out_dim = 64 })) orelse return error.ExpectedQueuedProjection;
     const next_slot = (try compute.ensureDynamicLinearSlotForPreparation(weight, zero, 64, 64, nextPreparationNonce(), false)) orelse return error.ExpectedPreparedSlot;
     const refreshed = MetalCompute.preparedBindingStamp(&cb, .linear, next_slot).?;
@@ -59483,9 +59486,6 @@ test "Metal escaped backing survives submitted plus active frame cancellation un
         // The ordinary blit uses an unretained reference when that real mode is
         // enabled. Safety reference keeps this regression bounded either way.
         try metal_runtime_mod.beginPreparedFrame(rt);
-        if (getenvBool("ANTFLY_METAL_ENABLE_A4B_UNRETAINED_COMMAND_BUFFER") and !getenvBool("ANTFLY_METAL_DISABLE_A4B_UNRETAINED_COMMAND_BUFFER")) {
-            if (metal_runtime_mod.antfly_metal_slot_mutation_needs_drain(rt) == 0) return error.ExpectedActualUnretainedPreparedFrame;
-        }
         // A genuinely new allocation from THIS active frame cannot be used
         // by the older submitted command buffer and keeps normal hot reuse.
         if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_METAL_BUFFER_REUSE", true)) {
@@ -62578,6 +62578,103 @@ test "Metal model weight linear slots survive request teardown on the shared pro
     }
 }
 
+test "plan compute mirrors BERT's Q/K/V linearTriple through resident slots on replay" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const plan_compute = @import("../plan/compute.zig");
+    const plan_rewrites = @import("../plan/rewrites.zig");
+    var store = testMetalWeightStoreInit(a);
+    store.f32_weight_borrow = .immutable_model_values;
+    initPrefetchQueue(&store, a);
+    defer {
+        deinitSharedNativeProvider(&store);
+        deinitPrefetchQueue(&store);
+        store.lazy_weights.deinit(a);
+    }
+    const width = 16;
+    var q_matrix: [width * width]f32 = @splat(0.1);
+    var k_matrix: [width * width]f32 = @splat(0.2);
+    var v_matrix: [width * width]f32 = @splat(0.05);
+    var q_bias: [width]f32 = @splat(0.01);
+    var k_bias: [width]f32 = @splat(-0.02);
+    var v_bias: [width]f32 = @splat(0.03);
+    try addLegacyGlinerMpsTestWeight(&store, "encoder.layer.0.attention.self.query.weight", &q_matrix, &.{ width, width });
+    try addLegacyGlinerMpsTestWeight(&store, "encoder.layer.0.attention.self.key.weight", &k_matrix, &.{ width, width });
+    try addLegacyGlinerMpsTestWeight(&store, "encoder.layer.0.attention.self.value.weight", &v_matrix, &.{ width, width });
+    try addLegacyGlinerMpsTestWeight(&store, "encoder.layer.0.attention.self.query.bias", &q_bias, &.{width});
+    try addLegacyGlinerMpsTestWeight(&store, "encoder.layer.0.attention.self.key.bias", &k_bias, &.{width});
+    try addLegacyGlinerMpsTestWeight(&store, "encoder.layer.0.attention.self.value.bias", &v_bias, &.{width});
+
+    var provider_slot_counts: [2]usize = undefined;
+    var first_values: ?[3][]f32 = null;
+    defer if (first_values) |values| for (values) |v| a.free(v);
+
+    // Each iteration is a separate request's own plan over the model's
+    // shared provider, as `MetalCompute.init` per request does in
+    // `architecture_session.zig`. Only the first should prepare and mirror
+    // the Q/K/V slots; the second must find them already resident.
+    for (0..2) |iteration| {
+        var owned = try MetalCompute.init(a, &store, null);
+        defer owned.deinit();
+        const compute = &owned;
+        const raw_cb = compute.computeBackend();
+        const plan = try plan_compute.PlanCompute.create(a, raw_cb, .{
+            .fuse = true,
+            .regions = .hidden,
+            .rewrites = plan_rewrites.forConverted(&raw_cb),
+        });
+        defer plan.destroy();
+        var cb = plan.backend();
+        plan.begin(1);
+
+        const rows = width;
+        var input_data: [width * width]f32 = undefined;
+        for (&input_data, 0..) |*value, i| value.* = @as(f32, @floatFromInt(i % 7)) * 0.1;
+        const input = try cb.fromFloat32Shape(&input_data, &.{ rows, width });
+        defer cb.free(input);
+        const q_w = try cb.getWeight("encoder.layer.0.attention.self.query.weight");
+        defer cb.free(q_w);
+        const k_w = try cb.getWeight("encoder.layer.0.attention.self.key.weight");
+        defer cb.free(k_w);
+        const v_w = try cb.getWeight("encoder.layer.0.attention.self.value.weight");
+        defer cb.free(v_w);
+        const q_b = try cb.getWeight("encoder.layer.0.attention.self.query.bias");
+        defer cb.free(q_b);
+        const k_b = try cb.getWeight("encoder.layer.0.attention.self.key.bias");
+        defer cb.free(k_b);
+        const v_b = try cb.getWeight("encoder.layer.0.attention.self.value.bias");
+        defer cb.free(v_b);
+
+        const triple = try cb.linearTriple(input, q_w, q_b, k_w, k_b, v_w, v_b, rows, width, width);
+        const q_vals = try cb.toFloat32(triple.first, a);
+        const k_vals = try cb.toFloat32(triple.second, a);
+        const v_vals = try cb.toFloat32(triple.third, a);
+        cb.free(triple.first);
+        cb.free(triple.second);
+        cb.free(triple.third);
+
+        try plan.end();
+        try std.testing.expectEqual(@as(u64, 1), plan.stats.rewritten_nodes);
+        provider_slot_counts[iteration] = compute.provider_impl.projector_linear_slots.count();
+
+        if (first_values) |previous| {
+            try std.testing.expectEqualSlices(f32, previous[0], q_vals);
+            try std.testing.expectEqualSlices(f32, previous[1], k_vals);
+            try std.testing.expectEqualSlices(f32, previous[2], v_vals);
+            a.free(q_vals);
+            a.free(k_vals);
+            a.free(v_vals);
+        } else {
+            first_values = .{ q_vals, k_vals, v_vals };
+        }
+    }
+    // Three resident slots (Q, K, V), prepared once: the second request's
+    // replay added none.
+    try std.testing.expectEqual(@as(usize, 3), provider_slot_counts[0]);
+    try std.testing.expectEqual(@as(usize, 3), provider_slot_counts[1]);
+}
+
 test "Metal literal construction staged metadata all OOM preserves exact owners and readonly copies" {
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
@@ -63771,4 +63868,113 @@ test "complete Metal adapter gradient frames publish full B-only and transposed 
             try std.testing.expectEqualSlices(f32, want, found);
         }
     }
+}
+
+test "metal_compute: block-scaled routed experts match the routed FFN stages" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var store = testMetalWeightStoreInit(a);
+    defer {
+        deinitSharedNativeProvider(&store);
+        store.lazy_weights.deinit(a);
+    }
+    var compute = try MetalCompute.init(a, &store, null);
+    defer compute.deinit();
+    const runtime = compute.provider_impl.raw_decode_runtime orelse return error.SkipZigTest;
+    const cb = compute.computeBackend();
+    var input_values: [64]u16 = undefined;
+    for (&input_values, 0..) |*v, i| v.* = @bitCast(@as(i16, @intCast(0x3f00 + @as(i32, @intCast(i % 7)) * 0x20)));
+    var gate_values: [1024]u8 = undefined;
+    for (&gate_values, 0..) |*v, i| v.* = @truncate(i *% 37 +% 0x11);
+    const gate_scales: [128]u8 = @splat(0x38);
+    var down_values: [512]u8 = undefined;
+    for (&down_values, 0..) |*v, i| v.* = @truncate(i *% 53 +% 0x22);
+    const down_scales: [64]u8 = @splat(0x38);
+    const amax = [2]f32{ 1, 1.5 };
+    const divisor = [_]f32{2};
+    const route_ids = [4]i32{ 1, 0, 0, 1 };
+    const route_weights = [4]f32{ 0.75, 0.25, 0.5, 0.5 };
+    const payloads = [_]struct { dtype: metal_tensor_mod.DType, bytes: []const u8 }{
+        .{ .dtype = .i16, .bytes = std.mem.asBytes(&input_values) },
+        .{ .dtype = .u8, .bytes = &gate_values },
+        .{ .dtype = .u8, .bytes = &gate_scales },
+        .{ .dtype = .u8, .bytes = &down_values },
+        .{ .dtype = .u8, .bytes = &down_scales },
+        .{ .dtype = .f32, .bytes = std.mem.asBytes(&amax) },
+        .{ .dtype = .f32, .bytes = std.mem.asBytes(&divisor) },
+        .{ .dtype = .i32, .bytes = std.mem.asBytes(&route_ids) },
+        .{ .dtype = .f32, .bytes = std.mem.asBytes(&route_weights) },
+    };
+    var cts: [payloads.len]CT = undefined;
+    var made: usize = 0;
+    defer for (cts[0..made]) |ct| cb.free(ct);
+    for (payloads, 0..) |payload, i| {
+        var t = try MetalTensor.deviceAllocateTyped(a, @ptrCast(runtime), payload.dtype, .shared, &.{@intCast(payload.bytes.len / payload.dtype.byteSize())});
+        errdefer t.deinit();
+        try t.uploadBytes(payload.bytes);
+        cts[i] = try compute.takeTensor(t);
+        made += 1;
+    }
+    const out = (try cb.moeRoutedExperts(&.{
+        .layer_index = 0,
+        .input = cts[0],
+        .route_ids = cts[7],
+        .route_weights = cts[8],
+        .w1 = cts[1],
+        .w3 = cts[1],
+        .w2 = cts[3],
+        .expert_scale = null,
+        .total = 2,
+        .hidden_size = 32,
+        .inter_size = 16,
+        .num_experts = 2,
+        .top_k = 2,
+        .activation = .silu,
+        .block_scaled_format = .nvfp4,
+        .gate_up_scales = cts[2],
+        .gate_up_amax = cts[5],
+        .gate_up_denominator = cts[6],
+        .down_scales = cts[4],
+        .down_amax = cts[5],
+        .down_denominator = cts[6],
+        .gate_cap = 3,
+        .up_cap = 2,
+    })) orelse return error.TestUnexpectedResult;
+    defer cb.free(out);
+    var actual: [64]u16 = undefined;
+    try MetalCompute.toBuf(out).metal_tensor.?.downloadBytesInto(std.mem.asBytes(&actual));
+
+    // Reference: the routed FFN stages encoded directly on the same routes.
+    const ffn: metal_runtime_mod.RoutedBlockScaledFfn = .{ .rows = 2, .hidden = 32, .intermediate = 16, .experts = 2, .top_k = 2, .format = .nvfp4, .route_scale = 1, .gate_cap = 3, .up_cap = 2 };
+    const shape = try ffn.scratchShape();
+    var scratch: [4]MetalTensor = undefined;
+    var scratch_made: usize = 0;
+    defer for (scratch[0..scratch_made]) |*t| t.deinit();
+    for ([_]i32{ shape.gate_up, shape.activated, shape.projected, 64 }) |extent| {
+        scratch[scratch_made] = try MetalTensor.deviceAllocateTyped(a, @ptrCast(runtime), .i16, .shared, &.{extent});
+        scratch_made += 1;
+    }
+    const m = struct {
+        fn of(ct: CT) *MetalTensor {
+            return &MetalCompute.toBuf(ct).metal_tensor.?;
+        }
+    }.of;
+    try metal_runtime_mod.beginFrame(runtime);
+    errdefer metal_runtime_mod.cancelFrame(runtime) catch {};
+    try ffn.encodeSelected(runtime, m(cts[0]), .{ .values = m(cts[1]), .scales = m(cts[2]), .amax = m(cts[5]), .denominator = m(cts[6]) }, .{ .values = m(cts[3]), .scales = m(cts[4]), .amax = m(cts[5]), .denominator = m(cts[6]) }, .{
+        .selected = m(cts[7]),
+        .weights = m(cts[8]),
+        .gate_up = &scratch[0],
+        .activated = &scratch[1],
+        .projected = &scratch[2],
+    }, &scratch[3]);
+    try metal_runtime_mod.submitFrame(runtime);
+    try metal_runtime_mod.waitFrame(runtime);
+    var expected: [64]u16 = undefined;
+    try scratch[3].downloadBytesInto(std.mem.asBytes(&expected));
+    try std.testing.expectEqualSlices(u16, &expected, &actual);
+    var nonzero = false;
+    for (expected) |v| nonzero = nonzero or (v & 0x7fff) != 0;
+    try std.testing.expect(nonzero);
 }

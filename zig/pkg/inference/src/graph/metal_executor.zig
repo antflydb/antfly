@@ -2275,6 +2275,31 @@ pub fn supportsSession(session: backends.Session) bool {
     return metal_runtime.supportsDecoderRuntimeConfig(gpt_config);
 }
 
+/// The live executor's Metal decode is tuned for these families. Others
+/// (Llama, Mistral, Phi, Qwen3 text and the rest) take its generic layer
+/// path, which the generation pipeline's planned decode beats: Qwen3-0.6B
+/// decodes at 8 tok/s through the executor and 187 (BF16) to 336 (Q4_K_M)
+/// through the pipeline, with the same tokens. Gemma 4 E2B is the other way
+/// round, 139 tok/s here against 130 through the pipeline's decoder.
+/// Qwen 3.5 (LightOnOCR-3-0.8B) decodes at 124 tok/s here and 144 through
+/// the pipeline (153 on its planned step), with the same 256 tokens.
+/// `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=1` keeps the executor for all,
+/// `=0` for none.
+pub fn servesFamily(family: gpt_mod.ModelFamily) bool {
+    if (platform.env.getenv("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR") != null) return platform.env.getenvBool("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR");
+    return switch (family) {
+        .gemma, .qwen3_vl, .deepseek_v4 => true,
+        else => false,
+    };
+}
+
+/// Whether a session decodes through the live executor: one it supports, of
+/// a family it is tuned for. The CLI and the server choose the same way.
+pub fn liveExecutorServes(session: backends.Session) bool {
+    const gpt_config = session_factory.getGptConfig(session) orelse return false;
+    return supportsSession(session) and servesFamily(gpt_config.family);
+}
+
 fn prewarmEmbeddingWeight(cb: *const ops.ComputeBackend, gpt_config: gpt_mod.Config) !void {
     const embed_w = try gpt_arch.getEmbeddingWeight(cb, gpt_config);
     defer cb.free(embed_w);

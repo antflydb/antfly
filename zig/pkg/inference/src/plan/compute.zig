@@ -466,6 +466,14 @@ pub const PlanCompute = struct {
     static_keys: std.AutoHashMapUnmanaged(u64, StaticKey) = .empty,
     /// The call that last kept a segment from being offered for relaunch.
     relaunch_blocked: ?Op = null,
+    /// Set by `guard` the instant a guide stops matching, under
+    /// `ANTFLY_INFERENCE_PLAN_STATS=1`; the call site logs the op and args
+    /// and clears it. False (and untouched) whenever that env var is unset,
+    /// so a normal run pays only the one bool check per call.
+    diverge_pending: bool = false,
+    diverge_at: usize = 0,
+    diverge_sig_expected: u64 = 0,
+    diverge_sig_got: u64 = 0,
     /// A frame was declined since `takeFrameDeclined` last asked.
     frame_declined: bool = false,
     /// The call and error behind the last declined frame, for the stats line.
@@ -636,7 +644,16 @@ pub const PlanCompute = struct {
     /// device (`PlanSegmentRegion.step_ops`) runs every step by relaunching
     /// one recording.
     pub fn beginStep(self: *PlanCompute, key: u64, position: usize, length: usize) void {
-        self.beginDynamic(key, &.{ position, length });
+        self.beginStepShifted(key, position, length, 0);
+    }
+
+    /// A step whose rotary position runs `delta` ahead of its cache row
+    /// (M-RoPE text after an image): that position is a third dynamic.
+    pub fn beginStepShifted(self: *PlanCompute, key: u64, position: usize, length: usize, delta: i64) void {
+        const shifted: i64 = @as(i64, @intCast(position)) + delta;
+        if (delta == 0 or shifted < 0) {
+            self.beginDynamic(key, &.{ position, length });
+        } else self.beginDynamic(key, &.{ position, length, @intCast(shifted) });
         self.step = .{ .position = position, .length = length };
     }
 
@@ -1853,7 +1870,12 @@ pub const PlanCompute = struct {
         while (i > 0) {
             i -= 1;
             const node = matched[i] orelse return false;
-            if (node.op != pattern[i].op or node.extra.len != 0 or node.done or node.absorbed) return false;
+            // Only the pattern's output node may carry further results
+            // (`Node.extra`): a rewrite's apply can fill them in alongside
+            // the primary result it returns. An intermediate node's further
+            // results are not tracked by the pattern's read counts below, so
+            // it still may not have any.
+            if (node.op != pattern[i].op or (i != pattern.len - 1 and node.extra.len != 0) or node.done or node.absorbed) return false;
             if (i + 1 != pattern.len and node.rewrite != null) return false;
             for (pattern[i].inputs) |edge| {
                 if (edge.from >= i or edge.operand >= node.inputs.len) return false;
@@ -1928,6 +1950,9 @@ pub const PlanCompute = struct {
         // Never materialized.
         for (intermediates) |node| self.destroyHandle(node.out);
         self.produced(root.out, more);
+        // A rewrite of a multi-output root (e.g. `linearTriple`) fills in
+        // `root.extra` itself, alongside the primary result it returns.
+        for (root.extra) |other| self.produced(other, more);
     }
 
     fn tryFuse(self: *PlanCompute, nodes: []*Node, index: usize) !bool {
@@ -2066,7 +2091,82 @@ pub const PlanCompute = struct {
         if (at < guide.len and guide[at].sig == sig) return guide[at].null_result;
         self.guide_ok = false;
         self.stats.divergences += 1;
+        if (diagEnabled()) {
+            self.diverge_pending = true;
+            self.diverge_at = at;
+            self.diverge_sig_expected = if (at < guide.len) guide[at].sig else 0;
+            self.diverge_sig_got = sig;
+        }
         return null;
+    }
+
+    /// `ANTFLY_INFERENCE_PLAN_STATS=1` also turns on the divergence dump
+    /// below; mirrors `root.zig`'s `stats_requested` without importing it
+    /// (`root.zig` wraps this module, not the reverse).
+    fn diagEnabled() bool {
+        const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return false;
+        return std.mem.eql(u8, value, "1");
+    }
+
+    /// A fixed, allocation-free line buffer for the divergence dump below;
+    /// this codebase's `std` has no `std.io.fixedBufferStream`.
+    const LineBuf = struct {
+        buf: [512]u8 = undefined,
+        len: usize = 0,
+
+        fn writeAll(self: *LineBuf, s: []const u8) void {
+            const n = @min(s.len, self.buf.len -| self.len);
+            @memcpy(self.buf[self.len..][0..n], s[0..n]);
+            self.len += n;
+        }
+
+        fn print(self: *LineBuf, comptime fmt: []const u8, args: anytype) void {
+            const written = std.fmt.bufPrint(self.buf[self.len..], fmt, args) catch return;
+            self.len += written.len;
+        }
+
+        fn slice(self: *const LineBuf) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+
+    /// Diagnostic-only: a human-readable dump of one operand, for the
+    /// divergence log below. Never built unless a guide just diverged.
+    fn describeOperand(self: *PlanCompute, w: *LineBuf, comptime T: type, value: T) void {
+        switch (comptime paramKind(T)) {
+            .tensor => {
+                const handle = self.operandHandle(value) catch {
+                    w.writeAll("?");
+                    return;
+                };
+                w.print("#{d}", .{self.localId(handle)});
+            },
+            .opt_tensor => if (value) |t| describeOperand(self, w, CT, t) else w.writeAll("null"),
+            .tensors => w.print("[{d}t]", .{value.len}),
+            .opt_tensors => w.print("[{d}t]", .{value.len}),
+            .plain => if (comptime isPlainStruct(T)) {
+                w.writeAll("{");
+                inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types, 0..) |field_name, field_type, i| {
+                    if (i > 0) w.writeAll(" ");
+                    w.print("{s}=", .{field_name});
+                    describeOperand(self, w, field_type, @field(value, field_name));
+                }
+                w.writeAll("}");
+            } else w.print("{any}", .{value}),
+            .slice => w.print("[{d}]", .{value.len}),
+            .opt_slice => if (value) |s| w.print("[{d}]", .{s.len}) else w.writeAll("null"),
+            .request => {
+                const S = @typeInfo(T).pointer.child;
+                w.writeAll("{");
+                inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types, 0..) |field_name, field_type, i| {
+                    if (i > 0) w.writeAll(" ");
+                    w.print("{s}=", .{field_name});
+                    describeOperand(self, w, field_type, @field(value.*, field_name));
+                }
+                w.writeAll("}");
+            },
+            .passthrough, .hidden => {},
+        }
     }
 
     fn measure(self: *PlanCompute, tensor: CT) u64 {
@@ -2212,6 +2312,14 @@ fn SliceChild(comptime T: type) type {
 /// The helpers below walk one operand: a parameter, or a field of a request.
 const Outcome = enum { declined, answered, mixed };
 
+/// A plain (pointer-free) struct whose own fields can each carry a dynamic
+/// scalar (a decode step's position embedded in a query or range struct
+/// nested inside a request), rather than being hashed as one opaque value.
+/// Enums and other plain leaves stay opaque: only aggregates recurse.
+fn isPlainStruct(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct";
+}
+
 /// `hashOperand` without tensor identities: what a call looks like before
 /// its operands exist.
 fn hashShapeOperand(hasher: *std.hash.Wyhash, comptime T: type, value: T) void {
@@ -2220,7 +2328,9 @@ fn hashShapeOperand(hasher: *std.hash.Wyhash, comptime T: type, value: T) void {
         .opt_tensor => hasher.update(&.{@intFromBool(value != null)}),
         .tensors => hasher.update(std.mem.asBytes(&value.len)),
         .opt_tensors => for (value) |maybe| hasher.update(&.{@intFromBool(maybe != null)}),
-        .plain => hashPlain(hasher, value),
+        .plain => if (comptime isPlainStruct(T)) {
+            inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, field_type| hashShapeOperand(hasher, field_type, @field(value, field_name));
+        } else hashPlain(hasher, value),
         .slice => hashSlice(hasher, value),
         .opt_slice => if (value) |slice| hashSlice(hasher, slice) else hasher.update(&.{0}),
         .request => {
@@ -2236,7 +2346,9 @@ fn hashOperand(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime T: type, v
         .opt_tensor => if (value) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))) else hasher.update(&.{0}),
         .tensors => for (value) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))),
         .opt_tensors => for (value) |maybe| if (maybe) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))) else hasher.update(&.{0}),
-        .plain => self.hashScalar(hasher, value),
+        .plain => if (comptime isPlainStruct(T)) {
+            inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, field_type| try hashOperand(self, hasher, field_type, @field(value, field_name));
+        } else self.hashScalar(hasher, value),
         // In a forward with dynamic inputs, host data (a step's token and
         // position ids) is input too: only its length must match.
         .slice => {
@@ -2425,9 +2537,10 @@ fn classify(comptime op: Op) Class {
         else => {},
     };
     const R = info.return_type.?;
-    if (deferrable and R == anyerror!void and behavior == .write) return .effect;
+    if (deferrable and (R == anyerror!void or R == anyerror!bool) and behavior == .write) return .effect;
     if (!resultSupported(Payload(R))) return .unsupported;
-    if (deferrable and (R == anyerror!CT or R == anyerror!?CT or isTensorStruct(Results(R))) and !traits.borrowsOperands(name)) return .lazy;
+    const exempt_view = comptime traits.entry(op).device_view;
+    if (deferrable and (R == anyerror!CT or R == anyerror!?CT or isTensorStruct(Results(R))) and (!traits.borrowsOperands(name) or exempt_view)) return .lazy;
     return .eager;
 }
 
@@ -2863,7 +2976,14 @@ fn Wrapper(comptime op: Op) type {
             const stored: *const Args = @ptrCast(@alignCast(node.args));
             const call_args = try translate(self, stored);
             const result = try @call(.auto, innerFn(self), call_args);
-            if (comptime Payload(R) == void) return;
+            // An effect node has no tensor result to route. A bool write was
+            // answered `true` when it deferred, so a backend decline here
+            // would be a lost write: the forward diverges instead.
+            if (comptime class == .effect and Payload(R) == bool) {
+                if (!result) return error.PlanDiverged;
+                return;
+            }
+            if (comptime Payload(R) == void or class == .effect) return;
             const value = if (comptime @typeInfo(Payload(R)) == .optional) result orelse {
                 // Synchronous borrowed calls may decline on any invocation.
                 if (comptime op == .segmentAttention or op == .segmentAttentionGrouped) return;
@@ -2944,6 +3064,22 @@ fn Wrapper(comptime op: Op) type {
             break :blk false;
         };
 
+        /// `ANTFLY_INFERENCE_PLAN_STATS=1`: the op and args of the call that
+        /// just broke a guide, with the call-site's index and the recorded
+        /// vs. seen signature hash. Run two forwards and compare this line
+        /// at the same `trace[]` index across them to spot which argument
+        /// changed (a step's position, a cache length, a host-read route).
+        fn logDivergeIfPending(self: *PlanCompute, args: *const Args) void {
+            if (!self.diverge_pending) return;
+            self.diverge_pending = false;
+            var line: PlanCompute.LineBuf = .{};
+            inline for (1..info.param_types.len) |i| {
+                if (i > 1) line.writeAll(", ");
+                PlanCompute.describeOperand(self, &line, P(i), args[i]);
+            }
+            std.log.info("plan: diverged at trace[{d}]: op={s} recorded_sig=0x{x} got_sig=0x{x} args=({s})", .{ self.diverge_at, name, self.diverge_sig_expected, self.diverge_sig_got, line.slice() });
+        }
+
         /// A write into an operand: a node with no result, kept in order and
         /// never dead. Its placeholder result is released once it runs.
         fn effect(self: *PlanCompute, args: *const Args) R {
@@ -2953,6 +3089,7 @@ fn Wrapper(comptime op: Op) type {
             }
             const sig = try signature(self, args);
             _ = self.guard(sig);
+            logDivergeIfPending(self, args);
             const arena = self.arena.allocator();
             const stored = try arena.create(Args);
             stored.* = args.*;
@@ -2972,6 +3109,11 @@ fn Wrapper(comptime op: Op) type {
             self.nodes.appendAssumeCapacity(node);
             for (inputs) |input| input.pending_uses += 1;
             self.stats.nodes += 1;
+            // A write whose signature still answers the host something
+            // (`copyElements`' success flag, unlike `cacheWrite`'s `void`):
+            // deferred like any other effect, so the host sees success now
+            // and the real backend's answer lands only when the node runs.
+            if (comptime Payload(R) == bool) return true;
         }
 
         fn lazy(self: *PlanCompute, args: *const Args) R {
@@ -2981,9 +3123,14 @@ fn Wrapper(comptime op: Op) type {
             }
             const sig = try signature(self, args);
             const nullable = comptime @typeInfo(Payload(R)) == .optional;
-            if (!nullable) _ = self.guard(sig);
+            if (!nullable) {
+                _ = self.guard(sig);
+                logDivergeIfPending(self, args);
+            }
             if (nullable) {
-                const null_result = self.expectNull(sig, shapeKey(args)) orelse return ask(self, args, sig);
+                const predicted = self.expectNull(sig, shapeKey(args));
+                logDivergeIfPending(self, args);
+                const null_result = predicted orelse return ask(self, args, sig);
                 if (null_result) {
                     self.stats.predicted_null += 1;
                     try self.trace.append(self.allocator, .{ .sig = sig, .null_result = true, .slots = self.sig_slots });
@@ -3150,4 +3297,160 @@ test "device-only MoE routing records as plan nodes" {
     // take them as tensors, so a planned step defers both without a readback.
     try std.testing.expectEqual(Class.lazy, comptime classify(.moeSelectRoutesTensor));
     try std.testing.expectEqual(Class.lazy, comptime classify(.moeRoutedExperts));
+}
+
+test "a write op that still answers bool defers like a void write" {
+    // copyElements (Inkling 2's residual-stack bookkeeping, called dozens of
+    // times per decode step) answers `anyerror!bool`, not `anyerror!void`
+    // like cacheWrite. Before widening the write-effect check to accept a
+    // bool payload, its signature fell outside `.effect`'s eligibility and
+    // it classified as `.eager`, ending the plan's segment on every call.
+    try std.testing.expectEqual(Class.effect, comptime classify(.copyElements));
+}
+
+test "hashOperand recurses into a nested plain struct so an embedded dynamic scalar still slots" {
+    // Inkling 2's paged-attention request nests a per-token scalar (the
+    // decode step's position) inside a plain struct operand
+    // (PagedRelativeAttentionRequest.attention: PagedRelativeQuery). Before
+    // hashOperand's `.plain` case recursed into struct fields, a nested
+    // struct hashed as one opaque blob (hashPlain) instead of reaching
+    // hashScalar's dynamic-slot substitution, so the embedded position's
+    // concrete value leaked into the signature and changed every step.
+    const Query = struct { start: u32, width: u32 = 7 };
+    const Request = struct { attention: Query };
+
+    const native = @import("../ops/native_compute.zig");
+    const compute_factory = @import("../backends/compute_factory.zig");
+    const a = std.testing.allocator;
+    const store = try a.create(native.WeightStore);
+    defer a.destroy(store);
+    store.* = .{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
+    defer store.deinitOwned();
+    const cb = try compute_factory.createNative(a, store, null, null, .{ .prepare_native_weight_matrices = false });
+    defer cb.deinit();
+
+    const plan = try PlanCompute.create(a, cb, .{});
+    defer plan.destroy();
+
+    var hashes: [2]u64 = undefined;
+    for ([_]u32{ 5, 9 }, &hashes) |position, *out| {
+        // Mirrors `signature()`'s per-call reset, then registers `position`
+        // as this call's one dynamic scalar the way `beginStep` does.
+        plan.beginDynamic(0, &.{position});
+        plan.sig_scalars = 0;
+        plan.sig_slots = @as(u64, plan.dynamic_len) << 60;
+        var hasher = std.hash.Wyhash.init(0);
+        try hashOperand(plan, &hasher, Request, .{ .attention = .{ .start = position } });
+        out.* = hasher.final();
+    }
+    try std.testing.expectEqual(hashes[0], hashes[1]);
+}
+
+test "elementView is exempt from the borrowed-operand check and defers like any device op" {
+    // ElementViewRequest holds a tensor and three scalars, nothing
+    // host-borrowed; its `device_view` trait exempts it from
+    // `borrowsOperands`'s name match on "View" without loosening that
+    // check for anything else.
+    try std.testing.expectEqual(Class.lazy, comptime classify(.elementView));
+}
+
+/// Metal's `fromFloat32Shape` keeps a host array off the device unless
+/// asked, so `elementView` would have nothing to view. The environment
+/// switch is cached per process, so set the backend's own flag.
+fn forceMetalFloat32Upload(cb: ops.ComputeBackend) void {
+    if (comptime !@import("build_options").enable_metal) return;
+    if (cb.kind() != .metal) return;
+    const compute: *@import("../ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
+    compute.upload_f32_inputs = true;
+}
+
+fn checkElementViewSurvivesParentFree(cb: ops.ComputeBackend, _: ops.ComputeBackend) !void {
+    forceMetalFloat32Upload(cb);
+    const a = std.testing.allocator;
+    const plan = try PlanCompute.create(a, cb, .{});
+    defer plan.destroy();
+    const forward = plan.backend();
+    const forward_key: u64 = 0x454c454d454e5456; // "ELEMENTV", an arbitrary fixed key.
+
+    // First forward: make the parent through the plan itself (a Handle the
+    // plan owns, same as Inkling 2's own plan-local temporaries), view row
+    // 1, free the parent while the view is still the plan's only handle on
+    // that row, then read the view back. The view's node runs deferred at
+    // `plan.end()`, after the free above was only recorded (not yet asked
+    // of the backend) - so the parent's real tensor must still be
+    // materialized when the view's node actually runs.
+    plan.begin(forward_key);
+    const tensor = try forward.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &.{ 2, 4 });
+    const view = (try forward.elementView(&.{ .tensor = tensor, .first = 4, .rows = 1, .cols = 4 })) orelse return error.UnsupportedOperation;
+    forward.free(tensor);
+    const first = try forward.toFloat32(view, a);
+    defer a.free(first);
+    forward.free(view);
+    try plan.end();
+    try std.testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8 }, first);
+
+    // Second forward, same key and the same host data: `fromFloat32Shape`
+    // hashes its host bytes into the signature (it is genuinely new data
+    // every call, not a dynamic scalar slot), so only a byte-identical
+    // repeat can match the first recording's guide. A guided replay must
+    // answer the same values as the first, unguided, recording did.
+    plan.begin(forward_key);
+    const second_tensor = try forward.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &.{ 2, 4 });
+    const second_view = (try forward.elementView(&.{ .tensor = second_tensor, .first = 4, .rows = 1, .cols = 4 })) orelse return error.UnsupportedOperation;
+    forward.free(second_tensor);
+    const second = try forward.toFloat32(second_view, a);
+    defer a.free(second);
+    forward.free(second_view);
+    try plan.end();
+    try std.testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8 }, second);
+    try std.testing.expect(plan.stats.guided_forwards >= 1);
+}
+
+// Native has no `elementView` (only Metal and CUDA implement it; see
+// `traits.zig`'s `device_view` comment), so only those two run here.
+
+test "elementView survives its parent being freed within the same plan forward, on Metal" {
+    try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkElementViewSurvivesParentFree);
+}
+
+test "elementView survives its parent being freed within the same plan forward, on CUDA" {
+    try @import("../ops/media_residency_test.zig").onCuda(@import("../ops/media_residency_test.zig").noWeights, checkElementViewSurvivesParentFree);
+}
+
+fn checkElementViewOrdersAroundCopyElements(cb: ops.ComputeBackend, _: ops.ComputeBackend) !void {
+    forceMetalFloat32Upload(cb);
+    const a = std.testing.allocator;
+    const parent = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &.{ 2, 4 });
+    defer cb.free(parent);
+    const plan = try PlanCompute.create(a, cb, .{ .adopt_foreign = true });
+    defer plan.destroy();
+    const forward = plan.backend();
+
+    // Both elementView and copyElements are deferred (`.lazy`/`.effect`):
+    // neither is a fusion or rewrite candidate (traits.fusion_rules and
+    // rewrites.zig name neither), so they keep the order they were called
+    // in. Read row 1 before the write, write row 0 from row 1's source
+    // data, then read row 0 - the second read must see the write, not
+    // whatever ran first inside the deferred segment.
+    plan.begin(0x454c454d454e5456);
+    const before_write = (try forward.elementView(&.{ .tensor = parent, .first = 4, .rows = 1, .cols = 4 })) orelse return error.UnsupportedOperation;
+    const before = try forward.toFloat32(before_write, a);
+    defer a.free(before);
+    forward.free(before_write);
+    if (!try forward.copyElements(&.{ .dst = parent, .dst_first = 0, .src = parent, .src_first = 4, .count = 4 })) return error.UnsupportedOperation;
+    const after_write = (try forward.elementView(&.{ .tensor = parent, .first = 0, .rows = 1, .cols = 4 })) orelse return error.UnsupportedOperation;
+    const after = try forward.toFloat32(after_write, a);
+    defer a.free(after);
+    forward.free(after_write);
+    try plan.end();
+    try std.testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8 }, before);
+    try std.testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8 }, after);
+}
+
+test "elementView keeps eager order around a copyElements write to the same parent, on Metal" {
+    try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkElementViewOrdersAroundCopyElements);
+}
+
+test "elementView keeps eager order around a copyElements write to the same parent, on CUDA" {
+    try @import("../ops/media_residency_test.zig").onCuda(@import("../ops/media_residency_test.zig").noWeights, checkElementViewOrdersAroundCopyElements);
 }

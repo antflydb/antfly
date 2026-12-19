@@ -61,6 +61,13 @@ DEFAULT_PROMPTS = (
 )
 
 
+import sys as _sys
+from pathlib import Path as _Path
+
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+import a4b_env  # noqa: E402
+
+
 class GateError(RuntimeError):
     pass
 
@@ -157,9 +164,10 @@ def run_antfly(
             budget_args
         )
     with log_path.open("w") as output:
+        command, stage_env = a4b_env.split(command, clean_environment(env_extra))
         completed = subprocess.run(
             command,
-            env=clean_environment(env_extra),
+            env=stage_env,
             stdout=output,
             stderr=subprocess.STDOUT,
             text=True,

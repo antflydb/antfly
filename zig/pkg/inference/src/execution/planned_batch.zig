@@ -39,8 +39,13 @@ pub const PlannedBatch = struct {
     cb: ComputeBackend,
     plan: *plan_mod.PlanCompute,
     caches: std.AutoHashMapUnmanaged(Key, *gpt_arch.PlainKvCache) = .empty,
+    /// Steps run; with plan stats requested they are logged every 64, since
+    /// a server's batch lives until shutdown.
+    steps: u64 = 0,
 
-    const Key = struct { manager: usize, sequence: runtime.kv.manager.SequenceId };
+    /// A decode state's process-unique identity: manager addresses and
+    /// sequence ids recur across requests.
+    const Key = u64;
 
     pub fn create(allocator: std.mem.Allocator, cb: ComputeBackend) !*PlannedBatch {
         const self = try allocator.create(PlannedBatch);
@@ -79,7 +84,7 @@ pub const PlannedBatch = struct {
 
     fn cacheFor(self: *PlannedBatch, config: *const gpt_mod.Config, state: anytype) !*gpt_arch.PlainKvCache {
         const manager = state.kv_manager.?;
-        const key: Key = .{ .manager = @intFromPtr(manager), .sequence = state.sequence_id.? };
+        const key: Key = @import("decode_state_runtime.zig").batchIdentity(state);
         if (self.caches.get(key)) |cache| return cache;
         const cache = try self.allocator.create(gpt_arch.PlainKvCache);
         errdefer self.allocator.destroy(cache);
@@ -132,6 +137,8 @@ pub const PlannedBatch = struct {
                     break :blk err;
                 };
                 for (caches[0..items.len], positions[0..items.len]) |cache, position| cache.positions = position + 1;
+                self.steps += 1;
+                if (self.steps % 64 == 0 and plan_mod.stats_requested()) plan_mod.logStats(self.plan);
                 return out;
             };
             self.plan.abandon();

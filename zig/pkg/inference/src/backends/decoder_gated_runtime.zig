@@ -20,6 +20,7 @@ const gemma4_runtime = @import("../architectures/gemma4_runtime.zig");
 const gpt_arch = @import("../architectures/gpt.zig");
 const contracts = @import("../graph/backend_contracts.zig");
 const model_runtime = @import("../execution/model_runtime.zig");
+const decoder_routes = @import("../execution/decoder_routes.zig");
 const gpt_mod = @import("../models/gpt.zig");
 const decoder_rms_runtime = @import("decoder_rms_runtime.zig");
 const decoder_tail_runtime = @import("decoder_tail_runtime.zig");
@@ -2297,11 +2298,11 @@ fn forwardFinalHiddenTensorGemmaDirect(
         .shared_last => if (cb.kind() == .metal and phase == .prefill and gpt_arch.metalSharedKvTextPrefillContextEligible(decode_context.*)) gpt_config.num_hidden_layers else return null,
         .kv_only => limit: {
             if (cb.kind() != .metal or phase != .prefill or decode_context.query_sequence_len <= 1) return null;
-            break :limit gpt_config.sharedKvPrefillDonorLayers() orelse return null;
+            break :limit decoder_routes.metalKvOnlyDonorLayers(gpt_config) orelse return null;
         },
         .shared_donor_only => limit: {
             if (cb.kind() != .metal or phase != .prefill or !gpt_arch.metalSharedKvTextPrefillContextEligible(decode_context.*)) return null;
-            break :limit gpt_config.metalE2bSharedKvPrefillDonorLayers() orelse gpt_config.sharedKvPrefillDonorLayers() orelse return null;
+            break :limit decoder_routes.metalKvOnlyDonorLayers(gpt_config) orelse return null;
         },
     };
     const should_use_decoder_frame = shouldUseDecoderRuntimeFrame(phase, gpt_config, configured_layer_count, decode_context);

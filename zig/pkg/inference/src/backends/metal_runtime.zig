@@ -14232,9 +14232,9 @@ test "metal Q6_K high-row matrix route is shape-gated, rollback-gated, and count
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "kernel void antfly_q6_k_high_row_mm_matrix_m64_n64"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_Q6_K_HIGH_ROW_MM"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_Q6_K_HIGH_ROW_MM"));
-    // Q6 retains F32 staging/MMA while Q4 instantiates the shared tile in F16.
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_k_mm_matrix_m64_n64<float, float, true>"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "simdgroup_matrix<Tile, 8, 8> mw[8]; simdgroup_matrix<Tile, 8, 8> mx"));
+    // Dense Q6 keeps F32 tiles of the `quant_matmul` description.
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_qmm_tile<antfly_qmm_q6_k, float, false>(input, weight_q6_k"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "typedef antfly_qmm_q6_k_tile<float> antfly_qmm_q6_k;"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "runtime->q6_k_high_row_mm_matrix_dispatches += 1"));
 }
 
@@ -14405,7 +14405,7 @@ test "metal prefill direct KV is selected-only, bounded, rollback-safe, and coun
         source,
         "if (use_prefill_direct_kv) {\n        params.contiguous_base_token = block_table[0];\n        params.contiguous_blocks = 1u;",
     ));
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, source, "antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv)"));
+    try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, source, "antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv)"));
 
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "[device supportsFamily:MTLGPUFamilyApple7]"));
     try std.testing.expect(std.mem.indexOf(u8, source, "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD").? <
@@ -14528,8 +14528,7 @@ test "A4B exact-shape expert kernels have an umbrella gate and rollback" {
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_q4_0_linear_id_a4b_down"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "hidden_size == 2816u && inter_size == 704u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "num_experts == 128u && top_k == 8u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_A4B_SPECIALIZED_ID"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_A4B_SPECIALIZED_ID"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "\"specialized_id\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_metal_a4b_q4_0_id_replay"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const uint32_t route_values[8] = { 0u, 17u, 33u, 49u, 65u, 81u, 97u, 127u }"));
 }
@@ -14570,8 +14569,7 @@ test "metal Q4_0 pair activation portfolios are exact gated and observable" {
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_A4B_SHARED_FFN_NR4_NSG2"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_A4B_SHARED_FFN_NR4_NSG2"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "\"shared_ffn_nr4_nsg2\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_MM"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MM_VARIANT"));
@@ -14645,10 +14643,8 @@ test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_A4B_DECODE_GQA_SPLIT"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_A4B_DECODE_GQA_SPLIT"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_A4B_DECODE_GQA_SPLIT_FRAME_SCRATCH"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_A4B_DECODE_GQA_SPLIT_FRAME_SCRATCH"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "\"decode_gqa_split\""));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "\"decode_gqa_split_frame_scratch\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DECODE_GQA_SPLIT_Q2_DEFAULT_MIN_KV_TOKENS 512u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "attention_decode_gqa_split_scratch_buffer_alt"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "submitted_frame_decode_gqa_split_scratch_slot ^ 1u"));
@@ -14858,15 +14854,14 @@ test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
     ));
 }
 
-test "A4B local HD256 flash prefill has exact geometry admission and rollback" {
+test "A4B local HD256 flash prefill has exact geometry admission and a rollback switch" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "num_heads == 16u && num_kv_heads == 8u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "head_dim == 256u && sliding_window == 1024u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_A4B_FLASH_PREFILL_HD256"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_A4B_FLASH_PREFILL_HD256"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "\"flash_prefill_hd256\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "metal_a4b_flash_prefill_hd256: enabled=1 heads=16 kv_heads=8 window=1024"));
 }
 
@@ -20210,6 +20205,7 @@ pub extern fn antfly_metal_decode_runtime_argmax_into(
     out_offset: usize,
 ) c_int;
 pub extern fn antfly_metal_configure_vision_row_norm(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
+pub extern fn antfly_metal_configure_vision_mpp_projections(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
 pub extern fn antfly_metal_decode_runtime_configure_a4b_dag_scheduler(runtime: ?*RawMetalDecodeRuntime, qualified_a4b_model: c_int) c_int;
 pub extern fn antfly_metal_decode_runtime_begin_a4b_concurrent_ffn_scope(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_end_a4b_concurrent_ffn_scope(runtime: ?*RawMetalDecodeRuntime) c_int;
@@ -21607,6 +21603,7 @@ pub extern fn antfly_metal_decode_runtime_qwen35_core_batch_abort(runtime: ?*Raw
 pub extern fn antfly_metal_decode_runtime_qwen35_core_available(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_glide_core_available(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_glide_core_packed(runtime: ?*RawMetalDecodeRuntime, handles: [*]const ?*anyopaque, offsets: [*]const usize, meta: [*]const u32, tokens: usize, rows: usize, key_heads: usize, value_heads: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_gated_delta_step(runtime: ?*RawMetalDecodeRuntime, handles: [*]const ?*anyopaque, offsets: [*]const usize, rows: u32, key_heads: u32, value_heads: u32, tiled: u32, sigmoid_gate: u32, eps: f32) c_int;
 pub extern fn antfly_metal_decode_runtime_qwen35_core_device(runtime: ?*RawMetalDecodeRuntime, handles: [*]const ?*anyopaque, offsets: [*]const usize, seq: usize, key_heads: usize, value_heads: usize, dim: usize, kernel: usize, initialized: c_int) c_int;
 pub extern fn antfly_metal_decode_runtime_apply_mrope_device(
     runtime: ?*RawMetalDecodeRuntime,
@@ -22543,6 +22540,107 @@ pub extern fn antfly_metal_decode_runtime_apply_quantized_linear_pair_id_slots_d
     output_a_offset: usize,
     output_b_handle: ?*anyopaque,
     output_b_offset: usize,
+) c_int;
+pub extern fn antfly_metal_decode_runtime_apply_quantized_linear_device_id_slot(
+    runtime: ?*RawMetalDecodeRuntime,
+    format: u32,
+    slot: usize,
+    shared_input: c_int,
+    routes_per_input: usize,
+    input_handle: ?*anyopaque,
+    input_offset: usize,
+    ids_handle: ?*anyopaque,
+    ids_offset: usize,
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+    source_out_dim: usize,
+    row_offset: usize,
+    expert_count: usize,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+) c_int;
+pub extern fn antfly_metal_decode_runtime_moe_route_reduce_device(
+    runtime: ?*RawMetalDecodeRuntime,
+    updates_handle: ?*anyopaque,
+    updates_offset: usize,
+    weights_handle: ?*anyopaque,
+    weights_offset: usize,
+    ids_handle: ?*anyopaque,
+    ids_offset: usize,
+    scale_handle: ?*anyopaque,
+    scale_offset: usize,
+    expert_count: usize,
+    rows: usize,
+    top_k: usize,
+    dim: usize,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+) c_int;
+pub extern fn antfly_metal_decode_runtime_grouped_routed_projection(
+    runtime: ?*RawMetalDecodeRuntime,
+    format: u32,
+    slot: usize,
+    input_handle: ?*anyopaque,
+    input_offset: usize,
+    ids_handle: ?*anyopaque,
+    ids_offset: usize,
+    routes: usize,
+    routes_per_input: usize,
+    in_dim: usize,
+    out_dim: usize,
+    source_out_dim: usize,
+    row_offset: usize,
+    expert_count: usize,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+) c_int;
+pub extern fn antfly_metal_decode_runtime_route_select_device(
+    runtime: ?*RawMetalDecodeRuntime,
+    biased_sigmoid: c_int,
+    logits_handle: ?*anyopaque,
+    logits_offset: usize,
+    bias_handle: ?*anyopaque,
+    bias_offset: usize,
+    scale_handle: ?*anyopaque,
+    scale_offset: usize,
+    ids_handle: ?*anyopaque,
+    ids_offset: usize,
+    weights_handle: ?*anyopaque,
+    weights_offset: usize,
+    rows: usize,
+    experts: usize,
+    top_k: usize,
+    logit_scale: f32,
+    route_scale: f32,
+) c_int;
+pub extern fn antfly_metal_decode_runtime_moe_scatter_add_device_weights(
+    runtime: ?*RawMetalDecodeRuntime,
+    base_handle: ?*anyopaque,
+    base_offset: usize,
+    updates_handle: ?*anyopaque,
+    updates_offset: usize,
+    row_ids: [*]const u32,
+    weights_handle: ?*anyopaque,
+    weights_offset: usize,
+    base_rows: usize,
+    route_rows: usize,
+    dim: usize,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+) c_int;
+pub extern fn antfly_metal_decode_runtime_moe_route_select_buffers(
+    runtime: ?*RawMetalDecodeRuntime,
+    logits_handle: ?*anyopaque,
+    logits_offset: usize,
+    ids_handle: ?*anyopaque,
+    ids_offset: usize,
+    weights_handle: ?*anyopaque,
+    weights_offset: usize,
+    rows: usize,
+    num_experts: usize,
+    top_k: usize,
+    logit_scale: f32,
 ) c_int;
 pub extern fn antfly_metal_decode_runtime_moe_scatter_add_device(
     runtime: ?*RawMetalDecodeRuntime,
@@ -26230,7 +26328,7 @@ fn runtimeZeroBiasElisionEnabled() bool {
     // without native biases (e.g. qwen3 GGUF) get zero-filled bias buffers
     // synthesized at slot prepare, so default the elision on.
     if (getenvFlagEnabled("ANTFLY_METAL_DISABLE_ZERO_BIAS_ELISION")) return false;
-    return !getenvFlagEnabled("ANTFLY_METAL_DISABLE_A4B_ZERO_BIAS_ELISION") and
+    return !@import("../util/resident_experts.zig").scheduleOff("zero_bias_elision") and
         !getenvFlagEnabled("ANTFLY_METAL_DISABLE_QWEN3VL_ZERO_BIAS_ELISION");
 }
 
@@ -27125,7 +27223,8 @@ pub fn decoderRuntimePreparePackedMoeLinear(
     if (row_offset > meta.source_out_dim or out_dim > meta.source_out_dim - row_offset) return null;
     const flat_out_dim = std.math.mul(usize, meta.source_out_dim, expert_count) catch return null;
     const kind = quantizedRuntimeLinearKind(storage);
-    if (kind != .q4_0) return null;
+    // Q4_0 takes the routed-expert kernels; Q4_K and Q6_K the routed row GEMV.
+    if (kind != .q4_0 and kind != .q4_k and kind != .q6_k) return null;
     const format = metalQuantFormatForKind(kind);
     const descriptor: PackedMoeLinearDescriptor = .{
         .slot = slot,
@@ -27150,8 +27249,7 @@ pub fn decoderRuntimePreparePackedMoeLinear(
     // into that allocation, preserving the mmap as the only source of truth.
     const model_buffer_requested = resident_experts.featureFor(
         experts_resident,
-        "ANTFLY_METAL_ENABLE_A4B_MODEL_BUFFER",
-        "ANTFLY_METAL_DISABLE_A4B_MODEL_BUFFER",
+        "model_buffer",
     );
     if (model_buffer_requested and !self.raw_model_mapped_buffer_prepared) {
         const source = storage.raw_mmap_source_bytes orelse return null;
@@ -27365,7 +27463,8 @@ pub fn decoderRuntimeApplyPackedMoeLinear(
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     if (antfly_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice()) return null;
-    if (descriptor.format != .q4_0 or expert_ids.len == 0 or input.ndim() != 2) return null;
+    if ((descriptor.format != .q4_0 and descriptor.format != .q4_k and descriptor.format != .q6_k) or
+        expert_ids.len == 0 or input.ndim() != 2) return null;
     for (expert_ids) |expert_id| if (expert_id >= descriptor.expert_count) return null;
     const rows = expert_ids.len;
     if (@as(usize, @intCast(input.dim(0))) != rows or @as(usize, @intCast(input.dim(1))) != in_dim) return null;
@@ -27434,6 +27533,251 @@ pub fn decoderRuntimeApplyPackedMoeLinearPair(
         second.deviceByteOffset(),
     );
     return finishDeviceOutputPair(&first, &second, rc);
+}
+
+/// How routes map to input rows in a routed projection.
+pub const RouteInput = union(enum) {
+    /// Route r reads input row r.
+    per_route,
+    /// Every route reads input row 0.
+    shared,
+    /// Route r reads input row r / n (n routes per token).
+    grouped: usize,
+};
+
+/// Each of `rows` routes through expert `ids[r]` of a packed Q4_0/Q4_K/Q6_K
+/// slot, against the input row `route_input` names, the ids read on the
+/// device.
+pub fn decoderRuntimeApplyPackedMoeLinearDeviceIds(
+    self: anytype,
+    descriptor: PackedMoeLinearDescriptor,
+    input: MetalTensor,
+    ids: MetalTensor,
+    rows: usize,
+    route_input: RouteInput,
+    in_dim: usize,
+    out_dim: usize,
+) !?MetalTensor {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice() or !ids.isDevice()) return null;
+    if (descriptor.format != .q4_0 and descriptor.format != .q4_k and descriptor.format != .q6_k) return null;
+    const input_rows: usize = switch (route_input) {
+        .per_route => rows,
+        .shared => 1,
+        .grouped => |n| if (n == 0 or rows % n != 0) return null else rows / n,
+    };
+    if (input.elemCount() != input_rows * in_dim or ids.elemCount() != rows) return null;
+    const shape = [_]i32{ @intCast(rows), @intCast(out_dim) };
+    var output = try MetalTensor.deviceAllocate(runtime, rows * out_dim * @sizeOf(f32), .private, &shape);
+    errdefer output.deinit();
+    const rc = antfly_metal_decode_runtime_apply_quantized_linear_device_id_slot(
+        runtime,
+        @backingInt(descriptor.format),
+        descriptor.slot,
+        @intFromBool(route_input == .shared),
+        switch (route_input) {
+            .grouped => |n| n,
+            else => 0,
+        },
+        input.deviceHandle(),
+        input.deviceByteOffset(),
+        ids.deviceHandle(),
+        ids.deviceByteOffset(),
+        rows,
+        in_dim,
+        out_dim,
+        descriptor.source_out_dim,
+        descriptor.row_offset,
+        descriptor.expert_count,
+        output.deviceHandle(),
+        output.deviceByteOffset(),
+    );
+    return finishDeviceOutput(&output, rc);
+}
+
+/// `base` row 0 (or zero) plus each `updates` row times its device route
+/// weight.
+pub fn decoderRuntimeMoeRouteSumDeviceWeights(
+    self: anytype,
+    base: ?MetalTensor,
+    updates: MetalTensor,
+    weights: MetalTensor,
+    routes: usize,
+    dim: usize,
+) !?MetalTensor {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !updates.isDevice() or !weights.isDevice()) return null;
+    if (base) |row| if (!row.isDevice() or row.elemCount() != dim) return null;
+    if (routes == 0 or routes > 8 or updates.elemCount() != routes * dim or weights.elemCount() != routes) return null;
+    const row_ids: [8]u32 = @splat(0);
+    const shape = [_]i32{ 1, @intCast(dim) };
+    var output = try MetalTensor.deviceAllocate(runtime, dim * @sizeOf(f32), .private, &shape);
+    errdefer output.deinit();
+    const rc = antfly_metal_decode_runtime_moe_scatter_add_device_weights(
+        runtime,
+        if (base) |row| row.deviceHandle() else null,
+        if (base) |row| row.deviceByteOffset() else 0,
+        updates.deviceHandle(),
+        updates.deviceByteOffset(),
+        &row_ids,
+        weights.deviceHandle(),
+        weights.deviceByteOffset(),
+        1,
+        routes,
+        dim,
+        output.deviceHandle(),
+        output.deviceByteOffset(),
+    );
+    return finishDeviceOutput(&output, rc);
+}
+
+/// Many routes through a packed Q4_0/Q4_K/Q6_K slot, grouped by expert
+/// (`lib/tile` `quant_matmul`): route r reads input row r / routes_per_input
+/// (row r when zero) and writes output row r.
+pub fn decoderRuntimeApplyPackedMoeLinearGrouped(
+    self: anytype,
+    descriptor: PackedMoeLinearDescriptor,
+    input: MetalTensor,
+    ids: MetalTensor,
+    routes: usize,
+    routes_per_input: usize,
+    in_dim: usize,
+    out_dim: usize,
+) !?MetalTensor {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice() or !ids.isDevice() or ids.elemCount() != routes) return null;
+    if (descriptor.format != .q4_0 and descriptor.format != .q4_k and descriptor.format != .q6_k) return null;
+    const shape = [_]i32{ @intCast(routes), @intCast(out_dim) };
+    var output = try MetalTensor.deviceAllocate(runtime, routes * out_dim * @sizeOf(f32), .private, &shape);
+    errdefer output.deinit();
+    const rc = antfly_metal_decode_runtime_grouped_routed_projection(
+        runtime,
+        @backingInt(descriptor.format),
+        descriptor.slot,
+        input.deviceHandle(),
+        input.deviceByteOffset(),
+        ids.deviceHandle(),
+        ids.deviceByteOffset(),
+        routes,
+        routes_per_input,
+        in_dim,
+        out_dim,
+        descriptor.source_out_dim,
+        descriptor.row_offset,
+        descriptor.expert_count,
+        output.deviceHandle(),
+        output.deviceByteOffset(),
+    );
+    return finishDeviceOutput(&output, rc);
+}
+
+/// Each of `rows` tokens' `top_k` route outputs times its route weight (and
+/// first its expert's `expert_scale[ids[r]]` when given), summed in route
+/// order into one row per token.
+pub fn decoderRuntimeMoeRouteReduceDevice(
+    self: anytype,
+    updates: MetalTensor,
+    weights: MetalTensor,
+    ids: MetalTensor,
+    expert_scale: ?MetalTensor,
+    expert_count: usize,
+    rows: usize,
+    top_k: usize,
+    dim: usize,
+) !?MetalTensor {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !updates.isDevice() or !weights.isDevice()) return null;
+    const routes = rows * top_k;
+    if (routes == 0 or updates.elemCount() != routes * dim or weights.elemCount() != routes) return null;
+    const shape = [_]i32{ @intCast(rows), @intCast(dim) };
+    var output = try MetalTensor.deviceAllocate(runtime, rows * dim * @sizeOf(f32), .private, &shape);
+    errdefer output.deinit();
+    const rc = antfly_metal_decode_runtime_moe_route_reduce_device(
+        runtime,
+        updates.deviceHandle(),
+        updates.deviceByteOffset(),
+        weights.deviceHandle(),
+        weights.deviceByteOffset(),
+        ids.deviceHandle(),
+        ids.deviceByteOffset(),
+        if (expert_scale) |sc| sc.deviceHandle() else null,
+        if (expert_scale) |sc| sc.deviceByteOffset() else 0,
+        expert_count,
+        rows,
+        top_k,
+        dim,
+        output.deviceHandle(),
+        output.deviceByteOffset(),
+    );
+    return finishDeviceOutput(&output, rc);
+}
+
+/// Top `top_k` routes of each logits row into `ids` and `weights`
+/// (`lib/tile` `route_select`), with the optional per-expert scale folded
+/// into the weights.
+pub fn decoderRuntimeRouteSelectDevice(
+    self: anytype,
+    scoring: @import("../ops/ops.zig").RouteScoring,
+    logits: MetalTensor,
+    bias: ?MetalTensor,
+    expert_scale: ?MetalTensor,
+    ids: MetalTensor,
+    weights: MetalTensor,
+    rows: usize,
+    experts: usize,
+    top_k: usize,
+    logit_scale: f32,
+    route_scale: f32,
+) bool {
+    const runtime = self.raw_decode_runtime orelse return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
+    return antfly_metal_decode_runtime_route_select_device(
+        runtime,
+        @intFromBool(scoring == .biased_sigmoid),
+        logits.deviceHandle(),
+        logits.deviceByteOffset(),
+        if (bias) |b| b.deviceHandle() else null,
+        if (bias) |b| b.deviceByteOffset() else 0,
+        if (expert_scale) |sc| sc.deviceHandle() else null,
+        if (expert_scale) |sc| sc.deviceByteOffset() else 0,
+        ids.deviceHandle(),
+        ids.deviceByteOffset(),
+        weights.deviceHandle(),
+        weights.deviceByteOffset(),
+        rows,
+        experts,
+        top_k,
+        logit_scale,
+        route_scale,
+    ) == 0;
+}
+
+/// Top `top_k` of each logits row into `ids` and `weights` on the device.
+pub fn decoderRuntimeMoeRouteSelectBuffers(
+    self: anytype,
+    logits: MetalTensor,
+    ids: MetalTensor,
+    weights: MetalTensor,
+    rows: usize,
+    num_experts: usize,
+    top_k: usize,
+    logit_scale: f32,
+) bool {
+    const runtime = self.raw_decode_runtime orelse return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
+    return antfly_metal_decode_runtime_moe_route_select_buffers(
+        runtime,
+        logits.deviceHandle(),
+        logits.deviceByteOffset(),
+        ids.deviceHandle(),
+        ids.deviceByteOffset(),
+        weights.deviceHandle(),
+        weights.deviceByteOffset(),
+        rows,
+        num_experts,
+        top_k,
+        logit_scale,
+    ) == 0;
 }
 
 pub fn decoderRuntimeMoeScatterAdd(
@@ -43842,7 +44186,8 @@ test "metal native flash prefill direct KV is bounded, counted, and disable-wins
                 out.deviceByteOffset(),
             ));
             const after_prefill = runtimeMemorySnapshot(runtime);
-            try std.testing.expectEqual(before.generated_attention_flash_prefill_calls + 1, after_prefill.generated_attention_flash_prefill_calls);
+            // The prefill-attention description serves this head width ahead
+            // of the generated flash kernel; both record the KV route.
             if (expect_direct) {
                 try std.testing.expectEqual(before.attention_prefill_direct_kv_calls + 1, after_prefill.attention_prefill_direct_kv_calls);
                 try std.testing.expectEqual(before.attention_prefill_paged_kv_calls, after_prefill.attention_prefill_paged_kv_calls);
@@ -44753,9 +45098,6 @@ test "Metal packed two-axis rotary publishes exact QKV planes across cancellatio
             request.hidden = hidden;
             try beginPreparedFrame(runtime);
             active = true;
-            if (getenvBool("ANTFLY_METAL_ENABLE_A4B_UNRETAINED_COMMAND_BUFFER") and !getenvBool("ANTFLY_METAL_DISABLE_A4B_UNRETAINED_COMMAND_BUFFER")) {
-                try std.testing.expect(antfly_metal_slot_mutation_needs_drain(runtime) != 0);
-            }
             break :encode (try decoderRuntimeSplitRotaryQkv(&provider, request)) orelse return error.UnexpectedNull;
         };
         defer planes.first.deinit();
@@ -54683,7 +55025,26 @@ pub const CausalPagedRelativeBf16 = struct {
         output: *MetalTensor,
     ) !void {
         const range = try append.stagedRange(group);
-        if (query.start != append.sequence.committed_tokens or query.rows != range.visible_end - query.start or
+        if (query.start != append.sequence.committed_tokens) return error.InvalidShape;
+        try encodeRange(runtime, range, query, input, planes, key, value, convolution, scratch, output);
+    }
+
+    /// `encode` over an already staged page range: the convolved keys and
+    /// values of rows `query.start ..` land in `planes`, then attention
+    /// reads them back in the same frame.
+    pub fn encodeRange(
+        runtime: *RawMetalDecodeRuntime,
+        range: metadata.StagedRange,
+        query: PagedRelativeBf16Attention.geometry.Query,
+        input: QueryInputs,
+        planes: PagedRelativeBf16Attention.Planes,
+        key: Operand,
+        value: Operand,
+        convolution: CausalDepthwise4Bf16,
+        scratch: ?*MetalTensor,
+        output: *MetalTensor,
+    ) !void {
+        if (query.rows != range.visible_end - query.start or
             convolution.rows != query.rows or query.kv_heads > 64 or convolution.channels != query.kv_heads * 128 or
             convolution.valid_history != @min(3, query.start) or !convolution.normalize)
             return error.InvalidShape;
