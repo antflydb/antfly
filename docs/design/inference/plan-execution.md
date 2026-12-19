@@ -1504,7 +1504,7 @@ the mapped checkpoint in file order with sequential readahead; the
 reader's random-access hint had left the GB10 upload at 14 MB/s, 1,263 s
 for 18 GB, and it now takes 109 s.
 
-`--plan` runs the same step through a plan (`decodeStepPlanned`), with the
+`--plan` runs the same step through a plan (`stepPlanned`), with the
 same ids as the eager step on both backends. The rolling conv history and
 the KV page-id tensor are new tensors each step, so the step adopts them by
 role (`plan.adoptAs`). Replay is still partial: on short prompts 3 of 52
