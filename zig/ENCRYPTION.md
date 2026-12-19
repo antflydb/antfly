@@ -1548,6 +1548,18 @@ The baseline predates the directory index generation changes. The elapsed
 regression needs further investigation on an isolated host. These numbers
 do not establish an indexed restore memory ceiling.
 
+A follow-up tested grouping consecutive large records up to 16 MiB per
+staging transaction. With 4 MiB payloads, four alternating pairs on
+archive `c2b2b913b9a4` took a median 8.36 s with `c55e3e382be0` and
+10.35 s with the experimental reader `b9a7f4d5acda`. After the local
+storage suite finished, eight pairs on `e3791d06b2c5` took 5.16 s and
+12.35 s respectively. Both peaked near 248 MiB and used about 1.6 CPU
+seconds. With 16 MiB payloads, four pairs on `e3f4bd9cb743` took 13.71 s
+and 14.12 s. All 32 restores passed cold reopen without native errors or
+worker retries. Elapsed times varied widely on this shared host. The
+experiment showed no memory advantage, so the reader retains the 1 MiB
+staging threshold and commits a large value before reading the next.
+
 ### Document cursor memory during primary restore
 
 Two local comparisons used stripped macOS arm64 ReleaseFast libraries

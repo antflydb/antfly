@@ -324,6 +324,30 @@ def test_encrypted_multitable_archive_recovers_under_independent_keys(
         assert marker[:64].encode() not in dest.read_bytes()
 
 
+def test_encrypted_restore_reopens_mixed_size_rows_without_archive(require_native, tmp_path):
+    source, archive, target = (tmp_path / name for name in ("source.aflite", "backup.afe", "target.aflite"))
+    writer, transfer, reader = (write_ring(tmp_path / name) for name in ("writer", "transfer", "reader"))
+
+    # A short record separates two runs of frame-spanning values. Reopen
+    # with only the destination key to rule out lazy reads from the archive.
+    def document(i):
+        return {"payload": str(i) * (17 if i == 4 else 4 * 1024 * 1024)}
+
+    with af.create(source, file_keyring=writer) as db:
+        assert db.delete_index("full_text_index_v0")
+        for i in range(7):
+            db.batch_json({"inserts": {f"row-{i}": document(i)}})
+        db.backup_to_file(archive, keyring=transfer)
+    with af.create(target, file_keyring=reader) as db:
+        db.import_encrypted_file(archive, keyring=transfer)
+    archive.unlink()
+    transfer.unlink()
+    with af.open_readonly(target, file_keyring=reader) as db:
+        for i in range(7):
+            assert db.lookup(f"row-{i}") == document(i)
+        assert db.check()["valid"]
+
+
 def test_lite_restore_profile_is_opt_in_and_reports_only_completed_phases(require_native, tmp_path, monkeypatch, capfd):
     transfer = write_ring(tmp_path / "transfer")
     recovery = write_ring(tmp_path / "recovery")
