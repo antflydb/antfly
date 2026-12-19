@@ -1169,11 +1169,11 @@ seven of the metadata incarnation record carries decoder bits 7, even
 when an admitted command proves stale at apply. This protects a later
 leader from replaying undecodable commands.
 
-Admission and phase changes use metadata command 122. Require the V3
+Admission and phase changes use metadata command 123. Require the V4
 split decoder on every voter. The first step persists incarnation version
-nine with bits 31, even if its compare-and-set fails. Version eight with
-bits 15 and command 121 remain readable for log replay before this floor.
-Never emit 121 or accept it after the new floor. A legacy admission or phase update has no authority over
+ten with bits 63, even if its compare-and-set fails. Commands 121 and 122
+remain replay-only under their original decoder floors. A legacy admission
+or phase update has no authority over
 an installed timeline. Validate the active receipt digest, table fence
 generation and source attempt. Compare the preceding phase too, since
 the fence generation can remain constant through intermediate steps.
@@ -1183,6 +1183,21 @@ A committed decision excludes rollback and subsequent phase changes.
 Only catalog publication can finalize the split. The ordinary reconciler
 must stay gated until it can deliver these commands and the ordered
 freeze, copy and release operations end to end.
+
+Entering pending cutover stores a canonical SSF1 request and its digest
+on the table fence atomically. It records the exact prior placement,
+destination, epochs, binary bounds and acknowledged copy sequence. It
+authorizes collecting seals while the transition remains pending. Only
+the matching signed SSD1 can consume it for installation. Rolling back
+keeps SSF1 until every prior owner has retired the request. A replacement
+leader reads the descriptor from Raft state even before a decision exists.
+
+Snapshot installation checks the descriptor against the fence, transition
+and physical cover. A rollback cannot return to cutover at the same fence.
+SAC4 appends one request digest per split birth so an install that skipped
+SSD1 can still verify which request produced the new range. SAC3 history
+is preserved with zero entries for earlier births. This cost scales with
+range creation, independently of writes and reads.
 
 Rollback must retire delayed freezes. Capture the data leader term,
 configuration, owner and applied prefix before checking the exact
@@ -1199,7 +1214,10 @@ Compare them with the native head after apply. A no-op can advance
 the watermark without changing the effect position.
 
 Sign the unsealed position against the physical cover digest, fence
-generation and exact rolling-back row digest. Apply verifies every
+generation, exact rolling-back row digest and any retained SSF1. A later
+unsealed write at the same owner and term can satisfy readback when both
+heads agree. Resample lagging heads within the original deadline without
+reproposing. Apply verifies every
 signature against current enrolled owners in cover order, in the same
 transaction as the active receipt, complete range cover, decision
 absence and final transition. Missing evidence leaves rollback pending.

@@ -456,6 +456,15 @@ pub const RaftApplyStore = struct {
 
     const StatementSplit = @import("../metadata/storage/statement_activation.zig").Split;
 
+    pub fn pendingStatementFreeze(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64, budget: ProjectionBudget) !?[]u8 {
+        var response = try self.controlledProjection(abi.OwnedBytes, self.alloc, group, .{ .statement_split_freeze = table }, budget);
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.len == 0) return null;
+        const bytes = response.slice();
+        if (bytes.len > 4 * 1024 * 1024 or !std.mem.startsWith(u8, bytes, "SSF1")) return error.StorageKernelFailure;
+        return try alloc.dupe(u8, bytes);
+    }
+
     pub fn decidedStatementSplit(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64, budget: ProjectionBudget) !?[]u8 {
         var response = try self.controlledProjection(abi.OwnedBytes, self.alloc, group, .{ .statement_split_decision = table }, budget);
         defer abi.antfly_storage_owner_buffer_destroy(&response);

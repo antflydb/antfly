@@ -439,6 +439,7 @@ pub const StatementProtocolObservation = struct {
 pub const PendingStatementPage = struct { after: u64, table: ?u64 };
 
 pub const StatementSplitStepCheck = struct {
+    freeze: ?[32]u8 = null,
     table: u64,
     transition: u64,
     activation: [32]u8,
@@ -641,6 +642,7 @@ pub const CatalogProjectionRequest = union(enum) {
     statement_split_page: u64,
     // Return raw SSD1 bytes, empty if absent. Delivery prefixes the
     // historical 32-byte public key. Partition keys need not be UTF-8.
+    statement_split_freeze: u64,
     statement_split_decision: u64,
     statement_split_delivery: struct { table: u64, receiver: u64, expected: [32]u8 },
     statement_split_matches: StatementSplitStepCheck,

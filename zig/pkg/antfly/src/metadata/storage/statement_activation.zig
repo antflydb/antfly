@@ -232,18 +232,46 @@ pub const Receipt = struct {
     };
 
     pub fn lineage(bytes: []const u8) ![]const u8 {
+        if (std.mem.startsWith(u8, bytes, "SAC4")) {
+            const stride = Birth.size + 32;
+            if (bytes.len <= 124 or (bytes.len - 124) % stride != 0) return error.InvalidTableTransitionFence;
+            const count = (bytes.len - 124) / stride;
+            if (count >= 4096) return error.InvalidTableTransitionFence;
+            return bytes[124..][0 .. count * Birth.size];
+        }
         if (!std.mem.startsWith(u8, bytes, "SAC3")) return &.{};
         if (bytes.len <= 124 or (bytes.len - 124) % Birth.size != 0 or (bytes.len - 124) / Birth.size >= 4096) return error.InvalidTableTransitionFence;
         return bytes[124..];
     }
 
     pub fn successor(self: @This(), a: std.mem.Allocator, previous: []const u8, cut: Split, decision: [32]u8) ![]u8 {
+        return self.successorWithFreeze(a, previous, cut, decision, null);
+    }
+
+    // Keep SAC3 birth offsets stable. SAC4 appends one SSF1 digest per
+    // birth. A zero prefix identifies pre-SSF1 entries during migration.
+    pub fn freezeHistory(bytes: []const u8) ![]const u8 {
+        const history = try lineage(bytes);
+        if (!std.mem.startsWith(u8, bytes, "SAC4")) return &.{};
+        return bytes[124 + history.len ..];
+    }
+
+    pub fn successorWithFreeze(self: @This(), a: std.mem.Allocator, previous: []const u8, cut: Split, decision: [32]u8, freeze: ?[32]u8) ![]u8 {
         const prior = try read(previous) orelse return error.InvalidTableTransitionFence;
         const history = try lineage(previous);
+        const old = try freezeHistory(previous);
+        if (old.len != 0 and freeze == null) return error.InvalidTableTransitionFence;
         if (history.len >= 4095 * Birth.size) return error.InvalidTableTransitionFence;
-        const result = try a.alloc(u8, 124 + history.len + Birth.size);
+        const base = 124 + history.len + Birth.size;
+        const result = try a.alloc(u8, base + if (freeze != null) (history.len / Birth.size + 1) * 32 else 0);
         result[0..124].* = self.encode();
         result[0..4].* = "SAC3".*;
+        if (freeze) |digest| {
+            result[0..4].* = "SAC4".*;
+            @memset(result[base..], 0);
+            @memcpy(result[base..][0..old.len], old);
+            result[result.len - 32 ..][0..32].* = digest;
+        }
         @memcpy(result[124..][0..history.len], history);
         const entry = result[124 + history.len ..];
         entry[0..32].* = prior.digest;
@@ -254,7 +282,7 @@ pub const Receipt = struct {
 
     pub fn read(raw: []const u8) !?@This() {
         const history = try lineage(raw);
-        const bytes = raw[0 .. raw.len - history.len];
+        const bytes = if (history.len != 0) raw[0..124] else raw;
         if (history.len == 0 and !std.mem.startsWith(u8, bytes, "SAC2")) return null;
         if (bytes.len != @sizeOf(Encoded)) return error.InvalidTableTransitionFence;
         const receipt = @This(){
@@ -311,6 +339,100 @@ pub const Split = struct {
         attempt: u64,
     };
 
+    /// Persist before asking any parent to freeze. The sequence and
+    /// physical placements must survive a metadata leadership change.
+    pub const Freeze = struct {
+        prior: Intent,
+        split: Split,
+        sequence: u64,
+
+        pub fn identity(bytes: []const u8) [32]u8 {
+            var out: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(bytes, &out, .{});
+            return out;
+        }
+
+        fn writeHeader(self: Freeze, a: std.mem.Allocator, w: *std.Io.Writer, magic: *const [4]u8) !Prepared {
+            const prior = self.prior;
+            const cut = self.split;
+            const plan = try cut.prepare(a, Receipt.from(prior), prior);
+            errdefer a.free(plan.next.ranges);
+            try w.writeAll(magic);
+            try w.writeAll(&prior.incarnation);
+            try w.writeAll(&prior.definition);
+            for ([_]u64{ prior.metadata_group, prior.table, prior.generation, prior.baseline, prior.placement_epoch }) |n| try w.writeInt(u64, n, .big);
+            if (prior.previous) |previous| try w.writeAll(&previous);
+            for ([_]u64{ cut.fence_generation, cut.prior_epoch, cut.next_epoch, cut.transition, cut.attempt, cut.source, self.sequence }) |n| try w.writeInt(u64, n, .big);
+            try Decision.writeRange(w, cut.destination);
+            for ([_][]const u8{ cut.start, cut.boundary, cut.end }) |key| {
+                if (key.len > Decision.limit or w.end + key.len > Decision.limit) return error.InvalidTableTransitionFence;
+                try w.writeInt(u32, @intCast(key.len), .big);
+                try w.writeAll(key);
+            }
+            try w.writeInt(u32, @intCast(prior.ranges.len), .big);
+            // Reserve room for every signature, position and clock pair.
+            if (w.end + prior.ranges.len * (120 + 112) > Decision.limit) return error.InvalidTableTransitionFence;
+            return plan;
+        }
+
+        pub fn encode(self: Freeze, a: std.mem.Allocator) ![]u8 {
+            var buf: std.Io.Writer.Allocating = .init(a);
+            defer buf.deinit();
+            const plan = try self.writeHeader(a, &buf.writer, "SSF1");
+            defer a.free(plan.next.ranges);
+            for (self.prior.ranges) |route| try Decision.writeRange(&buf.writer, route);
+            return buf.toOwnedSlice();
+        }
+
+        fn parseHeader(a: std.mem.Allocator, r: *std.Io.Reader, comptime signed: bool) !struct { request: Freeze, ranges: []Range } {
+            var prior: Intent = undefined;
+            prior.incarnation = (try r.take(32))[0..32].*;
+            prior.definition = (try r.take(32))[0..32].*;
+            prior.metadata_group = try r.takeInt(u64, .big);
+            prior.table = try r.takeInt(u64, .big);
+            prior.generation = try r.takeInt(u64, .big);
+            prior.baseline = try r.takeInt(u64, .big);
+            prior.placement_epoch = try r.takeInt(u64, .big);
+            prior.previous = if (prior.placement_epoch != 0) (try r.take(32))[0..32].* else null;
+            var cut: Split = undefined;
+            cut.fence_generation = try r.takeInt(u64, .big);
+            cut.prior_epoch = try r.takeInt(u64, .big);
+            cut.next_epoch = try r.takeInt(u64, .big);
+            cut.transition = try r.takeInt(u64, .big);
+            cut.attempt = try r.takeInt(u64, .big);
+            cut.source = try r.takeInt(u64, .big);
+            const sequence = try r.takeInt(u64, .big);
+            cut.destination = try Decision.readRange(r);
+            inline for (.{ "start", "boundary", "end" }) |field| {
+                const len = try r.takeInt(u32, .big);
+                if (len > r.bufferedLen()) return error.InvalidTableTransitionFence;
+                @field(cut, field) = try a.dupe(u8, try r.take(len));
+            }
+            const count = try r.takeInt(u32, .big);
+            if (count == 0 or count >= 4096 or r.bufferedLen() != @as(usize, count) * (if (signed) 232 else 120))
+                return error.InvalidTableTransitionFence;
+            const ranges = try a.alloc(Range, count);
+            prior.ranges = ranges;
+            return .{ .request = .{ .prior = prior, .split = cut, .sequence = sequence }, .ranges = ranges };
+        }
+
+        /// Arena owned. This checks framing, not metadata authority.
+        pub fn read(a: std.mem.Allocator, bytes: []const u8) !Freeze {
+            if (bytes.len > Decision.limit or !std.mem.startsWith(u8, bytes, "SSF1")) return error.InvalidTableTransitionFence;
+            var r: std.Io.Reader = .fixed(bytes[4..]);
+            const header = parseHeader(a, &r, false) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidTableTransitionFence,
+            };
+            const freeze = header.request;
+            if (bytes.len + freeze.prior.ranges.len * 112 > Decision.limit) return error.InvalidTableTransitionFence;
+            for (header.ranges) |*route| route.* = try Decision.readRange(&r);
+            const plan = try freeze.split.prepare(a, Receipt.from(freeze.prior), freeze.prior);
+            defer a.free(plan.next.ranges);
+            return freeze;
+        }
+    };
+
     /// The Raft proposal and the in-flight recovery record use one bounded
     /// canonical encoding. Keys are arbitrary bytes and clocks are u128.
     /// Neither a derived next cover nor a peer-selected signer is authority.
@@ -342,28 +464,18 @@ pub const Split = struct {
             return .{ .group = group, .shard = shard, .range = range, .primary_root = primary_root, .bounds = (try r.take(32))[0..32].*, .placement = .{ .node = node, .store = store, .replica = replica, .version = version, .root = root } };
         }
 
+        pub fn freezeRequest(self: Decision) Freeze {
+            return .{ .prior = self.prior, .split = self.split, .sequence = self.sequence };
+        }
+
         pub fn encode(self: Decision, a: std.mem.Allocator) ![]u8 {
             const prior = self.prior;
-            const cut = self.split;
-            const plan = try cut.prepare(a, Receipt.from(prior), prior);
-            defer a.free(plan.next.ranges);
             if (self.proofs.len != prior.ranges.len) return error.InvalidTableTransitionFence;
             var buf: std.Io.Writer.Allocating = .init(a);
             defer buf.deinit();
             const w = &buf.writer;
-            try w.writeAll("SSD1");
-            try w.writeAll(&prior.incarnation);
-            try w.writeAll(&prior.definition);
-            for ([_]u64{ prior.metadata_group, prior.table, prior.generation, prior.baseline, prior.placement_epoch }) |n| try w.writeInt(u64, n, .big);
-            if (prior.previous) |previous| try w.writeAll(&previous);
-            for ([_]u64{ cut.fence_generation, cut.prior_epoch, cut.next_epoch, cut.transition, cut.attempt, cut.source, self.sequence }) |n| try w.writeInt(u64, n, .big);
-            try writeRange(w, cut.destination);
-            for ([_][]const u8{ cut.start, cut.boundary, cut.end }) |key| {
-                if (key.len > limit or w.end + key.len > limit) return error.InvalidTableTransitionFence;
-                try w.writeInt(u32, @intCast(key.len), .big);
-                try w.writeAll(key);
-            }
-            try w.writeInt(u32, @intCast(prior.ranges.len), .big);
+            const plan = try self.freezeRequest().writeHeader(a, w, "SSD1");
+            defer a.free(plan.next.ranges);
             for (prior.ranges, self.proofs, 0..) |route, proof, i| {
                 const point = proof.progress;
                 _ = try Frozen.message(&plan, i, point, self.sequence);
@@ -391,32 +503,13 @@ pub const Split = struct {
         }
 
         fn parse(a: std.mem.Allocator, r: *std.Io.Reader) !Decision {
-            var prior: Intent = undefined;
-            prior.incarnation = (try r.take(32))[0..32].*;
-            prior.definition = (try r.take(32))[0..32].*;
-            prior.metadata_group = try r.takeInt(u64, .big);
-            prior.table = try r.takeInt(u64, .big);
-            prior.generation = try r.takeInt(u64, .big);
-            prior.baseline = try r.takeInt(u64, .big);
-            prior.placement_epoch = try r.takeInt(u64, .big);
-            prior.previous = if (prior.placement_epoch != 0) (try r.take(32))[0..32].* else null;
-            var cut: Split = undefined;
-            cut.fence_generation = try r.takeInt(u64, .big);
-            cut.prior_epoch = try r.takeInt(u64, .big);
-            cut.next_epoch = try r.takeInt(u64, .big);
-            cut.transition = try r.takeInt(u64, .big);
-            cut.attempt = try r.takeInt(u64, .big);
-            cut.source = try r.takeInt(u64, .big);
-            const sequence = try r.takeInt(u64, .big);
-            cut.destination = try readRange(r);
-            inline for (.{ "start", "boundary", "end" }) |field| {
-                const len = try r.takeInt(u32, .big);
-                if (len > r.bufferedLen()) return error.InvalidTableTransitionFence;
-                @field(cut, field) = try a.dupe(u8, try r.take(len));
-            }
-            const count = try r.takeInt(u32, .big);
-            if (count == 0 or count >= 4096 or r.bufferedLen() != @as(usize, count) * (120 + 48 + 64)) return error.InvalidTableTransitionFence;
-            const ranges = try a.alloc(Range, count);
+            const header = try Freeze.parseHeader(a, r, true);
+            const freeze = header.request;
+            const prior = freeze.prior;
+            const sequence = freeze.sequence;
+            const cut = freeze.split;
+            const ranges = header.ranges;
+            const count = ranges.len;
             const proofs = try a.alloc(Frozen, count);
             for (ranges, proofs) |*route, *proof| {
                 route.* = try readRange(r);
@@ -427,7 +520,6 @@ pub const Split = struct {
                 proof.signature = (try r.take(64))[0..64].*;
             }
             if (r.bufferedLen() != 0) return error.InvalidTableTransitionFence;
-            prior.ranges = ranges;
             const plan = try cut.prepare(a, Receipt.from(prior), prior);
             defer a.free(plan.next.ranges);
             for (proofs, 0..) |*proof, i| {
@@ -582,12 +674,13 @@ pub const Split = struct {
         prior: Intent,
         acknowledgments: []const Ack,
 
-        pub fn challenge(physical: [32]u8, generation: u64, rolling_back: [32]u8) [32]u8 {
+        pub fn challenge(physical: [32]u8, generation: u64, rolling_back: [32]u8, freeze: ?[]const u8) [32]u8 {
             var hash = std.crypto.hash.Blake3.init(.{});
             hash.update("antfly/statement-split-retirement/v1");
             hash.update(&physical);
             number(&hash, generation);
             hash.update(&rolling_back);
+            if (freeze) |bytes| hash.update(&Freeze.identity(bytes));
             var out: [32]u8 = undefined;
             hash.final(&out);
             return out;

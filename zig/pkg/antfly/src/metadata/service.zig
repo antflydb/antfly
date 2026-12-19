@@ -11640,14 +11640,17 @@ pub const MetadataHttpService = struct {
             prior.metadata_group != self.metadata_group_id) return error.InvalidTableTransitionFence;
         if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
         const physical = try prior.digest(self.alloc);
-        const expected = try metadata_storage.raft_apply_store.statementSplitRowCheck(self.alloc, prior.logicalDigest(), generation, rolling);
+        var expected = try metadata_storage.raft_apply_store.statementSplitRowCheck(self.alloc, prior.logicalDigest(), generation, rolling);
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         try self.ensureLinearizableReadWithContext(request);
+        const bytes = try store.pendingStatementFreeze(self.alloc, prior.metadata_group, prior.table, .{ .deadline_ns = request.deadline_ns, .cancellation = request.cancellation });
+        defer if (bytes) |value| self.alloc.free(value);
+        if (bytes) |value| expected.freeze = TimelineActivation.Split.Freeze.identity(value);
         if (!try store.statementSplitMatches(prior.metadata_group, expected, .{ .deadline_ns = request.deadline_ns, .cancellation = request.cancellation }))
             return error.InvalidTableTransitionFence;
         if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
         try request.ensureActive();
-        return TimelineActivation.Split.Retirement.challenge(physical, generation, expected.record);
+        return TimelineActivation.Split.Retirement.challenge(physical, generation, expected.record, bytes);
     }
 
     /// Called only by the fenced timeline controller. The legacy split
