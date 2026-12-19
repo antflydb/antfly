@@ -3469,10 +3469,24 @@ def _assert_scoped_relational_rows(api, *, cluster=None):
     row = {"id": "row1", "count": 42}
     api.post(path + "/batch", {"inserts": {"row1": row}, "sync_level": "full_index"})
     assert api.get(path + "/documents/row1") == row
-    projected = api._request(
-        "POST", path + "/rows/query", payload={"fields": ["id", "count"]}
-    )
-    assert projected.status_code == 200, projected.text
+
+    def project_row():
+        # This POST only reads the row version. Never replay the conditional
+        # mutation below, or retry an empty or incorrect projection.
+        response = api._request(
+            "POST", path + "/rows/query", payload={"fields": ["id", "count"]}
+        )
+        if (
+            cluster is not None
+            and response.status_code == 503
+            and response.json() == {"error": "relational read unavailable"}
+        ):
+            return None
+        assert response.status_code == 200, response.text
+        return response
+
+    projected = wait_until(project_row, timeout_s=40)
+    assert projected is not None, f"relational read unavailable for {path}"
     typed_row = json.loads(projected.text.strip())
     assert typed_row["row"] == row
     row = {"id": "row1", "count": 43}
