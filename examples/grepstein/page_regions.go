@@ -104,7 +104,14 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 			return
 		}
 		children := map[string]any{"level": "unit", "parent": map[string]string{"level": "source", "id": id}}
-		if c.TextIndex == "" || c.TextIndex == corpusTextIndex {
+		if c.Profile == "captions" {
+			p, err := visualPipeline(c.TextIndex)
+			if err != nil {
+				failed()
+				return
+			}
+			children["artifact"] = p.units
+		} else if c.TextIndex == "" || c.TextIndex == corpusTextIndex {
 			children["artifact"] = corpusUnits
 		} else {
 			children["index_alias"] = c.TextIndex

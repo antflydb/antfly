@@ -139,6 +139,9 @@ func (q *pageQualitySummary) counts(pages int) (pageQualitySummary, error) {
 }
 
 type extractionQualification struct {
+	CaptionedPages     int                `json:"captioned_pages,omitempty"`
+	AbstainedPages     int                `json:"abstained_pages,omitempty"`
+	SkippedPages       int                `json:"skipped_pages,omitempty"`
 	Quality            pageQualitySummary `json:"page_quality"`
 	ReviewRecords      int                `json:"needs_review_records"`
 	UnknownRecords     int                `json:"unknown_quality_records"`
@@ -231,6 +234,9 @@ func qualifyPipeline(ctx context.Context, client *http.Client, tableURL, state s
 		return q, fmt.Errorf("versioned pipeline requires a PDF publication")
 	}
 	q.Profile = profile.Name
+	if pipeline.visual() {
+		q.Profile = "captions"
+	}
 	var publication struct {
 		SHA256 string `json:"sha256"`
 	}
@@ -292,6 +298,9 @@ func qualifyPipeline(ctx context.Context, client *http.Client, tableURL, state s
 			counts.Lock()
 			q.Records += result.Records
 			q.Pages += result.Pages
+			q.CaptionedPages += result.CaptionedPages
+			q.SkippedPages += result.SkippedPages
+			q.AbstainedPages += result.AbstainedPages
 			q.Units += result.Units
 			q.AudioRecords += result.AudioRecords
 			q.ImageRecords += result.ImageRecords
@@ -512,6 +521,14 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 	}
 	if profile.Evidence == pdfPageEvidence {
 		q.Pages = *artifact.Units
+		if strings.HasPrefix(unitsArtifact, "document_units_captions_") {
+			q.CaptionedPages = segments
+			q.AbstainedPages = q.OCRAttempted - segments
+			q.SkippedPages = q.Pages - q.OCRAttempted
+			if q.SkippedPages < 0 || q.AbstainedPages < 0 {
+				return q, fmt.Errorf("%s: inconsistent visual coverage", record.ID)
+			}
+		}
 	} else if profile.Evidence == groundedImageEvidence {
 		q.ImageRecords = 1
 		q.GroundedBlocks = segments

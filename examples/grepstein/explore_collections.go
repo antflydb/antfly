@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -82,7 +83,7 @@ func parseExplorerCollections(endpoint, table, raw string) ([]explorerCollection
 		if c.Table == os.Getenv("GREPSTEIN_REVIEW_TABLE") {
 			return nil, fmt.Errorf("review journal cannot be an explorer collection")
 		}
-		if !explorerCollectionID.MatchString(c.ID) || c.ID == "all" || ids[c.ID] || !explorerTableName.MatchString(c.Table) || tables[c.Table] {
+		if !explorerCollectionID.MatchString(c.ID) || c.ID == "all" || ids[c.ID] || !explorerTableName.MatchString(c.Table) || (tables[c.Table] && c.Profile != "captions") {
 			return nil, fmt.Errorf("invalid or duplicate collection ID/table")
 		}
 		if c.TextIndex != "" && !validExplorerIndex(c.TextIndex) {
@@ -91,7 +92,16 @@ func parseExplorerCollections(endpoint, table, raw string) ([]explorerCollection
 		if c.Profile == "" {
 			return nil, fmt.Errorf("collection %s requires an explicit processing profile", c.ID)
 		}
-		if _, err := processingProfile(c.Profile); err != nil {
+		if c.Profile == "captions" {
+			if _, err := visualPipeline(c.TextIndex); err != nil {
+				return nil, err
+			}
+			if !slices.ContainsFunc(cs[:i], func(x explorerCollection) bool { return x.Table == c.Table && x.Profile == "pdf" }) {
+				return nil, fmt.Errorf("captions must follow their PDF collection")
+			}
+		} else if _, err := visualPipeline(c.TextIndex); err == nil {
+			return nil, fmt.Errorf("generated descriptions require the captions profile")
+		} else if _, err := processingProfile(c.Profile); err != nil {
 			return nil, err
 		}
 		if len(c.Label) > 80 {
@@ -109,7 +119,7 @@ func explorerProvenanceFields(profile string) []string {
 	if profile == "transcription" {
 		return []string{"provenance.start_time_ms", "provenance.end_time_ms", "provenance.transcript_spans", "provenance.speaker"}
 	}
-	if profile == "pdf" {
+	if profile == "pdf" || profile == "captions" {
 		return []string{"provenance.page_number", "provenance.quality", "provenance.reader_model", "provenance.reader_revision", "provenance.method", "provenance.extraction_warning", "provenance.page_bbox"}
 	}
 	return []string{"provenance.page_number"}
@@ -124,7 +134,7 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 	}
 	selectCollections := func(id string) ([]explorerCollection, error) {
 		if id == "" || id == "all" {
-			return cs, nil
+			return slices.DeleteFunc(slices.Clone(cs), func(c explorerCollection) bool { return c.Profile == "captions" }), nil
 		}
 		for _, c := range cs {
 			if c.ID == id {

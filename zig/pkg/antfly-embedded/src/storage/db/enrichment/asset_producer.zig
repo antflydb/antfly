@@ -258,6 +258,7 @@ pub const Request = struct {
     /// Only producers that generated the inline media themselves may set this
     /// value. User-authored fields and URLs remain untrusted by default.
     inline_media_trusted: bool = false,
+    require_complete_generation: bool = false,
     /// Stable source fingerprint for opt-in producer/inference profiling.
     source_fingerprint: ?[]const u8 = null,
     /// Stable per-item identity used when compatible requests from different

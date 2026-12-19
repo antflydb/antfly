@@ -6470,6 +6470,18 @@ pub const Reader = struct {
         return ruled_grid.classify(self.alloc, bytes, w, h, self.cancellation);
     }
 
+    /// Conservative candidate filter. Inspect painting operators without
+    /// decompressing image samples. Forms may themselves contain pictures.
+    pub fn pageMayHaveVisuals(self: *Reader, page_num: usize) !bool {
+        try self.checkCancellation();
+        var page = try self.readPageObject(page_num);
+        defer page.deinit(self.alloc);
+        const contents = page.get("Contents") orelse return false;
+        const bytes = try self.readCombinedContentStreamsAlloc(contents);
+        defer self.alloc.free(bytes);
+        return contentHasNontextPaint(self.alloc, bytes, self.cancellation);
+    }
+
     pub fn extractPageImageRunsAlloc(self: *Reader, page_num: usize) ![]ImageRun {
         try self.beginImageCacheScope();
         defer self.endImageCacheScope();

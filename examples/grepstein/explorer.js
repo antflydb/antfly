@@ -49,7 +49,7 @@ function pageEvidence(match) {
     status: known ? q.status : "unknown",
     reasons: known && Array.isArray(q.reasons) ? q.reasons.filter(v => typeof v === "string") : [],
     verified: known && q.human_verified === true,
-    warning: field("extraction_warning"),
+    method: field("method"), warning: field("extraction_warning"),
     artifact: match.hierarchy?.ancestors?.unit?.artifact_name,
     box: field("page_bbox"), regions: field("text_regions"),
     page: field("page_number"), model: field("reader_model"), revision: field("reader_revision"),
@@ -204,13 +204,13 @@ function reviewControls(side, original, page, version) {
 
 function pageReview(card, info, url, offset, transcript, version) {
   const badge = document.createElement("strong");
-  badge.textContent = [qualityLabels[info.status], ...info.reasons, info.verified ? "Human verified" : "Unverified",
+  badge.textContent = info.generated ? (info.method === "visual_page_description" ? "AI-generated whole-page description" : "AI-generated description") + " · verify the original before citing" : [qualityLabels[info.status], ...info.reasons, info.verified ? "Human verified" : "Unverified",
     info.model, info.revision].filter(Boolean).join(" · ");
   card.append(document.createElement("br"), badge);
   if (!Number.isSafeInteger(info.page) || info.page < 1) return;
   const page = info.page + offset;
   const panel = document.createElement("details"), title = document.createElement("summary");
-  title.textContent = "Review transcription · page " + page;
+  title.textContent = (info.generated ? "View description · page " : "Review transcription · page ") + page;
   panel.append(title);
   // Never load source PDFs while rendering the search results.
   let lookup;
@@ -376,7 +376,7 @@ async function searchPage(submitted, page) {
         card.append(title);
         const collection = group.collection || { id: "pdf", profile: "pdf", label: "PDF records" };
         const mediaURL = "/original?" + new URLSearchParams({ id: hit._id || hit.id, collection: collection.id });
-        const audioProfile = collection.profile === "transcription";
+        const captions = collection.profile === "captions", audioProfile = collection.profile === "transcription";
         const kind = document.createElement("small");
         kind.textContent = collection.label;
         card.append(kind, document.createElement("br"));
@@ -395,7 +395,7 @@ async function searchPage(submitted, page) {
           link.href += "#page=" + source.metadata.page_number;
           link.textContent += " · page " + source.metadata.page_number;
         }
-        if (collection.profile === "pdf" && page) {
+        if ((collection.profile === "pdf" || captions) && page) {
           page += Math.max(1, source.metadata?.page_start || 1) - 1;
           link.href += "#page=" + page;
           link.textContent += " · page " + page;
@@ -430,7 +430,7 @@ async function searchPage(submitted, page) {
               card.append(seek);
             }
           }
-          if (collection.profile === "pdf") pageReview(card, {...pageEvidence(match), reviewsEnabled: collection.reviews}, mediaURL,
+          if (collection.profile === "pdf" || captions) pageReview(card, {...pageEvidence(match), generated:captions, reviewsEnabled: !captions && collection.reviews}, mediaURL,
             Math.max(1, source.metadata?.page_start || 1) - 1, text, source.version);
           card.append(p);
         }
