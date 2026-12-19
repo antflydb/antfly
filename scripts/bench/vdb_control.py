@@ -80,6 +80,11 @@ def key(receipt):
     )
     return {
         **{k: receipt[k] for k in MATCH},
+        **(
+            {"posting_probe": receipt["posting_lifecycle"]["probe_sha256"]}
+            if "posting_lifecycle" in receipt
+            else {}
+        ),
         "initial_rows": receipt["initial_rows"],
         "seed_sha256": receipt["seed_sha256"],
         "cap": cap,

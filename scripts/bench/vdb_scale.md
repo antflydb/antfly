@@ -9061,3 +9061,54 @@ Retain the same durability, ordered ranking, visibility, recovery and
 isolation requirements across tiers. The driver keeps the existing
 latency thresholds in every report. A faster tier cannot erase a
 failure at another tier.
+
+### Observe consolidation independently of searchable progress
+
+For the Linux 1M + 250K seeded comparison, add `--posting-lifecycle` to
+**both** runs with the same binary, prefix oracle, asynchronous witness,
+read cap and `--recovery-audit vectors`. Use the shipping arm as control.
+Run this command on the two completed directories.
+
+```sh
+python3 vdb_lifecycle_report.py shipping broad_plan
+```
+
+Compare `broad_plan` with `adaptive_checkpoint` in separate matched pairs.
+The adaptive arm estimates full rewrite time from retained bytes and
+observed full-build throughput. It estimates delta time from WAL bytes
+and observed delta service time. Samples include reader preparation and
+exclude deliberate yields. The estimate is a heuristic, with one quarter
+extra delta cost per patch layer capped at double, and a 10% margin
+increased to 25% under recent query or rewrite activity. Explicit,
+capacity and required compactions retain their existing policies.
+A recent full publication can coalesce a growing WAL only within the
+existing deadline and headroom fences. Queued searches veto optional
+broad rewrites. Planned hints use at most 8 MiB per window when idle,
+4 MiB during writes, 1 MiB during the read quiet period and zero during
+active queries or queued reads. The planner reuses the shared try-lock.
+
+Use `adaptive_isolated` to add storage admission and scan rotation,
+then `adaptive_protected` to additionally test the existing 256 MiB
+hot posting setting. The normal cold sequential output policy stays
+in place. No new policy is enabled by default.
+
+The driver samples file allocation by inode at progress observations.
+Peaks are lower bounds. Linked bytes include both tables. Posting bytes
+include all posting directories. An unlinked mapping prevents a retirement
+claim even when it has no open descriptor. File sampling itself costs
+metadata I/O, so do not mix these runs with previous controls.
+
+After the normal timed schedule and witness, the probe repeats eight
+fixed top-100 queries in order. It compares ordered IDs, samples both
+sides of each wave, and waits five seconds between waves. Pending windows
+may include idle time. Transition windows bracket a frontier or layout
+change. Neither proves that a worker occupied the entire window. The
+probe checks coverage, a single matching segment, zero overlay and row
+debt, and no observed deleted mappings or open deleted bytes. It requires
+an initial stable observation followed by four matching repeats. Times
+are observation bounds from probe start. Coverage already present at
+the first observation may have been achieved earlier. A 300-second
+deadline checked between waves leaves final storage and retirement
+unreported. The normal restart and vector audit still run. Report
+recovery and retirement separately. The probe cannot prove that every
+reader lease has been released or that the filesystem freed every extent.

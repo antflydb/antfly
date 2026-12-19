@@ -338,3 +338,78 @@ test "checkpoint patch window replay accounts for every byte and final seal" {
     // Sensitivity control: neither policy can rescue an overloaded device.
     inline for (.{ false, true }) |enabled| try std.testing.expectError(error.PostingWalTooLarge, BurstModel.run(enabled, 140));
 }
+
+// One owner-local estimate per layout. Timings include reader staging and
+// storage stalls, excluding deliberate foreground yields. Never estimate
+// durability, replay coverage or admission headroom from these averages.
+pub const Adaptive = struct {
+    const Sample = struct {
+        wal: u64,
+        output: u64,
+        active: u64,
+
+        fn blend(old: u64, new: u64) u64 {
+            return @intCast((@as(u128, old) * 3 + new + 2) / 4);
+        }
+        fn update(slot: *?Sample, next: Sample) void {
+            const old = slot.* orelse {
+                slot.* = next;
+                return;
+            };
+            slot.* = .{ .wal = blend(old.wal, next.wal), .output = blend(old.output, next.output), .active = blend(old.active, next.active) };
+        }
+    };
+    full: ?Sample = null,
+    delta: ?Sample = null,
+    last_full: bool = false,
+
+    pub fn published(self: *@This(), full: bool, wal: u64, output: u64, active: u64) void {
+        self.last_full = full;
+        if (wal < limit_bytes or output == 0 or active == 0) return;
+        Sample.update(if (full) &self.full else &self.delta, .{ .wal = wal, .output = output, .active = active });
+    }
+
+    pub const Choice = enum { queued, busy, accumulate, bootstrap, cheaper, delta };
+    pub fn choose(self: *const @This(), bytes: u64, wal: u64, depth: usize, pressure: @import("posting_checkpoint_pause.zig").Pressure) Choice {
+        // This only substitutes a full rewrite for an already safe delta.
+        // Mandatory compaction, WAL admission and repair stay with the owner.
+        if (pressure == .read_queue) return .queued;
+        if (pressure == .query and depth == 0) return .busy;
+        if (self.last_full and depth == 0 and wal < full_bytes) return .accumulate;
+        const f = self.full orelse return .bootstrap;
+        const d = self.delta orelse return .bootstrap;
+        // Estimate sequential duration from the retained footprint. Delta
+        // work scales with the captured suffix. Charge an extra quarter of
+        // delta work per existing patch layer, up to one extra pass.
+        const full_ns = @as(u128, f.active) * @max(bytes, f.output) / f.output;
+        const delta_ns = @as(u128, d.active) * wal / d.wal;
+        const chained = delta_ns +| (delta_ns / 4 * @min(depth, 4));
+        // Demand a margin after a rewrite and while interactive work is live.
+        const margin = if (self.last_full or pressure == .query or pressure == .query_quiet) full_ns / 4 else full_ns / 10;
+        return if (full_ns +| margin < chained) .cheaper else .delta;
+    }
+
+    pub fn hintLimit(pressure: @import("posting_checkpoint_pause.zig").Pressure) usize {
+        return switch (pressure) {
+            .idle => 8 * 1024 * 1024,
+            .write => 4 * 1024 * 1024,
+            .query_quiet => 1024 * 1024,
+            .query, .read_queue => 0,
+        };
+    }
+};
+
+test "checkpoint patch window adaptive selection protects foreground and accounts for chain costs" {
+    var a: Adaptive = .{};
+    try std.testing.expectEqual(Adaptive.Choice.bootstrap, a.choose(full_bytes, limit_bytes, 0, .idle));
+    a.published(true, limit_bytes, full_bytes, 100);
+    try std.testing.expectEqual(Adaptive.Choice.accumulate, a.choose(full_bytes, limit_bytes, 0, .idle));
+    a.published(false, limit_bytes, limit_bytes, 95);
+    try std.testing.expectEqual(Adaptive.Choice.delta, a.choose(full_bytes, limit_bytes, 0, .idle));
+    try std.testing.expectEqual(Adaptive.Choice.cheaper, a.choose(full_bytes, limit_bytes, 2, .idle));
+    try std.testing.expectEqual(Adaptive.Choice.delta, a.choose(full_bytes * 3, limit_bytes, 2, .idle));
+    try std.testing.expectEqual(Adaptive.Choice.busy, a.choose(full_bytes, full_bytes, 0, .query));
+    try std.testing.expectEqual(Adaptive.Choice.queued, a.choose(full_bytes, full_bytes, 3, .read_queue));
+    try std.testing.expectEqual(0, Adaptive.hintLimit(.query));
+    try std.testing.expect(Adaptive.hintLimit(.idle) > Adaptive.hintLimit(.query_quiet));
+}
