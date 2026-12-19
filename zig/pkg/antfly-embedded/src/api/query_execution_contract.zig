@@ -3518,7 +3518,7 @@ pub fn encodeQueryRequestWithOptions(
             try appendJsonFieldString(alloc, &out, &inner, "minimum_revision_token", token);
         } else if (req.minimum_revision) |minimum| {
             try appendJsonFieldU64(alloc, &out, &inner, "minimum_revision", minimum);
-        } else if (req.minimum_shard_revisions.len != 0) return error.InvalidQueryRequest;
+        } else if (req.hasDistributedFloor()) return error.InvalidQueryRequest;
         try out.append(alloc, '}');
     }
     if (req.response_live_read) try appendJsonFieldBool(alloc, &out, &first, "_response_live_read", true);

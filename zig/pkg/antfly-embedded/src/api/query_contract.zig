@@ -688,6 +688,7 @@ pub const QueryResponseMeta = struct {
     resolved_indexes: ?[]const []const u8 = null,
     revision_table_id: u64 = 0,
     // Profile diagnostics only. The revision token remains the client freshness bound.
+    statement_lineage: ?[16]u8 = null,
     statement_read_time: ?u128 = null,
     revision_domain: ?[16]u8 = null,
     shard_reads: []const ShardRead = &.{},
@@ -3703,6 +3704,8 @@ test "api query contract published consistency reports independent shard revisio
     }
     // Only a profiled response exposes the selected logical instant.
     // It can exceed JSON numeric precision and every local sequence.
+    meta.statement_lineage = @as([16]u8, @splat(4));
+
     meta.statement_read_time = (@as(u128, 1) << 96) + 37;
     for ([_]bool{ false, true }) |profile| {
         var response = try encodeQueryResponses(a, "docs", .{ .profile = profile, .index_name = "notes" }, meta, result);
@@ -3710,10 +3713,26 @@ test "api query contract published consistency reports independent shard revisio
         var body = try std.json.parseFromSlice(std.json.Value, a, response.json, .{});
         defer body.deinit();
         const entry = body.value.object.get("responses").?.array.items[0].object;
+        const issued = entry.get("revision_token").?.string;
+        try std.testing.expect(std.mem.startsWith(u8, issued, "rev3_"));
+        var resumed: db_mod.types.SearchRequest = .{ .read_mode = .at_least };
+        try std.testing.expectError(error.InvalidQueryRequest, Revision.decode(a, "other", issued, &resumed));
+        try Revision.decode(a, "docs", issued, &resumed);
+        try std.testing.expectEqual(meta.statement_read_time.?, resumed.minimum_statement.?.instant);
+        try std.testing.expectEqual(meta.statement_lineage.?, resumed.minimum_statement.?.lineage);
+        var accepted = try encodeQueryResponses(a, "docs", resumed, meta, result);
+        accepted.deinit(a);
+        resumed.minimum_statement.?.instant += 1;
+        try std.testing.expectError(error.IndexRebuilding, encodeQueryResponses(a, "docs", resumed, meta, result));
+        resumed.minimum_statement.?.lineage[0] ^= 1;
+        try std.testing.expectError(error.InvalidQueryRequest, encodeQueryResponses(a, "docs", resumed, meta, result));
+
         if (profile) {
             try std.testing.expectEqualStrings("79228162514264337593543950373", entry.get("profile").?.object.get("statement_read_time").?.string);
         } else try std.testing.expect(std.mem.indexOf(u8, response.json, "statement_read_time") == null);
     }
+    meta.statement_lineage = null;
+
     meta.statement_read_time = null;
     try std.testing.expectError(error.UnsupportedQueryRequest, encodeQueryResponses(a, "docs", .{ .read_mode = .at_least, .minimum_revision = 8 }, meta, result));
     meta.revision_domain = @as([16]u8, @splat(7));
@@ -5145,9 +5164,28 @@ test "api query contract response timing includes coordinator planning" {
 // Always acquire an authorized, independently proven statement before applying bounds.
 const Revision = struct {
     const legacy = "rev1_";
+    const logical = "rev3_";
     const scoped = "rev2_";
     const max_groups = 4096;
     const Hash = std.crypto.hash.Blake3;
+
+    fn encodeStatement(a: std.mem.Allocator, table: []const u8, floor: db_mod.types.StatementMinimum) ![]const u8 {
+        if (floor.table_id == 0 or floor.instant == 0 or std.mem.allEqual(u8, &floor.lineage, 0)) return error.InvalidQueryRequest;
+        var bytes: [64]u8 = undefined;
+        var digest: [32]u8 = undefined;
+        Hash.hash(table, &digest, .{});
+        bytes[0..8].* = digest[0..8].*;
+        std.mem.writeInt(u64, bytes[8..16], floor.table_id, .big);
+        bytes[16..32].* = floor.lineage;
+        std.mem.writeInt(u128, bytes[32..48], floor.instant, .big);
+        checksum(bytes[0..48], logical, &digest);
+        bytes[48..64].* = digest[0..16].*;
+        const enc = std.base64.url_safe_no_pad.Encoder;
+        const out = try a.alloc(u8, logical.len + enc.calcSize(bytes.len));
+        @memcpy(out[0..logical.len], logical);
+        _ = enc.encode(out[logical.len..], &bytes);
+        return out;
+    }
 
     fn encode(a: std.mem.Allocator, table: []const u8, table_id: u64, domain: ?[16]u8, scalar: ?u64, reads: []const QueryResponseMeta.ShardRead) !?[]const u8 {
         if (reads.len == 0 and scalar == null) return null;
@@ -5172,7 +5210,7 @@ const Revision = struct {
             std.mem.writeInt(u64, pair[0..8], read.group_id, .big);
             std.mem.writeInt(u64, pair[8..16], read.read_revision, .big);
         }
-        checksum(bytes[0 .. bytes.len - 16], domain != null, &digest);
+        checksum(bytes[0 .. bytes.len - 16], prefix, &digest);
         @memcpy(bytes[bytes.len - 16 ..], digest[0..16]);
         const enc = std.base64.url_safe_no_pad.Encoder;
         const out = try a.alloc(u8, prefix.len + enc.calcSize(bytes.len));
@@ -5181,33 +5219,41 @@ const Revision = struct {
         return out;
     }
 
-    fn checksum(bytes: []const u8, bound: bool, out: *[32]u8) void {
+    fn checksum(bytes: []const u8, prefix: []const u8, out: *[32]u8) void {
         var h = Hash.init(.{});
-        if (bound) h.update(scoped);
+        if (!std.mem.eql(u8, prefix, legacy)) h.update(prefix);
         h.update(bytes);
         h.final(out);
     }
 
     fn decode(a: std.mem.Allocator, table: ?[]const u8, token: []const u8, req: *db_mod.types.SearchRequest) !void {
-        const bound_token = std.mem.startsWith(u8, token, scoped);
-        const prefix = if (bound_token) scoped else legacy;
+        const timeline = std.mem.startsWith(u8, token, logical);
+        const bound_token = timeline or std.mem.startsWith(u8, token, scoped);
+        const prefix = if (timeline) logical else if (bound_token) scoped else legacy;
         const header: usize = if (bound_token) 32 else 16;
         if (!std.mem.startsWith(u8, token, prefix) or token.len > 90000) return error.InvalidQueryRequest;
         const dec = std.base64.url_safe_no_pad.Decoder;
         const payload = token[prefix.len..];
         const size = dec.calcSizeForSlice(payload) catch return error.InvalidQueryRequest;
+        if (timeline and size != 64) return error.InvalidQueryRequest;
         if (size < header + 32 or size % 16 != 0 or size > header + 16 + max_groups * 16) return error.InvalidQueryRequest;
         const bytes = try a.alloc(u8, size);
         defer a.free(bytes);
         dec.decode(bytes, payload) catch return error.InvalidQueryRequest;
         var digest: [32]u8 = undefined;
-        checksum(bytes[0 .. size - 16], bound_token, &digest);
+        checksum(bytes[0 .. size - 16], prefix, &digest);
         if (!std.mem.eql(u8, bytes[size - 16 ..], digest[0..16])) return error.InvalidQueryRequest;
         if (table) |name| {
             Hash.hash(name, &digest, .{});
             if (!std.mem.eql(u8, bytes[0..8], digest[0..8])) return error.InvalidQueryRequest;
         }
         const table_id = std.mem.readInt(u64, bytes[8..16], .big);
+        if (timeline) {
+            const instant = std.mem.readInt(u128, bytes[32..48], .big);
+            if (table_id == 0 or instant == 0 or std.mem.allEqual(u8, bytes[16..32], 0)) return error.InvalidQueryRequest;
+            req.minimum_statement = .{ .table_id = table_id, .lineage = bytes[16..32].*, .instant = instant };
+            return;
+        }
         if (size == header + 32 and std.mem.readInt(u64, bytes[header..][0..8], .big) == 0) {
             if (table_id != 0) return error.InvalidQueryRequest;
             req.minimum_revision_domain = if (bound_token) bytes[16..32].* else null;
@@ -5234,8 +5280,13 @@ fn observedShardReads(a: std.mem.Allocator, req: db_mod.types.SearchRequest, met
     if (meta.shard_reads.len == 0) return null;
     const mode = req.read_mode orelse .published;
     const bounds = req.minimum_shard_revisions;
-    if (mode == .snapshot or req.minimum_revision != null or (mode == .at_least) != (bounds.len != 0))
+    if (mode == .snapshot or req.minimum_revision != null or (mode == .at_least) != req.hasDistributedFloor())
         return error.UnsupportedQueryRequest;
+    if (req.minimum_statement) |floor| {
+        if (bounds.len != 0 or floor.table_id != meta.revision_table_id or
+            !std.meta.eql(floor.lineage, meta.statement_lineage orelse return error.InvalidQueryRequest)) return error.InvalidQueryRequest;
+        if ((meta.statement_read_time orelse return error.InvalidQueryRequest) < floor.instant) return error.IndexRebuilding;
+    }
     if (bounds.len != 0 and bounds.len != meta.shard_reads.len) return error.InvalidQueryRequest;
     for (bounds) |bound| {
         if (bound.table_id != meta.revision_table_id or !std.meta.eql(bound.revision_domain, meta.revision_domain))
@@ -5266,7 +5317,7 @@ fn observedShardReads(a: std.mem.Allocator, req: db_mod.types.SearchRequest, met
 }
 
 fn observedRead(a: std.mem.Allocator, req: db_mod.types.SearchRequest, result: db_mod.types.SearchResult) !?metadata_openapi.SearchReadObservation {
-    if (req.minimum_shard_revisions.len != 0) return error.UnsupportedQueryRequest;
+    if (req.hasDistributedFloor()) return error.UnsupportedQueryRequest;
     const mode = req.read_mode orelse if (result.read_revision != null) db_mod.types.ReadMode.published else return null;
     // A continuation already carries its authenticated snapshot proof.
     if (mode == .snapshot) return null;
@@ -5382,6 +5433,11 @@ pub fn encodeValidatedQueryResponses(
             .remote_snapshot = meta.remote_snapshot orelse if (req.native_query_cut != null) req.remote_snapshot else null,
             .live_read = if (req.response_live_read) true else null,
             .revision_token = if (meta.shard_reads.len != 0) vector_token: {
+                if (meta.statement_lineage) |lineage| break :vector_token try Revision.encodeStatement(arena, table_name, .{
+                    .table_id = meta.revision_table_id,
+                    .lineage = lineage,
+                    .instant = meta.statement_read_time orelse return error.InvalidQueryRequest,
+                });
                 const domain = meta.revision_domain orelse break :vector_token null;
                 break :vector_token try Revision.encode(arena, table_name, meta.revision_table_id, domain, null, meta.shard_reads);
             } else if (result.read_domain) |domain|

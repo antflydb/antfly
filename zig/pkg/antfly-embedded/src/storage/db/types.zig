@@ -2561,6 +2561,13 @@ pub const QueryReadiness = struct {
 
 pub const ReadMode = enum { published, at_least, snapshot };
 
+/// Replica-independent floor issued only for an authoritative table timeline.
+pub const StatementMinimum = struct {
+    table_id: u64,
+    lineage: [16]u8,
+    instant: u128,
+};
+
 /// Per-group lower bounds, sorted once at admission. The caller does
 /// not certify a cut. Only the storage cohort can establish one.
 pub const ShardMinimum = struct {
@@ -2593,6 +2600,10 @@ pub const SearchRequest = struct {
     pub fn validateScalarDomain(self: *const SearchRequest, domain: ?[16]u8) !void {
         if (self.minimum_revision_token == null or self.minimum_revision == null) return;
         if (domain == null or !std.meta.eql(self.minimum_revision_domain, domain)) return error.InvalidQueryRequest;
+    }
+
+    pub fn hasDistributedFloor(self: *const SearchRequest) bool {
+        return self.minimum_statement != null or self.minimum_shard_revisions.len != 0;
     }
 
     pub fn usesInferenceBinding(self: @This()) bool {
@@ -2672,6 +2683,7 @@ pub const SearchRequest = struct {
     minimum_revision: ?u64 = null,
     minimum_revision_token: ?[]const u8 = null,
     minimum_revision_domain: ?[16]u8 = null,
+    minimum_statement: ?StatementMinimum = null,
     minimum_shard_revisions: []const ShardMinimum = &.{},
     response_live_read: bool = false,
     /// A peer with the v0.3.0 strict query decoder requires the original reply shape.
@@ -2913,6 +2925,7 @@ const hierarchy_children_supported_internal_fields = [_][]const u8{
     "minimum_revision",
     "minimum_revision_token",
     "minimum_revision_domain",
+    "minimum_statement",
     "minimum_shard_revisions",
     "omit_resolved_indexes",
     "prepared_read_table_id",

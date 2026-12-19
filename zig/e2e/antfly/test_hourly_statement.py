@@ -462,6 +462,17 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         }
         confirm_batch(api, name, outliers, indexed=False)
 
+    # Idle closes may advance logical time without changing any rows.
+    # Keep tokens opaque and compare every physical revision separately.
+    issued_times = {}
+
+    def same_versions(current, previous):
+        if not qualified:
+            return current == previous
+        return {k: v for k, v in current.items() if k != "token"} == {
+            k: v for k, v in previous.items() if k != "token"
+        }
+
     def read(
         session,
         keys="h",
@@ -586,8 +597,17 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                     or not 0 < int(instant) < 2**128 - 1
                 ):
                     errors.append("missing_logical_read_time")
-                elif observed_times is not None:
-                    observed_times.append(int(instant))
+                else:
+                    token = result["revision_token"]
+                    assert token.startswith("rev3_")
+                    if minimum is not None:
+                        assert int(instant) >= issued_times[minimum["token"]]
+                    if proof is not None:
+                        assert issued_times.setdefault(token, int(instant)) == int(
+                            instant
+                        )
+                    if observed_times is not None:
+                        observed_times.append(int(instant))
             # An exact answer on quiet data can hide a route that skipped
             # statement acquisition. Require one owner proof per shard.
             if proof is not None:
@@ -698,7 +718,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             )
             == indexed
         )
-        assert offset_proof == accelerated
+        assert same_versions(offset_proof, accelerated)
         exact = read(
             api.s,
             restrict=True,
@@ -708,7 +728,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             offset=1,
         )
         assert successful(exact), exact
-        assert len(scanned) == shards + 1 and scanned == accelerated
+        assert len(scanned) == shards + 1 and same_versions(scanned, accelerated)
         if mode == "empty_ranges":
             unbounded = read(api.s, restrict=False)
             assert successful(unbounded), unbounded
@@ -905,7 +925,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         exact = read(
             api.s, restrict=True, compound=True, minimum=final_cut, proof=exact_cut
         )
-        assert successful(exact) and exact_cut == final_cut, (
+        assert successful(exact) and same_versions(exact_cut, final_cut), (
             exact,
             final_cut,
             exact_cut,
@@ -939,7 +959,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         # A freshness floor is independent of the lifetime of those handles.
         # This isolated fixture owns metadata. A legacy unbound token could
         # also round-trip after restart, without exercising lineage checks.
-        assert final_cut["token"].startswith("rev2_")
+        assert final_cut["token"].startswith("rev3_" if qualified else "rev2_")
         api.restart_server()
         for compound in (False, True):
             reopened = {}
@@ -951,7 +971,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                 minimum=final_cut,
             )
             assert successful(outcome), outcome
-            assert reopened == final_cut, (reopened, final_cut)
+            assert same_versions(reopened, final_cut), (reopened, final_cut)
 
     if qualified and os.getenv("ANTFLY_HOURLY_RETIREMENT") == "1":
         assert mode in {
@@ -1048,7 +1068,11 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         exact = read(
             api.s, restrict=True, compound=True, minimum=recovered, proof=scanned
         )
-        assert successful(exact) and scanned == recovered, (exact, scanned, recovered)
+        assert successful(exact) and same_versions(scanned, recovered), (
+            exact,
+            scanned,
+            recovered,
+        )
         print(f"hourly crash after {crash} recovered without resubmission")
 
     if qualified and mode == "restart_indexed":
@@ -1094,4 +1118,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             minimum=fresh_cut,
             proof=scanned_cut,
         )
-        assert successful(scan) and scanned_cut == fresh_cut, (scan, scanned_cut)
+        assert successful(scan) and same_versions(scanned_cut, fresh_cut), (
+            scan,
+            scanned_cut,
+        )

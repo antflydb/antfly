@@ -551,6 +551,7 @@ pub const Options = struct {
     replay_budget: ?RoutingBudget = null,
     /// Validated by the route owner and ordered exactly like participants.
     minimums: []const u64 = &.{},
+    floor_time: ?u128 = null,
     floor_domain: ?[16]u8 = null,
     /// Supplied by the pinned table definition, independently of owner
     /// replies. A replacement set cannot elect its own history.
@@ -918,6 +919,7 @@ fn commonInstant(alloc: std.mem.Allocator, readers: anytype, opts: Options) !?vi
 }
 
 fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), opts: Options) !Cohort(Pin) {
+    if (opts.floor_time != null and (opts.required_lineage == null or opts.minimums.len != 0)) return error.InvalidQueryRequest;
     if (opts.minimums.len != 0 and opts.minimums.len != participants.len) return error.InvalidQueryRequest;
     const readers = try alloc.alloc(Reader(Pin), participants.len);
     errdefer alloc.free(readers);
@@ -999,6 +1001,10 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
         if (selected == null and opts.required_lineage != null and opts.replay_budget != null)
             selected = try alignWindows(Pin, alloc, participants, readers, opts);
         try opts.check();
+        if (opts.floor_time) |floor| {
+            const instant = selected orelse return error.StatementFloorPending;
+            if (@backingInt(instant) < floor) return error.StatementFloorPending;
+        }
         return .{ .alloc = alloc, .readers = readers, .revision_domain = domain, .catalog_timeline = opts.required_lineage != null, .read_time = selected orelse return error.IndexRebuilding };
     }
 
@@ -1474,6 +1480,19 @@ test "retained read client search cohort selects a cold logical cut across unrel
     state = .{ .independent = true, .windows = original };
     var prior = try acquire(Fixture.Pin, a, &parts, opts);
     opts.floor_domain = prior.revision_domain;
+    const observed = @backingInt(prior.read_time.?);
+    prior.deinit();
+    state = .{ .independent = true, .windows = original };
+
+    opts.floor_time = observed + 1;
+    try std.testing.expectError(error.StatementFloorPending, acquire(Fixture.Pin, a, &parts, opts));
+    try std.testing.expectEqual(0, state.pinned);
+    try std.testing.expectEqual(0, state.held);
+    state = .{ .independent = true, .windows = original };
+
+    opts.floor_time = observed;
+    prior = try acquire(Fixture.Pin, a, &parts, opts);
+    opts.floor_time = null;
     opts.required_lineage = null;
     opts.frontier = null;
     prior.deinit();

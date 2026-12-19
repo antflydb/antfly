@@ -365,7 +365,7 @@ const WalObservation = struct {
     }
 
     fn check(observation: ?WalObservation, req: types.SearchRequest) !void {
-        if (req.minimum_shard_revisions.len != 0) return error.InvalidQueryRequest;
+        if (req.hasDistributedFloor()) return error.InvalidQueryRequest;
         const minimum = req.minimum_revision orelse return;
         const current = observation orelse return error.UnsupportedQueryRequest;
         try req.validateScalarDomain(current.domain);

@@ -1,0 +1,185 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Run the activated histogram through a real Raft owner replacement."""
+
+import os
+import re
+import time
+
+import pytest
+import requests
+import test_backup_restore as backup
+from test_hourly_statement import histogram_errors
+
+replicated_cluster = backup.three_by_three_backup_cluster
+
+
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
+    reason="requires the opt-in timeline qualification binary",
+)
+def test_hourly_owner_replacement(replicated_cluster):
+    cluster = replicated_cluster
+    name = os.environ["ANTFLY_HOURLY_TIMELINE_TABLE"]
+    assert re.fullmatch(r"hourly_[a-z0-9_]+", name)
+    assert cluster.host == "127.0.0.1"
+    field = {"type": "string", "x-antfly-field": {"type": "date", "sortable": True}}
+    config = {
+        "num_shards": 3,
+        "schema": {
+            "default_type": "trip",
+            "document_schemas": {
+                "trip": {"schema": {"type": "object", "properties": {"at": field}}}
+            },
+        },
+        "indexes": {
+            "counts": {
+                "type": "algebraic",
+                "derive_from_schema": True,
+                "aggregates": [
+                    {"name": "h", "op": "count", "time": "at", "bucket": "hour"}
+                ],
+            }
+        },
+    }
+    table = f"/tables/{name}"
+    query = {
+        "limit": 0,
+        "count": True,
+        "profile": True,
+        "aggregations": {
+            "h": {
+                "type": "date_histogram",
+                "field": "at",
+                "calendar_interval": "hour",
+                "min_doc_count": 1,
+            }
+        },
+        "query": {
+            "bool": {
+                "filter": [
+                    {
+                        "field": "at",
+                        "start": "2026-12-01T00:00:00Z",
+                        "end": "2026-12-02T00:00:00Z",
+                        "inclusive_start": True,
+                        "inclusive_end": False,
+                    }
+                ]
+            }
+        },
+    }
+    with requests.Session() as s:
+        s.headers["Connection"] = "close"
+        backup._create_cluster_table_when_admitted(cluster, s, name, config)
+        deadline = time.monotonic() + 90
+        while not (topology := cluster.fully_replicated_topology(name)):
+            assert time.monotonic() < deadline, "replication did not converge"
+            time.sleep(0.5)
+        _, groups = topology
+        print("hourly replicated", flush=True)
+        urls = [u + table for u in cluster.data_api_urls]
+        deadline = time.monotonic() + 90
+        while True:
+            response = s.post(urls[0] + "/query", json=query, timeout=10)
+            payload = response.json() if response.ok else {}
+            result = payload.get("responses", [payload])[0]
+            if result.get("profile", {}).get("statement_read_time"):
+                break
+            assert time.monotonic() < deadline, (
+                "activation",
+                response.status_code,
+                result.get("status"),
+            )
+            time.sleep(0.5)
+        print("hourly activated", flush=True)
+        keys = ["a", "m", "z", "愛", "\x07", "ѐ"]
+
+        def write(node, hour):
+            docs = {key: {"at": hour} for key in keys}
+            reply = s.post(
+                urls[node] + "/batch",
+                json={"inserts": docs, "sync_level": "full_index"},
+                timeout=60,
+            )
+            assert reply.ok, (reply.status_code, reply.text[:256])
+            assert not reply.json().get("failed")
+
+        issued = {}
+
+        def verify(node, hour, floor=None):
+            payload = dict(query)
+            if floor:
+                payload["consistency"] = {
+                    "mode": "at_least",
+                    "minimum_revision_token": floor,
+                }
+            r = s.post(urls[node] + "/query", json=payload, timeout=30)
+            assert r.ok, (r.status_code, r.text[:256])
+            body = r.json()
+            result = body.get("responses", [body])[0]
+            assert result["status"] == 200
+            instant = int(result["profile"]["statement_read_time"])
+            assert instant > 0
+            token = result["revision_token"]
+            assert token.startswith("rev3_")
+            if floor:
+                assert instant >= issued[floor]
+            assert issued.setdefault(token, instant) == instant
+            assert {int(item["group_id"]) for item in result["shard_reads"]} == groups
+            assert not list(
+                histogram_errors(
+                    "h", result["aggregations"]["h"]["buckets"], {hour: len(keys)}
+                )
+            )
+            return token
+
+        first = "2026-12-01T08:00:00Z"
+        second = "2026-12-01T09:00:00Z"
+        write(0, first)
+        floor = verify(1, first)
+        group = min(groups)
+        old = int(cluster.wait_for_group_leader(group)["leader_store_id"])
+        assert old in (4, 5, 6)
+        victim = old - 4
+        proc = cluster.data_procs[victim]
+        proc.kill()
+        proc.wait(timeout=10)
+        try:
+            until = time.monotonic() + 60
+            while True:
+                leader = cluster.metadata_leader_id_once(request_timeout_s=1)
+                if leader:
+                    snap = cluster.metadata_snapshot(leader - 1)
+                    # The failed store can lead multiple ranges. Wait for
+                    # election on each, without retrying any query or write.
+                    elected = {
+                        int(row["group_id"])
+                        for row in snap["merged_group_statuses"]
+                        if row["leader_known"]
+                        and int(row["leader_store_id"]) in {4, 5, 6} - {old}
+                    }
+                    if groups <= elected:
+                        break
+                assert time.monotonic() < until, "no replacement leader"
+                time.sleep(0.25)
+            survivor = verify((victim + 1) % 3, first, floor)
+            write((victim + 1) % 3, second)
+            updated = verify((victim + 2) % 3, second, survivor)
+            assert issued[updated] > issued[survivor]
+        finally:
+            cluster.restart_crashed_node(metadata=False, index=victim)
+        verify(victim, second, updated)

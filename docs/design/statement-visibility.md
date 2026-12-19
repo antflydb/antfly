@@ -133,6 +133,26 @@ No apply lock spans execution. A slow reader can delay reclamation.
   A revision token owns no storage. Snapshot reuse checks expiry, scope,
   current permissions and retention budget. Recheck revocation before output.
 
+### Revision floors across owner replacement
+
+An activated statement issues an opaque minimum revision containing the
+table identity, the Raft descriptor's timeline lineage and the selected
+128-bit logical instant. The encoding checksum detects damage. It grants
+no authority. Admission derives the required lineage independently from
+the pinned metadata incarnation and table descriptor, then validates
+every owner against it. A reader must reach the requested instant on
+the common interval or release the entire cohort before bounded waiting.
+Delivery checks the selected instant and lineage again.
+
+Replica-local sequence domains remain useful for diagnostics and older
+physical tokens. Never translate a local counter to another replica's
+counter. A new leader on the same timeline can honor a logical floor
+even when its storage identity differs. A restored or recreated history
+must reject a foreign lineage. Idle closes may advance the logical floor
+without changing any row. Clients must not compare token bytes for data
+equality. No reader or coordinator history is retained by this token.
+
+
 Lite retains a checkpoint and redo boundary. LSM retains mutable visibility,
 memtables and runs. Lake retains manifest, objects and WAL boundary. Text
 and vector readers retain compatible immutable segments, graphs and masks.

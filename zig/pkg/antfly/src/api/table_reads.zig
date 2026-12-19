@@ -3737,7 +3737,7 @@ pub const ProvisionedTableReadSource = struct {
     // Reacquire the whole vector only during admission. Each attempt
     // has unwound all fences, prepared tokens and readers before waiting.
     // Never retry scoring, projection or delivery.
-    fn acquireStatement(self: *ProvisionedTableReadSource, comptime local: bool, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, req: db_mod.types.SearchRequest, minimum: []const db_mod.types.ShardMinimum, consistency: raft_mod.ReadConsistency) !(if (local) LocalRankedCohort else @import("search_cohort.zig").Cohort(RoutedRankedPin)) {
+    fn acquireStatement(self: *ProvisionedTableReadSource, comptime local: bool, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, req: db_mod.types.SearchRequest, minimum: []const db_mod.types.ShardMinimum, logical_floor: ?db_mod.types.StatementMinimum, consistency: raft_mod.ReadConsistency) !(if (local) LocalRankedCohort else @import("search_cohort.zig").Cohort(RoutedRankedPin)) {
         const deadline = @min(req.execution_deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
         const budget = self.catalog.budget(self.catalog.deadlineFrom(.{ .deadline_ns = deadline }));
         if (req.prepared_read_table_id != 0 and req.prepared_read_table_id != prepared.table_id)
@@ -3746,6 +3746,12 @@ pub const ProvisionedTableReadSource = struct {
         // rejects duplicate group IDs before acquiring any owner fences.
         var floors: []u64 = &.{};
         defer a.free(floors);
+        defer prepared.statement_floor_time = null;
+        if (logical_floor) |floor| {
+            if (minimum.len != 0 or floor.table_id != prepared.table_id or
+                !std.meta.eql(floor.lineage, (try prepared.requiredLineage()) orelse return error.InvalidQueryRequest)) return error.InvalidQueryRequest;
+            prepared.statement_floor_time = floor.instant;
+        }
         defer prepared.statement_minimums = &.{};
         defer prepared.statement_floor_domain = null;
         if (minimum.len != 0) {
@@ -3930,7 +3936,7 @@ pub const ProvisionedTableReadSource = struct {
             }
             participant.* = state.participant();
         }
-        return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, .{ .capture_turn = prepared.capture_turn, .minimums = prepared.statement_minimums, .floor_domain = prepared.statement_floor_domain, .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .recovery = if (prepared.allow_recovery) self.catalog.statementRecovery() else null, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .required_lineage = try prepared.requiredLineage(), .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation });
+        return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, .{ .capture_turn = prepared.capture_turn, .minimums = prepared.statement_minimums, .floor_domain = prepared.statement_floor_domain, .floor_time = prepared.statement_floor_time, .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .recovery = if (prepared.allow_recovery) self.catalog.statementRecovery() else null, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .required_lineage = try prepared.requiredLineage(), .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation });
     }
 
     fn acquireLocalRankedCohort(
@@ -3993,6 +3999,7 @@ pub const ProvisionedTableReadSource = struct {
             .replay_budget = if (prepared.activity == null) prepared.replay_budget else null,
             .minimums = prepared.statement_minimums,
             .floor_domain = prepared.statement_floor_domain,
+            .floor_time = prepared.statement_floor_time,
             .capture_turn = prepared.capture_turn,
             .frontier = prepared.ranked_frontier,
             .metadata_group_id = prepared.metadata_group_id,
@@ -4023,6 +4030,7 @@ pub const ProvisionedTableReadSource = struct {
     const PreparedSpanRead = struct {
         statement_admission_ns: ?u64 = null,
         statement_minimums: []const u64 = &.{},
+        statement_floor_time: ?u128 = null,
         statement_floor_domain: ?[16]u8 = null,
         replay_budget: ?table_catalog.RoutingBudget = null,
         full_ranked_span: bool = false,
@@ -6052,7 +6060,7 @@ pub const ProvisionedTableReadSource = struct {
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !?query_api.QueryResponse {
         const local = origin.local_read_source orelse return null;
-        if ((!local.remote_statement_fences_safe and !local.standalone_statement_owner) or (span.group_ids.len < 2 and !local.remote_statement_fences_safe and req.minimum_shard_revisions.len == 0 and !statementRelations(req)) or
+        if ((!local.remote_statement_fences_safe and !local.standalone_statement_owner) or (span.group_ids.len < 2 and !local.remote_statement_fences_safe and !req.hasDistributedFloor() and !statementRelations(req)) or
             req.hierarchy_group_level == .unit or
             (req.hierarchy_grouped_matches and (req.order_by.len != 0 or req.field_projection_json.len != 0 or req.dense_queries.len != 0)) or
             (req.relation_aggregations_json.len != 0 and !statementRelations(req)) or
@@ -6087,7 +6095,7 @@ pub const ProvisionedTableReadSource = struct {
         const coordinator = if (comptime hosted) &adapter else origin;
         statementPhase(origin, start_ns, "acquire", 0);
         defer statementPhase(origin, start_ns, "released", 0);
-        var pins = try coordinator.acquireStatement(false, alloc, table, if (comptime hosted) &borrowed else span, shard, req.minimum_shard_revisions, consistency);
+        var pins = try coordinator.acquireStatement(false, alloc, table, if (comptime hosted) &borrowed else span, shard, req.minimum_shard_revisions, req.minimum_statement, consistency);
         statementPhase(origin, start_ns, "pinned", 0);
         defer pins.deinit();
         defer statementPhase(origin, start_ns, "release", 0);
@@ -6183,7 +6191,10 @@ pub const ProvisionedTableReadSource = struct {
         if (pins.readers.len == 0) return error.CatalogGenerationChanged;
         meta.revision_table_id = pins.readers[0].proof.table_id;
         meta.revision_domain = pins.revision_domain;
-        if (pins.catalog_timeline) meta.statement_read_time = @backingInt(pins.read_time orelse return error.IndexRebuilding);
+        if (pins.catalog_timeline) {
+            meta.statement_lineage = (pins.readers[0].proof.visibility_window orelse return error.IndexRebuilding).lineage;
+            meta.statement_read_time = @backingInt(pins.read_time orelse return error.IndexRebuilding);
+        }
         var handoff = Handoff{ .cohort = pins, .authority = handle, .request = &req };
         try checkQueryDeadline(req);
         meta.took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms));
@@ -6238,7 +6249,7 @@ pub const ProvisionedTableReadSource = struct {
         // A single routed owner still crosses the storage boundary. Use
         // the same proof and delivery validation as a multi-group read.
         const routed_statement = if (routed.local_read_source) |local_owner| local_owner.remote_statement_fences_safe else false;
-        if ((routed_statement or group_ids.len > 1 or req.minimum_shard_revisions.len != 0 or statementRelations(req)) and prepared.full_ranked_span) {
+        if ((routed_statement or group_ids.len > 1 or req.hasDistributedFloor() or statementRelations(req)) and prepared.full_ranked_span) {
             prepared.allow_recovery = permitsPublishedCut(req, consistency);
             prepared.ranked_frontier = publishedRankedFrontier(&routing_session, prepared.table_id, req, consistency);
             if (try executeOwnerRankedQuery(routed, alloc, table_name, &prepared, routing_session.tableRanges(prepared.table_id), prepared.ranked_frontier, req, consistency, start_ns, delivery)) |page| return page;
@@ -6247,7 +6258,7 @@ pub const ProvisionedTableReadSource = struct {
                     if (try rankedShardRequest(alloc, statementProjectionInput(req))) |shard| capture: {
                         statementPhase(self, start_ns, "acquire", 0);
                         defer statementPhase(self, start_ns, "released", 0);
-                        var ranked = routed.acquireStatement(true, alloc, table_name, &prepared, shard, req.minimum_shard_revisions, consistency) catch |err| switch (err) {
+                        var ranked = routed.acquireStatement(true, alloc, table_name, &prepared, shard, req.minimum_shard_revisions, req.minimum_statement, consistency) catch |err| switch (err) {
                             error.UnsupportedQueryRequest => break :capture,
                             else => return err,
                         };
@@ -6262,7 +6273,7 @@ pub const ProvisionedTableReadSource = struct {
                 }
             }
         }
-        if (req.minimum_shard_revisions.len != 0) return error.UnsupportedQueryRequest;
+        if (req.hasDistributedFloor()) return error.UnsupportedQueryRequest;
         if (group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !distributed_graph_retrievers.requiresCoordinatorFusion(group_ids.len, req)) {
             if ((control_only_storage_sources or routed.local_read_source != null) and delivery == null and !queryRequiresCoordinatorFinalization(req)) {
                 const local_source = try routed.groupLocalSourceForGroup(alloc, group_ids[0], table_name, .{ .deadline_ns = req.execution_deadline_ns }, req.cancellation);
@@ -9137,7 +9148,7 @@ pub const HostedProvisionedTableReadSource = struct {
         if (!isDocumentLookupBatch(req))
             try requireStatementRoute(alloc, req, &routing_session, table_name, &route_snapshot, self.catalog.budget(queryRoutingDeadline(self.catalog, req)));
         if (try ProvisionedTableReadSource.executeOwnerRankedQuery(self, alloc, table_name, &route_snapshot, routing_session.tableRanges(route_snapshot.table_id), publishedRankedFrontier(&routing_session, route_snapshot.table_id, req, consistency), req, consistency, start_ns, delivery)) |page| return page;
-        if (req.minimum_shard_revisions.len != 0) return error.UnsupportedQueryRequest;
+        if (req.hasDistributedFloor()) return error.UnsupportedQueryRequest;
         if (delivery == null and group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !ProvisionedTableReadSource.queryRequiresCoordinatorFinalization(req)) {
             var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids[0], routePolicyForConsistency(consistency))) orelse return null;
             defer route.deinit(alloc);
@@ -11135,7 +11146,7 @@ fn validateRequiredIdentityGenerations(
 fn permitsPublishedCut(req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) bool {
     if (req.minimum_revision != null or req.native_query_cut != null or req.remote_snapshot != null) return false;
     if (req.read_mode) |mode| {
-        if (mode != .published and !(mode == .at_least and req.minimum_shard_revisions.len != 0)) return false;
+        if (mode != .published and !(mode == .at_least and req.hasDistributedFloor())) return false;
     } else if (consistency != .stale) return false;
     return true;
 }
@@ -11411,11 +11422,12 @@ pub fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchReq
 }
 
 pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
-    if (req.minimum_shard_revisions.len != 0) {
+    if (req.hasDistributedFloor()) {
         if (req.read_mode != .at_least or req.minimum_revision != null) return error.InvalidQueryRequest;
         // The coordinator owns the lower bound. A storage owner must
         // never wait for replay while holding another owner's fence.
         var shard_input = req;
+        shard_input.minimum_statement = null;
         shard_input.minimum_shard_revisions = &.{};
         shard_input.minimum_revision_token = null;
         shard_input.read_mode = .published;

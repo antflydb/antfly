@@ -51,7 +51,27 @@ profile before seeding, on every read and after restart. Compare advancement
 separately from the opaque revision token. Legacy shard counters alone
 cannot qualify this gate.
 
+Run `test_hourly_failover.py` with the same binary and environment.
+Require a pre-election floor to work on the surviving majority, a new
+batch to advance logical time there, and the restarted node to honor
+that newer floor. Check each hourly histogram and every participant.
+Use no client retries after election. Keep online split and restore
+lineage validation as separate gates.
+
+
 ## Release evidence and remaining cases
+
+- December 18, main `84eb4db2a4`. The three-store fixture returned HTTP
+  400 on the first at-least read after losing the leader. Its physical
+  token depended on replica-local identities. With the table timeline
+  floor in this change the same fixture passed in 66.70 seconds. Three
+  metadata and three data processes elected a replacement, served the
+  first batch at or above its floor, advanced the time with another
+  batch, and served the new floor from the reopened node. The serial
+  ranked cohort suite passed 62 tests and the server passed both
+  rerank failure cleanup cases. This tests owner replacement on main.
+  It does not establish online split or forked restore safety.
+
 
 - December 18, main based on `de4482505e` with prepare tracing. Run the
   same 16-shard tagged crash fixture below with
