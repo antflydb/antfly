@@ -3393,6 +3393,24 @@ def _assert_artifact_chunk_vector_replacement(
     assert index_detail["config"]["name"] == "document_vectors"
     assert index_detail["config"]["type"] == "embeddings"
 
+    if provider is not None:
+        # The hosted catalog exposes the definition before the empty index
+        # has finished mounting. Exercise replacement on a ready index and
+        # send each full-index mutation exactly once.
+        def ready_for_insert():
+            nonlocal index_detail
+            index_detail = stateful_api.get_index(table_name, "document_vectors")
+            status = index_detail.get("status", {})
+            return (
+                status.get("backfill_state") == "ready"
+                and status.get("readiness_state") == "ready"
+            )
+
+        assert wait_until(ready_for_insert, timeout_s=60), index_detail
+        read_committed_document(
+            stateful_api, f"/tables/{table_name}/documents/doc-a", 404
+        )
+
     doc_key = "doc-a"
     batch = stateful_api.batch_write(
         table_name,
