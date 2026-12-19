@@ -1481,6 +1481,30 @@ The isolated copy repeated those checks. Concurrent jobs ran on the
 host. These measurements cover this workload and do not establish a
 memory ceiling for larger indexes.
 
+A larger encrypted APFS trial used the stripped ReleaseFast SDK
+`8bed4df69d52` with `--encrypted-source --rows 32768 --value-bytes 512
+--index-searches 128 --vector-dimensions 128`. The AES-256-GCM archive
+contained 57,042,331 bytes (SHA-256 prefix `62ea280b2800`). Restore
+through close took 72.94 seconds and 15.20 CPU seconds. Peak RSS reached
+247 MiB during primary staging, 370 MiB through activation, 755 MiB
+through dense rebuild, 836 MiB through sparse rebuild and 974 MiB through
+close. The 1,486,139,392-byte restored file reopened in a separate
+process that peaked at 293 MiB. Both processes verified all rows and
+ran the same 768 searches each. The trial recorded 28 completed merges,
+zero failed merges and no worker retries. Other tests shared the host.
+
+To bound the reader independently, run the [benchmark](../scripts/bench/embedded_archive_restore.py)
+with the following fixture thresholds. The first covers restore through
+close. The second covers the isolated reader through verification.
+Neither threshold predicts resource use for larger workloads.
+In `compare` mode both limits apply to every candidate trial.
+
+```sh
+python3 scripts/bench/embedded_archive_restore.py restore "$FIXTURE" \
+  --profile --cold-reopen --timeout-seconds 900 \
+  --max-peak-rss-bytes 2147483648 --max-cold-reopen-rss-bytes 1073741824
+```
+
 ### Vector rebuild payload limits
 
 Dense and sparse rebuilds flush pending writes before the next payload

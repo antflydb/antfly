@@ -598,18 +598,28 @@ def compare(root, baseline, candidate, trials, *, timeout=None, cold_reopen=Fals
     }
 
 
-def emit_report(report, limit, *, paired=False):
-    """Gate every candidate process on measured peak through close."""
+def _memory_check(peaks, limit):
+    if not peaks or any(type(v) is not int or v <= 0 for v in peaks):
+        raise ValueError("missing or invalid restore RSS measurement")
+    return {
+        "limit_bytes": limit,
+        "max_peak_rss_bytes": max(peaks),
+        "passed": max(peaks) <= limit,
+    }
+
+
+def emit_report(report, limit, *, paired=False, cold_limit=None):
+    """Check restore through close and isolated reader processes independently."""
+    trials = report["trials"]["candidate"] if paired else [report]
     if limit is not None:
-        trials = report["trials"]["candidate"] if paired else [report]
-        peaks = [trial["peak_rss_bytes"] for trial in trials]
-        if not peaks or any(type(v) is not int or v <= 0 for v in peaks):
-            raise ValueError("missing or invalid restore RSS measurement")
-        report["memory_check"] = {
-            "limit_bytes": limit,
-            "max_peak_rss_bytes": max(peaks),
-            "passed": max(peaks) <= limit,
-        }
+        report["memory_check"] = _memory_check(
+            [trial.get("peak_rss_bytes") for trial in trials], limit
+        )
+    if cold_limit is not None:
+        report["cold_reopen_memory_check"] = _memory_check(
+            [trial.get("cold_reopen", {}).get("peak_rss_bytes") for trial in trials],
+            cold_limit,
+        )
     print(json.dumps(report))
     measured = (
         (row for rows in report["trials"].values() for row in rows)
@@ -623,6 +633,8 @@ def emit_report(report, limit, *, paired=False):
             raise SystemExit("failed text merges during profiled restore")
     if limit is not None and not report["memory_check"]["passed"]:
         raise SystemExit("restore exceeded --max-peak-rss-bytes")
+    if cold_limit is not None and not report["cold_reopen_memory_check"]["passed"]:
+        raise SystemExit("reader exceeded --max-cold-reopen-rss-bytes")
 
 
 def main():
@@ -701,6 +713,11 @@ def main():
             type=int,
             help="fail after reporting if any candidate process exceeds this RSS through close, excluding verification",
         )
+        command.add_argument(
+            "--max-cold-reopen-rss-bytes",
+            type=int,
+            help="require --cold-reopen and bound each candidate reader through verification",
+        )
     reopen = commands.add_parser(
         "reopen",
         help="verify a restored database in a fresh process without the archive",
@@ -747,6 +764,12 @@ def main():
     else:
         if args.max_peak_rss_bytes is not None and args.max_peak_rss_bytes <= 0:
             parser.error("--max-peak-rss-bytes must be positive")
+        if args.max_cold_reopen_rss_bytes is not None and (
+            not args.cold_reopen or args.max_cold_reopen_rss_bytes <= 0
+        ):
+            parser.error(
+                "--max-cold-reopen-rss-bytes requires a positive value and --cold-reopen"
+            )
         paired = args.command == "compare"
         worker_options = {}
         if args.cold_reopen:
@@ -775,7 +798,12 @@ def main():
                 args.file_keyring,
                 **worker_options,
             )
-        emit_report(report, args.max_peak_rss_bytes, paired=paired)
+        emit_report(
+            report,
+            args.max_peak_rss_bytes,
+            paired=paired,
+            cold_limit=args.max_cold_reopen_rss_bytes,
+        )
 
 
 if __name__ == "__main__":

@@ -473,3 +473,59 @@ def test_cold_reopen_isolates_database_and_preserves_restore_measurement(
         assert result["cold_reopen"]["peak_rss_bytes"] == 21
     assert calls == ["restore", "reopen"]
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("paired", [True, False])
+def test_cold_reader_limit_checks_every_candidate_separately(paired, capsys):
+    import json
+
+    from embedded_archive_restore import emit_report
+
+    row = {"peak_rss_bytes": 5, "cold_reopen": {"peak_rss_bytes": 17}}
+    report = row
+    if paired:
+        small = {"peak_rss_bytes": 3, "cold_reopen": {"peak_rss_bytes": 4}}
+        report = {
+            "trials": {
+                "baseline": [{"cold_reopen": {"peak_rss_bytes": 999}}],
+                "candidate": [small, row, small],
+            }
+        }
+    emit_report(report, None, paired=paired, cold_limit=17)
+    assert json.loads(capsys.readouterr().out)["cold_reopen_memory_check"]["passed"]
+    with pytest.raises(SystemExit, match="reader exceeded"):
+        emit_report(report, 5, paired=paired, cold_limit=16)
+    result = json.loads(capsys.readouterr().out)
+    assert result["memory_check"]["passed"]
+    assert result["cold_reopen_memory_check"] == {
+        "passed": False,
+        "limit_bytes": 16,
+        "max_peak_rss_bytes": 17,
+    }
+    del row["cold_reopen"]
+    with pytest.raises(ValueError, match="RSS measurement"):
+        emit_report(report, 5, paired=paired, cold_limit=17)
+
+
+@pytest.mark.parametrize(
+    "extra", [[], ["--cold-reopen", "--max-cold-reopen-rss-bytes", "0"]]
+)
+def test_cold_limit_requires_positive_budget_and_reader(monkeypatch, extra):
+    import embedded_archive_restore as bench
+
+    monkeypatch.setattr(
+        bench.sys,
+        "argv",
+        [
+            "bench",
+            "restore",
+            "fixture",
+            "--profile",
+            "--max-cold-reopen-rss-bytes",
+            "9",
+            *extra,
+        ],
+    )
+    with pytest.raises(SystemExit) as error:
+        bench.main()
+    assert error.value.code == 2
