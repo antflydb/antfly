@@ -182,6 +182,14 @@ pub const Model = struct {
         const text = source.config.value.text_config;
         const hidden: usize = text.hidden_size;
         const reader = &source.reader;
+        // This walks almost the entire shard in file order; the reader's
+        // default policy past its header is random-access (tuned for serving
+        // lookups), which forces one kernel page-in per fault instead of
+        // readahead. Restore sequential advice for this bulk pass, the same
+        // way the resident CUDA decoder does for the same checkpoint format.
+        const mapping = if (reader.mmap_region) |region| region.data else null;
+        var upload_read = @import("../util/c_file.zig").MmapRegion.SequentialRead.begin(mapping, reader.file_bytes);
+        defer upload_read.deinit();
         var self: Model = undefined;
         self.allocator = allocator;
         self.text = text;
