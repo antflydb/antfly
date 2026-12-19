@@ -1508,6 +1508,78 @@ test "plan compute runs backend rewrites of chains and branching subgraphs" {
     }
 }
 
+/// A rewrite over a multi-output root (`linearTriple`'s Q/K/V): the one
+/// case `Node.extra` matters to a rewrite's `apply`, which must fill it in
+/// (`resident-linear-triple` over Metal's resident slots does the same).
+const TestTripleRewrite = struct {
+    var applied: usize = 0;
+
+    fn qkv(match: *const compute.Match) anyerror!?ops.CT {
+        applied += 1;
+        const cb = match.backend();
+        const args = try match.args(.linearTriple, 0);
+        const rows: usize, const in_dim: usize, const out_dim: usize = .{ args[8], args[9], args[10] };
+        const q = try cb.linear(args[1], args[2], args[3], rows, in_dim, out_dim);
+        const k = try cb.linear(args[1], args[4], args[5], rows, in_dim, out_dim);
+        const v = try cb.linear(args[1], args[6], args[7], rows, in_dim, out_dim);
+        const root = match.nodes[match.nodes.len - 1];
+        root.extra[0].inner = k;
+        root.extra[1].inner = v;
+        return q;
+    }
+
+    const rules = [_]compute.Rewrite{.{
+        .name = "test-triple",
+        .pattern = &.{.{ .op = .linearTriple }},
+        .apply = qkv,
+    }};
+
+    fn forward(cb: *const ops.ComputeBackend, a: std.mem.Allocator) ![]f32 {
+        const x = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6 }, &.{ 2, 3 });
+        defer cb.free(x);
+        const wq = try cb.fromFloat32Shape(&.{ 1, 0, 0, 0, 1, 0, 0, 0, 1 }, &.{ 3, 3 });
+        defer cb.free(wq);
+        const bq = try cb.fromFloat32Shape(&.{ 0.1, 0.2, 0.3 }, &.{3});
+        defer cb.free(bq);
+        const wk = try cb.fromFloat32Shape(&.{ 0, 1, 0, 0, 0, 1, 1, 0, 0 }, &.{ 3, 3 });
+        defer cb.free(wk);
+        const bk = try cb.fromFloat32Shape(&.{ -0.1, -0.2, -0.3 }, &.{3});
+        defer cb.free(bk);
+        const wv = try cb.fromFloat32Shape(&.{ 0.5, 0.5, 0, 0, 0.5, 0.5, 0.5, 0, 0.5 }, &.{ 3, 3 });
+        defer cb.free(wv);
+        const bv = try cb.fromFloat32Shape(&.{ 0, 0, 0 }, &.{3});
+        defer cb.free(bv);
+        const triple = try cb.linearTriple(x, wq, bq, wk, bk, wv, bv, 2, 3, 3);
+        const qk = try cb.add(triple.first, triple.second);
+        cb.free(triple.first);
+        cb.free(triple.second);
+        defer cb.free(qk);
+        const out = try cb.add(qk, triple.third);
+        cb.free(triple.third);
+        defer cb.free(out);
+        return cb.toFloat32(out, a);
+    }
+};
+
+test "plan compute rewrites a linearTriple root and fills in its extra outputs" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const expected = try TestTripleRewrite.forward(&native.cb, a);
+    defer a.free(expected);
+    TestTripleRewrite.applied = 0;
+    const plan = try PlanCompute.create(a, native.cb, .{ .fuse = true, .rewrites = &TestTripleRewrite.rules });
+    defer plan.destroy();
+    const cb = plan.backend();
+    plan.begin(10);
+    const out = try TestTripleRewrite.forward(&cb, a);
+    defer a.free(out);
+    try plan.end();
+    try std.testing.expectEqualSlices(f32, expected, out);
+    try std.testing.expectEqual(@as(usize, 1), TestTripleRewrite.applied);
+    try std.testing.expectEqual(@as(u64, 1), plan.stats.rewritten_nodes);
+}
+
 test "plan compute defers resident stages in order after a single-node rewrite" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);

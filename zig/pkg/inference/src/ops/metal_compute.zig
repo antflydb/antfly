@@ -62578,6 +62578,93 @@ test "Metal model weight linear slots survive request teardown on the shared pro
     }
 }
 
+test "plan compute mirrors BERT's Q/K/V linearTriple through resident slots on replay" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const plan_compute = @import("../plan/compute.zig");
+    const plan_rewrites = @import("../plan/rewrites.zig");
+    var store = testMetalWeightStoreInit(a);
+    store.f32_weight_borrow = .immutable_model_values;
+    initPrefetchQueue(&store, a);
+    defer {
+        deinitSharedNativeProvider(&store);
+        deinitPrefetchQueue(&store);
+        store.lazy_weights.deinit(a);
+    }
+    const width = 16;
+    var q_matrix: [width * width]f32 = @splat(0.1);
+    var k_matrix: [width * width]f32 = @splat(0.2);
+    var v_matrix: [width * width]f32 = @splat(0.05);
+    try addLegacyGlinerMpsTestWeight(&store, "encoder.layer.0.attention.self.query.weight", &q_matrix, &.{ width, width });
+    try addLegacyGlinerMpsTestWeight(&store, "encoder.layer.0.attention.self.key.weight", &k_matrix, &.{ width, width });
+    try addLegacyGlinerMpsTestWeight(&store, "encoder.layer.0.attention.self.value.weight", &v_matrix, &.{ width, width });
+
+    var provider_slot_counts: [2]usize = undefined;
+    var first_values: ?[3][]f32 = null;
+    defer if (first_values) |values| for (values) |v| a.free(v);
+
+    // Each iteration is a separate request's own plan over the model's
+    // shared provider, as `MetalCompute.init` per request does in
+    // `architecture_session.zig`. Only the first should prepare and mirror
+    // the Q/K/V slots; the second must find them already resident.
+    for (0..2) |iteration| {
+        var owned = try MetalCompute.init(a, &store, null);
+        defer owned.deinit();
+        const compute = &owned;
+        const raw_cb = compute.computeBackend();
+        const plan = try plan_compute.PlanCompute.create(a, raw_cb, .{
+            .fuse = true,
+            .regions = .hidden,
+            .rewrites = plan_rewrites.forConverted(&raw_cb),
+        });
+        defer plan.destroy();
+        var cb = plan.backend();
+        plan.begin(1);
+
+        const rows = width;
+        var input_data: [width * width]f32 = undefined;
+        for (&input_data, 0..) |*value, i| value.* = @as(f32, @floatFromInt(i % 7)) * 0.1;
+        const input = try cb.fromFloat32Shape(&input_data, &.{ rows, width });
+        defer cb.free(input);
+        const q_w = try cb.getWeight("encoder.layer.0.attention.self.query.weight");
+        defer cb.free(q_w);
+        const k_w = try cb.getWeight("encoder.layer.0.attention.self.key.weight");
+        defer cb.free(k_w);
+        const v_w = try cb.getWeight("encoder.layer.0.attention.self.value.weight");
+        defer cb.free(v_w);
+        const zero = try compute.cachedZeroBiasBuf(width);
+        defer cb.free(zero);
+
+        const triple = try cb.linearTriple(input, q_w, zero, k_w, zero, v_w, zero, rows, width, width);
+        const q_vals = try cb.toFloat32(triple.first, a);
+        const k_vals = try cb.toFloat32(triple.second, a);
+        const v_vals = try cb.toFloat32(triple.third, a);
+        cb.free(triple.first);
+        cb.free(triple.second);
+        cb.free(triple.third);
+
+        try plan.end();
+        try std.testing.expectEqual(@as(u64, 1), plan.stats.rewritten_nodes);
+        provider_slot_counts[iteration] = compute.provider_impl.projector_linear_slots.count();
+
+        if (first_values) |previous| {
+            try std.testing.expectEqualSlices(f32, previous[0], q_vals);
+            try std.testing.expectEqualSlices(f32, previous[1], k_vals);
+            try std.testing.expectEqualSlices(f32, previous[2], v_vals);
+            a.free(q_vals);
+            a.free(k_vals);
+            a.free(v_vals);
+        } else {
+            first_values = .{ q_vals, k_vals, v_vals };
+        }
+    }
+    // Three resident slots (Q, K, V), prepared once: the second request's
+    // replay added none.
+    try std.testing.expectEqual(@as(usize, 3), provider_slot_counts[0]);
+    try std.testing.expectEqual(@as(usize, 3), provider_slot_counts[1]);
+}
+
 test "Metal literal construction staged metadata all OOM preserves exact owners and readonly copies" {
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
