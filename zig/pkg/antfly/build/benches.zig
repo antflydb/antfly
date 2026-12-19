@@ -93,6 +93,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     b.step("sql-role-default-bench", "Benchmark maximum-sized role settings validation and no-op comparison").dependOn(&b.addRunArtifact(role_default_bench).step);
     const shard_comparison = b.createModule(.{
         .root_source_file = b.path("bench/consensus/shard_comparison.zig"),
+        .strip = options.strip,
         .target = target,
         .optimize = optimize,
     });
