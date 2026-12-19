@@ -2339,6 +2339,100 @@ test "storage owner reports targeted text replay after the build intent retires"
     try std.testing.expectEqual(.complete, done.state);
 }
 
+test "storage owner restarts a superseded initial text snapshot without skipping replay" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/repair-owner", .{tmp.sub_path});
+    defer alloc.free(path);
+    var db = try db_mod.DB.open(alloc, path, .{ .start_index_workers = false, .start_optional_runtime_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value = "{\"text\":\"first page\"}" },
+        .{ .key = "b", .value = "{\"text\":\"second page\"}" },
+    }, .sync_level = .write });
+    const name = "full_text_index_v1";
+    const repair_id = try db.admitManagedFullTextIndex(.{ .name = name, .kind = .full_text, .config_json = "{}" });
+    var fired = false;
+    db.shadow_index_repair_hook = .{
+        .ptr = &fired,
+        .after_snapshot_build = struct {
+            fn supersede(ptr: *anyopaque, owner: *db_mod.DB, _: []const u8, _: u64) !void {
+                const invoked: *bool = @ptrCast(ptr);
+                invoked.* = true;
+                try owner.batch(.{ .writes = &.{.{ .key = "a", .value = "{}" }}, .sync_level = .write });
+                return error.ReplayDocumentNotVisible;
+            }
+        }.supersede,
+    };
+    const interrupted = try db.advanceIndexRepairIntent(alloc, repair_id.?, .{});
+    db.shadow_index_repair_hook = null;
+    try std.testing.expect(fired);
+    try std.testing.expect(!interrupted.repaired);
+    {
+        var state = try db.loadIndexRepairState(alloc);
+        defer state.deinit(alloc);
+        const intent = state.entries.items[0].intent;
+        try std.testing.expectEqual(.preflight, intent.phase);
+        try std.testing.expectEqual(0, intent.failure_streak);
+        try std.testing.expectEqual(0, intent.next_retry_at_ms);
+        try std.testing.expectEqual(0, intent.candidate_applied_sequence);
+        try std.testing.expect(intent.candidate_relative_path == null);
+    }
+    const resumed = try db.advanceIndexRepairIntent(alloc, repair_id.?, .{});
+    try std.testing.expect(resumed.repaired);
+}
+
+test "storage owner preserves transient cancellation across a durable text build" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/repair-owner", .{tmp.sub_path});
+    defer alloc.free(path);
+    var db = try db_mod.DB.open(alloc, path, .{ .start_index_workers = false, .start_optional_runtime_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value = "{\"text\":\"first page\"}" },
+        .{ .key = "b", .value = "{\"text\":\"second page\"}" },
+    }, .sync_level = .write });
+    const name = "full_text_index_v1";
+    const repair_id = try db.admitManagedFullTextIndex(.{ .name = name, .kind = .full_text, .config_json = "{}" });
+    const CancelOnce = struct {
+        db: *db_mod.DB,
+        fired: bool = false,
+
+        fn requested(ptr: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.fired) return false;
+            var state = self.db.loadIndexRepairState(std.testing.allocator) catch return false;
+            defer state.deinit(std.testing.allocator);
+            for (state.entries.items) |entry| {
+                if (entry.intent.phase != .building) continue;
+                self.fired = true;
+                return true;
+            }
+            return false;
+        }
+    };
+    var cancel = CancelOnce{ .db = &db };
+    const interrupted = try db.advanceIndexRepairIntent(alloc, repair_id.?, .{
+        .cancel_check = .{ .ptr = &cancel, .is_requested = CancelOnce.requested },
+    });
+    try std.testing.expect(cancel.fired);
+    try std.testing.expect(interrupted.deferred);
+    try std.testing.expectEqual(0, interrupted.next_retry_at_ms);
+    {
+        var state = try db.loadIndexRepairState(alloc);
+        defer state.deinit(alloc);
+        const intent = state.entries.items[0].intent;
+        try std.testing.expectEqual(0, intent.failure_streak);
+        try std.testing.expectEqual(0, intent.next_retry_at_ms);
+        try std.testing.expect(intent.last_error == null);
+    }
+    const resumed = try db.advanceIndexRepairIntent(alloc, repair_id.?, .{});
+    try std.testing.expect(resumed.repaired);
+}
+
 test "storage owner reports a resumable full text repair page as pending work" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

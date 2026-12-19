@@ -21710,8 +21710,19 @@ pub const DB = struct {
         upstream: ?types.RepairCancelCheck,
         ownership: ?types.RepairActivationCheck,
 
+        // An ownership or structural cancellation can clear during unwind.
+        // Keep it sticky for this attempt so an interrupted candidate does
+        // not acquire failure backoff. The next owner creates fresh control.
+        stopped: std.atomic.Value(bool) = .init(false),
+
         fn cancelled(ptr: *anyopaque) bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.stopped.load(.acquire)) return true;
+            if (self.stopRequested()) self.stopped.store(true, .release);
+            return self.stopped.load(.acquire);
+        }
+
+        fn stopRequested(self: *@This()) bool {
             if (self.upstream) |check| {
                 if (check.requested()) return true;
             }
@@ -23982,6 +23993,23 @@ pub const DB = struct {
     ) !ShadowIndexReplacementResult {
         var yield_progress = ShadowIndexReplacementResult{};
         return self.rebuildIndexWithShadowReplacementOwned(alloc, cfg, options, durable_repair_id, &yield_progress) catch |err| switch (err) {
+            error.ReplayDocumentNotVisible => blk: {
+                // A newer primary write can supersede the row required by
+                // an initial text snapshot's tail. Never skip that record or
+                // advance its cursor. Restart from a fresh pinned snapshot.
+                const repair_id = durable_repair_id orelse return err;
+                if (cfg.kind != .full_text) return err;
+                var entry = try self.loadIndexRepairEntryById(alloc, repair_id);
+                defer entry.deinit(alloc);
+                if (entry.intent.work_class != .initial_build or entry.intent.phase != .catching_up or
+                    entry.intent.candidate_applied_sequence >= self.core.nextDerivedSequence()) return err;
+                const text = self.core.textIndexEntry(cfg.name) orelse return err;
+                if (text.source_artifact_names.len != 0 or text.chunk_name != null) return err;
+                try self.discardInactiveIndexRepairCandidate(alloc, repair_id);
+                yield_progress.checkpoint_advanced = false;
+                yield_progress.yielded = true;
+                break :blk yield_progress;
+            },
             error.RepairSourceChanged => blk: {
                 // A source race requires a fresh snapshot, not failure backoff
                 // or repeated catch-up of an irrecoverably stale candidate.
