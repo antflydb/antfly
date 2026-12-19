@@ -7077,12 +7077,23 @@ protected leaves covered by the caller's current roles. The coordinator
 checks the full role set against the admission digest before signing a
 document grant. Public reads carry only the read role and writes carry only
 the write role. Decrypted reads also carry the caller's matching table
-decrypt roles, once each. The coordinator applies the requested field
-projection after the owner returns authorized leaves. Selecting fewer
-fields does not narrow that grant.
+decrypt roles, once each. When a decrypted HTTP lookup specifies
+`fields`, the coordinator signs the decoded projection in the same grant.
+The owner checks decrypt authority before intersecting the authorized
+leaves with the requested paths. Only leaves in that intersection are
+decrypted, even when a single role covers several fields. For example,
+`?decrypt=true&fields=patient.*,-patient.notes` skips decryption of
+`patient.notes` and all protected leaves outside `patient`. A caller
+still needs a matching decrypt role even if the projection selects only
+public fields.
 
-An embedded
-relational point read projects public columns and the authorized private
+Projected grants share the 16 KiB signed token limit. Older strict
+decoders reject the additional claim, so upgrade data owners before
+enabling projected reads on coordinators. A rejected projection never
+triggers a retry with a broader grant. Requests without a projection
+keep the existing wire format.
+
+An embedded relational point read projects public columns and the authorized private
 columns directly from the authenticated ordinal row. It decrypts those
 private columns and returns their entries in policy order. The Python SDK
 omits unauthorized keys from the private dictionary and retains authorized
@@ -7860,8 +7871,9 @@ Both views require local authentication, permission on the qualified table
 and its live reader role. The plaintext view also requires the table's live
 decrypt role.
 The managed owner returns the requested view and the stored
-`X-Antfly-Version` from the same quorum read. The API applies field
-projection to the returned view and marks both views
+`X-Antfly-Version` from the same quorum read. The owner restricts
+decryption to the signed projection. The API applies the full projection
+to the returned view, including public fields, and marks both views
 `Cache-Control: private, no-store`. Ordinary documents reject
 `decrypt=true`. Managed Raft writes use the committed timestamp for
 the version across replicas. A row written by an earlier experimental

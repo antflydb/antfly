@@ -858,6 +858,31 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn("valueAlloc(scratch.allocator(),outgoing,", exchange)
         self.assertIn("deferscratch.allocator().free(body)", exchange)
 
+    def test_managed_projection_restricts_decryption_at_the_owner(self):
+        api = ROOT / "antfly/src/api"
+        handler = function_flow(
+            (api / "httpx_handler.zig").read_text(), "lookupManagedDocument"
+        )
+        self.assertIn("decrypt,options.opts.fields,", handler)
+        server = (api / "http_server.zig").read_text()
+        sign = function_flow(server, "signManagedDocumentPointGrant")
+        self.assertIn(".document_projection=if(decrypt)projection", sign)
+        embedded = ROOT / "antfly-embedded/src"
+        authority = (embedded / "usermgr/row_policy_authority.zig").read_text()
+        for name in ("sign", "requireScope"):
+            self.assertIn("validDocumentProjection(", function_flow(authority, name))
+        documents = (embedded / "storage/lite/protected_documents.zig").read_text()
+        admit = function_flow(documents, "admit")
+        roles = admit.index("fields.count()==0")
+        narrow = admit.index("!user.selectsDocumentPath(path)", roles)
+        self.assertIn(
+            "fields.unset(i)", admit[narrow : admit.index(".decrypted_fields=fields")]
+        )
+        reveal = function_flow(documents, "revealDocument")
+        self.assertLess(
+            reveal.index("grant.decrypted_fields.isSet(i)"), reveal.index("s.unseal(")
+        )
+
     def test_managed_reads_revalidate_before_release(self):
         server = (ROOT / "antfly/src/api/http_server.zig").read_text()
         for name in ("readResolvedManagedDocumentPoint", "readManagedSqlPoint"):

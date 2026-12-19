@@ -14521,7 +14521,8 @@ pub const AntflyApiHandler = struct {
             .key_hex = selection.key_hex,
             .require_serving = true,
         };
-        var owned = (self.api_server.readResolvedManagedDocumentPoint(a, user, lookup, routing.value.?, 0, decrypt, operationContext(ctx, user.*)) catch |err| switch (err) {
+        var owned = (self.api_server.readResolvedManagedDocumentPoint(a, user, lookup, routing.value.?, 0, decrypt, options.opts.fields, operationContext(ctx, user.*)) catch |err| switch (err) {
+            error.InvalidRowPolicyPrincipal => return textResponse(ctx, 400, "invalid or oversized managed document grant"),
             error.Forbidden, error.RowPolicyAuthenticationRequired, error.ApiKeyNotFound, error.ApiKeyExpired, error.UserNotFound => return textResponse(ctx, 403, "managed document access denied"),
             error.CatalogGenerationChanged, error.RowPolicyCatalogChanged => return textResponse(ctx, 409, "managed document routing changed"),
             error.ReadUnavailable, error.HttpExecutorUnavailable, error.SettingAuthorityUnavailable, error.InvalidResponse, error.InvalidManagedReadResult => return textResponse(ctx, 503, "managed document read unavailable"),
@@ -25054,6 +25055,12 @@ test "HTTP managed public document lookup and batch use the published encrypted 
             try std.testing.expectEqualStrings("clinician", token.value.principal);
             try std.testing.expectEqual(self.route.publication.grant_revision, token.value.auth_revision);
             const expected: []const []const u8 = if (read.decrypt) &.{ "clinical", "reader" } else &.{"reader"};
+            const projection: []const []const u8 = if (read.decrypt) &.{ "title", "details.private" } else &.{};
+            try std.testing.expectEqualDeep(projection, token.value.document_projection);
+            if (read.decrypt) {
+                try std.testing.expect(token.value.selectsDocumentPath("details.private"));
+                try std.testing.expect(!token.value.selectsDocumentPath("details.other"));
+            }
             try std.testing.expectEqualDeep(expected, token.value.roles);
             if (self.state == .missing_row) return .{ .status = 404, .body = try alloc.dupe(u8, "row not found") };
             const row: point.Row = .{

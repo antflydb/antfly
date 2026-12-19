@@ -149,6 +149,7 @@ pub const PinnedRoles = struct {
     /// Canonical UUID hex authenticated by SQL catalog admission. Native
     /// Casbin role strings cannot manufacture these typed claims.
     sql_roles: []const []const u8 = &.{},
+    document_projection: []const []const u8 = &.{},
     managed_principal_instance: ?[16]u8 = null,
     auth_revision: u64,
 };
@@ -162,6 +163,7 @@ pub const Payload = struct {
     /// Canonical UUID hex authenticated by SQL catalog admission. Native
     /// Casbin role strings cannot manufacture these typed claims.
     sql_roles: []const []const u8 = &.{},
+    document_projection: []const []const u8 = &.{},
     managed_principal_instance: ?[16]u8 = null,
     auth_revision: u64,
     table_id: u64,
@@ -173,7 +175,49 @@ pub const Payload = struct {
     expires: i64,
     purpose: Purpose = .ordinary,
 
+    /// Protected document leaves are strings below object keys. Match the
+    /// same dotted prefixes and single-component wildcards as projectLookupView.
+    /// Exclusions run after all includes, regardless of their wire order.
+    pub fn selectsDocumentPath(self: *const Payload, path: []const u8) bool {
+        var has_include = false;
+        var included = false;
+        for (self.document_projection) |pattern| {
+            const exclude = std.mem.startsWith(u8, pattern, "-");
+            if (!exclude) has_include = true;
+            var parts = std.mem.tokenizeScalar(u8, if (exclude) pattern[1..] else pattern, '.');
+            var keys = std.mem.tokenizeScalar(u8, path, '.');
+            var matches = false;
+            while (parts.next()) |part| {
+                const key = keys.next() orelse {
+                    matches = false;
+                    break;
+                };
+                matches = std.mem.eql(u8, part, "*") or std.mem.eql(u8, part, key);
+                if (!matches) break;
+            }
+            if (!matches) continue;
+            if (exclude) return false;
+            included = true;
+        }
+        return !has_include or included;
+    }
+
     pub fn jsonStringify(self: Payload, writer: anytype) !void {
+        // Strict older readers reject projected grants. Keep all ordinary
+        // proofs byte-compatible and never retry a projected read without it.
+        if (self.document_projection.len != 0) return writer.write(.{
+            .principal = self.principal,
+            .roles = self.roles,
+            .document_projection = self.document_projection,
+            .auth_revision = self.auth_revision,
+            .table_id = self.table_id,
+            .table = self.table,
+            .database = self.database,
+            .policy_generation = self.policy_generation,
+            .catalog_epoch = self.catalog_epoch,
+            .access = self.access,
+            .expires = self.expires,
+        });
         if (self.managed_principal_instance) |instance| return writer.write(.{
             .principal = self.principal,
             .roles = self.roles,
@@ -274,6 +318,7 @@ pub fn sign(
         scope.policy_generation == 0 or scope.catalog_epoch == 0)
         return error.InvalidRowPolicyPrincipal;
     for (pinned.roles) |role| if (!validName(role)) return error.InvalidRowPolicyPrincipal;
+    if (!validDocumentProjection(pinned, scope)) return error.InvalidRowPolicyPrincipal;
     if (!validRoleClaims(pinned.roles, pinned.sql_roles)) return error.InvalidRowPolicyPrincipal;
     if (pinned.managed_principal_instance) |instance| {
         if (!validManagedPrincipal(instance, scope, pinned.sql_roles) or
@@ -289,6 +334,7 @@ pub fn sign(
         .policy_principal = pinned.policy_principal,
         .setting_principal = pinned.setting_principal,
         .roles = pinned.roles,
+        .document_projection = pinned.document_projection,
         .sql_roles = pinned.sql_roles,
         .managed_principal_instance = pinned.managed_principal_instance,
         .auth_revision = pinned.auth_revision,
@@ -386,6 +432,8 @@ fn requireScope(value: Payload, scope: Scope, now_seconds: i64) !void {
         value.expires < now_seconds or value.expires > now_seconds +| ttl_seconds)
         return error.Forbidden;
     for (value.roles) |role| if (!validName(role)) return error.Forbidden;
+    if (value.document_projection.len != 0 and value.purpose != .ordinary) return error.Forbidden;
+    if (!validDocumentProjection(value, scope)) return error.Forbidden;
     if (!validRoleClaims(value.roles, value.sql_roles)) return error.Forbidden;
     if (value.managed_principal_instance) |instance| {
         if (!validManagedPrincipal(instance, scope, value.sql_roles) or
@@ -395,6 +443,19 @@ fn requireScope(value: Payload, scope: Scope, now_seconds: i64) !void {
         if (!validName(principal) or value.access != .read) return error.Forbidden;
     }
     if (value.setting_principal) |principal| if (!validName(principal)) return error.Forbidden;
+}
+
+fn validDocumentProjection(claims: anytype, scope: Scope) bool {
+    if (claims.document_projection.len == 0) return true;
+    if (scope.managed_table == null or scope.partition != null or scope.access != .read or
+        scope.purpose != .ordinary or claims.managed_principal_instance != null or
+        claims.policy_principal != null or claims.setting_principal != null or claims.sql_roles.len != 0) return false;
+    var remaining: usize = maximum_token_bytes;
+    for (claims.document_projection) |field| {
+        if (field.len >= remaining or !std.unicode.utf8ValidateSlice(field)) return false;
+        remaining -= field.len + 1;
+    }
+    return true;
 }
 
 fn validManagedPrincipal(instance: [16]u8, scope: Scope, sql_roles: []const []const u8) bool {

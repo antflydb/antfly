@@ -541,6 +541,7 @@ const State = struct {
         const user = proof.value;
         if (user.purpose != .ordinary or user.policy_principal != null or user.setting_principal != null)
             return error.Forbidden;
+        if (user.document_projection.len != 0 and (self.column_schema != null or !decrypt)) return error.Forbidden;
         const grants = if (self.column_schema != null) user.sql_roles else user.roles;
         if (!hasRole(grants, if (access == .write) p.write_role else p.read_role)) return error.Forbidden;
         var fields: FieldMask = .empty;
@@ -552,6 +553,13 @@ const State = struct {
                 for (0..p.paths().len) |i| fields.set(i);
             }
             if (fields.count() == 0) return error.Forbidden;
+            // A public-only projection still requires decrypt authority.
+            // Intersect before revealDocument can open any field envelope.
+            if (user.document_projection.len != 0) {
+                for (p.paths(), 0..) |path, i| {
+                    if (!user.selectsDocumentPath(path)) fields.unset(i);
+                }
+            }
         }
         var readable_indexes: std.StaticBitSet(ColumnSchema.max_indexes) = .empty;
         if (access == .read) if (self.column_schema) |schema| {
@@ -4019,6 +4027,7 @@ test "protected Lite documents encrypt the actual document field and enforce sco
         }
         {
             var multi = cfg;
+            multi.policy.proof_binding = .{ .namespace = "medical", .physical_name = "table:7" };
             multi.policy.id = @splat(31);
             multi.policy.field = "";
             multi.policy.fields = &.{ "patient.notes", "patient.diagnosis", "account" };
@@ -4031,6 +4040,30 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             const doctor = try issue(scratch, multi.policy, .read, &.{ "reader", "clinician" }, now);
             const input = "{\"patient\":{\"notes\":\"secret-notes\",\"diagnosis\":\"secret-diagnosis\",\"visits\":2},\"account\":\"secret-account\"}";
             try reports.put(author, "row", input);
+            const projected: roles.PinnedRoles = .{
+                .principal = "Alice",
+                .roles = &.{ "reader", "clinician" },
+                .auth_revision = 8,
+                .document_projection = &.{ "-patient.diagnosis", "patient.*" },
+            };
+            const read_scope = multi.policy.principalScope(.read);
+            const selected = try roles.sign(scratch, signing, cfg.issuer, projected, read_scope, now);
+            try std.testing.expectError(error.InvalidRowPolicyPrincipal, roles.sign(scratch, signing, cfg.issuer, projected, multi.policy.principalScope(.write), now));
+            try std.testing.expectError(error.InvalidRowPolicyPrincipal, roles.sign(scratch, signing, cfg.issuer, projected, policy.principalScope(.read), now));
+            try std.testing.expectError(error.Forbidden, reports.get(a, selected, "row", false));
+            var observed_version: u64 = 0;
+            var limited = (try reports.getVersioned(a, selected, "row", true, &observed_version)).?;
+            defer limited.deinit(a);
+            try std.testing.expect(observed_version != 0);
+            try std.testing.expectEqualStrings("{\"patient\":{\"notes\":\"secret-notes\",\"visits\":2}}", limited.bytes);
+            var restricted = projected;
+            restricted.roles = &.{"reader"};
+            const denied = try roles.sign(scratch, signing, cfg.issuer, restricted, read_scope, now);
+            try std.testing.expectError(error.Forbidden, reports.get(a, denied, "row", true));
+            restricted = projected;
+            restricted.document_projection = &.{"-patient"};
+            const account_only = try roles.sign(scratch, signing, cfg.issuer, restricted, read_scope, now);
+
             try std.testing.expectError(error.ProtectedFieldRequired, reports.put(author, "row", "{\"patient\":{\"notes\":\"incomplete\"},\"account\":\"replacement\"}"));
             var public = (try reports.get(a, reader, "row", false)).?;
             defer public.deinit(a);
@@ -4064,6 +4097,12 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             const swapped = try std.json.Stringify.valueAlloc(a, corrupt.value, .{});
             defer a.free(swapped);
             try reports.state().connection.db.batch(.{ .writes = &.{.{ .key = "row", .value = swapped }}, .sync_level = .write });
+            // Both swapped leaves have the same decrypt role as account.
+            // Only a pre-decryption projection can still read account.
+            var account = (try reports.get(a, account_only, "row", true)).?;
+            defer account.deinit(a);
+            try std.testing.expectEqualStrings("{\"patient\":{\"visits\":3},\"account\":\"updated-account\"}", account.bytes);
+            try std.testing.expectError(error.AuthenticationFailed, reports.get(a, selected, "row", true));
             try std.testing.expectError(error.AuthenticationFailed, reports.get(a, doctor, "row", true));
         }
         try table.put(put, "one", patient);

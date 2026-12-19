@@ -1321,6 +1321,7 @@ pub const UserManager = struct {
     }
 
     pub const ManagedGrant = struct {
+        document_projection: []const []const u8 = &.{},
         revision: u64,
         user_instance: [16]u8,
         required_role: []const u8,
@@ -1343,6 +1344,7 @@ pub const UserManager = struct {
     ) ![]u8 {
         if (scope.managed_table == null or scope.partition != null or scope.purpose != .ordinary or
             managed.revision == 0 or
+            (managed.document_projection.len != 0 and managed.decrypt_roles.len == 0 and managed.decrypt_role == null) or
             (managed.decrypt_roles.len != 0 and managed.decrypt_role != null) or
             ((managed.decrypt_role != null or managed.decrypt_roles.len != 0) and scope.access != .read))
             return error.Forbidden;
@@ -1530,6 +1532,7 @@ pub const UserManager = struct {
             .policy_principal = if (delegation) |value| (if (value.invoker) null else value.owner) else null,
             .setting_principal = if (delegation != null and std.mem.startsWith(u8, credential_principal, "api-key:")) credential_principal else null,
             .roles = role_views[0..role_count],
+            .document_projection = if (managed) |grant| grant.document_projection else &.{},
             .auth_revision = if (managed) |grant| grant.revision else self.role_revision,
         }, scope, now_seconds);
     }
