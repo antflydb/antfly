@@ -120,15 +120,25 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     if (prompt.media.len != 0) return error.InvalidArguments;
     const turn_end = try chat.turnEndToken(allocator, tokenizer);
 
+    const load_clock = @import("antfly_platform").time.monotonicNs;
+    const load_started = load_clock();
     var source = try checkpoint.Checkpoint.open(allocator, dir);
     defer source.deinit();
+    const checkpoint_opened = load_clock();
     var opened = try open(allocator, io, backend);
     defer opened.close(allocator);
+    const backend_opened = load_clock();
     const cb = &opened.cb;
     var model = inkling2.Model.load(cb, allocator, &source) catch |err| {
         std.log.err("inkling2 ops: loading weights failed: {s}", .{@errorName(err)});
         return err;
     };
+    const weights_loaded = load_clock();
+    std.log.info("inkling2 ops: load checkpoint_open={d:.2}s backend_open={d:.2}s weights_load={d:.2}s", .{
+        @as(f64, @floatFromInt(checkpoint_opened - load_started)) / 1e9,
+        @as(f64, @floatFromInt(backend_opened - checkpoint_opened)) / 1e9,
+        @as(f64, @floatFromInt(weights_loaded - backend_opened)) / 1e9,
+    });
     defer model.deinit(cb);
     var seq = try inkling2.Sequence.init(cb, allocator, &model, @intCast(prompt.suffix.len + max_tokens + 1));
     defer seq.deinit(cb);
