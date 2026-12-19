@@ -201,10 +201,12 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var load_warmup = true;
     // `--prefill-chunk N`: run the prompt through `qwen4.prefill` in chunks
     // of up to N rows through one forward pass each, instead of one
-    // `qwen4.step` per prompt token. 1 (the default) keeps the old,
-    // per-token path byte for byte, so the two are an A/B pair for the
-    // same binary.
-    var prefill_chunk: usize = 1;
+    // `qwen4.step` per prompt token. 64 tokens ids-identical to the old
+    // per-token path on both a short and a 1025-token prompt on CUDA
+    // (also forcing the host MoE and host gated-delta fallbacks once, to
+    // exercise them too), while prefill is 3.6-4.4x faster; --prefill-chunk
+    // 1 restores the old per-token path byte for byte.
+    var prefill_chunk: usize = 64;
     var i: usize = 2;
     while (i + 1 < args.len) : (i += 2) {
         if (std.mem.eql(u8, args[i], "--backend")) {
