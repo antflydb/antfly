@@ -1004,6 +1004,7 @@ from .hierarchy_group_by import HierarchyGroupBy
 from .hierarchy_group_by_level import HierarchyGroupByLevel
 from .hierarchy_match_context import HierarchyMatchContext
 from .hierarchy_match_hit import HierarchyMatchHit
+from .hierarchy_match_hit_highlights import HierarchyMatchHitHighlights
 from .hierarchy_match_hit_source import HierarchyMatchHitSource
 from .hierarchy_matches import HierarchyMatches
 from .hierarchy_projection import HierarchyProjection
@@ -3732,6 +3733,7 @@ __all__ = (
     "HierarchyMatchContext",
     "HierarchyMatches",
     "HierarchyMatchHit",
+    "HierarchyMatchHitHighlights",
     "HierarchyMatchHitSource",
     "HierarchyProjection",
     "HighlightFragment",

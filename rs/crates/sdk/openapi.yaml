@@ -38392,6 +38392,14 @@ components:
           type: object
           additionalProperties: true
           x-go-name: source
+        _highlights:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              $ref: '#/components/schemas/HighlightFragment'
+          description: Passage highlights for projected text. Offsets are UTF-8 bytes relative to the
+            passage and spans relative to the fragment.
         hierarchy:
           $ref: '#/components/schemas/HierarchyMatchContext'
     QueryHitHierarchy:

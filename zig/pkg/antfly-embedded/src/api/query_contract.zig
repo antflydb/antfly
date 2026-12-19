@@ -4953,7 +4953,33 @@ fn searchHitHierarchyOpenApiValue(
     hit: db_mod.types.SearchHit,
 ) !?metadata_openapi.QueryHitHierarchy {
     const value = (try searchHitHierarchyJsonValue(alloc, req, hit)) orelse return null;
-    return try parseSearchHitHierarchyOpenApiValue(alloc, value);
+    const hierarchy = try parseSearchHitHierarchyOpenApiValue(alloc, value);
+    if (db_mod.types.projectsPassageText(req)) {
+        if (hierarchy.matches) |matches| {
+            // The parser just allocated this array in the response arena.
+            for (@constCast(matches), hit.chunk_hits) |*out, chunk| {
+                const source = out._source orelse continue;
+                const text = source.map.get("text") orelse continue;
+                if (text != .string or chunk.highlights.len != 1) continue;
+                const field = chunk.highlights[0];
+                if (!std.mem.eql(u8, field.field, "text")) continue;
+                // Bind evidence to the final projection even after remote
+                // hydration, redaction or mixed-version shard responses.
+                fragments: for (field.fragments) |fragment| {
+                    if (fragment.spans.len == 0) break;
+                    var end: u32 = 0;
+                    for (fragment.spans) |span| {
+                        if (span.start < end or span.start >= span.end or span.end > fragment.text.len or
+                            (fragment.text[span.start] & 0xc0) == 0x80 or (span.end < fragment.text.len and (fragment.text[span.end] & 0xc0) == 0x80)) break :fragments;
+                        end = span.end;
+                    }
+                    if (fragment.item != null or fragment.offset > text.string.len or
+                        !std.mem.startsWith(u8, text.string[fragment.offset..], fragment.text)) break;
+                } else out._highlights = try highlightsJsonValue(alloc, chunk.highlights);
+            }
+        }
+    }
+    return hierarchy;
 }
 
 fn parseSearchHitHierarchyOpenApiValue(
@@ -21524,4 +21550,40 @@ test "api query contract prevents a text vote from impersonating a bounded vecto
     const profiles = (try denseIndexProfiles(arena.allocator(), legacy.req, .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 })).?;
     try std.testing.expect(!profiles.contains("full_text"));
     try std.testing.expect(profiles.contains("passages"));
+}
+
+test "api query contract grouped passage highlight survives shard round trip and respects projection" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var request = try parseQueryRequest(a, null, "docs",
+        \\{"fields":[],"full_text_search":{"query":"text:(red AND bird)"},"highlight":{"fields":["text"]},"hierarchy":{"group_by":{"level":"source","matches":{"fields":["text"]}}}}
+    );
+    defer request.deinit(a);
+    var spans = [_]db_mod.types.HighlightSpan{.{ .start = 0, .end = 3 }};
+    var fragments = [_]db_mod.types.HighlightFragment{.{ .text = @constCast("red bird"), .offset = 0, .spans = &spans }};
+    var fields = [_]db_mod.types.HighlightedField{.{ .field = @constCast("text"), .fragments = &fragments }};
+    var chunks = [_]db_mod.types.ChunkHit{.{ .id = @constCast("c"), .stored_data = @constCast("{\"text\":\"red bird\"}"), .highlights = &fields }};
+    const hit = db_mod.types.SearchHit{ .id = @constCast("doc"), .chunk_hits = &chunks };
+    const hierarchy = try searchHitHierarchyOpenApiValue(a, request.req, hit);
+    const remote = try @import("query_execution_contract.zig").parseRemoteHierarchyMatchesAlloc(std.testing.allocator, hierarchy);
+    defer {
+        for (remote) |*item| item.deinit(std.testing.allocator);
+        std.testing.allocator.free(remote);
+    }
+    try std.testing.expectEqual(@as(usize, 1), remote[0].highlights.len);
+    var cloned = try remote[0].clone(std.testing.allocator);
+    defer cloned.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("red bird", cloned.highlights[0].fragments[0].text);
+    var restricted = request.req;
+    restricted.hierarchy_match_fields = &.{};
+    const hidden = (try searchHitHierarchyOpenApiValue(a, restricted, hit)).?;
+    try std.testing.expect(hidden.matches.?[0]._highlights == null);
+    chunks[0].stored_data = @constCast("{\"text\":\"redacted\"}");
+    const redacted = (try searchHitHierarchyOpenApiValue(a, request.req, hit)).?;
+    try std.testing.expect(redacted.matches.?[0]._highlights == null);
+    chunks[0].stored_data = @constCast("{\"text\":\"🦊bird\"}");
+    fragments[0].text = @constCast("🦊bird");
+    const partial = (try searchHitHierarchyOpenApiValue(a, request.req, hit)).?;
+    try std.testing.expect(partial.matches.?[0]._highlights == null);
 }
