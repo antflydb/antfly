@@ -7873,10 +7873,19 @@ fence at all four failure points. The writer reused a proof
 issued before rewrap, opened the active file with one KMS Decrypt call
 and received `FileBusy` at the pending write. A separate reopen verified
 the attempted row was absent. Writes succeeded both before reservation
-and after retry or cancellation. The current-library archive test also
-verified nested field redaction in a fresh interpreter and restored a
-flat-field archive after removing the source. These runs used a local
-KMS fixture and did not repeat the optional historical library tests.
+and after retry or cancellation. These runs used a local KMS fixture.
+
+The [embedded archive tests](../py/packages/embedded/tests/test_protected_archives.py)
+use a digest-pinned plaintext export from the released v0.3.10 Lite CLI.
+The current SDK stages a protected field migration, closes the database,
+removes the plaintext export and publishes the verified migration on
+reopen. It writes a second row, seals both rows in an encrypted archive
+and removes the source database. After restore, the test removes the
+archive and transfer key, reopens the destination and checks redacted
+and decrypted reads for both rows. A separate interpreter also verifies
+nested field redaction. Stripped ReleaseFast SDK `8bed4df69d52` passed
+this sequence. Intermediate protected formats from PR builds are outside
+the release migration contract.
 
 Retain both keys through an ambiguous publication and retry after reopening.
 The same catalog commit records the predecessor's file suffix, file ID,

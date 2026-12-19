@@ -28,18 +28,15 @@ from types import SimpleNamespace
 
 import pytest
 from test_file_encryption import write_ring
-from test_protected_tables import _proof
+from test_protected_tables import _policy_hex, _proof, released_field_export
 
 import antfly_embedded as af
 from antfly_embedded._library import find_library
 
 
-@pytest.mark.parametrize("legacy", [False, True], ids=["current-process", "release-baseline"])
-def test_flat_archive_upgrade_and_nested_reader_downgrade(require_native, tmp_path, legacy):
-    baseline = os.environ.get("ANTFLY_BASELINE_LIBRARY") if legacy else None
-    if legacy and not baseline:
-        pytest.skip("Set ANTFLY_BASELINE_LIBRARY to a release with flat managed document archives")
-    library = Path(baseline) if legacy else find_library()
+@pytest.mark.parametrize("migrate", [False, True], ids=["current-writer", "released-plaintext-v0.3.10"])
+def test_protected_archive_after_cold_open_and_nested_redaction(require_native, tmp_path, migrate):
+    library = find_library()
     assert library is not None
     options = {
         "database": "main",
@@ -60,32 +57,41 @@ def test_flat_archive_upgrade_and_nested_reader_downgrade(require_native, tmp_pa
         read = _proof(secret, policy, ["reader"], "read", relational=False)
         table.put(write, "one", {"title": "public", "patient": {"notes": "nested private"}})
     archive_key = write_ring(tmp_path / "archive.keys")
-    # Each interpreter must load its own native image. The old reader gets a
-    # valid proof and both correct providers. Unsupported policy or catalog
-    # receipt formats must fail before the older reader can serve a row.
+    # Only the closed plaintext export crosses the release boundary. The
+    # current writer must recover a verified migration with no source mounted.
+    digest = None
+    if migrate:
+        source, digest = released_field_export()
+        shutil.copyfile(source, tmp_path / "released.afb")
     script = """
 import json, sys
 from pathlib import Path
 import antfly_embedded as af
-from test_protected_tables import _proof
+from test_protected_tables import _policy_hex, _proof, released_field_export
 
-options, secret, grants, read, legacy = json.load(sys.stdin)
+options, secret, grants, read, digest = json.load(sys.stdin)
 secret = bytes.fromhex(secret)
-try:
-    with af.open("nested", storage=af.Storage.DIRECTORY) as db:
-        db.configure_protected_tables(options, signing_secret=secret)
-        row, private = db.protected_table("reports").get(read, "one")
-except af.errors.AntflyError:
-    if not legacy:
-        raise
-else:
-    assert not legacy, "old owner served a row with an unsupported protected policy"
+with af.open("nested", storage=af.Storage.DIRECTORY) as db:
+    db.configure_protected_tables(options, signing_secret=secret)
+    row, private = db.protected_table("reports").get(read, "one")
     assert private is None and row["title"] == "public"
     assert "notes" not in row.get("patient", {}) and "nested private" not in json.dumps(row)
 grants["field"] = "notes"
+schema = {"storage_mode": "protected_document", "managed_encryption": grants}
+if digest:
+    request = dict(source="released.afb", source_sha256=digest, operator_secret=secret)
+    with af.open("flat", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        receipt = db.migrate_plaintext_table("reports", schema, stage_only=True, **request)
+        assert receipt["rows"] == 1
+        assert "reports" not in db.list_tables()
+    Path("released.afb").unlink()
 with af.open("flat", storage=af.Storage.DIRECTORY) as db:
     db.configure_protected_tables(options, signing_secret=secret)
-    db.create_table("reports", {"storage_mode": "protected_document", "managed_encryption": grants})
+    if digest:
+        assert db.migrate_plaintext_table("reports", schema, **request) == receipt
+    else:
+        db.create_table("reports", schema)
     table = db.protected_table("reports")
     token = _proof(secret, table.policy()["policy"], ["writer"], "write", relational=False)
     table.put(token, "old", {"title": "public", "notes": "old secret"})
@@ -94,7 +100,7 @@ with af.open("flat", storage=af.Storage.DIRECTORY) as db:
     python_paths = [str(Path(__file__).resolve().parent), str(Path(af.__file__).resolve().parents[1])]
     subprocess.run(
         [sys.executable, "-c", script],
-        input=json.dumps([options, secret.hex(), grants, read.decode(), legacy]),
+        input=json.dumps([options, secret.hex(), grants, read.decode(), digest]),
         text=True,
         cwd=tmp_path,
         env={
@@ -106,21 +112,29 @@ with af.open("flat", storage=af.Storage.DIRECTORY) as db:
         timeout=90,
     )
     shutil.rmtree(tmp_path / "flat")
+    archive = tmp_path / "flat.afe"
+    assert b"released-test-value" not in archive.read_bytes()
     with af.open(tmp_path / "restored", storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
-        db.import_encrypted_file(tmp_path / "flat.afe", keyring=archive_key)
+        db.import_encrypted_file(archive, keyring=archive_key)
+    archive.unlink()
+    archive_key.unlink()
     with af.open(tmp_path / "restored", storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         table = db.protected_table("reports")
         restored_descriptor = table.policy()
-        assert len(bytes(restored_descriptor["enrolled_file_id"])) == 16
+        assert len(_policy_hex(restored_descriptor["enrolled_file_id"])) == 32
         dependencies = table.key_dependencies(operator_secret=secret)
-        assert dependencies["file_id"] == bytes(restored_descriptor["enrolled_file_id"]).hex()
+        assert dependencies["file_id"] == _policy_hex(restored_descriptor["enrolled_file_id"])
         assert dependencies["field_wrapping_key_id"] == json.loads(Path(options["field_keyring"]).read_text())["active"]
         assert dependencies["file_wrapping_key_id"] == json.loads(Path(options["file_keyring"]).read_text())["active"]
         proof = _proof(secret, restored_descriptor["policy"], ["reader", "doctor"], "read", relational=False)
         assert table.get(proof, "old") == ({"title": "public"}, None)
         assert table.get(proof, "old", decrypt=True) == ({"title": "public", "notes": "old secret"}, None)
+        if migrate:
+            assert db.pending_plaintext_migrations(operator_secret=secret) == []
+            assert table.get(proof, "a") == ({"count": 1}, None)
+            assert table.get(proof, "a", decrypt=True) == ({"count": 1, "notes": "released-test-value"}, None)
 
 
 @pytest.mark.parametrize("nested", [False, True], ids=["flat-field", "nested-field"])
@@ -201,7 +215,7 @@ def test_managed_named_archive_requires_all_credentials_before_publication(
         # remains on the source disk and must never be chosen for capture.
         reports = db.protected_table("reports")
         receipt = policies["reports"]["enrolled_file_id"]
-        assert len(bytes(receipt)) == 16
+        assert len(_policy_hex(receipt)) == 32
         assert policies["vitals"]["enrolled_file_id"] != receipt
         for scope in ("field", "file"):
             keyring = Path(options[scope + "_keyring"])

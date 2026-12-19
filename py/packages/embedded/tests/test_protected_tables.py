@@ -418,12 +418,17 @@ def _cancel_interrupted_copy(db, path, job, secret, options, schema, request):
         assert "reports" in reopened.list_tables()
 
 
-def test_released_plaintext_field_migration(require_native, tmp_path):
+def released_field_export():
     # Unmodified v0.3.10 arm64 CLI (158465942293) wrote a v7 Lite file
     # using lite init and lite batch, then ran lite export on the closed file.
     source = Path(__file__).with_name("data") / "field-v0.3.10.afb"
     digest = "1df0e4ef8af9a161d11ee757ee0cebd08b8ddf36068c1bf22fbba5384cf58954"
     assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+    return source, digest
+
+
+def test_released_plaintext_field_migration(require_native, tmp_path):
+    source, digest = released_field_export()
     path = tmp_path / "recovered"
     secret, options, schema = _migration_config(tmp_path)
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
