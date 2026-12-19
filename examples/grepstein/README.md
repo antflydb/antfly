@@ -493,6 +493,14 @@ the original page. An ID mismatch blocks qualification. Compare the source
 page and its extraction before retrying or reviewing it. These checks
 leave the original v1 rollback path available.
 
+For a legacy photo candidate, preview an exact-key `needs_review` request
+with `reasons: ["uncovered_text_regions"]` and `dry_run: true`. Check the
+selected page count before submitting. On an eligible saved figure of at
+most 8192 bytes, Antfly separates the description without another inference
+call if the remaining stamp matches the native PDF. The receipt and review
+status remain. Other selected pages can still trigger billed OCR. Inspect
+the resulting generation and rerun qualification before promotion.
+
 For a targeted retry of a sparse PDF, set `execution.max_ocr_recovery_regions`
 on its extraction artifact to a number from 1 to 8. After a pinned reader
 reports `ReadOutputTruncated` or `DocumentUnresolved`, Antfly can make up to that many additional
