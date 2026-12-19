@@ -311,7 +311,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = data_runtime_test_mod,
         .filters = selectTestFilters(b, &lib_data_runtime_default_filters),
         .test_runner = .{
-            .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
+            .path = b.path("pkg/antfly-embedded/src/statement_test_runner.zig"),
             .mode = .simple,
         },
         // The broad macOS ReleaseFast runtime root has measured at 12.12 GiB.

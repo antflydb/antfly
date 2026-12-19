@@ -137,11 +137,24 @@ validation as separate gates.
   `zig build antfly-data-runtime-test -Dtest-filter="protocol preflight" -Dstrip=true -j1`.
   This compiles the projected verifier and rejects peers advertising
   profile 7. It does not exercise a live multi-owner installation.
-- [x] The frontier worker command passed eight checks including a real
-  metadata voter. The service repeated admission, advanced to bootstrap,
-  rejected a stale rollback and completed rollback from the right phase.
-  A point read compares activation, fence and encoded transition after
-  apply. A committed no-op cannot authorize the next phase.
+- [x] Main requalified the focused worker suite with zero skips. Earlier
+  counts included a silent return after legacy replay. The qualification
+  runner now enables activation and requires no skips. The eight checks
+  cover repeated admission, bootstrap, rejection of stale authority,
+  unsigned rollback refusal and signed terminal rollback on a live voter.
+  Run `zig build antfly-statement-frontier-worker-test -Dstrip=true -j1`.
+  This uses simulated data-owner signatures. It does not qualify delivery.
+- [x] Main `1144c6aaa8` passed 137 storage and two compiled owner checks.
+  Reopening after follower replay preserved the effect term, index and seal.
+- [x] Main passed the eight runtime preflight checks with the timeline
+  decoder enabled and eight storage frontier checks with no skips. The
+  latter reject a legacy finish after the new floor, an incomplete or
+  duplicate set of owners and a signature from another generation.
+  Run the data runtime and statement frontier commands above.
+- [ ] Pause a freeze after its metadata read. Roll back on another leader.
+  Require every prior group to release or consume a fresh close and reject
+  the delayed freeze. Repeat with the freeze winning before rollback.
+  Verify recovery after loss of a reply, placement change and restart.
 - [x] Main passed 137 storage and two compiled owner checks with
   `zig build antfly-data-storage-test history-resolution-routed-test -Dstorage-owner-source-test-filter="compiled timeline owner" -Dstrip=true -j1`.
   Freeze and release preflight share follower decoding and reject a

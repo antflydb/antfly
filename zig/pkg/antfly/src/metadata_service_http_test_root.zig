@@ -71,8 +71,7 @@ test "index alias metadata HTTP discovery" {
     _ = http_client;
 }
 
-pub const qualify_statement_timeline = true;
-
+// Activation coverage must be explicit in the focused worker target.
 test "statement frontier legacy replay discovery" {
     _ = service;
 }

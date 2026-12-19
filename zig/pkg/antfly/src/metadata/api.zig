@@ -48,7 +48,7 @@ test "metadata table topology protocol requires exact independent frontier decod
 pub const frontier_decoder_header = "X-Antfly-Statement-Frontier-Decoder";
 
 pub const timeline_decoder_header = "X-Antfly-Statement-Timeline-Decoder";
-pub const statement_split_decoder_header = "X-Antfly-Statement-Split-Decoder-V2";
+pub const statement_split_decoder_header = "X-Antfly-Statement-Split-Decoder-V3";
 /// Enable only with prepare and activate decoders, snapshot support, and
 /// durable downgrade protection. A legacy witness decoder is insufficient.
 // The dedicated live-voter test root exercises the decoder before
@@ -122,7 +122,8 @@ test "statement split decisions require both timeline and split capability on ev
     try std.testing.expect(!observedStatementSplitDecoder(&[_]H{.{ .value = "10" }}));
     try std.testing.expect(!observedStatementSplitDecoder(&[_]H{ .{}, .{} }));
     try std.testing.expect(!observedStatementSplitDecoder(&[_]H{.{ .name = "x-antfly-statement-split-decoder" }}));
-    try std.testing.expect(observedStatementSplitDecoder(&[_]H{.{ .name = "x-antfly-statement-split-decoder-v2" }}));
+    try std.testing.expect(!observedStatementSplitDecoder(&[_]H{.{ .name = "x-antfly-statement-split-decoder-v2" }}));
+    try std.testing.expect(observedStatementSplitDecoder(&[_]H{.{ .name = "x-antfly-statement-split-decoder-v3" }}));
     const split = StatementDecoders{ .split = true };
     const timeline = StatementDecoders{ .timeline = true };
     try std.testing.expect(split.required());

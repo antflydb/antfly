@@ -1169,10 +1169,11 @@ seven of the metadata incarnation record carries decoder bits 7, even
 when an admitted command proves stale at apply. This protects a later
 leader from replaying undecodable commands.
 
-Admission and phase changes use a distinct metadata command (121).
-Require the V2 split capability from every voter and persist incarnation
-version eight with bits 15 on first application. Readers still decode
-version seven. A legacy admission or phase update has no authority over
+Admission and phase changes use metadata command 122. Require the V3
+split decoder on every voter. The first step persists incarnation version
+nine with bits 31, even if its compare-and-set fails. Version eight with
+bits 15 and command 121 remain readable for log replay before this floor.
+Never emit 121 or accept it after the new floor. A legacy admission or phase update has no authority over
 an installed timeline. Validate the active receipt digest, table fence
 generation and source attempt. Compare the preceding phase too, since
 the fence generation can remain constant through intermediate steps.
@@ -1182,6 +1183,28 @@ A committed decision excludes rollback and subsequent phase changes.
 Only catalog publication can finalize the split. The ordinary reconciler
 must stay gated until it can deliver these commands and the ordered
 freeze, copy and release operations end to end.
+
+Rollback must retire delayed freezes. Capture the data leader term,
+configuration, owner and applied prefix before checking the exact
+pending cutover under a linearizable metadata read. A freeze proposal
+can consume only the next position on that unchanged prefix. Require
+an empty speculative suffix. Discard authorization on a retry.
+
+After metadata enters rolling back, every original owner needs a new
+ordered barrier. Release a matching seal or append a close at the current
+floor if unsealed. Both consume a position. An earlier freeze either
+won and must be released or can no longer match its captured prefix.
+Read the effect position and seal with the raw membership watermark.
+Compare them with the native head after apply. A no-op can advance
+the watermark without changing the effect position.
+
+Sign the unsealed position against the physical cover digest, fence
+generation and exact rolling-back row digest. Apply verifies every
+signature against current enrolled owners in cover order, in the same
+transaction as the active receipt, complete range cover, decision
+absence and final transition. Missing evidence leaves rollback pending.
+A replacement leader can collect fresh barriers after a lost reply.
+These are topology operations only. Ordinary queries need no receipts.
 
 For every step, verify the outcome with a single metadata read
 transaction. Compare the expected activation, resulting fence generation,

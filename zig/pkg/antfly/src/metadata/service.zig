@@ -11630,6 +11630,26 @@ pub const MetadataHttpService = struct {
         }
     };
 
+    /// Read-only authority for a single rollback barrier. The data leader
+    /// captures its exact prefix before this call. Never cache the result.
+    pub fn statementRetirementChallenge(self: *MetadataHttpService, term: u64, prior: TimelineActivation.Intent, generation: u64, rolling: transition_state.SplitTransitionRecord, context: api_operation.RequestContext) ![32]u8 {
+        const request = try context.platformDeadline();
+        try request.ensureActive();
+        if (!metadata_api.statement_split_decoder_ready) return error.UnsupportedRaftBatchProtocolVersion;
+        if (request.deadline_ns == null or rolling.phase != .rolling_back or rolling.table_contract.table_id != prior.table or
+            prior.metadata_group != self.metadata_group_id) return error.InvalidTableTransitionFence;
+        if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
+        const physical = try prior.digest(self.alloc);
+        const expected = try metadata_storage.raft_apply_store.statementSplitRowCheck(self.alloc, prior.logicalDigest(), generation, rolling);
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        try self.ensureLinearizableReadWithContext(request);
+        if (!try store.statementSplitMatches(prior.metadata_group, expected, .{ .deadline_ns = request.deadline_ns, .cancellation = request.cancellation }))
+            return error.InvalidTableTransitionFence;
+        if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
+        try request.ensureActive();
+        return TimelineActivation.Split.Retirement.challenge(physical, generation, expected.record);
+    }
+
     /// Called only by the fenced timeline controller. The legacy split
     /// reconciler has neither the activation receipt nor the captured term.
     pub fn advanceStatementSplit(self: *MetadataHttpService, term: u64, advance: @FieldType(metadata_storage.TransitionCommand, "advance_statement_split"), context: api_operation.RequestContext) !void {
@@ -23178,7 +23198,7 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         for (0..8) |_| try svc.runRound();
         const published = (try store.statementBase(group, incarnation, head.table, &.{100}, &route, .{})) orelse return error.MissingStatementRoute;
         try std.testing.expectEqual(durable.digest(candidate), published.predecessor orelse return error.MissingStatementHead);
-        if (comptime !@hasDecl(@import("root"), "qualify_statement_timeline")) return;
+        if (comptime !@hasDecl(@import("root"), "qualify_statement_timeline")) return error.SkipZigTest;
         try std.testing.expect(metadata_api.timeline_decoder_ready);
         const Receiver = struct {
             const local = @import("antfly_local_sources");
@@ -23283,9 +23303,23 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         try std.testing.expectError(error.InvalidTableTransitionFence, svc.advanceStatementSplit(decision_term, step, request));
         step.previous = .bootstrap_peer;
         try svc.advanceStatementSplit(decision_term, step, request);
+        const rolling = step.record;
+        const retirement_digest = try svc.statementRetirementChallenge(decision_term, prior_cover, step.generation, rolling, request);
+        try std.testing.expectError(error.InvalidTableTransitionFence, svc.statementRetirementChallenge(decision_term, prior_cover, step.generation + 1, rolling, request));
+        try std.testing.expectError(error.NotLeader, svc.statementRetirementChallenge(decision_term + 1, prior_cover, step.generation, rolling, request));
         step.previous = .rolling_back;
         step.record.phase = .rolled_back;
+        try std.testing.expectError(error.InvalidTableTransitionFence, svc.advanceStatementSplit(decision_term, step, request));
+        const Retirement = migration.Split.Retirement;
+
+        var unsealed = frozen_point;
+        unsealed.seal = null;
+        unsealed.position.index += 1;
+        const retired = try Retirement.sign(retirement_digest, prior_cover, 0, owner.placement, frozen_point.position.index, unsealed, .{ .position = unsealed.position, .seal = unsealed.seal }, receiver.signer);
+        step.retirement = try std.json.Stringify.valueAlloc(a, Retirement{ .prior = prior_cover, .acknowledgments = &.{retired} }, .{});
+        defer a.free(step.retirement);
         try svc.advanceStatementSplit(decision_term, step, request);
+        try std.testing.expectError(error.InvalidTableTransitionFence, svc.statementRetirementChallenge(decision_term, prior_cover, step.generation, rolling, request));
         const released = try store.getTableTransitionFence(group, 99);
         try std.testing.expectEqual(starting.generation + 2, released.generation);
         try std.testing.expect(!released.active());

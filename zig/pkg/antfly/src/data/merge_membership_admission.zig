@@ -292,7 +292,9 @@ test "statement successor protocol preflight requires a dedicated local permit a
         try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(a, obs, context, bytes));
         try std.testing.expectError(error.MembershipChangeFenced, checkAuthorized(a, obs, context, "other", kind));
         try std.testing.expectError(error.MembershipChangeFenced, checkAuthorized(a, obs, context, bytes, if (kind == .retained) .destination else .retained));
-        var wrong = obs;
+        // An installed but unsealed route is neither a frozen predecessor
+        // nor a fresh destination.
+        var wrong = old;
         wrong.statement_head.?.seal = null;
         try std.testing.expectError(error.MembershipChangeFenced, checkAuthorized(a, wrong, context, bytes, kind));
         var pending = context;

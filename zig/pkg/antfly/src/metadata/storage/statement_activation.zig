@@ -575,6 +575,40 @@ pub const Split = struct {
         }
     };
 
+    /// One ordered barrier per original group, even if no freeze was seen.
+    /// The challenge includes the exact rolling_back row and physical cover.
+    /// Never reuse a freeze, installation or prior attempt acknowledgment.
+    pub const Retirement = struct {
+        prior: Intent,
+        acknowledgments: []const Ack,
+
+        pub fn challenge(physical: [32]u8, generation: u64, rolling_back: [32]u8) [32]u8 {
+            var hash = std.crypto.hash.Blake3.init(.{});
+            hash.update("antfly/statement-split-retirement/v1");
+            hash.update(&physical);
+            number(&hash, generation);
+            hash.update(&rolling_back);
+            var out: [32]u8 = undefined;
+            hash.final(&out);
+            return out;
+        }
+
+        /// Capture before_index on the data leader before checking rollback
+        /// authority. Wait for a release or ordered close under that authority.
+        pub fn sign(digest: [32]u8, prior: Intent, ordinal: usize, placement: Placement, before_index: u64, point: visibility.Progress, raw: anytype, signer: root_signing.State) !Ack {
+            if (ordinal >= prior.ranges.len) return error.InvalidTableTransitionFence;
+            const route = prior.ranges[ordinal];
+            const owner = visibility.Owner{ .lineage = (try prior.timeline()).lineage, .incarnation = try route.domain(prior.table) };
+            if (!std.meta.eql(placement, route.placement) or placement.root != signer.root_incarnation or
+                !std.meta.eql(owner, point.owner) or point.seal != null or raw.seal != null or
+                !std.meta.eql(point.position, raw.position) or before_index == 0 or point.position.index <= before_index)
+                return error.InvalidTimelineOwner;
+            const position = point.position;
+            const payload = try Ack.message(digest, route.group, position.term, position.index);
+            return .{ .term = position.term, .index = position.index, .signature = try signer.sign(&payload) };
+        }
+    };
+
     /// One receipt per old range, including neighbors whose bounds do
     /// not change. The destination must never sign as a parent.
     pub const Frozen = struct {
