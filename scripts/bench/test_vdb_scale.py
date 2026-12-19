@@ -40,6 +40,14 @@ class NativeTests(unittest.TestCase):
         with patch("vdb_native_compare.match_native"):
             a, b, c = trial("base", 1), trial("pr", 11), trial("pr", 21, True)
             validate_matrix(a, b, c)
+            validate_matrix(a, None, b)
+            for invalid in (
+                dict(b, flags=["test"]),
+                dict(b, arm="candidate"),
+                trial("pr", 10),
+            ):
+                with self.assertRaises(ValueError):
+                    validate_matrix(a, None, invalid)
             for invalid in (
                 None,
                 trial("pr", 12),
