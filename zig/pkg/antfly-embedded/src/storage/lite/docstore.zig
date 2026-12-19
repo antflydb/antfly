@@ -1987,8 +1987,15 @@ test "lite vacuum capture abandonment releases the pin and permits a fresh copy"
     defer store.close();
     store.maintenance_start_suppressed = true;
     store.file.retirement_work_pages = 0;
-    for (0..16) |_| try store.putCatalogRecord("meta", "before");
-    try std.testing.expect(try store.file.retirementNeedsService());
+    // The default redo log can coalesce repeated writes to the same key.
+    // Publish distinct physical generations so the watermarks below are
+    // based on retired pages, even when the redo overlay needs service.
+    for (0..16) |_| {
+        try store.putCatalogRecord("meta", "before");
+        try store.checkpointRedoLog();
+    }
+    try std.testing.expect(try store.file.retirementNeedsServiceLedgerOnlyWithCancel(null));
+    try std.testing.expect(store.file.ledger.?.pending.count() > 0);
     var hook: Hook = .{ .store = &store };
     store.test_maintenance_hook = .{ .ptr = &hook, .notify = Hook.notify };
     try std.testing.expectError(error.FileBusy, store.vacuum());
