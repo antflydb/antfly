@@ -466,6 +466,14 @@ pub const PlanCompute = struct {
     static_keys: std.AutoHashMapUnmanaged(u64, StaticKey) = .empty,
     /// The call that last kept a segment from being offered for relaunch.
     relaunch_blocked: ?Op = null,
+    /// Set by `guard` the instant a guide stops matching, under
+    /// `ANTFLY_INFERENCE_PLAN_STATS=1`; the call site logs the op and args
+    /// and clears it. False (and untouched) whenever that env var is unset,
+    /// so a normal run pays only the one bool check per call.
+    diverge_pending: bool = false,
+    diverge_at: usize = 0,
+    diverge_sig_expected: u64 = 0,
+    diverge_sig_got: u64 = 0,
     /// A frame was declined since `takeFrameDeclined` last asked.
     frame_declined: bool = false,
     /// The call and error behind the last declined frame, for the stats line.
@@ -2075,7 +2083,82 @@ pub const PlanCompute = struct {
         if (at < guide.len and guide[at].sig == sig) return guide[at].null_result;
         self.guide_ok = false;
         self.stats.divergences += 1;
+        if (diagEnabled()) {
+            self.diverge_pending = true;
+            self.diverge_at = at;
+            self.diverge_sig_expected = if (at < guide.len) guide[at].sig else 0;
+            self.diverge_sig_got = sig;
+        }
         return null;
+    }
+
+    /// `ANTFLY_INFERENCE_PLAN_STATS=1` also turns on the divergence dump
+    /// below; mirrors `root.zig`'s `stats_requested` without importing it
+    /// (`root.zig` wraps this module, not the reverse).
+    fn diagEnabled() bool {
+        const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return false;
+        return std.mem.eql(u8, value, "1");
+    }
+
+    /// A fixed, allocation-free line buffer for the divergence dump below;
+    /// this codebase's `std` has no `std.io.fixedBufferStream`.
+    const LineBuf = struct {
+        buf: [512]u8 = undefined,
+        len: usize = 0,
+
+        fn writeAll(self: *LineBuf, s: []const u8) void {
+            const n = @min(s.len, self.buf.len -| self.len);
+            @memcpy(self.buf[self.len..][0..n], s[0..n]);
+            self.len += n;
+        }
+
+        fn print(self: *LineBuf, comptime fmt: []const u8, args: anytype) void {
+            const written = std.fmt.bufPrint(self.buf[self.len..], fmt, args) catch return;
+            self.len += written.len;
+        }
+
+        fn slice(self: *const LineBuf) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+
+    /// Diagnostic-only: a human-readable dump of one operand, for the
+    /// divergence log below. Never built unless a guide just diverged.
+    fn describeOperand(self: *PlanCompute, w: *LineBuf, comptime T: type, value: T) void {
+        switch (comptime paramKind(T)) {
+            .tensor => {
+                const handle = self.operandHandle(value) catch {
+                    w.writeAll("?");
+                    return;
+                };
+                w.print("#{d}", .{self.localId(handle)});
+            },
+            .opt_tensor => if (value) |t| describeOperand(self, w, CT, t) else w.writeAll("null"),
+            .tensors => w.print("[{d}t]", .{value.len}),
+            .opt_tensors => w.print("[{d}t]", .{value.len}),
+            .plain => if (comptime isPlainStruct(T)) {
+                w.writeAll("{");
+                inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types, 0..) |field_name, field_type, i| {
+                    if (i > 0) w.writeAll(" ");
+                    w.print("{s}=", .{field_name});
+                    describeOperand(self, w, field_type, @field(value, field_name));
+                }
+                w.writeAll("}");
+            } else w.print("{any}", .{value}),
+            .slice => w.print("[{d}]", .{value.len}),
+            .opt_slice => if (value) |s| w.print("[{d}]", .{s.len}) else w.writeAll("null"),
+            .request => {
+                const S = @typeInfo(T).pointer.child;
+                w.writeAll("{");
+                inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types, 0..) |field_name, field_type, i| {
+                    if (i > 0) w.writeAll(" ");
+                    w.print("{s}=", .{field_name});
+                    describeOperand(self, w, field_type, @field(value.*, field_name));
+                }
+                w.writeAll("}");
+            },
+            .passthrough, .hidden => {},
+        }
     }
 
     fn measure(self: *PlanCompute, tensor: CT) u64 {
@@ -2969,6 +3052,22 @@ fn Wrapper(comptime op: Op) type {
             break :blk false;
         };
 
+        /// `ANTFLY_INFERENCE_PLAN_STATS=1`: the op and args of the call that
+        /// just broke a guide, with the call-site's index and the recorded
+        /// vs. seen signature hash. Run two forwards and compare this line
+        /// at the same `trace[]` index across them to spot which argument
+        /// changed (a step's position, a cache length, a host-read route).
+        fn logDivergeIfPending(self: *PlanCompute, args: *const Args) void {
+            if (!self.diverge_pending) return;
+            self.diverge_pending = false;
+            var line: PlanCompute.LineBuf = .{};
+            inline for (1..info.param_types.len) |i| {
+                if (i > 1) line.writeAll(", ");
+                PlanCompute.describeOperand(self, &line, P(i), args[i]);
+            }
+            std.log.info("plan: diverged at trace[{d}]: op={s} recorded_sig=0x{x} got_sig=0x{x} args=({s})", .{ self.diverge_at, name, self.diverge_sig_expected, self.diverge_sig_got, line.slice() });
+        }
+
         /// A write into an operand: a node with no result, kept in order and
         /// never dead. Its placeholder result is released once it runs.
         fn effect(self: *PlanCompute, args: *const Args) R {
@@ -2978,6 +3077,7 @@ fn Wrapper(comptime op: Op) type {
             }
             const sig = try signature(self, args);
             _ = self.guard(sig);
+            logDivergeIfPending(self, args);
             const arena = self.arena.allocator();
             const stored = try arena.create(Args);
             stored.* = args.*;
@@ -3011,9 +3111,14 @@ fn Wrapper(comptime op: Op) type {
             }
             const sig = try signature(self, args);
             const nullable = comptime @typeInfo(Payload(R)) == .optional;
-            if (!nullable) _ = self.guard(sig);
+            if (!nullable) {
+                _ = self.guard(sig);
+                logDivergeIfPending(self, args);
+            }
             if (nullable) {
-                const null_result = self.expectNull(sig, shapeKey(args)) orelse return ask(self, args, sig);
+                const predicted = self.expectNull(sig, shapeKey(args));
+                logDivergeIfPending(self, args);
+                const null_result = predicted orelse return ask(self, args, sig);
                 if (null_result) {
                     self.stats.predicted_null += 1;
                     try self.trace.append(self.allocator, .{ .sig = sig, .null_result = true, .slots = self.sig_slots });
