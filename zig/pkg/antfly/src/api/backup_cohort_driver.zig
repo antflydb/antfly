@@ -299,7 +299,11 @@ pub fn Session(comptime Source: type) type {
                         // before its topology reader is ready. Retry admission
                         // with the same fence and cursor under the request
                         // deadline. Never replay an unknown commit outcome.
-                        error.IntegrityTopologyBusy, error.CatalogRoutingSnapshotTimeout, error.StorageReadTemporarilyUnavailable => return .retry_freeze,
+                        error.IntegrityTopologyBusy,
+                        error.CatalogRoutingSnapshotTimeout,
+                        error.StorageReadTemporarilyUnavailable,
+                        error.PreDispatchDecisionAdmissionUnavailable,
+                        => return .retry_freeze,
                         else => return err,
                     };
                     try self.next(.draining, null);
@@ -447,7 +451,12 @@ test "backup cohort admission waits for producer drain without advancing or repl
     try std.testing.expectEqual(@as(u64, 1), session.parsed.value.revision);
     try std.testing.expectEqual(.freezing, session.parsed.value.state.phase);
     try std.testing.expectEqual(@as(usize, 0), fake.checkpoints);
-    for ([_]anyerror{ error.CatalogRoutingSnapshotTimeout, error.StorageReadTemporarilyUnavailable }) |failure| {
+    const failures = [_]anyerror{
+        error.CatalogRoutingSnapshotTimeout,
+        error.StorageReadTemporarilyUnavailable,
+        error.PreDispatchDecisionAdmissionUnavailable,
+    };
+    for (failures) |failure| {
         fake.failure = failure;
         try std.testing.expectEqual(.retry_freeze, try session.prepareSlice());
         try std.testing.expectEqual(@as(u64, 1), session.parsed.value.revision);
@@ -457,11 +466,11 @@ test "backup cohort admission waits for producer drain without advancing or repl
     }
     fake.failure = error.CommitDecisionUnknown;
     try std.testing.expectError(error.CommitDecisionUnknown, session.prepareSlice());
-    try std.testing.expectEqual(@as(usize, 4), fake.actions);
+    try std.testing.expectEqual(@as(usize, failures.len + 2), fake.actions);
     try std.testing.expectEqual(@as(usize, 0), fake.checkpoints);
     fake.failure = null;
     try std.testing.expectEqual(.advanced, try session.prepareSlice());
-    try std.testing.expectEqual(@as(usize, 5), fake.actions);
+    try std.testing.expectEqual(@as(usize, failures.len + 3), fake.actions);
     try std.testing.expectEqual(@as(usize, 1), fake.checkpoints);
     try std.testing.expectEqual(.draining, session.parsed.value.state.phase);
     try std.testing.expectEqual(.waiting, try session.prepareSlice());
@@ -471,7 +480,7 @@ test "backup cohort admission waits for producer drain without advancing or repl
     var canceled: std.atomic.Value(bool) = .init(true);
     session.request.cancellation = .fromAtomic(&canceled);
     try std.testing.expectError(error.Canceled, session.prepareSlice());
-    try std.testing.expectEqual(@as(usize, 5), fake.actions);
+    try std.testing.expectEqual(@as(usize, failures.len + 3), fake.actions);
 
     session.request = .{};
     var mismatched = job;
@@ -485,7 +494,7 @@ test "backup cohort admission waits for producer drain without advancing or repl
     try session.checkpoint(.capturing, 0, null, null);
     try std.testing.expectEqual(@as(u64, 3), session.parsed.value.revision);
     try std.testing.expectEqual(.capturing, session.parsed.value.state.phase);
-    try std.testing.expectEqual(@as(usize, 5), fake.actions);
+    try std.testing.expectEqual(@as(usize, failures.len + 3), fake.actions);
 
     // A leadership change before the catalog accepts the CAS is retryable.
     session.parsed.value.state.phase = .freezing;
@@ -507,7 +516,7 @@ test "backup cohort admission waits for producer drain without advancing or repl
     fake.checkpoint_failures = &.{ error.MetadataMutationOutcomeUnknown, error.NotLeader, error.ProposalDropped };
     try session.checkpoint(.capturing, 0, null, null);
     try std.testing.expectEqual(@as(u64, 5), session.parsed.value.revision);
-    try std.testing.expectEqual(@as(usize, 5), fake.actions);
+    try std.testing.expectEqual(@as(usize, failures.len + 3), fake.actions);
 
     session.parsed.value.revision = 6;
     session.parsed.value.state.phase = .cancelling;
