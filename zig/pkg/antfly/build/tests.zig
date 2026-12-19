@@ -1433,7 +1433,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addFilteredTestRunArtifact(b, cypher_runtime_admission_tests).step);
     const sql_expression_apply_tests = b.addTest(.{
         .root_module = data_implementation_module,
-        .filters = &.{ "SQL expression apply failures preserve exact semantic rejections", "SQL policy apply denials preserve typed outcomes without rejecting committed decisions" },
+        .filters = &.{ "ordered apply rejections retain exact identities", "SQL expression apply failures preserve exact semantic rejections", "SQL policy apply denials preserve typed outcomes without rejecting committed decisions" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-sql-expression-apply-contract-test", "Run deterministic SQL expression rejection classification")

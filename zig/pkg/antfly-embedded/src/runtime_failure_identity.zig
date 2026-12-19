@@ -1149,6 +1149,16 @@ const mappings = [_]Mapping{
     .{ .status = .stale_split_bootstrap, .err = error.StaleSplitBootstrap },
     .{ .status = .split_replication_sequence_gap, .err = error.SplitReplicationSequenceGap },
     .{ .status = .conflicting_split_transition, .err = error.ConflictingSplitTransition },
+    .{ .status = .constraint_validation_failed, .err = error.ConstraintValidationFailed },
+    .{ .status = .history_consumer_limit, .err = error.HistoryConsumerLimit },
+    .{ .status = .history_prepared_transactions_present, .err = error.HistoryPreparedTransactionsPresent },
+    .{ .status = .invalid_dag_mutation, .err = error.InvalidDagMutation },
+    .{ .status = .merge_transition_not_ready, .err = error.MergeTransitionNotReady },
+    .{ .status = .private_index_target_validation_required, .err = error.PrivateIndexTargetValidationRequired },
+    .{ .status = .request_conflict, .err = error.RequestConflict },
+    .{ .status = .schema_in_use, .err = error.SchemaInUse },
+    .{ .status = .sql_array_subscript_error, .err = error.SqlArraySubscriptError },
+    .{ .status = .sql_invalid_text_representation, .err = error.SqlInvalidTextRepresentation },
 };
 
 pub fn statusFromError(err: anyerror) abi.Status {

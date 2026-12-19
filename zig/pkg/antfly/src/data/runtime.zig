@@ -38961,6 +38961,20 @@ pub const DataServer = struct {
 // These tests inspect private apply/admission state and belong to the physical
 // implementation partition, not to both linked test inventories.
 const activation_admission_tests = if (@import("builtin").is_test and implementation_tests_only) struct {
+    test "ordered apply rejections retain exact identities across storage owners and callbacks" {
+        const identity = @import("kernel_error_identity");
+        const Failure = RaftTableApplyStateMachine.ExpectedApplyFailure;
+        for (std.enums.values(Failure)) |failure| {
+            const reason = failure.toError();
+            const callback = @import("antfly_runtime_abi").error_abi;
+            try std.testing.expectEqual(reason, callback.errorFromStatus(callback.statusFromError(reason)));
+            try std.testing.expectError(reason, identity.statusToError(identity.statusFromError(reason)));
+        }
+        // This admission rejection shares the durable handoff-incomplete
+        // outcome but must reach the classifier with its original name.
+        try std.testing.expectError(error.MergeTransitionNotReady, identity.statusToError(identity.statusFromError(error.MergeTransitionNotReady)));
+    }
+
     test "SQL expression apply failures preserve exact semantic rejections" {
         const Failure = RaftTableApplyStateMachine.ExpectedApplyFailure;
         inline for (@typeInfo(@import("antfly_local_sources").schema_relational_expression_errors.Error).error_set.error_names.?) |field| {

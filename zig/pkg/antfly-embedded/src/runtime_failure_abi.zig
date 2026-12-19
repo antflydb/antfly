@@ -1110,6 +1110,16 @@ pub const Status = enum(u32) {
     lite_retirement_backlog_exceeded = 1156,
     invalid_manifest = 1157,
     unsupported_sql_shape = 1158,
+    constraint_validation_failed = 1159,
+    history_consumer_limit = 1160,
+    history_prepared_transactions_present = 1161,
+    invalid_dag_mutation = 1162,
+    merge_transition_not_ready = 1163,
+    private_index_target_validation_required = 1164,
+    request_conflict = 1165,
+    schema_in_use = 1166,
+    sql_array_subscript_error = 1167,
+    sql_invalid_text_representation = 1168,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.
