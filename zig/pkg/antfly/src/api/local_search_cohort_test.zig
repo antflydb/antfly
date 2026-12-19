@@ -140,24 +140,43 @@ test "retained read client search cohort successor preserves the parent clock on
     const owner = visibility.Owner{ .incarnation = db.statementBinding().domain().?, .lineage = @splat(3) };
     const entry = visibility.Entry{ .owner = owner, .term = 2, .index = 8, .predecessor = 0 };
     const parent = visibility.Progress{ .owner = .{ .lineage = owner.lineage, .incarnation = @splat(7) }, .position = .{ .term = 9, .index = 100 }, .last = T.tick(14), .closed = T.tick(12) };
-    const bounds = native.RankedRead.rangeDigest("", "");
-    try std.testing.expectError(error.InvalidTimelineOwner, db.applyOrderedTimelineSuccessor(entry, native.RankedRead.rangeDigest("a", "b"), &.{parent}, null));
-    const installed = try db.applyOrderedTimelineSuccessor(entry, bounds, &.{parent}, null);
+    try db.updateRange(.{ .start = "m", .end = "" });
+    const bounds = native.RankedRead.rangeDigest("m", "");
+    const receiver = visibility.Receiver{ .split_destination = .{
+        .marker = .{ .transition_id = 4, .attempt_epoch = 2, .source_group_id = 21, .destination_group_id = 22, .bootstrap_complete = true },
+        .sequence = 19,
+    } };
+    try std.testing.expectError(error.SplitBootstrapIncomplete, db.applyOrderedTimelineSuccessor(entry, bounds, &.{parent}, receiver));
+    var wrong = receiver;
+    wrong.split_destination.marker.attempt_epoch += 1;
+    try db.setSplitBootstrapMarker(wrong.split_destination.marker);
+    try db.setSplitDeltaFinalSeq(18);
+    try std.testing.expectError(error.ConflictingSplitTransition, db.applyOrderedTimelineSuccessor(entry, bounds, &.{parent}, receiver));
+    try db.setSplitBootstrapMarker(receiver.split_destination.marker);
+    try std.testing.expectError(error.StaleSplitBootstrap, db.applyOrderedTimelineSuccessor(entry, bounds, &.{parent}, receiver));
+    try db.setSplitDeltaFinalSeq(19);
+    try std.testing.expectError(error.InvalidTimelineOwner, db.applyOrderedTimelineSuccessor(entry, native.RankedRead.rangeDigest("a", "b"), &.{parent}, receiver));
+    const installed = try db.applyOrderedTimelineSuccessor(entry, bounds, &.{parent}, receiver);
     try std.testing.expectError(error.InvalidTimelineOwner, db.captureOrderedTimelineParent(owner, native.RankedRead.rangeDigest("a", "b")));
     try std.testing.expectEqualDeep(installed.progress, try db.captureOrderedTimelineParent(owner, bounds));
     try std.testing.expectError(error.InvalidTimelineBaseline, db.verifyOrderedTimelineBaseline(entry, T.tick(14), bounds));
-    try std.testing.expectEqualDeep(installed, try db.verifyOrderedTimelineSuccessor(entry, bounds, &.{parent}, null));
-    try std.testing.expectEqualDeep(installed, try db.applyOrderedTimelineSuccessor(entry, bounds, &.{parent}, null));
+    try std.testing.expectEqualDeep(installed, try db.verifyOrderedTimelineSuccessor(entry, bounds, &.{parent}, receiver));
+    try std.testing.expectEqualDeep(installed, try db.applyOrderedTimelineSuccessor(entry, bounds, &.{parent}, receiver));
+    try db.clearSplitBootstrapMarker();
+    try std.testing.expectError(error.InvalidTimelineBaseline, db.verifyOrderedTimelineSuccessor(entry, bounds, &.{parent}, wrong));
+    wrong = receiver;
+    wrong.split_destination.sequence += 1;
+    try std.testing.expectError(error.InvalidTimelineBaseline, db.applyOrderedTimelineSuccessor(entry, bounds, &.{parent}, wrong));
     var other = parent;
     other.position.index += 1;
-    try std.testing.expectError(error.InvalidTimelineBaseline, db.applyOrderedTimelineSuccessor(entry, bounds, &.{other}, null));
-    try std.testing.expectError(error.InvalidTimelineBaseline, db.verifyOrderedTimelineSuccessor(entry, bounds, &.{other}, null));
+    try std.testing.expectError(error.InvalidTimelineBaseline, db.applyOrderedTimelineSuccessor(entry, bounds, &.{other}, receiver));
+    try std.testing.expectError(error.InvalidTimelineBaseline, db.verifyOrderedTimelineSuccessor(entry, bounds, &.{other}, receiver));
     other.owner.incarnation = @splat(8);
-    try std.testing.expectError(error.InvalidTimelineBaseline, db.applyOrderedTimelineSuccessor(entry, bounds, &.{ parent, other }, null));
+    try std.testing.expectError(error.InvalidTimelineOwner, db.applyOrderedTimelineSuccessor(entry, bounds, &.{ parent, other }, receiver));
     try std.testing.expectError(error.InvalidTimelineBaseline, db.applyOrderedTimelineBaseline(entry, T.tick(14), bounds));
-    try std.testing.expectEqualDeep(installed, try db.applyOrderedTimelineSuccessor(entry, bounds, &.{parent}, null));
+    try std.testing.expectEqualDeep(installed, try db.applyOrderedTimelineSuccessor(entry, bounds, &.{parent}, receiver));
     try db.applyOrderedTimelineClose(.{ .term = 2, .index = 9 }, owner, T.tick(18));
-    try std.testing.expectError(error.InvalidTimelineBaseline, db.applyOrderedTimelineSuccessor(entry, bounds, &.{parent}, null));
+    try std.testing.expectError(error.InvalidTimelineBaseline, db.applyOrderedTimelineSuccessor(entry, bounds, &.{parent}, receiver));
 }
 
 test "retained read client search cohort resolves prepared documents and visibility in one database mutation" {

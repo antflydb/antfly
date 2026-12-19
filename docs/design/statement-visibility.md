@@ -1089,9 +1089,13 @@ Raft indices from different groups to determine this time.
 These storage operations alone do not authorize route publication.
 In particular, the split destination can mark a bootstrap complete before
 catch-up has finished. A repeated completion can even be a no-op. Seal
-the drained source at its final delta sequence and require the receiver
-to prove it applied exactly that sequence before installing its own
-ordered receipt. Acknowledging pages cannot substitute for this seal.
+the drained source at its final delta sequence. During initial install
+the destination verifies the persisted range, completed bootstrap,
+transition, attempt, group pair and exact copied sequence in the native
+baseline write transaction. The second parent slot of a one-parent
+split stores the copy evidence. Duplicate apply and acknowledgment
+recovery use that evidence even after bootstrap marker cleanup.
+Acknowledging pages cannot substitute for the source seal.
 Metadata must bind the transition attempt and prior activation to the
 exact new cover, final copy and destination receipts. Publish the cover,
 activation receipt and new route fences together and invalidate the prior

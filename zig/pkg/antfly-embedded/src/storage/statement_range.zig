@@ -603,17 +603,35 @@ pub fn drainedParent(txn: anytype, owner: Owner) !Progress {
 // A floor is not a handoff identity. Keep only the current installation
 // alongside the ordered receipt. All other entry fields are checked by
 // verifyInstall and State.decode. Encode without native struct padding.
+const split_state = @import("db/range_state.zig");
+pub const Receiver = union(enum) {
+    retained: usize,
+    split_destination: split_state.SplitImportProgress,
+};
+
 pub const SuccessorRecord = [43 + 2 * 80]u8;
 
-pub fn successorRecord(entry: Entry, bounds: [32]u8, parents: []const Progress, receiver: ?usize) !SuccessorRecord {
+pub fn successorRecord(entry: Entry, bounds: [32]u8, parents: []const Progress, receiver: Receiver) !SuccessorRecord {
     if (parents.len == 0 or parents.len > 2) return error.InvalidTimelineOwner;
-    if (receiver) |slot| {
-        if (slot >= parents.len) return error.InvalidTimelineOwner;
-    }
     var bytes: SuccessorRecord = @splat(0);
-    bytes[0] = 1;
+    bytes[0] = 2;
     bytes[1] = @intCast(parents.len);
-    bytes[2] = if (receiver) |slot| @intCast(slot + 1) else 0;
+    switch (receiver) {
+        .retained => |slot| {
+            if (slot >= parents.len) return error.InvalidTimelineOwner;
+            bytes[2] = @intCast(slot + 1);
+        },
+        .split_destination => |cut| {
+            const m = cut.marker;
+            if (parents.len != 1 or !m.bootstrap_complete or m.transition_id == 0 or m.attempt_epoch == 0 or
+                m.source_group_id == 0 or m.destination_group_id == 0 or m.source_group_id == m.destination_group_id)
+                return error.InvalidTimelineOwner;
+            // A split has one parent. Its second slot identifies the final
+            // copied delta and the exact attempt that produced it.
+            _ = split_state.encodeSplitBootstrapMarker(m, bytes[123..156]);
+            _ = split_state.encodeSplitDeltaFinalSeq(cut.sequence, bytes[156..164]);
+        },
+    }
     bytes[3..35].* = bounds;
     std.mem.writeInt(u64, bytes[35..43], entry.predecessor, .big);
     for (parents, 0..) |parent, i| {

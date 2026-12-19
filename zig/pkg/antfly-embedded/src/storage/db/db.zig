@@ -10310,7 +10310,7 @@ pub const DB = struct {
     }
 
     /// Recover a lost handoff acknowledgment without performing a write.
-    pub fn verifyOrderedTimelineSuccessor(self: *DB, entry: apply_receipts.visibility.Entry, bounds: [32]u8, parents: []const apply_receipts.visibility.Progress, receiver: ?usize) !apply_receipts.visibility.InstalledBaseline {
+    pub fn verifyOrderedTimelineSuccessor(self: *DB, entry: apply_receipts.visibility.Entry, bounds: [32]u8, parents: []const apply_receipts.visibility.Progress, receiver: apply_receipts.visibility.Receiver) !apply_receipts.visibility.InstalledBaseline {
         const floor = try apply_receipts.visibility.successorFloor(entry.owner, parents);
         const record = try apply_receipts.visibility.successorRecord(entry, bounds, parents, receiver);
         return self.verifyOrderedInstall(entry, floor, bounds, &record);
@@ -10338,12 +10338,12 @@ pub const DB = struct {
 
     const TimelineInstall = union(enum) {
         initial: @import("../statement_timeline.zig").Time,
-        successor: struct { parents: []const apply_receipts.visibility.Progress, receiver: ?usize },
+        successor: struct { parents: []const apply_receipts.visibility.Progress, receiver: apply_receipts.visibility.Receiver },
     };
 
     /// The transition owner verifies the frozen cover and final row copy
     /// before invoking this ordered step. Only the local receipt advances.
-    pub fn applyOrderedTimelineSuccessor(self: *DB, entry: apply_receipts.visibility.Entry, bounds: [32]u8, parents: []const apply_receipts.visibility.Progress, receiver: ?usize) !apply_receipts.visibility.InstalledBaseline {
+    pub fn applyOrderedTimelineSuccessor(self: *DB, entry: apply_receipts.visibility.Entry, bounds: [32]u8, parents: []const apply_receipts.visibility.Progress, receiver: apply_receipts.visibility.Receiver) !apply_receipts.visibility.InstalledBaseline {
         return self.installOrderedTimeline(entry, bounds, .{ .successor = .{ .parents = parents, .receiver = receiver } });
     }
 
@@ -10365,6 +10365,19 @@ pub const DB = struct {
             .initial => |instant| try apply_receipts.stageVisibility(&txn, entry, .{ .baseline = instant }),
             .successor => |cut| try apply_receipts.stageSuccessor(&txn, entry, bounds, cut.parents, cut.receiver),
         };
+        // Check the destination inside the baseline write transaction.
+        // After installation the marker can be cleaned up. Retries use
+        // the exact copy receipt embedded in the ordered head instead.
+        if (disposition == .apply and install == .successor) {
+            switch (install.successor.receiver) {
+                .split_destination => |expected| {
+                    const copied = (try range_state_mod.readSplitImportProgress(&txn, active)) orelse return error.SplitBootstrapIncomplete;
+                    if (!std.meta.eql(copied.marker, expected.marker)) return error.ConflictingSplitTransition;
+                    if (copied.sequence != expected.sequence) return error.StaleSplitBootstrap;
+                },
+                .retained => {},
+            }
+        }
         const progress = try apply_receipts.visibility.Progress.load(&txn, entry.owner);
         if (disposition == .apply) try txn.commit() else txn.abort();
         return .{ .binding = binding, .progress = progress };

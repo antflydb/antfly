@@ -95,10 +95,13 @@ fn stageCommand(txn: anytype, entry: visibility.Entry, command: visibility.Comma
 /// Only called during a fenced cutover after validating the complete
 /// source cover. A retained receiver must name its own parent explicitly.
 /// Never adopt a remote receipt as the local ordered cursor.
-pub fn stageSuccessor(txn: anytype, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: ?usize) !OrderedApplyDisposition {
+pub fn stageSuccessor(txn: anytype, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: visibility.Receiver) !OrderedApplyDisposition {
     const floor = try visibility.successorFloor(entry.owner, parents);
     const record = try visibility.successorRecord(entry, bounds, parents, receiver);
-    const slot = receiver orelse return stageCommand(txn, entry, .{ .baseline = floor }, &record);
+    const slot = switch (receiver) {
+        .split_destination => return stageCommand(txn, entry, .{ .baseline = floor }, &record),
+        .retained => |ordinal| ordinal,
+    };
     const parent = parents[slot];
     if (entry.predecessor != parent.position.index) return error.InvalidTimelinePosition;
     const marker = OrderedApplyReceipt{ .term = entry.term, .index = entry.index };
