@@ -1471,12 +1471,23 @@ Measured gaps that remain (M4 Max and GB10, warm):
 
 | Model, work | Ours | llama.cpp |
 |---|---|---|
-| Qwen3 0.6B Q4_K_M, Metal prefill 3k / 12k | 2.2 s / 11.3 s | 0.41 s / 3.1 s |
-| Qwen3 0.6B Q4_K_M, CUDA decode | 172 tok/s | 350 tok/s |
+| Qwen3 0.6B Q4_K_M, Metal prefill 3.6k / 14.4k | 2.1 s / 11.0 s | 0.60 s / 4.2 s |
+| Qwen3 0.6B Q4_K_M, CUDA decode | 205 tok/s | 350 tok/s |
 | Qwen3 0.6B Q4_K_M, CUDA prefill 3.6k | 0.62 s | 0.2 s |
 | A4B, Metal prefill 3k | 4.3 s | 2.3 s |
 | A4B, Metal image TTFT | 1.52 s | 0.76 s |
 | Qwen4, Metal decode | 46 tok/s | 68 tok/s |
+
+On Metal, the Qwen3 prefill gap is the flash attention kernel. Stage
+timers on an M4 Max, 3,617 and 14,417 tokens: attention (`prefill_sg8`,
+head dim 128) 549 and 6,693 ms, FFN 493 and 1,950, QKV 264 and 1,042,
+norms, RoPE and the output projection under 200 and 750 together, and
+about 600 ms at either length that no stage timer covers (a 9-token prompt
+also prefills in 160 to 220 ms). Attention grows 12x for 4x the tokens,
+where llama.cpp's whole prompt evaluation grows 7x, so the next step is a
+wider-tile description beside `prefill_sg8`, as `paged_causal_prefill_f16`
+was on CUDA. Prefill runs in chunks of about 1,800 rows whatever
+`--prefill-chunk-size` asks for.
 
 On CUDA, Qwen3 GGUF decode cost 12 ms a token in every mode (planned,
 legacy replay, eager), and the time was on the device: with a stream
@@ -1488,7 +1499,17 @@ kernels unless `ANTFLY_CUDA_QMATMUL_VARIANT` names a variant, which gives
 172 tok/s on a short prompt and 116 after a 3,600-token one (84 and 69
 before) with the same token ids. Forcing the q8_1 integer row GEMV on
 every projection is slower (68 tok/s, a quantize launch per projection)
-and changes the ids. What remains is launch count, about 455 a token.
+and changes the ids. With that fixed, the same profile put the gate/up
+pair tile kernel first (59 us a call) against 10 us for the q8_1 row GEMV
+that Q, K and V take from the norm's q8_1 copy. A one-row Q4_K pair whose
+input carries that copy now runs as two row GEMVs
+(`ANTFLY_INFERENCE_CUDA_KQUANT_PAIR_Q8_1=0` keeps the pair kernel): 205
+tok/s against 173, and 127 against 114 after the 3,600-token prompt with
+the same ids there. On the short prompt the greedy text changes at token
+63 of 200 ("reason to keep it going" against "reason they keep it").
+llama.cpp is no referee for that token: its CUDA and CPU builds part from
+each other by token 12 on this prompt and from both of ours by token 25.
+What remains is launch count, about 480 a token.
 
 ## Inkling 2 on ComputeBackend ops
 
