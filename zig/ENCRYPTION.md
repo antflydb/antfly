@@ -1481,6 +1481,34 @@ The isolated copy repeated those checks. Concurrent jobs ran on the
 host. These measurements cover this workload and do not establish a
 memory ceiling for larger indexes.
 
+### Vector rebuild payload limits
+
+Dense and sparse rebuilds flush pending writes before the next payload
+would exceed the 16 MiB catch-up limit. The row limits still apply.
+An individual larger payload can proceed alone. The dense primary scan
+transfers the materialized document to the batch instead of copying it
+again. This bounds the queued payload, excluding the next decoded row,
+index structures, allocator overhead and merge workspaces.
+
+On encrypted APFS, the [restore benchmark](../scripts/bench/embedded_archive_restore.py)
+used `--encrypted-source --rows 2048 --value-bytes 49152 --primary-dense
+--vector-dimensions 16 --without-text --index-searches 16`. The SDK
+moves indexed fields to artifacts. The fixture checks the visible source
+documents before backup, then checks every restored value and both index
+counts and probes again after a separate cold reopen. Three alternating
+pairs compared stripped ReleaseFast builds with the baseline CPU target.
+
+| SDK | Peak RSS through close, MiB | Median CPU | Median elapsed |
+|---|---|---:|---:|
+| `3d3bc701d8db` | 242, 247, 241 | 4.13 s | 12.45 s |
+| `613f983d5ad2` | 248, 241, 230 | 4.17 s | 12.10 s |
+
+The measurements overlap. They do not demonstrate a reduction in overall
+RSS or isolate the cost of retaining inline vectors. The separate
+16,384-row mixed-index experiment with metadata-only staging caches
+increased median peak through close from 590 to 615 MiB over three
+paired trials. The staging cache policy remains unchanged.
+
 ### Document cursor memory during primary restore
 
 Two local comparisons used stripped macOS arm64 ReleaseFast libraries

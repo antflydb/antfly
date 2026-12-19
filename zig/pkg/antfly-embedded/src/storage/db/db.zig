@@ -80179,6 +80179,38 @@ fn rebuildDenseIndexFromPrimaryVectorsContext(
     return result.rebuilt;
 }
 
+// Row limits alone can retain thousands of large documents or vectors.
+// Keep the existing row and cancellation boundaries, but flush before the
+// next payload crosses the catch-up byte limit. A single oversized row
+// still makes progress and is never grouped with another row.
+fn reserveVectorRebuildPayload(state: anytype, bytes: usize) !void {
+    if (state.pending_bytes != 0 and bytes > derived_worker.catch_up_max_chunk_bytes_default -| state.pending_bytes)
+        try state.flush();
+    state.pending_bytes +|= bytes;
+}
+
+test "vector rebuild payload flushes before overflow and isolates oversized rows" {
+    const Probe = struct {
+        pending_bytes: usize = 0,
+        flushes: usize = 0,
+        fn flush(self: *@This()) !void {
+            try std.testing.expect(self.pending_bytes != 0);
+            self.pending_bytes = 0;
+            self.flushes += 1;
+        }
+    };
+    var probe = Probe{};
+    const limit: usize = derived_worker.catch_up_max_chunk_bytes_default;
+    try reserveVectorRebuildPayload(&probe, limit - 1);
+    try reserveVectorRebuildPayload(&probe, 1);
+    try std.testing.expectEqual(@as(usize, 0), probe.flushes);
+    try reserveVectorRebuildPayload(&probe, std.math.maxInt(usize));
+    try std.testing.expectEqual(@as(usize, 1), probe.flushes);
+    try reserveVectorRebuildPayload(&probe, 1);
+    try std.testing.expectEqual(@as(usize, 2), probe.flushes);
+    try std.testing.expectEqual(@as(usize, 1), probe.pending_bytes);
+}
+
 fn rebuildDenseIndexFromPrimaryVectorsSliceAssumeApplyLocked(
     ctx: *AsyncContext,
     index_name: []const u8,
@@ -80229,6 +80261,7 @@ fn rebuildDenseIndexFromPrimaryVectorsSliceAssumeApplyLocked(
         field_name: []const u8,
         dims: u32,
         rebuild_chunk_size: usize,
+        pending_bytes: usize = 0,
         writes: std.ArrayListUnmanaged(types.BatchWrite) = .empty,
         artifact_writes: std.ArrayListUnmanaged(mapper.DenseEmbeddingWrite) = .empty,
         source_read: *docstore_mod.DocStore.Txn,
@@ -80245,6 +80278,7 @@ fn rebuildDenseIndexFromPrimaryVectorsSliceAssumeApplyLocked(
         }
 
         fn flush(state: *@This()) !void {
+            defer state.pending_bytes = 0;
             try flushDensePrimaryVectorRebuildChunkContext(state.ctx, state.index_name, &state.writes, state.source_read);
             try flushDenseArtifactRebuildChunkContext(state.ctx, state.index_name, &state.artifact_writes, state.source_read);
         }
@@ -80268,7 +80302,8 @@ fn rebuildDenseIndexFromPrimaryVectorsSliceAssumeApplyLocked(
             }
             try checkAsyncRepairCancelled(state.ctx);
             const logical_value = try state.ctx.index_manager.materializeStoredValueAlloc(state.ctx.alloc, key, value);
-            defer state.ctx.alloc.free(logical_value);
+            var logical_transferred = false;
+            defer if (!logical_transferred) state.ctx.alloc.free(logical_value);
             if (try mapper.extractDenseVectorField(state.ctx.alloc, logical_value, state.field_name, state.dims)) |vector| {
                 state.ctx.alloc.free(vector);
             } else {
@@ -80287,6 +80322,7 @@ fn rebuildDenseIndexFromPrimaryVectorsSliceAssumeApplyLocked(
                     if (vector.len != state.dims) return error.InvalidVectorDimensions;
                     const index_name_copy = try state.ctx.alloc.dupe(u8, state.index_name);
                     errdefer if (!transferred) state.ctx.alloc.free(index_name_copy);
+                    try reserveVectorRebuildPayload(state, doc_key.len +| index_name_copy.len +| std.mem.sliceAsBytes(vector).len);
                     try state.artifact_writes.append(state.ctx.alloc, .{ .index_name = index_name_copy, .doc_key = doc_key, .vector = vector });
                     transferred = true;
                     state.rebuilt += 1;
@@ -80303,15 +80339,13 @@ fn rebuildDenseIndexFromPrimaryVectorsSliceAssumeApplyLocked(
                 return .@"continue";
             }
             const doc_key = (try internal_keys.decodeStoredDocumentRowKeyAlloc(state.ctx.alloc, key)) orelse return .@"continue";
-            var write_transferred = false;
-            errdefer if (!write_transferred) state.ctx.alloc.free(doc_key);
-            const doc_value = try state.ctx.alloc.dupe(u8, logical_value);
-            errdefer if (!write_transferred) state.ctx.alloc.free(doc_value);
+            errdefer if (!logical_transferred) state.ctx.alloc.free(doc_key);
+            try reserveVectorRebuildPayload(state, doc_key.len +| logical_value.len);
             try state.writes.append(state.ctx.alloc, .{
                 .key = doc_key,
-                .value = doc_value,
+                .value = logical_value,
             });
-            write_transferred = true;
+            logical_transferred = true;
             state.rebuilt += 1;
 
             if (state.writes.items.len + state.artifact_writes.items.len >= state.rebuild_chunk_size) {
@@ -80490,6 +80524,7 @@ fn rebuildDenseIndexFromStoredEmbeddingArtifactsSliceAssumeApplyLocked(
         expected_dims: u32,
         source_read: *docstore_mod.DocStore.Txn,
         rebuild_chunk_size: usize,
+        pending_bytes: usize = 0,
         writes: std.ArrayListUnmanaged(mapper.DenseEmbeddingWrite) = .empty,
         rebuilt: usize = 0,
         scanned_since_yield_check: usize = 0,
@@ -80502,6 +80537,7 @@ fn rebuildDenseIndexFromStoredEmbeddingArtifactsSliceAssumeApplyLocked(
         }
 
         fn flush(state: *@This()) !void {
+            defer state.pending_bytes = 0;
             try flushDenseArtifactRebuildChunkContext(state.ctx, state.index_name, &state.writes, state.source_read);
         }
 
@@ -80557,6 +80593,9 @@ fn rebuildDenseIndexFromStoredEmbeddingArtifactsSliceAssumeApplyLocked(
             errdefer if (!write_transferred) state.ctx.alloc.free(owned_index_name);
             const artifact_key = try state.ctx.alloc.dupe(u8, key);
             errdefer if (!write_transferred) state.ctx.alloc.free(artifact_key);
+            // The writer resolves the vector from the pinned source on flush.
+            const parent_bytes = if (identity.parent_doc_key) |parent| parent.len else 0;
+            try reserveVectorRebuildPayload(state, owned_index_name.len +| identity.doc_key.len +| parent_bytes +| artifact_key.len +| value.len);
             try state.writes.append(state.ctx.alloc, .{
                 .index_name = owned_index_name,
                 .doc_key = identity.doc_key,
@@ -80708,6 +80747,7 @@ fn rebuildSparseIndexFromStoredEmbeddingArtifactsSliceContext(ctx: *AsyncContext
         ctx: *AsyncContext,
         index_name: []const u8,
         rebuild_chunk_size: usize,
+        pending_bytes: usize = 0,
         writes: std.ArrayListUnmanaged(mapper.SparseEmbeddingWrite) = .empty,
         rebuilt: usize = 0,
         source_read: *docstore_mod.DocStore.Txn,
@@ -80723,6 +80763,7 @@ fn rebuildSparseIndexFromStoredEmbeddingArtifactsSliceContext(ctx: *AsyncContext
         }
 
         fn flush(state: *@This()) !void {
+            defer state.pending_bytes = 0;
             try flushSparseArtifactRebuildChunkContext(state.ctx, state.index_name, &state.writes);
         }
 
@@ -80755,6 +80796,7 @@ fn rebuildSparseIndexFromStoredEmbeddingArtifactsSliceContext(ctx: *AsyncContext
             }
             defer if (!transferred) vector.?.deinit(state.ctx.alloc);
             if (vector.?.indices.len == 0) return;
+            try reserveVectorRebuildPayload(state, doc.len +| std.mem.sliceAsBytes(vector.?.indices).len +| std.mem.sliceAsBytes(vector.?.values).len);
             try state.writes.append(state.ctx.alloc, .{ .index_name = @constCast(state.index_name), .doc_key = doc, .indices = vector.?.indices, .values = vector.?.values });
             transferred = true;
             state.rebuilt += 1;
@@ -80814,6 +80856,7 @@ fn rebuildSparseIndexFromStoredEmbeddingArtifactsSliceContext(ctx: *AsyncContext
             sparse.values = &.{};
             errdefer if (!write_transferred) state.ctx.alloc.free(values);
 
+            try reserveVectorRebuildPayload(state, identity.doc_key.len +| artifact_key.len +| std.mem.sliceAsBytes(indices).len +| std.mem.sliceAsBytes(values).len);
             try state.writes.append(state.ctx.alloc, .{
                 .index_name = @constCast(state.index_name),
                 .doc_key = identity.doc_key,

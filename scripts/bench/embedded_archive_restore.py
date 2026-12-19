@@ -85,7 +85,7 @@ def vector_request(name, dimensions):
     return request
 
 
-def vector_indexes(dimensions):
+def vector_indexes(dimensions, *, primary_dense=False):
     return {
         "profiles": (
             "dense_vector",
@@ -93,7 +93,7 @@ def vector_indexes(dimensions):
                 "field": "embedding",
                 "dims": dimensions,
                 "metric": "l2_squared",
-                "external": True,
+                "external": not primary_dense,
             },
         ),
         "terms": ("sparse_vector", {"field": "sparse_embedding", "external": True}),
@@ -115,7 +115,7 @@ def verify_vectors(table, rows, dimensions):
             raise ValueError(f"incomplete {name} index: {matches}")
 
 
-def indexed_rows(rows, size, dimensions=0):
+def indexed_rows(rows, size, dimensions=0, *, primary_dense=False):
     rng = random.Random(1977)
     for i in range(rows):
         doc = {
@@ -127,6 +127,8 @@ def indexed_rows(rows, size, dimensions=0):
                 name: vector_value(name, i, dimensions)
                 for name in vector_indexes(dimensions)
             }
+            if primary_dense:
+                doc["embedding"] = doc["_embeddings"].pop("profiles")
         yield str(i), doc
 
 
@@ -152,11 +154,14 @@ def prepare(
     without_text=False,
     index_searches=0,
     vector_dimensions=0,
+    primary_dense=False,
 ):
     import antfly_embedded as af
 
     root.mkdir(mode=0o700, parents=True)
     info = {"rows": rows, "value_bytes": size, "without_text": without_text}
+    if primary_dense:
+        info["primary_dense"] = True
     if vector_dimensions:
         info["vector_dimensions"] = vector_dimensions
     if index_searches:
@@ -172,9 +177,11 @@ def prepare(
         )
         with af.create(source, file_keyring=source_key) as db:
             if index_searches:
+                if without_text and not db.delete_index(DEFAULT_TEXT_INDEX):
+                    raise ValueError("expected the default text index")
                 if vector_dimensions:
                     for name, (kind, config) in vector_indexes(
-                        vector_dimensions
+                        vector_dimensions, primary_dense=primary_dense
                     ).items():
                         db.add_index(
                             {
@@ -185,7 +192,9 @@ def prepare(
                         )
                 seed_table(
                     db,
-                    indexed_rows(rows, size, vector_dimensions),
+                    indexed_rows(
+                        rows, size, vector_dimensions, primary_dense=primary_dense
+                    ),
                     size,
                     indexed=True,
                     dimensions=vector_dimensions,
@@ -193,6 +202,12 @@ def prepare(
                 if vector_dimensions:
                     db.run_until_idle()
                     verify_vectors(db, rows, vector_dimensions)
+                    if primary_dense:
+                        # Indexed vector fields move to artifacts. Check the
+                        # same visible document before backup and after restore.
+                        for key, value in indexed_rows(rows, size):
+                            if db.lookup(key) != value:
+                                raise ValueError(f"source mismatch at row {key}")
             else:
                 db.create_table("named", {})
                 with db.open_table("named") as named:
@@ -246,9 +261,10 @@ def verify_restored(path, recovery, info):
 
     verification = {}
     if searches := info.get("index_searches"):
-        verification["search"] = measure_index_reads(
-            path, info["rows"], searches, recovery
-        )
+        if not info.get("without_text"):
+            verification["search"] = measure_index_reads(
+                path, info["rows"], searches, recovery
+            )
         if dimensions := info.get("vector_dimensions"):
             for name in vector_indexes(dimensions):
                 verification[f"{name}_search"] = measure_index_reads(
@@ -263,7 +279,9 @@ def verify_restored(path, recovery, info):
         if searches:
             if dimensions := info.get("vector_dimensions"):
                 verify_vectors(db, info["rows"], dimensions)
-            verification["segments"] = [verify_index(db, info["rows"])]
+            verification["segments"] = [
+                verify_index(db, None if info.get("without_text") else info["rows"])
+            ]
             for key, value in indexed_rows(info["rows"], info["value_bytes"]):
                 if db.lookup(key) != value:
                     raise ValueError(f"restore mismatch at row {key}")
@@ -634,6 +652,11 @@ def main():
         default=0,
         help="add external dense and sparse vectors to the --index-searches workload",
     )
+    create.add_argument(
+        "--primary-dense",
+        action="store_true",
+        help="supply dense vectors through the indexed document field and sparse vectors via _embeddings",
+    )
     create.add_argument("--rows", type=int, default=512)
     create.add_argument("--value-bytes", type=int, default=32768)
     paired = commands.add_parser(
@@ -692,11 +715,13 @@ def main():
         if args.rows < 2 or args.value_bytes < 1:
             parser.error("prepare requires at least two rows and one byte per value")
         if not 0 <= args.index_searches <= args.rows or (
-            args.index_searches and args.without_text
+            args.index_searches and args.without_text and not args.vector_dimensions
         ):
             parser.error(
-                "index searches require text indexing and a count between zero and rows"
+                "index searches require text or vector indexing and a count between zero and rows"
             )
+        if args.primary_dense and not args.vector_dimensions:
+            parser.error("--primary-dense requires --vector-dimensions")
         if args.vector_dimensions and (
             not args.index_searches
             or not 8 <= args.vector_dimensions <= 65535
@@ -713,6 +738,7 @@ def main():
             without_text=args.without_text,
             index_searches=args.index_searches,
             vector_dimensions=args.vector_dimensions,
+            primary_dense=args.primary_dense,
         )
     elif args.command == "reopen":
         info = json.loads(args.fixture.read_text())

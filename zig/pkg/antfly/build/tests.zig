@@ -9524,6 +9524,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db republish managed primary",
             "db restore snapshot recreates logical store for durable lsm primary backend",
             "db restore snapshot replays managed chunked dense embeddings",
+            "vector rebuild payload flushes before overflow",
             "db restore staged pages preserve publication audiences",
             "db embedded restore unbinds server audiences across encrypted Lite write batches",
             "relational runtime-only and mixed schema epochs survive portable restore",

@@ -426,6 +426,43 @@ def test_streamed_lite_indexes_are_searchable_at_activation_and_after_reopen(req
         assert hits(named, "rootupdated") == []
 
 
+def test_encrypted_restore_large_documents_with_dense_field(require_native, tmp_path):
+    # Seed over 16 MiB of primary values before reaching the 2,048-row limit.
+    writer, transfer, reader = (write_ring(tmp_path / name) for name in ("writer", "transfer", "reader"))
+    source, archive, target = (tmp_path / name for name in ("source.aflite", "backup.afe", "target.aflite"))
+    payload = "x" * (64 * 1024)
+    with af.create(source, file_keyring=writer) as db:
+        assert db.delete_index("full_text_index_v0")
+        db.add_index(
+            {
+                "name": "profiles",
+                "kind": "dense_vector",
+                "config_json": json.dumps({"field": "embedding", "dims": 2, "metric": "l2_squared"}),
+            }
+        )
+        for start in range(0, 257, 16):
+            db.batch_json(
+                {
+                    "inserts": {
+                        f"doc-{i:03d}": {"embedding": [i, 1], "payload": payload}
+                        for i in range(start, min(257, start + 16))
+                    }
+                }
+            )
+        db.run_until_idle()
+    with af.open_readonly(source, file_keyring=writer) as db:
+        db.backup_to_file(archive, keyring=transfer)
+    with af.create(target, file_keyring=reader) as db:
+        db.import_encrypted_file(archive, keyring=transfer)
+    with af.open_readonly(target, file_keyring=reader) as db:
+        index = next(entry for entry in db.status()["stats"]["indexes"] if entry["name"] == "profiles")
+        assert index["doc_count"] == 257
+        for i in (0, 254, 255, 256):
+            assert db.lookup(f"doc-{i:03d}")["payload"] == payload
+            result = db.search({"embeddings": {"profiles": [i, 1]}, "indexes": ["profiles"], "limit": 1})
+            assert result["responses"][0]["hits"]["hits"][0]["_id"] == f"doc-{i:03d}"
+
+
 def _external_vector(kind, index):
     if kind == "dense_vector":
         return [1, 0] if index == 0 else [0, 1]

@@ -320,6 +320,19 @@ def test_merge_failure_rejects_trial_even_if_retry_succeeded(capsys):
     assert json.loads(capsys.readouterr().out)["memory_check"]["passed"] is True
 
 
+def test_dense_document_field_uses_same_probes_as_external_vectors():
+    from embedded_archive_restore import indexed_rows, vector_indexes, vector_request
+
+    assert not vector_indexes(16, primary_dense=True)["profiles"][1]["external"]
+    for key, row in indexed_rows(4, 1024, 16, primary_dense=True):
+        for name, vector in (
+            ("profiles", row["embedding"]),
+            ("terms", row["_embeddings"]["terms"]),
+        ):
+            assert vector_request(name, 16)(int(key))["embeddings"][name] == vector
+        assert "profiles" not in row["_embeddings"]
+
+
 def test_vector_restore_probes_match_the_seed_and_do_not_change_source_fields():
     from embedded_archive_restore import indexed_rows, vector_request
     from lite_backup_encryption import measure_search_pass
