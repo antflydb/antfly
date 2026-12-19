@@ -102,6 +102,16 @@ without distributing a new profile to every server. A column change, table
 replacement, restored catalog or audience reclassification requires fresh
 approval. Never reuse generations for different policy contents.
 
+A follower can move from pending to serving while an old reader is
+draining. It may never have issued a local acknowledgment for the pending
+phase. If Raft replays that earlier entry during restart, compare its
+canonical snapshot against a strictly later intent or receipt on the
+same install or disable path. Only the phase may change. Verify the
+table, generation, epoch, descriptor and recomputed bundle digest.
+A match returns no earlier acknowledgment and leaves the current gate
+unchanged. The storage test checks both the in-flight intent and the
+durable serving receipt after reopening. A different descriptor fails.
+
 ### Native SQL writes on existing tables
 
 `native_sql_writes` admits one-shot INSERT, UPDATE and DELETE on an
@@ -218,6 +228,39 @@ SQL changes by operators, background maintenance, permission changes and general
 refresh or invalidation. Never treat a cached result as durable permission.
 The unrestricted changefeed service remains operator-only.
 
+### Atomic point writes across tables
+
+`COMMIT TENANT TRANSACTION` groups up to 128 point mutations across up to
+eight managed document tables. Enable `sql_transactions` on each table
+and in the private grant. Each target needs durable changes, point SQL
+writes, a tenant-leading key, read and write access and an active policy.
+Replica targets, delegated callers and extra credential filters are
+ineligible. Use the first statement's table as the anchor. Resolve every
+target against the same catalog revision and reject duplicate physical
+tables or repeated keys within a table.
+
+Compile and bind each statement before applying mutations. INSERT requires
+an absent key. UPDATE and DELETE require an exact, visible primary and
+carry its observed version and content digest. An unavailable row aborts
+the whole request. A transaction cannot read intermediate images. Each
+target carries a signed SQL write proof with its specific mutation and
+SELECT obligations. The coordinator publishes all data participants and
+one private control participant together. The latter guards the grant,
+stream heads and new receipt key and includes change events, optional
+after-images, posting changes and the receipt. Each table keeps its own
+stream. Consumers polling separate logs can observe a commit at different
+times.
+
+The receipt key is `tr1/<SHA-256 of grant key>/<request ID>`. Its digest
+covers the parsed request and ordered authorization scopes with explicit
+lengths. Each scope includes the table identity, grant version and content,
+credential, schema and policy cut. On retry, authorize the targets again.
+A matching receipt confirms the decision, including after coordinator
+loss. A changed request or grant cannot claim that decision. A racing
+submitter may see a conflict before the receipt becomes visible. Reuse
+the identical request to resolve an uncertain outcome. Keep receipts
+for the full retry lifetime. Removing a receipt permits ID reuse.
+
 ### Snapshot exports and tenant replication logs
 
 `export_rows` and `raw_changes` are independent capabilities on managed
@@ -273,6 +316,24 @@ bound. Consume every fragment in order, requiring a consistent commit
 range, policy generation, catalog epoch and schema within a transaction.
 Return the new archive only after applying complete commits, including
 tombstones. A gap or scope change requires a fresh snapshot.
+
+The SDK can seal the in-memory snapshot with AES-256-GCM. A log segment
+starts with an encrypted final position bound to that exact snapshot's
+checksum. Every subsequent frame authenticates its position and the
+randomized header. Replay checks sequence continuity, fragment boundaries,
+tenant keys, owner fields and end of file. No partial result is returned.
+Maintain an independent record of the latest accepted cursor to detect
+replacement with an older, valid snapshot.
+
+For larger snapshots use the separate encrypted page format. A random
+authenticated header binds the source. Each page authenticates its ordinal
+and header, including the mandatory empty terminal page. The reader first
+verifies the entire file, checking scope, owner, head, key order and page
+bounds, and computes the archive ID over the encrypted bytes. It rewinds
+the same immutable file, verifies the header and authenticates each page
+again before submission. Earlier committed pages must end on the saved
+checkpoint. Memory use scales with page size. The page format supports
+full restores. Offline incremental replay uses the in-memory format.
 
 `RESTORE TENANT DOCUMENTS` requires `restore_rows` on the managed target
 and private grant, a local unfiltered writer, whole-tenant visibility and
@@ -364,6 +425,13 @@ submission reload the inputs and recompute the observation. A mismatch
 rejects the work. Apply the same scalar patch validation as Wasm, then
 commit under row, grant and stream predicates. The observation conveys
 no permissions. External effects are outside this transaction.
+
+A nonempty `transforms` list in the private grant restricts both phases
+to those names. Bind the requested name into the observation. The worker
+registry binds a trusted client, table and partition to an immutable copy
+of the operator's function map. A name selects a callback. It provides no
+attestation of the remote worker's execution. Continue to validate all
+patches and restrict the worker credential.
 
 The Go worker can invoke an operator-installed executable with bounded
 output, a timeout and an empty environment. Only images cross stdin and
@@ -524,6 +592,19 @@ known commit with recovery pending, the SDK verifies every affected image
 and deletion between reads of the same checkpoint. A conflicting or
 unconfirmed outcome requires reconciliation. Never replay a write just
 because the response was lost.
+
+### Encrypting live authorization checks
+
+The optional encrypted ACL transport protects contribution identifiers,
+record keys and permission decisions on the node-local connection. Pin
+`external_acl.encrypted` on the node and use the encrypted handler on the
+same host. The version 2 endpoint authenticates the transmitted bytes with
+the existing request and response MACs. AES-256-GCM uses a separate key,
+a fresh 12-byte nonce per message, a 16-byte tag and distinct request and
+response associated data. Neither endpoint negotiates a downgrade. The
+authority still needs a consistent policy revision across batches, and
+the reader checks both local and upstream state before release. A local
+process with access to the keys remains trusted.
 
 ## Qualification
 
@@ -747,6 +828,79 @@ denial and live upstream revocation during delivery. With 10,000
 contributions the SDK withdrew 257 in 2.92 seconds. Exact search over
 10,000 contributions from 100 live records took 4.24 seconds before
 the ACL and record revision changes and 3.71 seconds after them.
+
+### Multi-row capacity and failure recovery
+
+The multi-row driver ran against the
+[preceding binary](https://github.com/antflydb/antfly/commit/bef36b8fb6a95e95bf1d09bf63bbb6641450195a)
+on the same single-host setup while other builds and tests were active.
+Six clients used 10,000 tenants with eight documents each. Every read
+requested nine rows and checked the exact ordered eight. Four paired
+rounds completed 120,000 reads in 1,109.4 seconds of measured passes.
+All 960,000 rows matched with zero retries. The p99 columns exclude
+the repeated hot tenant.
+
+| Round | Uniform reads/s | Skewed reads/s | Uniform p99 | Skewed p99 | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 114.0 | 108.9 | 105.2 ms | 122.2 ms | 1.16 |
+| 2 | 110.0 | 110.6 | 118.2 ms | 116.0 ms | 0.98 |
+| 3 | 105.0 | 105.8 | 139.2 ms | 125.9 ms | 0.90 |
+| 4 | 108.3 | 105.5 | 114.8 ms | 125.5 ms | 1.09 |
+
+The [replicated capacity runner](../reference/auth.md#replicated-tenant-capacity)
+can keep multiple clients active during a sequence of observed outages.
+It counts completed positive and negative pairs strictly between samples
+of transport loss. It checks the declared quorum after removing each host,
+measures surviving throughput and matches optional external event IDs by
+host and time overlap. Deployment operators supply the inventory, source
+events and service objectives. Local process restarts alone cannot
+establish independent host loss or production throughput.
+
+At [`3217929e8d`](https://github.com/antflydb/antfly/commit/3217929e8df00b2cc03aea3e5515007160d6f9c4)
+the local rolling test started on the preceding binary, replaced the three
+data processes and then the three metadata processes, and checked every
+ingress after each restart. A cursor taken before the upgrade resumed on
+the next change after the upgrade. Both binaries used only profile fields
+they understood. This covers one development upgrade path.
+
+The same candidate completed another pair of passes against 10,000 tenants
+and eight rows per tenant. The uniform pass ran at 113.9 reads/s and the
+skewed pass at 115.1 reads/s. Other tenants' p99 was 108.3 ms and 106.1 ms,
+respectively. All 240,000 rows matched and no read needed a retry.
+This shorter run confirms the candidate on the same workload. The
+longer baseline above gives the variation across repeated rounds.
+
+The transaction test forced the second table's prepare to fail after a
+valid first update. Both tables and both stream heads stayed unchanged.
+After a successful transfer, the test killed the grants-table leader,
+retried on its successor and confirmed one receipt and one log entry per
+table. It restarted the old leader, replaced the grant and confirmed the
+old request could no longer claim the receipt. VOPR replayed 120 orderings
+of two matching submissions, a conflicting payload, a grant replacement
+and a competing write, each followed by recovery.
+
+The local load test rotated through all three metadata and data process
+pairs on fresh storage with 24 tenants and four documents each. Six
+clients verified 178 complete read and denial pairs on surviving ingresses
+during the three observed outages. The largest gap between successful
+checks at a surviving ingress was 5.89 seconds. All ingresses passed both
+checks within 1.16 seconds of each restart signal. A separate run stopped
+the elected metadata and document leaders together, with a maximum peer
+gap of 4.38 seconds. These measurements include polling and scheduling.
+
+The encrypted live ACL probe exercised two request batches, an upstream
+withdrawal, changed decisions during release, a local withdrawal during
+the last reply, inconsistent revisions and upstream unavailability. All
+five mounted SQL tests passed. With 10,000 contributions, the SDK withdrew
+257 in 3.18 seconds. Exact search over 100 live records carrying 10,000
+contributions took 6.41 seconds before the ACL and revision updates and
+7.22 seconds afterward. Other tests ran concurrently.
+
+The Go recovery probe compared offline encrypted log replay to the live
+incremental backup byte for byte. Both covered a multi-fragment update
+and a tombstone. The streaming fixture rejected a truncated file, lost
+its reader after the first three inserts, then resumed and verified all
+nine rows. Running restore again kept the same row count.
 
 ## Design references
 

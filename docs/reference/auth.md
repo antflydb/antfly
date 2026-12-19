@@ -548,6 +548,46 @@ commit. Go `ExecuteSQL` returns the SQL result for either of these 202
 outcomes. Inspect `MutationOutcome` and reconcile visibility or repair
 before continuing. Never replay a confirmed commit.
 
+**Atomic writes to multiple tables.** Set `sql_transactions: true` on
+every participating managed document table and in the private grant.
+Also enable `sql_writes` and `durable_changes` on each table. Use a local
+unfiltered read/write account. Send one SQL request, with the first
+target table as the second parameter.
+
+```json
+{
+  "statement": "COMMIT TENANT TRANSACTION $1 ON $2",
+  "parameters": [
+    {
+      "id": "move-42",
+      "statements": [
+        {"statement": "UPDATE documents SET label=$1 WHERE _id=$2", "parameters": ["archived", "t/YWxwaGE/YQ"]},
+        {"statement": "INSERT INTO archive (_id,tenant_id,label) VALUES ($1,$2,$3)", "parameters": ["t/YWxwaGE/YQ", "alpha", "copy"]}
+      ]
+    },
+    "documents"
+  ]
+}
+```
+
+In Go call `CommitTenantTransaction(ctx, "documents", id, statements)`
+with `[]sdk.TenantStatement`. Use a unique ID of 1–64 ASCII letters,
+digits, underscores or hyphens. Submit 1–128 statements across at most
+eight tables in the default namespace, with one operation per table/key
+pair. The envelope limit is 2 MiB and each SQL string can use 16 KiB.
+Use single-row inserts or exact `_id` updates and deletes with literals
+or parameters. Omit expressions, RETURNING and conflict clauses. Every
+update or delete must match one visible row. A denial or conflict aborts
+the complete request.
+
+The JSON result in the `transaction` column reports `id`, `rows_affected`
+and `status`. Treat `committed`, `committed_pending` and
+`committed_repair_required` as committed decisions. After a lost reply,
+retry the same request with the same ID, credential and grant. A matching
+receipt returns `recorded`. Confirm visibility separately. Changed input
+or a replaced grant can return 409. Keep the private receipt records
+through the retry window and use new IDs for new work.
+
 Enable `sql_set_writes` alongside `sql_writes` for set operations. This
 allows multi-row VALUES, INSERT SELECT, UPDATE FROM, DELETE USING,
 expressions and RETURNING under the same tenant checks. A missing WHERE
@@ -680,8 +720,30 @@ return err
 Store each successful archive privately with authenticated provenance.
 Its SHA-256 checksum detects corruption. An archive holds document data
 and a logical position. Recreate schema, permissions, policies and grants
-separately. Size the worker for the whole archive in memory. Use
-`ExportTenantDocuments` for a streaming export.
+separately. Size the worker for the whole archive in memory when using
+`BackupTenantDocuments` or applying an offline log segment.
+
+Use a dedicated random 32-byte key per tenant for encrypted files.
+Keep keys separate from the data. Rotate before 2³² encrypted messages
+per key, counting headers and frames. Keep a separate trusted record of
+the latest successful position to detect rollback. Publish files only
+after the SDK succeeds and the output is durably flushed and closed.
+
+- `sdk.SealTenantBackup(archive, key)` encrypts the in-memory archive.
+  `sdk.OpenTenantBackup(sealed, key, tenantID, source)` validates the
+  expected tenant and table before returning decoded bytes.
+- `client.WriteTenantLogSegment(ctx, writer, archive, key)` streams the
+  complete next increment through the first observed head. Keep its
+  exact base. `sdk.ApplyTenantLogSegment(ctx, reader, archive, key)`
+  applies that file offline. Use the returned bytes as the next base.
+- For bounded memory, call `client.WriteTenantSnapshot(ctx, writer,
+  source, limit, key)` with 1–128 rows per page. Reduce the page size
+  if the serialized images exceed 1 MiB. Save the returned log cursor.
+  Provide the complete immutable seekable file to
+  `client.RestoreTenantSnapshot(ctx, file, tenantID, source, target, key)`.
+  Verification completes before the first database request. Retry with
+  exactly the same file after an interruption. Use `FollowTenantLog`
+  with the saved cursor for subsequent replication.
 
 For restore, set `restore_rows` on the destination table and in its
 writer's private grant. Enable `document_api`, `document_writes`,
@@ -707,6 +769,22 @@ keys. The Go callback receives authorized documents in order and returns
 one nonempty object of scalar replacements per document. The server
 prevents owner and reserved-field changes. Read back the target after
 a pending result or an ambiguous submission before repeating a transform.
+
+To let tenants select a named function, add `"transforms":["normalize"]`
+to the worker's private grant. Use up to 16 distinct names with the same
+syntax as transaction IDs. Both prepare and publish require an allowed
+name. An omitted or empty list permits only unnamed callbacks.
+
+```go
+registry, err := client.NewTenantTransformRegistry("alpha", "documents",
+    map[string]sdk.TenantTransform{"normalize": normalize})
+if err != nil { return err }
+result, err := registry.Run(ctx, "normalize", []string{"a"})
+```
+
+Pass local document IDs to `Run`. The registry adds the tenant prefix.
+Keep credentials on the worker. The server checks the name and patch
+permissions and cannot verify which program the worker ran.
 
 For a trusted operator-installed program, obtain the callback from
 `sdk.TenantExecutable("/opt/worker/normalize", 5*time.Second)`. Choose
@@ -1154,14 +1232,17 @@ grant bit for a permanent withdrawal.
    Retain the protected membership and table pins from your deployment.
 
    ```json
-   {"external_acl":{"authority_id":17,"port":9187,"timeout_ms":2000}}
+   {"external_acl":{"authority_id":17,"port":9187,"timeout_ms":2000,"encrypted":true}}
    ```
 
 2. Provide a dedicated random secret of at least 32 bytes through
    `ANTFLY_TENANT_ACL_SECRET` to Antfly and the local adapter. Use a
    separate credential in `ANTFLY_TENANT_ACL_TOKEN` for the adapter to
-   authenticate to the upstream service. Keep both out of request data
-   and logs. Run this command from `go/pkg/sdk` on each serving host.
+   authenticate to the upstream service. For encrypted mode, set
+   `ANTFLY_TENANT_ACL_ENCRYPTION_KEY` on both processes to an independent
+   32-byte random key encoded as 64 hexadecimal characters. Keep all
+   credentials out of request data and logs. Run this command from
+   `go/pkg/sdk` on each serving host.
 
    ```sh
    GOEXPERIMENT=simd GOWORK=off go run ./cmd/tenant-authorizer \
@@ -1176,8 +1257,15 @@ grant bit for a permanent withdrawal.
    grant continues to use its original policy until rotated.
 
 The adapter listens on IPv4 loopback and verifies HMAC-SHA256 on each
-request. A fresh nonce binds each signed reply to the request. The
-loopback body is plaintext. Restrict local access to a trusted host.
+request. A fresh nonce binds each signed reply to the request.
+With the encryption key set, the adapter serves only `/v2/authorize`.
+Enable `encrypted` on the node before issuing encrypted requests.
+Both directions use AES-256-GCM. Provision a dedicated key per node,
+rotating before 2³² messages per key. For an embedded provider, call
+`sdk.NewEncryptedTenantACLHandler` with the decoded key. A missing key
+in encrypted mode or a protocol mismatch fails closed. The default
+`encrypted: false` uses the original signed plaintext loopback protocol.
+Keep local credentials and the host private in both modes.
 The adapter posts JSON to the configured HTTPS endpoint with bearer
 authentication and refuses redirects. The request includes `scope` and
 `items`. Each batch contains at most 256 entries and 1 MiB. The following
@@ -1516,6 +1604,7 @@ replacing a record revision without changing the credential grant.
 cd zig
 ANTFLY_TENANT_SDK_PROBE="$PWD/.zig-cache/tenant-sdk-test" \
   ANTFLY_TENANT_ACL_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')" \
+  ANTFLY_TENANT_ACL_ENCRYPTION_KEY="$(openssl rand -hex 32)" \
   ANTFLY_TENANT_ACL_TEST_PORT=19187 \
   zig build antfly-api-sql-join-read-test -Dstrip=true -j2 -fno-incremental
 ```
@@ -1583,6 +1672,13 @@ requests. The pinned credential case restarts the submitting metadata
 process and checks continued replication before canceling it. Both
 authorization modes check write access on each side of a repeated cutover.
 
+For mixed-version testing set `ANTFLY_TENANT_PREVIOUS_BIN` to the earlier
+executable and `ANTFLY_BIN` to the candidate. Run `test_tenant_rolling_upgrade`
+in the same module. It replaces data processes first, then metadata, one
+at a time. It verifies reads and denials through every ingress after each
+restart and resumes a pre-upgrade log cursor. Keep new profile fields
+and grant capabilities disabled until all participants support them.
+
 #### Replicated tenant capacity
 
 For a local sweep, run the following from `zig/` with the native binary
@@ -1596,7 +1692,8 @@ ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_TENANT_CLUSTER_SCALE=10000 \
   uv run --project e2e/antfly pytest -q -s e2e/antfly/test_tenant_failover.py -k cluster_capacity
 ```
 
-The local driver accepts up to 100,000 tenants.
+The local driver accepts up to 100,000 tenants. Set
+`ANTFLY_TENANT_CLUSTER_ROWS` to 1–128 rows per tenant (default 1).
 Set `ANTFLY_TENANT_CLUSTER_DURATION_SECONDS` for a longer local run.
 The driver always completes both passes in the final round.
 
@@ -1605,7 +1702,10 @@ the same schema and policy as `test_tenant_cluster_capacity`. Give
 `tenant_docs` string columns `tenant_id`, `label` and `embedding`.
 For tenant `t0` through `t9999` insert one row each, using the tenant ID
 as both the owner and label, `"[1,0]"` as the embedding and `a` as the
-local document key under the tenant prefix. Enable RLS and pin the active
+local document key under the tenant prefix. For `--rows-per-tenant 8`
+also seed keys `a1` through `a7` with labels `t0/001` through `t0/007`
+for the first tenant, and similarly for each other tenant. Use the same
+owner and embedding throughout a partition. Enable RLS and pin the active
 tenant policy with `tenant_keys`. For each tenant provision revision 1
 for `trusted:tenant-e2e:reader` with read-only access to `tenant_docs`
 and an enabled grant for audience `red`. Leave `ungranted` without a grant.
@@ -1657,14 +1757,33 @@ in case the driver exits early. The driver has no host controls. It
 requires observed transport loss on that ingress, two successful pairs
 of authorized reads and ungranted denials at each surviving ingress
 during the outage, and complete recovery before measuring capacity.
-HTTP 503 alone cannot demonstrate host loss. Verify the actual fault
-and replica placement separately.
+All clients keep probing throughout the interruption, alternating hot
+and rotating tenants. Only complete read and denial pairs between loss
+observations count. Set `--min-outage-pairs-per-second` to gate aggregate
+surviving throughput. Repeat `--observe-outage` to check several hosts
+in sequence. The runner checks for a surviving majority in each listed
+group before each interruption. HTTP 503 alone cannot demonstrate host
+loss. Verify the actual fault and replica placement separately.
 
-Every endpoint first has to return the expected row and reject an
+To correlate independent fault records, provide `--host-events events.json`.
+Populate the file from the deployment controller before the load test
+ends. Use synchronized Unix timestamps and lowercase placement host IDs.
+
+```json
+[{"host":"host-a","event_id":"maintenance-42","down_unix":1790000000,"up_unix":1790000090}]
+```
+
+Each observed interval must overlap a unique operator event for at least
+`--min-offline-seconds`. The driver cannot authenticate the operator's
+inventory or event source. Supply `--report result.json` to create a new
+file with the requested objectives, placement summary, outages and load
+passes only after all checks pass.
+
+Every endpoint first has to return the expected rows and reject an
 ungranted tenant with HTTP 403. Each round queries every tenant in
 order and then again in reverse order, interleaving one extra hot read
 per tenant on the second pass. Every result must contain exactly its own
-row. The JSON reports list endpoint counts, throughput, p50, p95, p99
+ordered rows. The JSON reports list endpoint counts, throughput, p50, p95, p99
 and retry counts. Latency includes retries on HTTP 429 and 503.
 Use `--duration-seconds` to repeat complete rounds until both the minimum
 duration and `--rounds` are satisfied. To assess contention, `other_p99_ms`
