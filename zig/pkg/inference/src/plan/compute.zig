@@ -2221,6 +2221,14 @@ fn SliceChild(comptime T: type) type {
 /// The helpers below walk one operand: a parameter, or a field of a request.
 const Outcome = enum { declined, answered, mixed };
 
+/// A plain (pointer-free) struct whose own fields can each carry a dynamic
+/// scalar (a decode step's position embedded in a query or range struct
+/// nested inside a request), rather than being hashed as one opaque value.
+/// Enums and other plain leaves stay opaque: only aggregates recurse.
+fn isPlainStruct(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct";
+}
+
 /// `hashOperand` without tensor identities: what a call looks like before
 /// its operands exist.
 fn hashShapeOperand(hasher: *std.hash.Wyhash, comptime T: type, value: T) void {
@@ -2229,7 +2237,9 @@ fn hashShapeOperand(hasher: *std.hash.Wyhash, comptime T: type, value: T) void {
         .opt_tensor => hasher.update(&.{@intFromBool(value != null)}),
         .tensors => hasher.update(std.mem.asBytes(&value.len)),
         .opt_tensors => for (value) |maybe| hasher.update(&.{@intFromBool(maybe != null)}),
-        .plain => hashPlain(hasher, value),
+        .plain => if (comptime isPlainStruct(T)) {
+            inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, field_type| hashShapeOperand(hasher, field_type, @field(value, field_name));
+        } else hashPlain(hasher, value),
         .slice => hashSlice(hasher, value),
         .opt_slice => if (value) |slice| hashSlice(hasher, slice) else hasher.update(&.{0}),
         .request => {
@@ -2245,7 +2255,9 @@ fn hashOperand(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime T: type, v
         .opt_tensor => if (value) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))) else hasher.update(&.{0}),
         .tensors => for (value) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))),
         .opt_tensors => for (value) |maybe| if (maybe) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))) else hasher.update(&.{0}),
-        .plain => self.hashScalar(hasher, value),
+        .plain => if (comptime isPlainStruct(T)) {
+            inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, field_type| try hashOperand(self, hasher, field_type, @field(value, field_name));
+        } else self.hashScalar(hasher, value),
         // In a forward with dynamic inputs, host data (a step's token and
         // position ids) is input too: only its length must match.
         .slice => {
@@ -2434,7 +2446,7 @@ fn classify(comptime op: Op) Class {
         else => {},
     };
     const R = info.return_type.?;
-    if (deferrable and R == anyerror!void and behavior == .write) return .effect;
+    if (deferrable and (R == anyerror!void or R == anyerror!bool) and behavior == .write) return .effect;
     if (!resultSupported(Payload(R))) return .unsupported;
     if (deferrable and (R == anyerror!CT or R == anyerror!?CT or isTensorStruct(Results(R))) and !traits.borrowsOperands(name)) return .lazy;
     return .eager;
@@ -2872,7 +2884,10 @@ fn Wrapper(comptime op: Op) type {
             const stored: *const Args = @ptrCast(@alignCast(node.args));
             const call_args = try translate(self, stored);
             const result = try @call(.auto, innerFn(self), call_args);
-            if (comptime Payload(R) == void) return;
+            // An effect node (`cacheWrite`'s `void`, `copyElements`' `bool`)
+            // has no tensor result to route: the host already saw its
+            // deferred answer in `effect()`.
+            if (comptime Payload(R) == void or class == .effect) return;
             const value = if (comptime @typeInfo(Payload(R)) == .optional) result orelse {
                 // Synchronous borrowed calls may decline on any invocation.
                 if (comptime op == .segmentAttention or op == .segmentAttentionGrouped) return;
@@ -2981,6 +2996,11 @@ fn Wrapper(comptime op: Op) type {
             self.nodes.appendAssumeCapacity(node);
             for (inputs) |input| input.pending_uses += 1;
             self.stats.nodes += 1;
+            // A write whose signature still answers the host something
+            // (`copyElements`' success flag, unlike `cacheWrite`'s `void`):
+            // deferred like any other effect, so the host sees success now
+            // and the real backend's answer lands only when the node runs.
+            if (comptime Payload(R) == bool) return true;
         }
 
         fn lazy(self: *PlanCompute, args: *const Args) R {
