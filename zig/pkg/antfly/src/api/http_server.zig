@@ -25937,7 +25937,7 @@ pub const ApiHttpServer = struct {
             // Routing gaps also occur during global validation and cutover,
             // after the rewrite driver has handed off. Their durable owner
             // progress is still resumable within this same attempt.
-            error.GroupLeaderUnavailable => error.RestoreStagingWait,
+            error.GroupLeaderUnavailable, error.CatalogPublicationProofPending => error.RestoreStagingWait,
             // Owner transitions can report StorageBusy while the pinned plan
             // is progressing. Retry the next cooperative slice on the same
             // durable attempt; a readiness fence uses the longer wait below.
@@ -31455,6 +31455,14 @@ const RestoreJobWork = struct {
                 self.attempt_id,
                 @errorName(cause),
             ) catch |err| {
+                // Staging must finish publication or cancellation before
+                // terminalization can succeed. Give the dispatcher the exact
+                // checkpoint back instead of pinning a worker in fail().
+                if (err == error.RestoreStagingResolutionPending) {
+                    if (self.recoverExactAttempt(err, retry_delay_ms))
+                        self.server.restore_job_store.requeuePending(self.job_id) catch {};
+                    return;
+                }
                 std.log.warn("restore attempt terminalization deferred job_id={d} attempt_id={d} err={s}", .{
                     self.job_id,
                     self.attempt_id,
@@ -31548,7 +31556,10 @@ fn restoreJobErrorIsRetryable(err: anyerror) bool {
 }
 
 fn restoreJobFailureRequiresRecovery(begin_established: bool, err: anyerror) bool {
-    return !begin_established or restoreJobErrorIsFenced(err) or err == error.RestoreStagingResolutionPending;
+    // Proof lookup can also fail outside the staged driver, including
+    // while loading the running checkpoint. Reconcile the durable attempt.
+    return !begin_established or restoreJobErrorIsFenced(err) or
+        err == error.CatalogPublicationProofPending or err == error.RestoreStagingResolutionPending;
 }
 
 test "restore job ownership failures remain retryable" {
@@ -31956,6 +31967,10 @@ test "native restore validation uncertainty remains an asynchronous retry" {
 }
 
 test "busy staged restore owner retains its pinned attempt" {
+    try std.testing.expect(restoreJobFailureRequiresRecovery(true, error.CatalogPublicationProofPending));
+    try std.testing.expect(restoreJobFailureRequiresRecovery(true, error.RestoreStagingResolutionPending));
+    try std.testing.expect(!restoreJobFailureRequiresRecovery(true, error.BackupIntegrityFailure));
+    try std.testing.expectEqual(error.RestoreStagingWait, ApiHttpServer.stagedRestoreError(error.CatalogPublicationProofPending));
     const routed_wait = ApiHttpServer.stagedRestoreError(error.GroupLeaderUnavailable);
     try std.testing.expectEqual(error.RestoreStagingWait, routed_wait);
     try std.testing.expectEqual(restore_staging_wait_ns, restoreRetryDelayNs(routed_wait, 42, 8));

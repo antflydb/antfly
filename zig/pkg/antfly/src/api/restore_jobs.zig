@@ -3353,7 +3353,17 @@ test "restore staging incarnation survives retries and cancellation waits for ow
         const rewrite_checkpoint = try store.recordRewriteProgress(alloc, job_id, worker.value.attempt_id, .{ .phase = .catchup, .round = 2, .owner = 1, .pending = true });
         defer alloc.free(rewrite_checkpoint);
         try std.testing.expectError(error.RestoreJobCheckpointOrder, store.recordRewriteProgress(alloc, job_id, worker.value.attempt_id, .{ .phase = .snapshot }));
-        const retried = try store.retryRunning(alloc, staged.value, "RestoreValidationPending", 0);
+        // A transient catalog proof failure can escape the driver after
+        // staging starts. Terminalization cannot make progress on its own.
+        try std.testing.expectError(error.RestoreStagingResolutionPending, store.failRunningAttempt(alloc, job_id, worker.value.attempt_id, "CatalogPublicationProofPending"));
+        try std.testing.expectEqual(Store.DispatchRecovery.requeued, try store.recoverDispatchedAttempt(alloc, job_id, worker.value.attempt_id, "CatalogPublicationProofPending"));
+        const recovered = (try store.begin(alloc, job_id)).?;
+        defer alloc.free(recovered);
+        var resumed_worker = try std.json.parseFromSlice(JobState, alloc, recovered, .{});
+        defer resumed_worker.deinit();
+        try std.testing.expectEqual(staged.value.staging_attempt_id, resumed_worker.value.staging_attempt_id);
+        try std.testing.expect(!try store.failRunningAttempt(alloc, job_id, worker.value.attempt_id, "obsolete"));
+        const retried = try store.retryRunning(alloc, resumed_worker.value, "RestoreValidationPending", 0);
         defer alloc.free(retried);
         const canceling = (try store.cancel(alloc, job_id)).?;
         defer alloc.free(canceling);
@@ -4502,7 +4512,10 @@ test "delayed replicated restore refresh cannot regress a running job" {
     var store = Store.initWithIo(std.testing.allocator, std.testing.io);
     defer store.deinit();
     var incompatible = persistence.persistence();
-    incompatible.version += 1;
+    try std.testing.expect(try incompatible.workAuthority() == null);
+    incompatible.version = ReplicatedPersistence.work_authority_version;
+    try std.testing.expectError(error.UnsupportedVersion, incompatible.workAuthority());
+    incompatible.version = ReplicatedPersistence.work_authority_version + 1;
     try std.testing.expectError(
         error.UnsupportedVersion,
         incompatible.load(std.testing.allocator),
