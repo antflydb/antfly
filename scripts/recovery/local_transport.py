@@ -88,10 +88,19 @@ ARCHIVE = {
     }
 }
 
-SDK_ARCHIVE = {
+SDK_RECOVERY = {
     "test_kms_encryption": {
         **ARCHIVE["test_kms_encryption"],
         "test_sdk_strict_pq_archive_cold_recovery": ("strict_pq",),
+        "test_sdk_strict_pq_directory_recovery": ("strict_pq",),
+        "test_sdk_strict_pq_directory_rewrap": ("strict_pq",),
+        "test_sdk_strict_pq_field_rewrap_revocation": ("strict_pq",),
+        "test_sdk_strict_pq_managed_rewrap": (
+            "before-copy-strict_pq",
+            "staged-strict_pq",
+            "cancel-staged-strict_pq",
+            "published-strict_pq",
+        ),
     },
 }
 
@@ -144,6 +153,9 @@ def run_suite(directory, matrix, env):
                 "-rs",
                 "--tb=short",
                 "--rootdir=.",
+                # Signed recovery cases attach evidence with record_property.
+                "-o",
+                "junit_family=xunit1",
                 f"--junitxml={report}",
                 *selectors,
             ],
@@ -215,10 +227,10 @@ def qualify(
         tools["libcrypto"] = openssl_library.resolve(strict=True)
         env["ANTFLY_PQ_OPENSSL_LIBRARY"] = str(tools["libcrypto"])
         server_matrix = SIGNED_SERVER
-    archive_matrix = ARCHIVE
+    embedded_matrix = ARCHIVE
     if embedded_library is not None:
         tools["embedded"] = embedded_library.resolve(strict=True)
-        archive_matrix = SDK_ARCHIVE
+        embedded_matrix = SDK_RECOVERY
     builds = {name: fingerprint(path) for name, path in tools.items()}
     if builds["antfly"][1] == builds["released"][1]:
         raise ValueError("released writer is a copy of the candidate")
@@ -227,14 +239,14 @@ def qualify(
     started = datetime.now(UTC)
     # These projects have different conftest modules and must run separately.
     cases = run_suite(E2E, server_matrix, env)
-    archive_env = env.copy()
+    embedded_env = env.copy()
     if embedded_library is not None:
-        archive_env.update(
+        embedded_env.update(
             ANTFLY_LIBRARY=str(tools["embedded"]),
             ANTFLY_LITE_REQUIRE_LIBRARY="1",
             PYTHONPATH=str(EMBEDDED.parent / "src"),
         )
-    cases += run_suite(EMBEDDED, archive_matrix, archive_env)
+    cases += run_suite(EMBEDDED, embedded_matrix, embedded_env)
     for name, path in tools.items():
         if file_generation(path.stat()) != builds[name][0]:
             raise ValueError(f"executable changed during qualification: {name}")
@@ -266,7 +278,7 @@ def main():
     parser.add_argument(
         "--embedded-library",
         type=Path,
-        help="Also require strict KMS recovery through this native Python SDK library",
+        help="Require strict KMS recovery and rotation through this native Python SDK library",
     )
     args = parser.parse_args()
     try:

@@ -267,3 +267,14 @@ def kms_server(tmp_path, monkeypatch, kms_reject=(), mode=None):
             server.shutdown()
             thread.join()
         assert not failures
+    if strict_pq:
+        # Check every request after the proxies exit, including retries and
+        # denied operations. A rejected control must reach TLS but never KMS.
+        assert calls
+        lines = (tmp_path / "hybrid-tls.log").read_text().splitlines()
+        groups = [line.partition("POST ")[2] for line in lines if "POST " in line]
+        assert groups == ["SecP384r1MLKEM1024"] * len(calls)
+        for control in controls:
+            log = (tmp_path / f"{control}-tls.log").read_text()
+            assert "ClientHello for " in log
+            assert "POST " not in log

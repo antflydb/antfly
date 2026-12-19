@@ -2914,6 +2914,24 @@ enforcement, and operational signer rotation still require qualification.
 
 #### Deployment qualification
 
+The [combined local runner](e2e/antfly/README.md#packaged-transport-and-recovery-qualification)
+passed all 40 cases on macOS arm64 with CLI `341c4bc308bb`, stripped
+ReleaseFast embedded library `0998d7700acd`, released v0.3.10 writer
+`158465942293`, TLS fixture `ee9e918cb241` and libcrypto `e33ec992b3bb`
+(SHA-256 prefixes). The run used both `--embedded-library` and
+`--openssl-library`. All 31 server cases and nine embedded cases passed
+without skips. The embedded checks include independent recovery identities,
+truncated directory restore, directory rewrap, four interrupted managed
+file rotations and field grant revocation. Public reads and revoked grants
+made zero field KMS requests after cold reopen. The successor-only file
+keyring opened the live generation and could neither verify nor reclaim
+the retained predecessor. The original key remains necessary for that copy.
+
+These are loopback results with a synthetic KMS. A hosted deployment needs
+separate evidence for its service identities, intermediaries and retained
+copies. The pinned released writer covers plaintext lake upgrades. It does
+not exercise the optional pre-rewrap embedded writer case.
+
 The extended local run passed all 32 cases on macOS arm64 with stripped
 Debug CLI `24e714692540`, released v0.3.10 writer `158465942293`,
 HAProxy 3.5.0 and OpenSSL 3.5.9. Supplying `--openssl-library` pinned

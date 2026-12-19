@@ -38,13 +38,15 @@ def test_exact_inventory(tmp_path):
         (local.SERVER, 29),
         (local.SIGNED_SERVER, 31),
         (local.ARCHIVE, 1),
-        (local.SDK_ARCHIVE, 2),
+        (local.SDK_RECOVERY, 9),
     ):
         names = sorted(local.expected_cases(matrix))
         assert len(names) == size
         results(path, reversed(names))
         assert local.verify_results(path, matrix) == names
-    assert names[0].endswith("cold_recovery[strict_pq]")
+    assert local.expected_cases(local.ARCHIVE) < local.expected_cases(
+        local.SDK_RECOVERY
+    )
 
 
 @pytest.mark.parametrize("outcome", ["failure", "error", "skipped"])
@@ -187,7 +189,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
 
     def run(directory, matrix, env):
         if directory == local.EMBEDDED:
-            assert matrix is local.SDK_ARCHIVE
+            assert matrix is local.SDK_RECOVERY
             assert env["ANTFLY_LIBRARY"] == str(library.resolve())
             assert env["ANTFLY_LITE_REQUIRE_LIBRARY"] == "1"
             assert env["PYTHONPATH"] == str(local.EMBEDDED.parent / "src")
@@ -204,4 +206,4 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         return
     report = local.qualify(*tools, embedded_library=library)
     assert report["sha256"]["embedded"] == hashlib.sha256(b"embedded").hexdigest()
-    assert set(local.expected_cases(local.SDK_ARCHIVE)) <= set(report["passed"])
+    assert set(local.expected_cases(local.SDK_RECOVERY)) <= set(report["passed"])
