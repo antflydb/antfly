@@ -67,6 +67,54 @@ fn decodeOrderedReceipt(raw: []const u8) !OrderedApplyReceipt {
     return identity;
 }
 
+pub const visibility = @import("../statement_range.zig");
+
+/// Call before staging user effects in the same primary transaction. A
+/// duplicate has no effects. Once activated, every ordered operation must
+/// participate, so a skipped legacy receipt cannot extend the timeline.
+pub fn stageVisibility(txn: anytype, entry: visibility.Entry, command: visibility.Command) !OrderedApplyDisposition {
+    const marker = OrderedApplyReceipt{ .term = entry.term, .index = entry.index };
+    const prior = try readOrderedApplyReceiptTxn(txn);
+    if (try orderedApplyDisposition(prior, marker) == .already_applied) {
+        try visibility.verifyHead(txn, entry.owner, prior.?);
+        if (command == .baseline) try visibility.verifyBaseline(txn, entry, command.baseline);
+        return .already_applied;
+    }
+    if (prior) |last| {
+        if (entry.term < last.term or last.index != entry.predecessor)
+            return error.InvalidTimelinePosition;
+    } else if (command != .baseline or entry.predecessor != 0) return error.MissingTimelineBaseline;
+    try visibility.stage(txn, entry, command);
+    return writeMarker(txn, marker);
+}
+
+/// Only called during a fenced cutover after validating the complete
+/// source cover. A retained receiver must name its own parent explicitly.
+/// Never adopt a remote receipt as the local ordered cursor.
+pub fn stageSuccessor(txn: anytype, entry: visibility.Entry, parents: []const visibility.Progress, receiver: ?usize) !OrderedApplyDisposition {
+    const floor = try visibility.successorFloor(entry.owner, parents);
+    const slot = receiver orelse return stageVisibility(txn, entry, .{ .baseline = floor });
+    if (slot >= parents.len) return error.InvalidTimelineOwner;
+    const parent = parents[slot];
+    if (entry.predecessor != parent.position.index) return error.InvalidTimelinePosition;
+    const marker = OrderedApplyReceipt{ .term = entry.term, .index = entry.index };
+    const prior = (try readOrderedApplyReceiptTxn(txn)) orelse return error.MissingTimelineBaseline;
+    if (try orderedApplyDisposition(prior, marker) == .already_applied) {
+        try visibility.verifyHead(txn, entry.owner, prior);
+        try visibility.verifyBaseline(txn, entry, floor);
+        return .already_applied;
+    }
+    try visibility.rebindParent(txn, entry, parent, floor);
+    return writeMarker(txn, marker);
+}
+
+fn writeMarker(txn: anytype, marker: OrderedApplyReceipt) !OrderedApplyDisposition {
+    var buf: [ordered_apply_receipt_value_len]u8 = undefined;
+    const write = orderedApplyReceiptWrite(marker, &buf);
+    try txn.put(write.key, write.value);
+    return .apply;
+}
+
 pub const OrderedApplyDisposition = enum { apply, already_applied };
 
 pub fn orderedApplyDisposition(

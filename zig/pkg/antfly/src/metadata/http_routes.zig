@@ -15,6 +15,18 @@
 
 const std = @import("std");
 
+pub const StatementPreparationRequest = struct {
+    table: u64,
+    name: []const u8,
+    digest: [32]u8,
+
+    pub fn validate(self: @This()) !void {
+        if (self.table == 0 or self.name.len == 0 or self.name.len > 1024 or
+            !std.unicode.utf8ValidateSlice(self.name) or std.mem.indexOfScalar(u8, self.name, 0) != null)
+            return error.InvalidTableTransitionFence;
+    }
+};
+
 pub const TableMutationKind = enum {
     create_table,
     drop_table,
@@ -43,6 +55,7 @@ pub const Routes = struct {
     pub const internal_restore_staging_authority = "/internal/v1/catalog/restore-staging-authority";
     pub const internal_linearizable_routing_snapshot = "/internal/v1/catalog/linearizable-routing-snapshot";
     pub const internal_routing_token = "/internal/v1/catalog/routing-token";
+    pub const internal_statement_preparation = "/internal/v1/catalog/statement-preparation";
     pub const internal_owner_readiness = "/internal/v1/catalog/owner-readiness";
     pub const internal_privacy_policy_binding = "/internal/v1/catalog/privacy-policy-binding";
     pub const internal_table_routing_snapshot = "/internal/v2/catalog/table-routing-snapshot";

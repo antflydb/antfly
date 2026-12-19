@@ -501,6 +501,9 @@ pub const IdentityVisibilityState = struct {
 };
 
 pub const DBCore = struct {
+    // Never reuse evidence across a close, restore or physical owner change.
+    statement_incarnation: ?[16]u8 = null,
+
     alloc: Allocator,
     path: []u8,
     root_generation: u64,
@@ -525,6 +528,25 @@ pub const DBCore = struct {
     identity_namespace: doc_identity.Namespace,
     artifact_cleanup_maybe: std.atomic.Value(bool),
     identity_visibility: IdentityVisibilityState,
+
+    fn newStatementIncarnation(io: std.Io) ?[16]u8 {
+        if (comptime builtin.os.tag == .freestanding) return null;
+        var bytes: [16]u8 = undefined;
+        io.randomSecure(&bytes) catch return null;
+        return bytes;
+    }
+
+    pub fn statementLineage(self: *DBCore) ?[16]u8 {
+        const salt = self.statement_incarnation orelse return null;
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update(&salt);
+        hash.update(std.mem.asBytes(&self.root_generation));
+        const namespace = self.schemaNamespaceGeneration();
+        hash.update(std.mem.asBytes(&namespace));
+        var id: [16]u8 = undefined;
+        hash.final(&id);
+        return id;
+    }
 
     pub fn fromOpened(alloc: Allocator, io: std.Io, opened: OpenedCoreResources) !DBCore {
         const schema_registry = try alloc.create(schema_registry_mod.Registry);
@@ -569,6 +591,7 @@ pub const DBCore = struct {
             .alloc = alloc,
             .path = opened.path,
             .root_generation = opened.root_generation,
+            .statement_incarnation = newStatementIncarnation(opened.index_manager.checkpointIo()),
             .applied_sequence_checkpoint_path = opened.applied_sequence_checkpoint_path,
             .index_repair_checkpoint = opened.index_repair_checkpoint,
             .store = opened.store,
@@ -1051,7 +1074,11 @@ pub const DBCore = struct {
         if (self.index_manager.denseProjectionCheckpointMetadata(index_name)) |dense_checkpoint| {
             if (dense_checkpoint.config_hash != 0) return dense_checkpoint.applied_sequence;
         }
-        return apply_state.loadAppliedSequenceWithCheckpoint(
+        // Retained cuts mount checkpoint files through the generation
+        // store. A filesystem lookup can report zero for a complete reader
+        // or pick up a different generation under a reused local path.
+        return apply_state.loadAppliedSequenceWithCheckpointWithStorage(
+            self.index_manager.generation_storage,
             alloc,
             self.index_manager.checkpointIo(),
             self.store,
@@ -1073,7 +1100,8 @@ pub const DBCore = struct {
                 // or legacy sidecar simply falls back to the conservative
                 // pre-certificate proof.
                 var checkpoint = dense_checkpoint;
-                const sidecar = apply_state.loadProjectionCheckpointWithSidecar(
+                const sidecar = apply_state.loadProjectionCheckpointWithSidecarWithStorage(
+                    self.index_manager.generation_storage,
                     alloc,
                     self.index_manager.checkpointIo(),
                     self.store,
@@ -1091,7 +1119,8 @@ pub const DBCore = struct {
                 return checkpoint;
             }
         }
-        return apply_state.loadProjectionCheckpointWithSidecar(
+        return apply_state.loadProjectionCheckpointWithSidecarWithStorage(
+            self.index_manager.generation_storage,
             alloc,
             self.index_manager.checkpointIo(),
             self.store,
@@ -1156,7 +1185,8 @@ pub const DBCore = struct {
                 .config_hash = config_hash,
             });
         }
-        try apply_state.saveAppliedSequenceUpdateWithCheckpoint(
+        try apply_state.saveAppliedSequenceUpdateWithCheckpointWithStorage(
+            self.index_manager.generation_storage,
             self.alloc,
             self.index_manager.checkpointIo(),
             self.store,
@@ -1194,7 +1224,8 @@ pub const DBCore = struct {
             });
             try self.index_manager.saveDenseProjectionCheckpointMetadata(index_name, checkpoint_with_identity);
         }
-        try apply_state.saveProjectionCheckpointWithSidecar(
+        try apply_state.saveProjectionCheckpointWithSidecarWithStorage(
+            self.index_manager.generation_storage,
             self.alloc,
             self.index_manager.checkpointIo(),
             self.store,

@@ -478,6 +478,21 @@ pub const MetadataHttpClient = struct {
         };
     }
 
+    pub fn fetchStatementPreparation(self: *MetadataHttpClient, base_uri: []const u8, table: u64, name: []const u8, digest: [32]u8, budget: RequestBudget) !std.json.Parsed(@import("storage/statement_activation.zig").Intent) {
+        const Intent = @import("storage/statement_activation.zig").Intent;
+        if (self.internal_service == null) return error.Unauthorized;
+        try ensureRoutingBudget(budget);
+        const input = routes.StatementPreparationRequest{ .table = table, .name = name, .digest = digest };
+        try input.validate();
+        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{});
+        defer self.alloc.free(body);
+        var plan = try self.fetchCatalogReadAt(Intent, base_uri, .POST, routes.Routes.internal_statement_preparation, body, budget);
+        errdefer plan.deinit();
+        if (plan.value.table != table or !std.meta.eql(try plan.value.digest(self.alloc), digest)) return error.InvalidTableTransitionFence;
+        try ensureRoutingBudget(budget);
+        return plan;
+    }
+
     pub fn fetchOwnerReadiness(self: *MetadataHttpClient, base_uri: []const u8, request: metadata_api.OwnerReadinessRequest, budget: ?RequestBudget) !std.json.Parsed(metadata_api.OwnerReadiness) {
         const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
         defer self.alloc.free(body);
@@ -520,7 +535,7 @@ pub const MetadataHttpClient = struct {
             .method = method,
             .uri = uri,
             .timeout_ms = default_request_timeout_ms,
-            .max_response_bytes = if (Result == metadata_api.CatalogRoutingChangeToken or Result == metadata_api.PrivacyPolicyBinding or Result == metadata_api.OwnerReadiness) 4096 else null,
+            .max_response_bytes = if (Result == @import("storage/statement_activation.zig").Intent) 4 * 1024 * 1024 else if (Result == metadata_api.CatalogRoutingChangeToken or Result == metadata_api.PrivacyPolicyBinding or Result == metadata_api.OwnerReadiness) 4096 else null,
         };
         if (method == .POST) {
             request.body = body orelse "{}";
@@ -544,6 +559,10 @@ pub const MetadataHttpClient = struct {
             else => return err,
         };
         defer resp.deinit(self.alloc);
+        // A leader rejected this exact prepared cut. Trying another peer
+        // cannot make that obsolete installation request authoritative.
+        if (Result == @import("storage/statement_activation.zig").Intent and resp.status == 409)
+            return error.InvalidTableTransitionFence;
         if (resp.status == 504) return error.CatalogRoutingSnapshotTimeout;
         if (resp.status == 404 or resp.status == 405) return error.UnsupportedOperation;
         if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
@@ -1874,6 +1893,12 @@ pub const MetadataHttpClient = struct {
         // Value-returning endpoints must not borrow response or parser memory.
         // Status has one string field; canonicalize it before either owner is
         // released, including parser-owned storage for escaped JSON strings.
+        if (T == metadata_api.TableTopologyProtocolStatus) {
+            var status = parsed.value;
+            status.statement_frontier_decoder = metadata_api.observedFrontierDecoder(resp.headers);
+            status.statement_timeline_decoder = metadata_api.observedTimelineDecoder(resp.headers);
+            return status;
+        }
         if (T == metadata_api.MetadataStatus)
             return metadata_api.stabilizeMetadataStatus(parsed.value);
         if (T == metadata_api.MetadataRuntimeTopology)

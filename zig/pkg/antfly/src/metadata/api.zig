@@ -37,10 +37,82 @@ pub const MetadataRaftVoterSetFingerprint = [table_manager.voter_set_fingerprint
 /// replaced metadata group from superseding current control-plane work.
 pub const CatalogMutationStamp = @import("antfly_local_sources").metadata_catalog_mutation_stamp.CatalogMutationStamp;
 
+test "metadata table topology protocol requires exact independent frontier decoder proof" {
+    const H = struct { name: []const u8 = frontier_decoder_header, value: []const u8 = "1" };
+    try std.testing.expect(!observedFrontierDecoder(&[_]H{}));
+    try std.testing.expect(observedFrontierDecoder(&[_]H{.{ .name = "x-antfly-statement-frontier-decoder" }}));
+    try std.testing.expect(!observedFrontierDecoder(&[_]H{.{ .value = "10" }}));
+    try std.testing.expect(!observedFrontierDecoder(&[_]H{ .{}, .{} }));
+}
+
+pub const frontier_decoder_header = "X-Antfly-Statement-Frontier-Decoder";
+
+pub const timeline_decoder_header = "X-Antfly-Statement-Timeline-Decoder";
+/// Enable only with prepare and activate decoders, snapshot support, and
+/// durable downgrade protection. A legacy witness decoder is insufficient.
+// The dedicated live-voter test root exercises the decoder before
+// advertising it from any shipping binary.
+pub const timeline_decoder_ready = (@import("builtin").is_test and @hasDecl(@import("root"), "qualify_statement_timeline")) or
+    (@hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0);
+
+pub fn observedFrontierDecoder(headers: anytype) bool {
+    return observedDecoder(headers, frontier_decoder_header);
+}
+
+pub fn observedTimelineDecoder(headers: anytype) bool {
+    return observedDecoder(headers, timeline_decoder_header);
+}
+
+fn observedDecoder(headers: anytype, name: []const u8) bool {
+    var seen = false;
+    for (headers) |header| {
+        if (!std.ascii.eqlIgnoreCase(header.name, name)) continue;
+        if (seen or !std.mem.eql(u8, header.value, "1")) return false;
+        seen = true;
+    }
+    return seen;
+}
+
+pub const StatementDecoders = struct {
+    frontier: bool = false,
+    timeline: bool = false,
+
+    pub fn required(self: StatementDecoders) bool {
+        return self.frontier or self.timeline;
+    }
+
+    pub fn accepts(self: StatementDecoders, status: TableTopologyProtocolStatus) bool {
+        return (!self.frontier or status.statement_frontier_decoder) and
+            (!self.timeline or status.statement_timeline_decoder);
+    }
+};
+
+test "metadata table topology protocol requires independent timeline proof on every member" {
+    const H = struct { name: []const u8 = timeline_decoder_header, value: []const u8 = "1" };
+    try std.testing.expect(!observedTimelineDecoder(&[_]H{}));
+    try std.testing.expect(!observedTimelineDecoder(&[_]H{.{ .name = frontier_decoder_header }}));
+    try std.testing.expect(!observedTimelineDecoder(&[_]H{.{ .value = "10" }}));
+    try std.testing.expect(!observedTimelineDecoder(&[_]H{ .{}, .{} }));
+    try std.testing.expect(observedTimelineDecoder(&[_]H{.{ .name = "x-antfly-statement-timeline-decoder" }}));
+    const both = StatementDecoders{ .frontier = true, .timeline = true };
+    const timeline = StatementDecoders{ .timeline = true };
+    var peer = TableTopologyProtocolStatus{ .metadata_group_id = 1, .table_topology_protocol_version = 65535, .statement_frontier_decoder = true };
+    try std.testing.expect(!timeline.accepts(peer));
+    try std.testing.expect(!both.accepts(peer));
+    peer.statement_timeline_decoder = true;
+    try std.testing.expect(both.accepts(peer));
+    peer.statement_frontier_decoder = false;
+    try std.testing.expect(timeline.accepts(peer));
+    try std.testing.expect(!both.accepts(peer));
+}
+
 /// Allocation-free subset of `/status` used by rolling-upgrade admission
 /// probes. Keeping this separate from MetadataStatus avoids parsing and
 /// retaining unrelated status strings on every table DDL operation.
 pub const TableTopologyProtocolStatus = struct {
+    statement_frontier_decoder: bool = false,
+    statement_timeline_decoder: bool = false,
+
     metadata_group_id: u64,
     table_topology_protocol_version: u16 = 0,
     metadata_incarnation: ?MetadataClusterIncarnation = null,

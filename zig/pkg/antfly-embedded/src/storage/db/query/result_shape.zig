@@ -268,6 +268,9 @@ fn rewriteLocalTotal(result: *types.SearchResult, source: types.SearchResult, or
 
 fn rewriteLocalTotalAfterObservedDrop(result: *types.SearchResult, source: types.SearchResult, original_hits_len: usize, local_total: usize) void {
     if (local_total == original_hits_len) return;
+    // Dropping a selected hit may have hidden a candidate beyond this
+    // page. The original sorter did not prove the shortened window.
+    result.ordered_window_complete = false;
     rewriteLocalTotal(result, source, original_hits_len, local_total);
 }
 
@@ -648,7 +651,7 @@ const ChunkUnitIdentity = struct {
     }
 };
 
-fn resolveHitUnitIdentity(
+pub fn resolveHitUnitIdentity(
     alloc: Allocator,
     hit: types.SearchHit,
     stored: []const u8,
@@ -749,7 +752,7 @@ fn groupedUnitRevisionEnvelopeAlloc(alloc: Allocator, fingerprint: []const u8) !
     }, .{});
 }
 
-fn groupedUnitRevisionEnvelopeFingerprint(alloc: Allocator, stored: []const u8) ![]u8 {
+pub fn groupedUnitRevisionEnvelopeFingerprint(alloc: Allocator, stored: []const u8) ![]u8 {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, stored, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.StorageReadTemporarilyUnavailable;
@@ -2271,7 +2274,7 @@ fn reconcileArtifactRef(alloc: Allocator, slot: *?types.ArtifactRef, resolved: t
     } else slot.* = try resolved.clone(alloc);
 }
 
-fn externalizeSearchHitIdentity(alloc: Allocator, hit: *types.SearchHit) !void {
+pub fn externalizeSearchHitIdentity(alloc: Allocator, hit: *types.SearchHit) !void {
     var resolved = try artifact_ids.resolvePublicHitIdentityAlloc(alloc, hit.id);
     defer resolved.deinit(alloc);
 

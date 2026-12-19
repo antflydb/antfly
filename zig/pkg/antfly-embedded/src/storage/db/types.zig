@@ -223,6 +223,7 @@ pub const TransactionMutation = union(enum) {
         topology_epoch: u64,
     },
     resolve: struct {
+        statement_abort_group: u64 = 0,
         txn_id: TxnId,
         status: TxnStatus,
         commit_version: u64,
@@ -1564,6 +1565,8 @@ pub const RelationalRowQuery = struct {
 };
 
 pub const ScanOptions = struct {
+    /// Internal acquisition hint. This fence cannot open scans or snapshots.
+    ranked_fence_only: bool = false,
     /// Private compiler-certified nullness projection; authorization uses original rows.
     cypher_presence_fields: []const []const u8 = &.{},
     cypher_projection_json: []const u8 = "",
@@ -2054,7 +2057,42 @@ pub const QueryReadiness = struct {
 };
 
 pub const IndexAliasFence = struct { name: []const u8, incarnation: u64 };
+pub const ReadMode = enum { published, at_least, snapshot };
+
+/// Per-group lower bounds, sorted once at admission. The caller does
+/// not certify a cut. Only the storage cohort can establish one.
+pub const ShardMinimum = struct {
+    revision_domain: ?[16]u8 = null,
+    table_id: u64 = 0,
+    group_id: u64,
+    read_revision: u64,
+
+    pub fn less(_: void, left: ShardMinimum, right: ShardMinimum) bool {
+        return left.group_id < right.group_id;
+    }
+
+    pub fn lookup(bounds: []const ShardMinimum, group: u64) !u64 {
+        var lo: usize = 0;
+        var hi = bounds.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const item = bounds[mid];
+            if (item.group_id == group) return item.read_revision;
+            if (item.group_id < group) lo = mid + 1 else hi = mid;
+        }
+        return error.InvalidQueryRequest;
+    }
+};
+pub const max_statement_lag: u64 = 1024;
+
 pub const SearchRequest = struct {
+    /// Validate token lineage before comparing engine-local positions.
+    /// Numeric minima are local to the addressed database.
+    pub fn validateScalarDomain(self: *const SearchRequest, domain: ?[16]u8) !void {
+        if (self.minimum_revision_token == null or self.minimum_revision == null) return;
+        if (domain == null or !std.meta.eql(self.minimum_revision_domain, domain)) return error.InvalidQueryRequest;
+    }
+
     pub fn hasHitEvaluation(self: @This()) bool {
         return self.evaluation_limit > 0 and !self.evaluation_graph;
     }
@@ -2110,6 +2148,11 @@ pub const SearchRequest = struct {
     /// Borrowed coordinator label; routing and storage continue using immutable identities.
     response_table_name: ?[]const u8 = null,
     /// Trusted coordinator response annotation. Never accepted from public JSON.
+    read_mode: ?ReadMode = null,
+    minimum_revision: ?u64 = null,
+    minimum_revision_token: ?[]const u8 = null,
+    minimum_revision_domain: ?[16]u8 = null,
+    minimum_shard_revisions: []const ShardMinimum = &.{},
     response_live_read: bool = false,
     /// Borrowed physical name of the queried table, set by the API read
     /// source together with `graph_index_complete_snapshot`. Graph executors
@@ -2307,6 +2350,11 @@ const hierarchy_children_supported_internal_fields = [_][]const u8{
     "document_projection_plan",
     "response_table_name",
     "response_live_read",
+    "read_mode",
+    "minimum_revision",
+    "minimum_revision_token",
+    "minimum_revision_domain",
+    "minimum_shard_revisions",
     "prepared_read_table_id",
     "native_query_cut",
     // The public retained capability accompanies the authenticated physical cut.
@@ -3297,6 +3345,14 @@ pub const ShardIdentityReadGeneration = struct {
 };
 
 pub const SearchResult = struct {
+    // Assigned only by the storage owner. Never decoded from request JSON.
+    read_revision: ?u64 = null,
+    read_domain: ?[16]u8 = null,
+    target_revision: ?u64 = null,
+    read_projection: ?[]u8 = null,
+    /// Owned complete-domain buckets produced before the statement releases
+    /// its readers. Local response encoders take ownership once.
+    statement_aggregations: []@import("aggregations_contract.zig").SearchAggregationResult = &.{},
     value_search_profile_json: ?[]u8 = null,
     /// Only private hydration results may split body ownership from metadata.
     /// Move bodies into the destination before retiring worker scratch.
@@ -3347,6 +3403,8 @@ pub const SearchResult = struct {
     }
 
     pub fn deinit(self: *SearchResult) void {
+        @import("aggregations_contract.zig").deinitResults(self.alloc, self.statement_aggregations);
+        if (self.read_projection) |projection| self.alloc.free(projection);
         if (self.value_search_profile_json) |json| self.alloc.free(json);
         if (self.sort_profile_storage) |storage| self.alloc.free(storage);
         for (self.hits) |*hit| {

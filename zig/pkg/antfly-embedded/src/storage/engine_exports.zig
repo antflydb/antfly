@@ -798,6 +798,19 @@ fn openRelationalReadSessionAtSnapshot(self: *DB, alloc: std.mem.Allocator, from
     return .{ .value = read_sessions.openRelational(self, alloc, from_key, to_key, opts, statement) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn captureRankedReadAtFence(self: *DB, alloc: std.mem.Allocator, handle: session_contract.Handle, input: @import("statement_read_fence.zig").RankedInput) engine.Outcome(@import("statement_read_fence.zig").RankedRead) {
+    const fence = @import("read_session_provider.zig").resolveRankedFence(handle, self) catch |err| return .{ .failure = .init(@errorName(err)) };
+    return .{ .value = self.captureRankedReadAtFence(alloc, fence, input) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
+fn statementFenceSequence(self: *DB, fence: session_contract.Handle) engine.Outcome(u64) {
+    return .{ .value = read_sessions.fenceSequence(self, fence) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
+fn tryRankedStatementReadFence(self: *DB) engine.Outcome(?session_contract.Handle) {
+    return .{ .value = read_sessions.tryRankedFence(self) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn tryStatementReadFence(self: *DB) engine.Outcome(?session_contract.Handle) {
     return .{ .value = read_sessions.tryFence(self, false) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
@@ -1321,6 +1334,9 @@ fn ensureGeneratedCoverageRecoveryIntents(self: *DB, alloc: std.mem.Allocator) e
     return .{ .value = self.ensureGeneratedCoverageRecoveryIntents(alloc) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn beginSearchPolicyLease(self: *DB) engine.Outcome(@import("search_policy_lease.zig").Handle) {
+    return .{ .value = @import("db/search_policy_lease.zig").begin(self) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
 fn beginQueryReadLease(self: *DB) engine.Outcome(DB.QueryReadLease.Protocol.Handle) {
     return .{ .value = read_sessions.beginQueryLease(self) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
@@ -1751,6 +1767,15 @@ fn search(self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) engine.
     return .{ .value = self.search(alloc, received) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn tryStatementAggregation(self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) engine.Outcome(?db.SearchWithCapturedRequestResult) {
+    var source = req.native_key_predicate;
+    var received = req;
+    if (source) |*predicate| received.native_key_predicate = predicate.receiver();
+    var result = self.tryStatementAggregation(alloc, received) catch |err| return .{ .failure = .init(@errorName(err)) };
+    if (result) |*captured| captured.request.native_key_predicate = req.native_key_predicate;
+    return .{ .value = result };
+}
+
 fn searchWithCapturedRequest(self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) engine.Outcome(db.SearchWithCapturedRequestResult) {
     var source = req.native_key_predicate;
     var received = req;
@@ -2171,6 +2196,7 @@ const descriptor: engine.Descriptor = .{
     .read_session_handle_layout = engine.read_session_handle_layout,
     .retained_query_lease_layout = engine.retained_query_lease_layout,
     .publication_read_lease_layout = engine.publication_read_lease_layout,
+    .search_policy_lease_layout = engine.search_policy_lease_layout,
     .query_read_lease_handle_layout = engine.query_read_lease_handle_layout,
     .query_read_lease_operations_layout = engine.query_read_lease_operations_layout,
     .read_reader_request_layout = engine.read_reader_request_layout,

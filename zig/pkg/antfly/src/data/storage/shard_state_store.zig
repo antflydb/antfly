@@ -91,6 +91,7 @@ pub const DataOperation = union(enum) {
     /// Irreversibly activates a Raft batch log format for this group.
     set_raft_batch_protocol: u16,
     /// Source effects execute only in the native delegate, after this guard.
+    require_batch_protocol: u16,
     require_source_pin_protocol: void,
     topology_guard: @import("online_topology_arbitration.zig").Guard,
     topology_end: void,
@@ -1022,6 +1023,13 @@ pub fn installNativeSnapshotStreamIntoEmptyStore(
 ) !void {
     if (snapshot.native_primary == null) return error.InvalidGroupStateSnapshot;
     try validateGroupStateSnapshotStream(alloc, group_id, snapshot);
+    if (try snapshotStatementCut(alloc, group_id, snapshot, std.math.maxInt(u64))) |cut| {
+        var native_txn = try native_source.beginReadTxn();
+        defer native_txn.abort();
+        const receipts = @import("antfly_local_sources").storage_db_apply_receipts;
+        const head = try receipts.readOrderedApplyReceiptTxn(&native_txn) orelse return error.InvalidTimelinePosition;
+        if (!std.meta.eql(head, cut.effect)) return error.InvalidTimelinePosition;
+    }
     try installSnapshotProjectionIntoEmptyStore(store, alloc, group_id, snapshot, &.{});
     try reconcileAuthoritativeGroupDocumentsPaged(store, native_source, alloc, group_id, snapshot.byte_range, external_metadata_writes, 512, 4 * 1024 * 1024);
 }
@@ -1090,6 +1098,13 @@ pub fn installSnapshotWithMetadata(
     var snapshot = try decodeGroupStateSnapshotViewAlloc(alloc, encoded);
     defer snapshot.deinit(alloc);
     try validateGroupStateSnapshot(alloc, group_id, snapshot);
+    // This path installs only legacy snapshots. Drains require the native
+    // generation owner, including when no route has yet been installed.
+    try requireRetainedStatementDrain(store, group_id, null);
+    for (snapshot.controls) |control| {
+        const kind = groupControlKind(group_id, control.key) orelse return error.InvalidGroupStateSnapshot;
+        if (kind == .statement_drain) return error.NativeSnapshotRequired;
+    }
 
     const existing_controls = try groupControlState(store, alloc, group_id);
     defer freeGroupStateEntries(alloc, existing_controls);
@@ -1152,6 +1167,9 @@ fn validateGroupStateSnapshotEntryBounds(
     var terminal_entry: ?AppliedDataKV = null;
     var delta_count: u64 = 0;
     var max_delta_sequence: u64 = 0;
+    var statement_drain: ?[32]u8 = null;
+    var statement_bound = false;
+    var statement_position = false;
     var previous_control_order: ?u8 = null;
     var previous_delta_sequence: u64 = 0;
     var spool_count: u32 = 0;
@@ -1164,6 +1182,9 @@ fn validateGroupStateSnapshotEntryBounds(
         try validateGroupControlEntry(alloc, group_id, control);
         const kind = groupControlKind(group_id, control.key) orelse unreachable;
         const control_order: u8 = switch (kind) {
+            .statement_drain => 14,
+            .statement_binding => 15,
+            .statement_effect => 16,
             .raft_batch_protocol => 0,
             .split_state => 1,
             .delta_sequence => 2,
@@ -1182,6 +1203,22 @@ fn validateGroupStateSnapshotEntryBounds(
         }
         previous_control_order = control_order;
         switch (kind) {
+            .statement_drain => {
+                if (protocol_version < data_raft_protocol.statement_v1_batch_floor)
+                    return error.InvalidGroupStateSnapshot;
+                statement_drain = try decodeStatementDrain(control.value);
+            },
+            .statement_binding => {
+                var parsed = statement_route.decode(alloc, group_id, control.value) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return error.InvalidGroupStateSnapshot,
+                };
+                defer parsed.deinit();
+                if (!std.meta.eql(parsed.value.logical_digest, statement_drain orelse return error.InvalidGroupStateSnapshot))
+                    return error.InvalidGroupStateSnapshot;
+                statement_bound = true;
+            },
+            .statement_effect => statement_position = true,
             .raft_batch_protocol => protocol_version = std.mem.readInt(u16, control.value[0..2], .little),
             .split_state => state_entry = control,
             .delta_sequence => sequence = std.mem.readInt(u64, control.value[0..8], .little),
@@ -1216,6 +1253,7 @@ fn validateGroupStateSnapshotEntryBounds(
         }
     }
 
+    if (statement_bound != statement_position) return error.InvalidGroupStateSnapshot;
     const source_sequence = sequence orelse 0;
     if (spool_count != (spool_manifest orelse 0)) return error.InvalidGroupStateSnapshot;
     if ((spool_count != 0 or spool_assembly != null) and protocol_version < data_raft_protocol.batch_merge_chunk_protocol_version) return error.InvalidGroupStateSnapshot;
@@ -1302,7 +1340,246 @@ fn validateGroupStateSnapshotEntryBounds(
     }
 }
 
+const statement_route = @import("../statement_route.zig");
+const drain_key_format = "\x00\x00__metadata__:data_group_statement_drain:{d}";
+const route_key_format = "\x00\x00__metadata__:data_group_statement_route:{d}";
+const effect_key_format = "\x00\x00__metadata__:data_group_statement_effect:{d}";
+const StatementPosition = @import("antfly_local_sources").storage_db_apply_receipts.OrderedApplyReceipt;
+
+// One replaceable control per activated group, atomically advanced by raw
+// apply. Election no-ops and membership entries deliberately leave it alone.
+// The immutable installation record remains byte-identical across snapshots.
+pub fn stageStatementEffect(alloc: std.mem.Allocator, group: u64, effect: StatementPosition, writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair)) !void {
+    if (effect.term == 0 or effect.index == 0) return error.InvalidTimelinePosition;
+    const key = try std.fmt.allocPrint(alloc, effect_key_format, .{group});
+    errdefer alloc.free(key);
+    const value = try alloc.alloc(u8, 16);
+    errdefer alloc.free(value);
+    std.mem.writeInt(u64, value[0..8], effect.term, .little);
+    std.mem.writeInt(u64, value[8..16], effect.index, .little);
+    try writes.append(alloc, .{ .key = key, .value = value });
+}
+
+fn decodeStatementEffect(value: []const u8) !StatementPosition {
+    if (value.len != 16) return error.InvalidGroupStateSnapshot;
+    const term = std.mem.readInt(u64, value[0..8], .little);
+    const index = std.mem.readInt(u64, value[8..16], .little);
+    if (term == 0 or index == 0) return error.InvalidTimelinePosition;
+    return .{ .term = term, .index = index };
+}
+
+pub fn statementEffectTxn(txn: *docstore.DocStore.Txn, group: u64) !StatementPosition {
+    var buf: [160]u8 = undefined;
+    const bytes = txn.get(try std.fmt.bufPrint(&buf, effect_key_format, .{group})) catch |err| switch (err) {
+        error.NotFound => return error.InvalidTimelinePosition,
+        else => return err,
+    };
+    return decodeStatementEffect(bytes);
+}
+
+fn decodeStatementDrain(bytes: []const u8) ![32]u8 {
+    if (bytes.len != 32 or std.mem.allEqual(u8, bytes, 0)) return error.InvalidGroupStateSnapshot;
+    return bytes[0..32].*;
+}
+
+pub fn statementDrainTxn(txn: *docstore.DocStore.Txn, group: u64) !?[32]u8 {
+    var buf: [160]u8 = undefined;
+    const bytes = txn.get(try std.fmt.bufPrint(&buf, drain_key_format, .{group})) catch |err| switch (err) {
+        error.NotFound => return null,
+        else => return err,
+    };
+    return try decodeStatementDrain(bytes);
+}
+
+// The first drain binds the group to one logical migration, independent
+// of signer replacement. Keep it even after the native baseline is live.
+pub fn stageStatementDrain(store: *docstore.DocStore, alloc: std.mem.Allocator, group: u64, digest: [32]u8, writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair)) !void {
+    if (group == 0 or std.mem.allEqual(u8, &digest, 0)) return error.InvalidTimelineOwner;
+    if (try currentRaftBatchProtocolVersion(store, alloc, group) < data_raft_protocol.statement_v1_batch_floor)
+        return error.NativeSnapshotRequired;
+    return stageOrderedStatementDrain(store, alloc, group, digest, writes);
+}
+
+/// The matching require_batch_protocol is folded in log order in the same write transaction.
+pub fn stageOrderedStatementDrain(store: *docstore.DocStore, alloc: std.mem.Allocator, group: u64, digest: [32]u8, writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair)) !void {
+    if (group == 0 or std.mem.allEqual(u8, &digest, 0)) return error.InvalidTimelineOwner;
+
+    if (try matchesStatementDrain(store, group, digest, writes.items)) return;
+    const key = try std.fmt.allocPrint(alloc, drain_key_format, .{group});
+    errdefer alloc.free(key);
+    const value = try alloc.dupe(u8, &digest);
+    errdefer alloc.free(value);
+    try writes.append(alloc, .{ .key = key, .value = value });
+}
+
+fn matchesStatementDrain(store: *docstore.DocStore, group: u64, expected: [32]u8, staged: []const docstore.OwnedKVPair) !bool {
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    const held = try statementDrainTxn(&txn, group);
+    if (held) |prior| if (!std.meta.eql(prior, expected)) return error.InvalidTimelineOwner;
+    var buf: [160]u8 = undefined;
+    const key = try std.fmt.bufPrint(&buf, drain_key_format, .{group});
+    var found = held != null;
+    for (staged) |item| {
+        if (!std.mem.eql(u8, key, item.key)) continue;
+        if (!std.mem.eql(u8, item.value, &expected)) return error.InvalidTimelineOwner;
+        found = true;
+    }
+    return found;
+}
+
+pub fn snapshotStatementDrain(group: u64, snapshot: GroupStateSnapshotStream) !?[32]u8 {
+    var controls = snapshot.controls();
+    var drain: ?[32]u8 = null;
+    var buf: [160]u8 = undefined;
+    const key = try std.fmt.bufPrint(&buf, drain_key_format, .{group});
+    while (try controls.next()) |control| {
+        if (!std.mem.eql(u8, key, control.key)) continue;
+        if (drain != null or snapshot.native_primary == null) return error.InvalidGroupStateSnapshot;
+        drain = try decodeStatementDrain(control.value);
+    }
+    return drain;
+}
+
+pub fn requireRetainedStatementDrain(store: *docstore.DocStore, group: u64, incoming: ?[32]u8) !void {
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    if (try statementDrainTxn(&txn, group)) |held| {
+        if (!std.meta.eql(held, incoming orelse return error.InvalidTimelineOwner)) return error.InvalidTimelineOwner;
+    }
+}
+
+/// Only call while applying the authorized range activation under the
+/// group writer. Commit the returned control with the apply watermark.
+/// A repeat must describe the identical binding. Topology changes require
+/// their own ordered transfer, never a blind overwrite.
+pub fn stageStatementRoute(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64, route: *const statement_route.Record, writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair)) !void {
+    if (try currentRaftBatchProtocolVersion(store, alloc, group_id) < data_raft_protocol.statement_v1_batch_floor)
+        return error.NativeSnapshotRequired;
+    return stageOrderedStatementRoute(store, alloc, group_id, route, writes);
+}
+
+/// The matching require_batch_protocol is folded in log order in the same write transaction.
+pub fn stageOrderedStatementRoute(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64, route: *const statement_route.Record, writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair)) !void {
+    if (!try matchesStatementDrain(store, group_id, route.logical_digest, writes.items)) return error.InvalidTimelineOwner;
+    const key = try std.fmt.allocPrint(alloc, route_key_format, .{group_id});
+    errdefer alloc.free(key);
+    const value = try route.encode(alloc, group_id);
+    errdefer alloc.free(value);
+    for (writes.items) |item| {
+        if (!std.mem.eql(u8, item.key, key)) continue;
+        if (!std.mem.eql(u8, item.value, value)) return error.InvalidTimelineOwner;
+        alloc.free(key);
+        alloc.free(value);
+        return;
+    }
+    const old = store.get(alloc, key) catch |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+    if (old) |bytes| {
+        defer alloc.free(bytes);
+        if (!std.mem.eql(u8, bytes, value)) return error.InvalidTimelineOwner;
+        alloc.free(key);
+        alloc.free(value);
+        return;
+    }
+    try writes.append(alloc, .{ .key = key, .value = value });
+}
+
+/// Validate before taking the generation lock. The returned slice borrows
+/// the snapshot bytes and is only compared under the old group's lease.
+pub const StatementCut = struct {
+    route: []const u8,
+    effect: StatementPosition,
+};
+
+pub fn snapshotStatementCut(a: std.mem.Allocator, group: u64, snapshot: GroupStateSnapshotStream, applied: u64) !?StatementCut {
+    var controls = snapshot.controls();
+    var binding: ?[]const u8 = null;
+    var drain: ?[32]u8 = null;
+    while (try controls.next()) |control| {
+        switch (groupControlKind(group, control.key) orelse return error.InvalidGroupStateSnapshot) {
+            .statement_drain => drain = try decodeStatementDrain(control.value),
+            .statement_binding => binding = control.value,
+            .statement_effect => {
+                const bytes = binding orelse return error.InvalidGroupStateSnapshot;
+                var parsed = try statement_route.decode(a, group, bytes);
+                defer parsed.deinit();
+                if (!std.meta.eql(parsed.value.logical_digest, drain orelse return error.InvalidGroupStateSnapshot))
+                    return error.InvalidGroupStateSnapshot;
+                const effect = try decodeStatementEffect(control.value);
+                const install = parsed.value.installed;
+                if (effect.index > applied or effect.index < install.index or effect.term < install.term or
+                    (effect.index == install.index and effect.term != install.term))
+                    return error.InvalidTimelinePosition;
+                if (snapshot.native_primary == null) return error.NativeSnapshotRequired;
+                return .{ .route = bytes, .effect = effect };
+            },
+            else => {},
+        }
+    }
+    if (binding != null) return error.InvalidTimelinePosition;
+    return null;
+}
+
+pub fn snapshotStatementRoute(a: std.mem.Allocator, group: u64, snapshot: GroupStateSnapshotStream, applied: u64) !?[]const u8 {
+    const cut = try snapshotStatementCut(a, group, snapshot, applied) orelse return null;
+    return cut.route;
+}
+
+pub fn requireRetainedStatementCut(store: *docstore.DocStore, group: u64, previous_applied: u64, incoming: ?StatementCut) !void {
+    try requireRetainedStatementRoute(store, group, if (incoming) |cut| cut.route else null);
+    const cut = incoming orelse return;
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    var buf: [160]u8 = undefined;
+    _ = txn.get(try std.fmt.bufPrint(&buf, route_key_format, .{group})) catch |err| switch (err) {
+        error.NotFound => return,
+        else => return err,
+    };
+    const old = try statementEffectTxn(&txn, group);
+    if (cut.effect.term < old.term or
+        (cut.effect.index <= previous_applied and !std.meta.eql(cut.effect, old)))
+        return error.InvalidTimelinePosition;
+}
+
+pub fn requireRetainedStatementRoute(store: *docstore.DocStore, group: u64, incoming: ?[]const u8) !void {
+    var buf: [160]u8 = undefined;
+    const key = try std.fmt.bufPrint(&buf, route_key_format, .{group});
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    const current = txn.get(key) catch |err| switch (err) {
+        error.NotFound => return,
+        else => return err,
+    };
+    if (!std.mem.eql(u8, current, incoming orelse return error.InvalidTimelineOwner))
+        return error.InvalidTimelineOwner;
+}
+
+pub fn statementRouteBytes(store: *docstore.DocStore, alloc: std.mem.Allocator, group: u64) ![]u8 {
+    var buf: [160]u8 = undefined;
+    const key = try std.fmt.bufPrint(&buf, route_key_format, .{group});
+    return store.get(alloc, key) catch |err| switch (err) {
+        error.NotFound => error.MissingTimelineBaseline,
+        else => err,
+    };
+}
+
+pub fn statementRouteTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?std.json.Parsed(statement_route.Record) {
+    var buf: [160]u8 = undefined;
+    const key = try std.fmt.bufPrint(&buf, route_key_format, .{group_id});
+    const bytes = txn.get(key) catch |err| switch (err) {
+        error.NotFound => return null,
+        else => return err,
+    };
+    return try statement_route.decode(alloc, group_id, bytes);
+}
+
 const GroupControlKind = union(enum) {
+    statement_drain,
+    statement_binding,
+    statement_effect,
     raft_batch_protocol,
     split_state,
     delta_sequence,
@@ -1321,6 +1598,12 @@ fn groupControlKind(group_id: u64, key: []const u8) ?GroupControlKind {
     var buf: [160]u8 = undefined;
     const protocol_key = std.fmt.bufPrint(&buf, "\x00\x00__metadata__:data_group_raft_batch_protocol:{d}", .{group_id}) catch return null;
     if (std.mem.eql(u8, protocol_key, key)) return .raft_batch_protocol;
+    const drain_key = std.fmt.bufPrint(&buf, drain_key_format, .{group_id}) catch return null;
+    if (std.mem.eql(u8, drain_key, key)) return .statement_drain;
+    const binding_key = std.fmt.bufPrint(&buf, route_key_format, .{group_id}) catch return null;
+    if (std.mem.eql(u8, binding_key, key)) return .statement_binding;
+    const effect_key = std.fmt.bufPrint(&buf, effect_key_format, .{group_id}) catch return null;
+    if (std.mem.eql(u8, effect_key, key)) return .statement_effect;
     const state_key = std.fmt.bufPrint(&buf, "\x00\x00__metadata__:data_group_split_state:{d}", .{group_id}) catch return null;
     if (std.mem.eql(u8, state_key, key)) return .split_state;
     const sequence_key = std.fmt.bufPrint(&buf, "\x00\x00__metadata__:data_group_split_delta_seq:{d}", .{group_id}) catch return null;
@@ -1362,6 +1645,11 @@ fn validateGroupControlEntry(alloc: std.mem.Allocator, group_id: u64, entry: App
         .merge_spool_manifest => {
             if (entry.value.len != 4 or std.mem.readInt(u32, entry.value[0..4], .little) > 4096) return error.InvalidGroupStateSnapshot;
         },
+        .statement_effect => {
+            _ = try decodeStatementEffect(entry.value);
+        },
+        // Checked together in validateGroupStateSnapshotEntryBounds.
+        .statement_drain, .statement_binding => {},
         .raft_batch_protocol => {
             if (entry.value.len != @sizeOf(u16)) return error.InvalidGroupStateSnapshot;
             const version = std.mem.readInt(u16, entry.value[0..2], .little);
@@ -1567,6 +1855,30 @@ fn visitGroupControlsTxn(
     const spool_prefix = try groupMergeChunkKey(alloc, group_id, "");
     defer alloc.free(spool_prefix);
     try visitGroupControlPrefixTxn(txn, spool_prefix, cancelled, sink);
+    if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
+    var drain_buf: [160]u8 = undefined;
+    const drain_key = try std.fmt.bufPrint(&drain_buf, drain_key_format, .{group_id});
+    const drain = txn.get(drain_key) catch |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+    if (drain) |bytes| {
+        _ = try decodeStatementDrain(bytes);
+        try sink.append(.{ .key = drain_key, .value = bytes });
+    }
+    var binding_buf: [160]u8 = undefined;
+    const binding_key = try std.fmt.bufPrint(&binding_buf, route_key_format, .{group_id});
+    const binding = txn.get(binding_key) catch |err| switch (err) {
+        error.NotFound => return,
+        else => return err,
+    };
+    if (drain == null) return error.InvalidGroupStateSnapshot;
+    try sink.append(.{ .key = binding_key, .value = binding });
+    var effect_buf: [160]u8 = undefined;
+    const effect_key = try std.fmt.bufPrint(&effect_buf, effect_key_format, .{group_id});
+    const effect = try txn.get(effect_key);
+    _ = try decodeStatementEffect(effect);
+    try sink.append(.{ .key = effect_key, .value = effect });
 }
 
 fn visitGroupControlPrefixTxn(
@@ -1787,7 +2099,7 @@ fn nextPrimaryRawKeyAlloc(
 
 fn sourceContainsProjectedDocuments(
     projected: *docstore.DocStore,
-    source: *docstore.DocStore,
+    source_txn: *docstore.DocStore.Txn,
     alloc: std.mem.Allocator,
     group_id: u64,
     byte_range: AppliedDataRange,
@@ -1811,8 +2123,6 @@ fn sourceContainsProjectedDocuments(
     projected_cursor.setUpperBound(projected_upper);
     var projected_entry = try projected_cursor.seekAtOrAfter(projected_lower);
 
-    var source_txn = try source.beginReadTxn();
-    defer source_txn.abort();
     var source_cursor = try source_txn.openCursor();
     defer source_cursor.close();
     source_cursor.setUpperBound(source_upper);
@@ -2070,14 +2380,47 @@ pub fn reconcileAuthoritativeGroupDocumentsPaged(
     max_page_entries: usize,
     max_page_bytes: usize,
 ) !void {
+    var source_txn = try source.beginReadTxn();
+    defer source_txn.abort();
+    try reconcileAuthoritativeGroupDocumentsTxn(projected, &source_txn, false, alloc, group_id, byte_range, final_metadata_writes, max_page_entries, max_page_bytes);
+}
+
+pub fn reconcileAuthoritativeGroupDocumentsTxn(
+    projected: *docstore.DocStore,
+    source_txn: *docstore.DocStore.Txn,
+    exact_repair: bool,
+    alloc: std.mem.Allocator,
+    group_id: u64,
+    byte_range: AppliedDataRange,
+    final_metadata_writes: []const docstore.KVPair,
+    max_page_entries: usize,
+    max_page_bytes: usize,
+) !void {
     if (max_page_entries == 0 or max_page_bytes == 0) return error.InvalidArgument;
     if (byte_range.start.len > 0 and byte_range.end.len > 0 and
         std.mem.order(u8, byte_range.start, byte_range.end) != .lt)
     {
         return error.InvalidAppliedDataRange;
     }
-    if (!try sourceContainsProjectedDocuments(projected, source, alloc, group_id, byte_range))
-        return error.SplitSourceProjectionNotReady;
+    if (!try sourceContainsProjectedDocuments(projected, source_txn, alloc, group_id, byte_range)) {
+        if (!exact_repair) return error.SplitSourceProjectionNotReady;
+        // The raw projection cannot know which prepared keys COMMIT deleted.
+        // Rebuild only after the native receipt and owner have been verified.
+        // No handoff may observe the intermediate pages.
+        if (try currentSplitState(projected, alloc, group_id)) |state| {
+            freeSplitState(alloc, state);
+            return error.SplitSourceProjectionNotReady;
+        }
+        const logical_prefix = try groupDocumentPrefixAlloc(alloc, group_id);
+        defer alloc.free(logical_prefix);
+        const lower = try internal_keys.documentRangeLowerAlloc(alloc, logical_prefix);
+        defer alloc.free(lower);
+        const upper = (try internal_keys.documentRangeUpperAlloc(alloc, logical_prefix)) orelse return error.InvalidAppliedDataRange;
+        defer alloc.free(upper);
+        var scratch = DeletePhysicalRangeScratch{};
+        defer scratch.deinit(alloc);
+        try deleteGroupDocumentPhysicalRangePagedWithScratch(projected, alloc, logical_prefix, lower, upper, &scratch, max_page_entries, max_page_bytes);
+    }
 
     const source_lower = try internal_keys.documentRangeLowerAlloc(alloc, byte_range.start);
     defer alloc.free(source_lower);
@@ -2087,8 +2430,6 @@ pub fn reconcileAuthoritativeGroupDocumentsPaged(
         null;
     defer if (source_upper) |bound| alloc.free(bound);
 
-    var source_txn = try source.beginReadTxn();
-    defer source_txn.abort();
     // The Raft projection stores API values, never schema-bound AROW bytes.
     // Cache one immutable layout for this streaming snapshot; this is bounded
     // by one schema rather than the number of rows or historical epochs.
@@ -2795,7 +3136,7 @@ pub fn appendOperationEffects(
     defer if (merge_receiver_state) |*state| state.deinit(alloc);
     var needs_raft_batch_protocol = false;
     for (operations) |op| switch (op) {
-        .set_raft_batch_protocol, .require_source_pin_protocol, .merge_source_transition, .merge_receiver_checkpoint, .merge_copy_fence, .merge_page_fence => needs_raft_batch_protocol = true,
+        .set_raft_batch_protocol, .require_batch_protocol, .require_source_pin_protocol, .merge_source_transition, .merge_receiver_checkpoint, .merge_copy_fence, .merge_page_fence => needs_raft_batch_protocol = true,
         else => {},
     };
     var raft_batch_protocol_version: u16 = if (needs_raft_batch_protocol)
@@ -2861,6 +3202,7 @@ pub fn appendOperationEffects(
                     try writes.append(alloc, .{ .key = owned_key, .value = value });
                 }
             },
+            .require_batch_protocol => |minimum| if (minimum == 0 or minimum > data_raft_protocol.batch_protocol_version or raft_batch_protocol_version < minimum) return error.UnsupportedBatchProtocolVersion,
             .require_source_pin_protocol => if (raft_batch_protocol_version < data_raft_protocol.batch_source_pin_protocol_version) return error.UnsupportedBatchProtocolVersion,
             .merge_page_fence => |encoded| {
                 var parsed = try std.json.parseFromSlice(db_types.BatchRequest, alloc, encoded, .{});
@@ -4479,6 +4821,159 @@ test "shard state snapshot streams control spools within a fixed allocation budg
     var cancelled_output = std.Io.Writer.Discarding.init(&output_buffer);
     try std.testing.expectError(error.SnapshotBuildCancelled, writeSnapshotTxn(&txn, budget.allocator(), 91, &cancelled_output.writer, &cancelled));
     try std.testing.expectEqual(@as(u64, 0), cancelled_output.fullCount());
+}
+
+test "shard state snapshot recovers the installed statement route after owner replacement" {
+    var source_tmp = std.testing.tmpDir(.{});
+    defer source_tmp.cleanup();
+    const source_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/snapshot-source", .{source_tmp.sub_path});
+    defer std.testing.allocator.free(source_path);
+    const source_path_z = try std.testing.allocator.dupeSentinel(u8, source_path, 0);
+    defer std.testing.allocator.free(source_path_z);
+    var source = try docstore.DocStore.open(std.testing.allocator, source_path_z.ptr, .{});
+    defer source.close();
+    const a = std.testing.allocator;
+    const realm: [32]u8 = @splat('a');
+    const timeline = try @import("antfly_local_sources").common_topology_records.TableRecord.StatementTimeline.derive(realm, 7, 3);
+    const bounds = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest("", "");
+    const intent = @import("../../metadata/storage/statement_activation.zig").Intent{
+        .metadata_group = 1,
+        .incarnation = realm,
+        .table = 7,
+        .generation = 2,
+        .definition = @splat(5),
+        .baseline = 9,
+        .ranges = &.{.{
+            .group = 91,
+            .shard = 21,
+            .range = 21,
+            .bounds = bounds,
+            .primary_root = 9,
+            .placement = .{ .node = 1, .store = 1, .replica = 1, .version = 1, .root = 1 },
+        }},
+    };
+    var route: statement_route.Record = .{
+        .bounds = bounds,
+        .installed = .{ .term = 1, .index = 30 },
+        .logical_digest = intent.logicalDigest(),
+        .table = "docs",
+        .fence = .{ .metadata_group_id = 1, .metadata_incarnation = realm, .catalog_revision = 8, .table_id = 7, .topology_epoch = 5, .statement_timeline = timeline, .route = .{ .group_id = 91, .range_id = 21, .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } } },
+        .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+    };
+    {
+        var writes: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
+        defer freeOwnedWrites(a, &writes);
+        try std.testing.expectError(error.NativeSnapshotRequired, stageStatementRoute(&source, a, 91, &route, &writes));
+        const protocol_key = try groupRaftBatchProtocolKeyAlloc(a, 91);
+        defer a.free(protocol_key);
+        var protocol: [2]u8 = undefined;
+        std.mem.writeInt(u16, &protocol, data_raft_protocol.batch_native_snapshot_protocol_version, .little);
+        try source.put(protocol_key, &protocol);
+        // Native snapshots alone cannot support transaction control after
+        // the drain fences later unwrapped protocol barriers.
+        try std.testing.expectError(error.NativeSnapshotRequired, stageStatementDrain(&source, a, 91, route.logical_digest, &writes));
+        try std.testing.expectEqual(0, writes.items.len);
+        std.mem.writeInt(u16, &protocol, data_raft_protocol.statement_v1_batch_floor, .little);
+        try source.put(protocol_key, &protocol);
+        try std.testing.expectError(error.InvalidTimelineOwner, stageStatementRoute(&source, a, 91, &route, &writes));
+        try stageStatementDrain(&source, a, 91, route.logical_digest, &writes);
+        try stageStatementDrain(&source, a, 91, route.logical_digest, &writes);
+        try std.testing.expectEqual(1, writes.items.len);
+        try std.testing.expectError(error.InvalidTimelineOwner, stageStatementDrain(&source, a, 91, @splat(9), &writes));
+        try putOwnedBatch(&source, a, writes.items, &.{});
+    }
+    {
+        var output: std.Io.Writer.Allocating = .init(a);
+        defer output.deinit();
+        var txn = try source.beginReadTxn();
+        defer txn.abort();
+        try std.testing.expectEqualDeep(route.logical_digest, (try statementDrainTxn(&txn, 91)).?);
+        try writeNativeSnapshotPrefixTxn(&txn, a, 91, &output.writer, 1, null);
+        try output.writer.writeAll("x");
+        const pending = try GroupStateSnapshotStream.init(output.written());
+        try validateGroupStateSnapshotStream(a, 91, pending);
+        try std.testing.expectEqualDeep(route.logical_digest, (try snapshotStatementDrain(91, pending)).?);
+        try std.testing.expect(try snapshotStatementCut(a, 91, pending, 29) == null);
+    }
+    {
+        var writes: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
+        defer freeOwnedWrites(a, &writes);
+        try std.testing.expectError(error.InvalidTimelineOwner, requireRetainedStatementDrain(&source, 91, null));
+        try std.testing.expectError(error.InvalidTimelineOwner, requireRetainedStatementDrain(&source, 91, @as([32]u8, @splat(9))));
+        try std.testing.expectError(error.InvalidTimelineOwner, stageStatementDrain(&source, a, 91, @splat(9), &writes));
+        try stageStatementDrain(&source, a, 91, route.logical_digest, &writes);
+        try std.testing.expectEqual(0, writes.items.len);
+        try stageStatementRoute(&source, a, 91, &route, &writes);
+        try stageStatementRoute(&source, a, 91, &route, &writes);
+        try std.testing.expectEqual(1, writes.items.len);
+        try stageStatementEffect(a, 91, route.installed, &writes);
+        try putOwnedBatch(&source, a, writes.items, &.{});
+    }
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    {
+        var txn = try source.beginReadTxn();
+        defer txn.abort();
+        const native = "native checkpoint";
+        try writeNativeSnapshotPrefixTxn(&txn, a, 91, &output.writer, native.len, null);
+        try output.writer.writeAll(native);
+    }
+    const snapshot = output.written();
+    var target_tmp = std.testing.tmpDir(.{});
+    defer target_tmp.cleanup();
+    const target_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/snapshot-target", .{target_tmp.sub_path});
+    defer std.testing.allocator.free(target_path);
+    const target_path_z = try std.testing.allocator.dupeSentinel(u8, target_path, 0);
+    defer std.testing.allocator.free(target_path_z);
+    var target = try docstore.DocStore.open(std.testing.allocator, target_path_z.ptr, .{});
+    defer target.close();
+    const stream = try GroupStateSnapshotStream.init(snapshot);
+    try std.testing.expectError(error.InvalidTimelinePosition, snapshotStatementRoute(a, 91, stream, 29));
+    const incoming = try snapshotStatementRoute(a, 91, stream, 30);
+    try requireRetainedStatementDrain(&source, 91, try snapshotStatementDrain(91, stream));
+    try requireRetainedStatementRoute(&source, 91, incoming);
+    try std.testing.expectError(error.InvalidTimelineOwner, requireRetainedStatementRoute(&source, 91, null));
+    try std.testing.expectError(error.InvalidGroupStateSnapshot, validateGroupStateSnapshotStream(a, 92, stream));
+    const native_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/v4-native", .{target_tmp.sub_path}, 0);
+    defer a.free(native_path);
+    var primary = try docstore.DocStore.open(a, native_path.ptr, .{});
+    defer primary.close();
+    try std.testing.expectError(error.InvalidTimelinePosition, installNativeSnapshotStreamIntoEmptyStore(&target, a, 91, stream, &primary, &.{}));
+    {
+        const receipts = @import("antfly_local_sources").storage_db_apply_receipts;
+        const binding_at_install = receipts.visibility.Binding{
+            .root = 901,
+            .namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 },
+        };
+        var txn = try primary.beginWriteTxn();
+        errdefer txn.abort();
+        _ = try receipts.stageVisibility(&txn, .{
+            .owner = .{ .lineage = timeline.lineage, .incarnation = binding_at_install.domain().? },
+            .term = route.installed.term,
+            .index = route.installed.index,
+            .predecessor = 0,
+        }, .{ .baseline = @fromBackingInt(1 << 89) });
+        try txn.commit();
+    }
+    try installNativeSnapshotStreamIntoEmptyStore(&target, a, 91, stream, &primary, &.{});
+    var writes: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
+    defer freeOwnedWrites(a, &writes);
+    try stageStatementRoute(&target, a, 91, &route, &writes);
+    try std.testing.expectEqual(0, writes.items.len);
+    route.descriptor.lsm_root_generation += 1;
+    try std.testing.expectError(error.InvalidTimelineOwner, stageStatementRoute(&target, a, 91, &route, &writes));
+    var recovered = blk: {
+        var txn = try target.beginReadTxn();
+        defer txn.abort();
+        break :blk try statementRouteTxn(&txn, a, 91) orelse return error.InvalidTimelineOwner;
+    };
+    defer recovered.deinit();
+    try std.testing.expectError(error.InvalidTimelinePosition, recovered.value.forEntry(91, route.installed));
+    const binding = try recovered.value.forEntry(91, .{ .term = 2, .index = 32 });
+    try std.testing.expectEqualStrings("docs", binding.table);
+    try std.testing.expectEqual(1, binding.descriptor.lsm_root_generation);
+    try std.testing.expectEqualDeep(timeline, binding.fence.statement_timeline.?);
+    try @import("raft_apply_store.zig").checkStatementSuffix(&target, snapshot, &primary, &recovered.value, intent);
 }
 
 test "shard state snapshot round trips split control state" {

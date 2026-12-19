@@ -68,7 +68,23 @@ pub fn errorStatus(err: anyerror) u16 {
 }
 
 pub const Request = struct {
-    operation: enum { admit, capture, validate, snapshot, open, open_snapshot, next, normalize, range_proofs, close, cancel, graph_snapshot, graph_invoke, admit_graph, graph_open },
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+            if (!(comptime std.mem.startsWith(u8, field, "ranked_")) or @field(self, field) != null) {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+        }
+        try writer.endObject();
+    }
+
+    operation: enum { admit, capture, validate, snapshot, open, open_snapshot, next, normalize, range_proofs, close, cancel, graph_snapshot, graph_invoke, admit_graph, graph_open, ranked_prepare, ranked_pin, ranked_stats, ranked_search, ranked_temporal, ranked_validate, ranked_align, ranked_placement, ranked_background, ranked_fence },
+    ranked_body: ?[]const u8 = null,
+    ranked_capture: ?registry.Token = null,
+    ranked_component: ?usize = null,
+    temporal_shards: ?[]const u8 = null,
+    ranked_lists: ?[]const @FieldType(types.SearchRequest, "distributed_text_stats") = null,
     schema_version: u32,
     graph: ?@import("antfly_local_sources").storage_statement_read_fence.GraphInput = null,
     graph_body: []const u8 = "",
@@ -105,7 +121,64 @@ pub const WireRow = struct {
 };
 const native_page = @import("retained_read_page.zig");
 
+// ranked_prepare has no page sequence. Its sequence slot carries a
+// capability mask so a strict legacy JSON decoder can still parse the
+// reply. Legacy owners send zero. Never probe an unadvertised operation
+// on a retained token, since a protocol error invalidates that pin.
+pub const ranked_placement_capability: u64 = 1;
+pub const ranked_background_capability: u64 = 2;
+pub const ranked_window_capability: u64 = 4;
+
+fn rankedReply(alloc: std.mem.Allocator, revision: owner_mod.Owner.RankedRevision, capabilities: u64) ![]u8 {
+    // A migrated owner cannot let an older coordinator certify this pin
+    // using only its physical revision, even when every replica is current.
+    if (revision.visibility_window != null and capabilities & ranked_window_capability == 0)
+        return error.RetainedReadScopeChanged;
+    return encode(alloc, .{ .ranked_revision = revision });
+}
+
+test "retained read client search cohort negotiates logical intervals with strict legacy peers" {
+    const a = std.testing.allocator;
+    const clock = @import("antfly_local_sources").storage_statement_read_fence.timeline;
+    const rev = owner_mod.Owner.RankedRevision{
+        .schema_version = 3,
+        .read_revision = 17,
+        .target_revision = 19,
+        .identity_generation = 12,
+        .range_digest = @splat(1),
+        .sequence_domain = @splat(2),
+        .visibility_window = clock.Window.init(@splat(1), @splat(2), try clock.Interval.point(try clock.Time.tick(100).next()), 2, 3),
+    };
+    try std.testing.expectError(error.RetainedReadScopeChanged, rankedReply(a, rev, 0));
+    var empty = rev;
+    empty.visibility_window.?.since = @splat(0);
+    empty.visibility_window.?.upper = @splat(0);
+    try std.testing.expectError(error.RetainedReadScopeChanged, rankedReply(a, empty, ranked_placement_capability));
+    var old = rev;
+    old.visibility_window = null;
+    const legacy = try rankedReply(a, old, 0);
+    defer a.free(legacy);
+    try std.testing.expect(std.mem.indexOf(u8, legacy, "visibility_window") == null);
+    const modern = try rankedReply(a, rev, ranked_window_capability);
+    defer a.free(modern);
+    var parsed = try std.json.parseFromSlice(Response, a, modern, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(rev, parsed.value.ranked_revision.?);
+}
+
 pub const Response = struct {
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+            if (!(comptime std.mem.startsWith(u8, field, "ranked_")) or @field(self, field) != null) {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+        }
+        try writer.endObject();
+    }
+
+    ranked_revision: ?owner_mod.Owner.RankedRevision = null,
     range_proofs: []const @import("antfly_local_sources").storage_range_protection.Proof = &.{},
     token: ?registry.Token = null,
     busy: bool = false,
@@ -126,6 +199,13 @@ pub fn executeWithPageFormat(alloc: std.mem.Allocator, owner: owner_mod.Owner, s
     return executeWithCodec(alloc, owner, scope, table, input, if (native) .v1 else .json);
 }
 pub fn executeWithCodec(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry.Scope, table: []const u8, input: Request, format: native_page.Format) ![]u8 {
+    if (input.operation != .ranked_temporal and input.temporal_shards != null) return error.InvalidRetainedReadQuery;
+    // Reuse the existing body slot to preserve the strict legacy wire shape.
+    // A null background body requests the pinned analyzer recipe.
+    if ((input.operation != .ranked_background and (input.operation == .ranked_prepare) != (input.ranked_body != null)) or
+        (input.operation == .ranked_pin) != (input.ranked_capture != null) or
+        (input.operation == .ranked_stats) != (input.ranked_component != null) or
+        (input.operation == .ranked_search) != (input.ranked_lists != null)) return error.InvalidRetainedReadQuery;
     if (input.schema_version != scope.schema_version) return error.RetainedReadScopeChanged;
     if (input.lease_ms == 0 or input.lease_ms > max_lease_ms) return error.InvalidRetainedReadLease;
     const deadline = time.monotonicNs() +| @as(u64, input.lease_ms) * std.time.ns_per_ms;
@@ -144,12 +224,12 @@ pub fn executeWithCodec(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope:
             }
             return encode(alloc, .{});
         },
-        .capture => {
+        .capture, .ranked_fence => {
             if (!owner.source.remote_statement_fences_safe) return error.SqlStatementSnapshotRequired;
             // Mutation freeze has a shorter safety ceiling than read snapshots.
             if (input.lease_ms > 5000) return error.InvalidRetainedReadLease;
             const route = owner.source.route_fence orelse return error.CatalogRouteFenceRequired;
-            const token = try owner.capture(scope, input.connection, route, table, deadline);
+            const token = try owner.captureFor(scope, input.connection, route, table, deadline, input.operation == .ranked_fence);
             errdefer if (token) |value| owner.registry.close(value, scope) catch {};
             return encode(alloc, .{ .token = token, .busy = token == null });
         },
@@ -161,6 +241,43 @@ pub fn executeWithCodec(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope:
             const token = try owner.captureSnapshot(scope, input.token orelse return error.InvalidRetainedReadToken, input.connection, deadline);
             errdefer owner.registry.close(token, scope) catch {};
             return encode(alloc, .{ .token = token });
+        },
+        .ranked_align => {
+            const revision = try owner.alignRanked(scope, input.token orelse return error.InvalidRetainedReadToken);
+            return encode(alloc, .{ .ranked_revision = revision });
+        },
+        .ranked_placement => {
+            const placement = try owner.rankedPlacement(scope, input.token orelse return error.InvalidRetainedReadToken);
+            return std.json.Stringify.valueAlloc(alloc, placement, .{});
+        },
+        .ranked_validate => {
+            try owner.validateRanked(scope, input.token orelse return error.InvalidRetainedReadToken);
+            return encode(alloc, .{});
+        },
+        .ranked_prepare => {
+            const token = try owner.prepareRanked(scope, input.connection, table, input.ranked_body.?, deadline);
+            errdefer owner.registry.close(token, scope) catch {};
+            return encode(alloc, .{ .token = token, .sequence = ranked_placement_capability | ranked_background_capability | ranked_window_capability });
+        },
+        .ranked_pin => {
+            const token = input.token orelse return error.InvalidRetainedReadToken;
+            const revision = try owner.pinRanked(scope, token, input.ranked_capture.?);
+            errdefer owner.registry.close(token, scope) catch {};
+            return rankedReply(alloc, revision, input.sequence);
+        },
+        .ranked_stats, .ranked_search, .ranked_temporal, .ranked_background => {
+            const token = input.token orelse return error.InvalidRetainedReadToken;
+            var budget: @import("antfly_local_sources").sql_memory_budget = .{ .backing = alloc, .limit = max_response_bytes };
+            return (switch (input.operation) {
+                .ranked_temporal => owner.rankedTemporal(scope, token, budget.allocator(), input.temporal_shards),
+                .ranked_background => owner.rankedBackground(scope, token, budget.allocator(), input.ranked_body),
+                .ranked_stats => owner.rankedStats(scope, token, budget.allocator(), input.ranked_component.?),
+                .ranked_search => owner.rankedSearch(scope, token, budget.allocator(), input.ranked_lists.?),
+                else => unreachable,
+            }) catch |err| {
+                if (budget.exhausted) return error.RetainedReadPageTooLarge;
+                return err;
+            };
         },
         .graph_snapshot => {
             const graph = input.graph orelse return error.InvalidRetainedReadQuery;

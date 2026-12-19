@@ -207,6 +207,7 @@ pub const VTable = struct {
     importCohortPortableFileIntoUnpublishedEmpty: *const fn (self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, proof: @import("portable_backup.zig").CohortProof, cancellation: types.CancellationToken) Outcome(void),
     openRelationalReadSession: *const fn (self: *DB, alloc: std.mem.Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions) Outcome(session_contract.Handle),
     search: *const fn (self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) Outcome(types.SearchResult),
+    tryStatementAggregation: *const fn (self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) Outcome(?db.SearchWithCapturedRequestResult),
     searchWithCapturedRequest: *const fn (self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) Outcome(db.SearchWithCapturedRequestResult),
     preflightSearchRequest: *const fn (self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest, max_work: u32) Outcome(@import("db/query/search_exec.zig").RuntimePreflightSummary),
     sourceVectorStats: *const fn (*DB) Outcome(?@import("vector_payload_store.zig").Stats),
@@ -383,6 +384,7 @@ pub const VTable = struct {
     generatedCoverageReplayNeeded: *const fn (self: *DB, alloc: std.mem.Allocator) Outcome(bool),
     generatedCoverageRecoveryOwnedByInitialBuild: *const fn (self: *DB, alloc: std.mem.Allocator) Outcome(bool),
     ensureGeneratedCoverageRecoveryIntents: *const fn (self: *DB, alloc: std.mem.Allocator) Outcome(usize),
+    beginSearchPolicyLease: *const fn (self: *DB) Outcome(@import("search_policy_lease.zig").Handle),
     beginQueryReadLease: *const fn (self: *DB) Outcome(DB.QueryReadLease.Protocol.Handle),
     searchRequestAtCurrentIdentityGeneration: *const fn (self: *DB, req: types.SearchRequest) Outcome(types.SearchRequest),
     graphHasIncomingEdgesForInternalReadBoundedAt: *const fn (self: *DB, alloc: std.mem.Allocator, index_name: []const u8, keys: []const []const u8, expected: @import("db/catalog/index_manager.zig").IndexManager.CoverageIdentity, identity_read_generation: ?u64, ttl_now_ns: u64, max_scanned_rows: usize) Outcome(@import("../graph/graph.zig").GraphIndex.IncomingProbeResult),
@@ -391,7 +393,11 @@ pub const VTable = struct {
     beginRelationalRows: *const fn (self: *DB, alloc: std.mem.Allocator, request: @import("read_reader_values.zig").Request) Outcome(session_contract.Handle),
     openDocumentReadSession: *const fn (self: *DB, alloc: std.mem.Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions) Outcome(session_contract.Handle),
     openRelationalReadSessionAtSnapshot: *const fn (self: *DB, alloc: std.mem.Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions, statement: ?session_contract.Handle) Outcome(session_contract.Handle),
+    statementFenceSequence: *const fn (self: *DB, fence: session_contract.Handle) Outcome(u64),
+    captureRankedReadAtFence: *const fn (*DB, std.mem.Allocator, session_contract.Handle, @import("statement_read_fence.zig").RankedInput) Outcome(@import("statement_read_fence.zig").RankedRead),
+
     tryStatementReadFence: *const fn (self: *DB) Outcome(?@import("read_session_contract.zig").Handle),
+    tryRankedStatementReadFence: *const fn (self: *DB) Outcome(?@import("read_session_contract.zig").Handle),
     tryEmbeddedBackupReadFence: *const fn (self: *DB) Outcome(?@import("read_session_contract.zig").Handle),
     catchUpPendingDerivedReplay: *const fn (self: *DB) Outcome(void),
     derivedAsyncAppendDerivedBatchRecord: *const fn (self: *DB, derived_batch: @import("db/derived/derived_types.zig").DerivedBatch) Outcome(u64),
@@ -562,7 +568,9 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 43 adds extraction reprocess acceptance, status, and publication fencing.
 /// Version 44 carries checkpointed repair progress across the storage engine.
 /// Version 45 adds optional, combined LSM status sampling.
-pub const descriptor_version: u32 = 45;
+/// Version 48 binds ranked readers to the captured physical key range.
+/// Version 51 adds temporal reduction to the pinned statement callback table.
+pub const descriptor_version: u32 = 51;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,
@@ -592,6 +600,7 @@ pub const Descriptor = extern struct {
     read_session_handle_layout: native.TypeContract,
     retained_query_lease_layout: native.TypeContract,
     publication_read_lease_layout: native.TypeContract,
+    search_policy_lease_layout: native.TypeContract,
     query_read_lease_handle_layout: native.TypeContract,
     query_read_lease_operations_layout: native.TypeContract,
     read_reader_request_layout: native.TypeContract,
@@ -775,6 +784,7 @@ pub fn validateDescriptor(descriptor: *const Descriptor) !void {
         !descriptor.read_session_handle_layout.matches(read_session_handle_layout) or
         !descriptor.retained_query_lease_layout.matches(retained_query_lease_layout) or
         !descriptor.publication_read_lease_layout.matches(publication_read_lease_layout) or
+        !descriptor.search_policy_lease_layout.matches(search_policy_lease_layout) or
         !descriptor.query_read_lease_handle_layout.matches(query_read_lease_handle_layout) or
         !descriptor.query_read_lease_operations_layout.matches(query_read_lease_operations_layout) or
         !descriptor.read_reader_request_layout.matches(read_reader_request_layout) or
@@ -837,6 +847,7 @@ pub const enrichment_runtime_layout = blk: {
 // Shared immutable transport values replace private session layout borrows.
 pub const read_session_kind_layout = native.TypeContract.of(session_contract.Kind);
 pub const read_session_budget_layout = native.TypeContract.of(@import("read_session_values.zig").Budget);
+pub const search_policy_lease_layout = native.TypeContract.of(@import("search_policy_lease.zig").Handle);
 pub const query_read_lease_handle_layout = blk: {
     @setEvalBranchQuota(100_000);
     break :blk native.TypeContract.of(DB.QueryReadLease.Protocol.Handle);

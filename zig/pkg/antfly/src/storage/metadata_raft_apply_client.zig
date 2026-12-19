@@ -80,6 +80,7 @@ const ListenerRegistration = struct {
 };
 
 pub const RaftApplyStore = struct {
+    frontier_admission: physical_metadata.FrontierAdmission = .{},
     alloc: std.mem.Allocator,
     handle: ?*anyopaque,
     listeners: std.ArrayListUnmanaged(*ListenerRegistration) = .empty,
@@ -122,8 +123,14 @@ pub const RaftApplyStore = struct {
         self.* = undefined;
     }
 
+    fn bindMetadataAdmission(ptr: *anyopaque, group: u64) !@import("raft_engine").core.ProposalAdmission {
+        const self: *RaftApplyStore = @ptrCast(@alignCast(ptr));
+        return self.frontier_admission.bind(self, group);
+    }
+
     pub fn snapshotBuilder(self: *RaftApplyStore) raft_state_machine.SnapshotBuilder {
         return .{ .ptr = self, .vtable = &.{
+            .proposal_admission = bindMetadataAdmission,
             .build_snapshot = buildSnapshot,
             .prepare_snapshot = prepareSnapshot,
             .install_snapshot = installSnapshot,
@@ -139,6 +146,7 @@ pub const RaftApplyStore = struct {
             .commit_index = batch.commit_index,
             .entries = .fromSlice(batch.entries_bytes),
         }));
+        self.frontier_admission.afterApply(self, batch.group_id, batch.commit_index, batch.entries_bytes);
     }
 
     fn isApplyRetryable(_: *anyopaque, _: u64, err: anyerror) bool {
@@ -168,6 +176,7 @@ pub const RaftApplyStore = struct {
             .commit_index = commit_index,
             .snapshot = .fromSlice(snapshot),
         }));
+        self.frontier_admission.afterApply(self, group_id, 0, null);
     }
 
     const PreparedSnapshot = struct {
@@ -327,6 +336,7 @@ pub const RaftApplyStore = struct {
         return self.projection(u64, .{ .kind = .resolve_table_create_identity, .group_id = group_id, .arg0 = initial });
     }
     pub fn applyStandaloneCommand(self: *RaftApplyStore, group_id: u64, command: physical_metadata.TransitionCommand) !void {
+        defer if (command == .publish_statement_frontier or command == .prepare_statement_timeline or command == .activate_statement_timeline) self.frontier_admission.afterApply(self, group_id, 0, null);
         const encoded = try physical_metadata.encodeTransitionCommand(self.alloc, command);
         defer self.alloc.free(encoded);
         _ = try self.projection(bool, .{ .kind = .standalone_command, .group_id = group_id, .key = .fromSlice(encoded) });
@@ -369,6 +379,56 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn ownerReadiness(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: @import("../metadata/api.zig").OwnerReadinessRequest, budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget) !@import("../metadata/api.zig").OwnerReadiness {
+        return self.controlledProjection(@import("../metadata/api.zig").OwnerReadiness, alloc, group_id, .{ .owner_readiness = request }, budget);
+    }
+
+    const StatementBase = @import("../metadata/storage/statement_frontier.zig").Base;
+    const ProjectionBudget = @import("antfly_local_sources").api_routing_budget.RoutingBudget;
+
+    pub fn statementProtocol(self: *RaftApplyStore, group: u64, budget: ProjectionBudget) !contract.StatementProtocolObservation {
+        return self.controlledProjection(contract.StatementProtocolObservation, self.alloc, group, .statement_protocol, budget);
+    }
+
+    pub fn statementBase(self: *RaftApplyStore, group: u64, incarnation: [32]u8, table: u64, ids: []const u64, ranges: []StatementBase.Range, budget: ProjectionBudget) !?StatementBase {
+        if (ids.len == 0 or ids.len > 4096 or ids.len != ranges.len) return null;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        var base = try self.controlledProjection(?StatementBase, arena.allocator(), group, .{ .statement_base = .{ .incarnation = incarnation, .table = table, .ids = ids } }, budget) orelse return null;
+        if (base.ranges.len != ids.len) return error.StorageKernelFailure;
+        for (ids, base.ranges) |id, entry| if (id != entry.group) return error.StorageKernelFailure;
+        @memcpy(ranges, base.ranges);
+        base.ranges = ranges;
+        return base;
+    }
+
+    pub fn requireStatementActivation(self: *RaftApplyStore, group: u64, intent: @import("../metadata/storage/statement_activation.zig").Intent, budget: ProjectionBudget) !void {
+        const receipt = @import("../metadata/storage/statement_activation.zig").Receipt.from(intent).encode();
+        if (!try self.controlledProjection(bool, self.alloc, group, .{ .statement_activation_matches = .{ .table = intent.table, .receipt = receipt } }, budget))
+            return error.InvalidTableTransitionFence;
+    }
+
+    pub fn nextPendingStatement(self: *RaftApplyStore, group: u64, after: *u64, budget: ProjectionBudget) !?u64 {
+        const page = try self.controlledProjection(contract.PendingStatementPage, self.alloc, group, .{ .statement_pending_page = after.* }, budget);
+        if (page.table) |table| if (table == 0 or table != page.after) return error.StorageKernelFailure;
+        after.* = page.after;
+        return page.table;
+    }
+
+    pub fn getStatementPreparationWithBudget(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64, budget: ProjectionBudget) !?[]u8 {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const bytes = try self.controlledProjection(?[]u8, arena.allocator(), group, .{ .statement_preparation = table }, budget) orelse return null;
+        return try alloc.dupe(u8, bytes);
+    }
+
+    pub fn getStatementFrontierWithBudget(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64, budget: ProjectionBudget) !?[]u8 {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const bytes = try self.controlledProjection(?[]u8, arena.allocator(), group, .{ .statement_frontier = table }, budget) orelse return null;
+        return try alloc.dupe(u8, bytes);
+    }
+
+    fn controlledProjection(self: *RaftApplyStore, comptime T: type, alloc: std.mem.Allocator, group_id: u64, request: contract.CatalogProjectionRequest, budget: ProjectionBudget) !T {
         try budget.checkpoint();
         const deadline = (@import("antfly_local_sources").api_routing_budget.RoutingBudget{}).deadlineFrom(budget);
         const Callback = struct {
@@ -377,9 +437,9 @@ pub const RaftApplyStore = struct {
                 return @intFromBool(token.isCancelled());
             }
         };
-        const bytes = try std.json.Stringify.valueAlloc(alloc, contract.CatalogProjectionRequest{ .owner_readiness = request }, .{});
+        const bytes = try std.json.Stringify.valueAlloc(alloc, request, .{});
         defer alloc.free(bytes);
-        const result = try self.projectionWithAllocator(@import("../metadata/api.zig").OwnerReadiness, alloc, .{
+        const result = try self.projectionWithAllocator(T, alloc, .{
             .kind = .system_catalog,
             .group_id = group_id,
             .key = .fromSlice(bytes),
@@ -820,6 +880,18 @@ pub const RaftApplyStore = struct {
         defer abi.antfly_storage_owner_buffer_destroy(&response);
         return alloc.dupe(u8, response.slice());
     }
+    pub fn hasStatementFrontier(self: *RaftApplyStore, group: u64, table: u64) !bool {
+        return self.projectionWithAllocator(bool, self.alloc, .{ .kind = .has_statement_frontier, .group_id = group, .arg0 = table });
+    }
+
+    pub fn getStatementFrontier(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64) !?[]u8 {
+        var response: abi.OwnedBytes = .{};
+        try statusToError(abi.antfly_metadata_apply_store_projection(self.handle, &.{ .kind = .statement_frontier, .group_id = group, .arg0 = table }, &response));
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.len == 0) return null;
+        return try alloc.dupe(u8, response.slice());
+    }
+
     pub fn resolverProjectionValid(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, table: metadata.TableRecord) !bool {
         const bytes = try std.json.Stringify.valueAlloc(alloc, table, .{});
         defer alloc.free(bytes);

@@ -1143,6 +1143,18 @@ fn prepareHostDeps(
         }
     }
 
+    // A supplied queue bypasses the builders. Never bind a checkpoint
+    // from an idle store to the live proposal path.
+    if (prepared.host.runtime_hooks.apply_queue == null) {
+        if (cfg.metadata_group_id) |group| if (effective_metadata_builder) |builder| {
+            if (try builder.proposalAdmission(group)) |guard| {
+                if (prepared.host.metadata_proposal_admission != null) return error.ConflictingMetadataAdmission;
+                prepared.host.metadata_proposal_admission = guard;
+            }
+        };
+    }
+    if (cfg.metadata_group_id != null and prepared.host.metadata_proposal_admission == null)
+        prepared.host.metadata_proposal_admission = metadata_storage.raft_apply_store.withoutFrontierPublisher();
     if (prepared.host.runtime_hooks.apply_queue == null and
         (applied_sink != null or
             read_state_observer != null or
@@ -2006,6 +2018,8 @@ test "managed host routes metadata and data groups through distinct apply builde
         .data_snapshot_builder = data_builder.builder(),
     });
     defer managed.deinit();
+    const legacy = managed.host.deps.metadata_proposal_admission orelse return error.MissingMetadataAdmission;
+    try std.testing.expect(legacy.check == metadata_storage.raft_apply_store.withoutFrontierPublisher().check);
 
     _ = try managed.host.ensureReplica(.{
         .group_id = 1000,
@@ -2111,6 +2125,8 @@ test "managed host defaults metadata and data apply stores when durable state is
     defer managed.deinit();
 
     try std.testing.expect(managed.owned_metadata_store != null);
+    const admission = managed.host.deps.metadata_proposal_admission orelse return error.MissingMetadataAdmission;
+    try std.testing.expect(admission.ptr == @as(*anyopaque, @ptrCast(&managed.owned_metadata_store.?.frontier_admission)));
     try std.testing.expect(managed.owned_data_store != null);
 
     _ = try managed.host.ensureReplica(.{

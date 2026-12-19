@@ -1538,6 +1538,18 @@ fn parseBatchRequestWithOptions(
         if (phase_value != .string or txn_value != .string or txn_value.string.len != 32) return error.InvalidBatchRequest;
         var txn_id: db_mod.types.TxnId = undefined;
         _ = std.fmt.hexToBytes(&txn_id, txn_value.string) catch return error.InvalidBatchRequest;
+        // A routing hint only. The receiving leader verifies the durable
+        // coordinator decision before resolving a participant without BEGIN.
+        if (std.mem.eql(u8, phase_value.string, "resolve_statement_abort_v1")) {
+            if (object.count() != 5 or restore_staging_scope != null) return error.InvalidBatchRequest;
+            const status = object.get("status") orelse return error.InvalidBatchRequest;
+            const group = try parseInternalU64(object.get("statement_abort_group") orelse return error.InvalidBatchRequest);
+            const version = try parseInternalU64(object.get("commit_version") orelse return error.InvalidBatchRequest);
+            if (status != .string or !std.mem.eql(u8, status.string, "aborted") or group == 0 or version == 0)
+                return error.InvalidBatchRequest;
+            break :transaction .{ .resolve = .{ .txn_id = txn_id, .status = .aborted, .statement_abort_group = group, .commit_version = version } };
+        }
+        if (object.get("statement_abort_group") != null) return error.InvalidBatchRequest;
         if (std.mem.eql(u8, phase_value.string, "begin")) {
             const participants_value = object.get("participants") orelse return error.InvalidBatchRequest;
             if (participants_value != .array or participants_value.array.items.len == 0) return error.InvalidBatchRequest;
@@ -2369,10 +2381,18 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_mod.types.BatchRequ
                 try writer.print("\"phase\":\"{s}\",\"txn_id\":\"{s}\",\"topology_epoch\":\"{d}\"", .{ if (req.range_guards.len != 0) "prepare_ranges_v1" else "prepare", &txn_hex, prepare.topology_epoch });
             },
             .resolve => |resolve| {
-                const txn_hex = std.fmt.bytesToHex(resolve.txn_id, .lower);
-                try writer.print("\"phase\":\"resolve\",\"txn_id\":\"{s}\",\"status\":{f},\"commit_version\":\"{d}\"", .{
-                    &txn_hex, std.json.fmt(@tagName(resolve.status), .{}), resolve.commit_version,
-                });
+                if (resolve.statement_abort_group != 0) {
+                    if (resolve.status != .aborted or resolve.commit_version == 0 or req.restore_staging_scope != null)
+                        return error.InvalidBatchRequest;
+                    try writer.print("\"phase\":\"resolve_statement_abort_v1\",\"txn_id\":\"{s}\",\"status\":\"aborted\",\"commit_version\":\"{d}\",\"statement_abort_group\":\"{d}\"", .{
+                        &std.fmt.bytesToHex(resolve.txn_id, .lower), resolve.commit_version, resolve.statement_abort_group,
+                    });
+                } else {
+                    const txn_hex = std.fmt.bytesToHex(resolve.txn_id, .lower);
+                    try writer.print("\"phase\":\"resolve\",\"txn_id\":\"{s}\",\"status\":{f},\"commit_version\":\"{d}\"", .{
+                        &txn_hex, std.json.fmt(@tagName(resolve.status), .{}), resolve.commit_version,
+                    });
+                }
             },
             .acknowledge => |ack| {
                 const txn_hex = std.fmt.bytesToHex(ack.txn_id, .lower);
@@ -3751,4 +3771,23 @@ test "distributed txn private control wire keeps document revision metadata inde
         const mixed_error = if (versioned.artifact_catalog != null) error.InvalidArtifactCatalogCommand else if (versioned.group_source != null) error.InvalidGroupedSourceCommand else if (versioned.resolver_review != null) error.InvalidResolverCurationRequest else error.InvalidBatchRequest;
         try std.testing.expectError(mixed_error, encodeBatchRequest(a, versioned));
     };
+}
+
+test "routed statement abort preserves coordinator only for typed recovery" {
+    const a = std.testing.allocator;
+    var request: db_mod.types.BatchRequest = .{ .transaction = .{ .resolve = .{ .txn_id = @splat(5), .status = .aborted, .commit_version = 21, .statement_abort_group = 42 } } };
+    const raw = try encodeBatchRequest(a, request);
+    defer a.free(raw);
+    var decoded = try parseInternalBatchRequest(a, raw);
+    defer decoded.deinit(a);
+    try std.testing.expectEqualDeep(request.transaction, decoded.req.transaction);
+    var json = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer json.deinit();
+    const transaction = json.value.object.getPtr("_transaction").?;
+    try transaction.object.put(json.arena.allocator(), "phase", .{ .string = "resolve" });
+    const invalid = try std.json.Stringify.valueAlloc(a, json.value, .{});
+    defer a.free(invalid);
+    try std.testing.expectError(error.InvalidBatchRequest, parseInternalBatchRequest(a, invalid));
+    request.transaction.?.resolve.status = .committed;
+    try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(a, request));
 }

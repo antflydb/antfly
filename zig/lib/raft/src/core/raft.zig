@@ -51,6 +51,8 @@ pub const ProposalAdmission = struct {
     ptr: *anyopaque,
     check: *const fn (*anyopaque, Context) anyerror!void,
 
+    pub const Origin = enum { local, forwarded };
+
     pub const Context = struct {
         group_id: types.GroupId,
         conf_state: types.ConfState,
@@ -59,6 +61,7 @@ pub const ProposalAdmission = struct {
         first_index: types.Index,
         retained_entries: []const types.Entry,
         proposed_entries: []const types.Entry,
+        origin: Origin = .forwarded,
     };
 };
 
@@ -431,7 +434,7 @@ pub const Raft = struct {
         if (self.lead_transferee != null) return;
         if (msg.entries.len == 0) return;
 
-        try self.checkProposalAdmission(msg.entries);
+        try self.checkProposalAdmission(msg.entries, .forwarded);
 
         for (msg.entries) |entry| {
             switch (entry.entry_type) {
@@ -544,7 +547,7 @@ pub const Raft = struct {
             };
         }
 
-        try self.checkProposalAdmission(entries);
+        try self.checkProposalAdmission(entries, .local);
         if (!self.increaseUncommittedSizeEntries(entries)) return error.ProposalDropped;
         const last_index = self.log.appendOwnedEntries(entries) catch |err| {
             self.reduceUncommittedSizeEntries(entries);
@@ -1637,12 +1640,12 @@ pub const Raft = struct {
 
     fn appendLocalEntryOfType(self: *Raft, entry_type: types.EntryType, data: []const u8) !types.Index {
         const self_idx = try self.localAppendPeerIndex();
-        try self.checkProposalAdmission(&.{.{ .entry_type = entry_type, .data = @constCast(data) }});
+        try self.checkProposalAdmission(&.{.{ .entry_type = entry_type, .data = @constCast(data) }}, .local);
         if (!self.increaseUncommittedSizeEntry(entry_type, data)) return error.ProposalDropped;
         return try self.appendLocalEntryOfTypeUnchecked(self_idx, entry_type, data);
     }
 
-    fn checkProposalAdmission(self: *const Raft, entries: []const types.Entry) !void {
+    fn checkProposalAdmission(self: *const Raft, entries: []const types.Entry, origin: ProposalAdmission.Origin) !void {
         const admission = self.cfg.proposal_admission orelse return;
         try admission.check(admission.ptr, .{
             .group_id = self.cfg.group_id,
@@ -1652,6 +1655,7 @@ pub const Raft = struct {
             .first_index = self.log.firstIndex(),
             .retained_entries = self.log.entriesFrom(self.log.firstIndex()),
             .proposed_entries = entries,
+            .origin = origin,
         });
     }
 

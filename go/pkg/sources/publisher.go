@@ -106,7 +106,24 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, &PublishHTTPError{Status: response.StatusCode, RetryAt: providerRetryAt(response.Header.Get("Retry-After"), time.Now())}
+		failure := &PublishHTTPError{Status: response.StatusCode, RetryAt: providerRetryAt(response.Header.Get("Retry-After"), time.Now())}
+		if response.StatusCode == http.StatusUnprocessableEntity && strings.HasSuffix(path, "/query") {
+			var payload struct {
+				Error string `json:"error"`
+				Code  string `json:"code"`
+			}
+			const maxErrorBytes = 64 << 10
+			raw, err := io.ReadAll(io.LimitReader(response.Body, maxErrorBytes+1))
+			if err == nil && len(raw) <= maxErrorBytes && json.Unmarshal(raw, &payload) == nil {
+				if payload.Error == "" {
+					payload.Error = payload.Code
+				}
+				if payload.Error == "query_candidate_budget_exceeded" {
+					return nil, &candidateBudgetError{failure}
+				}
+			}
+		}
+		return nil, failure
 	}
 	limit := maxPublisherResponseBytes
 	if requested, ok := ctx.Value(responseLimitKey{}).(int); ok && requested > 0 && requested < limit {
@@ -126,6 +143,11 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 	}
 	return data, nil
 }
+
+type candidateBudgetError struct{ error }
+
+func (e *candidateBudgetError) Unwrap() error                     { return e.error }
+func (*candidateBudgetError) AntflyCandidateBudgetExceeded() bool { return true }
 
 type PublishHTTPError struct {
 	Status  int

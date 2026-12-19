@@ -5466,6 +5466,14 @@ pub fn NamespaceReadTxn(comptime BackendType: type) type {
         held_values: PointResultValues = .empty,
         planning_scratch: BatchScratch.ProbeScratch = .{},
 
+        borrowed: bool = false,
+
+        /// Borrow only immutable state. The root transaction must outlive
+        /// this reader. Every cursor, block pin and scratch buffer is private.
+        pub fn forkRead(self: *@This()) !@This() {
+            return .{ .allocator = self.allocator, .metadata_allocator = self.metadata_allocator, .backend = self.backend, .mutable_snapshot = self.mutable_snapshot, .immutable_memtables = self.immutable_memtables, .read_view = self.read_view, .runs = self.runs, .l0_groups = self.l0_groups, .levels = self.levels, .borrowed = true };
+        }
+
         pub fn open(backend: *BackendType) !@This() {
             const locked = lockBackend(BackendType, backend);
             defer unlockBackend(BackendType, backend, locked);
@@ -5516,6 +5524,10 @@ pub fn NamespaceReadTxn(comptime BackendType: type) type {
             if (self.snapshot) |*snapshot| snapshot.deinit(self.allocator);
             releaseHeldBlocks(&self.held_blocks, self.allocator);
             releaseHeldValues(&self.held_values, self.allocator);
+            if (self.borrowed) {
+                self.* = undefined;
+                return;
+            }
             const locked = lockBackend(BackendType, backend);
             defer unlockBackend(BackendType, backend, locked);
             self.read_view.release(backend);

@@ -291,6 +291,7 @@ pub const ApiKeyRecord = struct {
 };
 
 pub const ValidatedApiKey = struct {
+    user_instance_id: [16]u8,
     username: []u8,
     permissions: []Permission,
     row_filter: []RowFilterEntry,
@@ -952,11 +953,36 @@ pub const UserManager = struct {
     /// One immutable live ACL snapshot for a complete graph operation. The
     /// caller separately intersects every check with its admitted ACL snapshot.
     pub fn permissionsCurrentlyAllowed(self: *UserManager, username: []const u8, credential: []const u8, checks: []const PermissionCheck) !bool {
+        return self.permissionsCurrentlyAllowedWithUserInstance(username, credential, checks, null);
+    }
+
+    pub fn permissionsCurrentlyAllowedWithUserInstance(self: *UserManager, username: []const u8, credential: []const u8, checks: []const PermissionCheck, expected_instance: ?[16]u8) !bool {
+        return self.checkAuthority(username, credential, checks, expected_instance, null);
+    }
+
+    pub const ReadPolicy = struct {
+        table: []const u8,
+        filters: []const RowFilterEntry,
+        metadata: []const u8,
+        roles: []const []const u8,
+    };
+
+    /// Validate the table grant and inputs to the admitted row predicate
+    /// together. A new restriction can leave the table grant intact.
+    pub fn readPolicyCurrent(self: *UserManager, username: []const u8, credential: []const u8, instance: ?[16]u8, policy: ReadPolicy) !bool {
+        return self.checkAuthority(username, credential, &.{.{ .resource_type = .table, .resource = policy.table, .permission_type = .read }}, instance, policy);
+    }
+
+    fn checkAuthority(self: *UserManager, username: []const u8, credential: []const u8, checks: []const PermissionCheck, expected_instance: ?[16]u8, read: ?ReadPolicy) !bool {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
         defer self.mutation_mutex.unlock(io);
         if (!self.users.contains(username)) return false;
+        if (expected_instance) |expected| {
+            const current = self.user_instances.get(username) orelse return false;
+            if (std.mem.allEqual(u8, &expected, 0) or !std.mem.eql(u8, &current, &expected)) return false;
+        }
         const permissions = if (std.mem.startsWith(u8, credential, "api-key:")) blk: {
             const id = credential["api-key:".len..];
             const record = self.api_keys.get(id) orelse return false;
@@ -978,6 +1004,35 @@ pub const UserManager = struct {
             } else false;
             if (!allowed) return false;
         }
+        const policy = read orelse return true;
+        const owner = try self.getRowFilters(username);
+        defer {
+            for (owner) |*entry| entry.deinit(self.alloc);
+            self.alloc.free(owner);
+        }
+        const combined = if (std.mem.startsWith(u8, credential, "api-key:")) blk: {
+            const key = self.api_keys.get(credential["api-key:".len..]) orelse return false;
+            break :blk try combineLayeredRowFilters(self.alloc, owner, key.key.row_filter);
+        } else null;
+        defer if (combined) |filters| {
+            for (filters) |*entry| entry.deinit(self.alloc);
+            self.alloc.free(filters);
+        };
+        var admitted = matchingRowFilters(policy.filters, policy.table);
+        var current_filters = matchingRowFilters(combined orelse owner, policy.table);
+        var filtered = false;
+        while (admitted.next()) |filter| {
+            if (!std.mem.eql(u8, filter, current_filters.next() orelse return false)) return false;
+            filtered = true;
+        }
+        if (current_filters.next() != null) return false;
+        if (!filtered) return true;
+        const metadata = if (policy.metadata.len == 0) "{}" else policy.metadata;
+        if (!std.mem.eql(u8, metadata, self.user_metadata.get(username) orelse "{}")) return false;
+        const roles = try self.getRolesForUser(username);
+        defer freeOwnedStrings(self.alloc, roles);
+        if (roles.len != policy.roles.len) return false;
+        for (roles, policy.roles) |role, expected| if (!std.mem.eql(u8, role, expected)) return false;
         return true;
     }
     pub fn permissionCurrentlyAllowed(
@@ -1477,6 +1532,7 @@ pub const UserManager = struct {
         if (record.key.expires_at_ns) |expires_at_ns| {
             if (nowNs(io) > expires_at_ns) return error.ApiKeyExpired;
         }
+        const instance = self.user_instances.get(record.key.username) orelse return error.UserNotFound;
         const owner_row_filter = try self.getRowFilters(record.key.username);
         defer {
             for (owner_row_filter) |*entry| entry.deinit(self.alloc);
@@ -1490,6 +1546,7 @@ pub const UserManager = struct {
 
         return .{
             .username = try self.alloc.dupe(u8, record.key.username),
+            .user_instance_id = instance,
             .permissions = effective_permissions,
             .row_filter = try combineLayeredRowFilters(self.alloc, owner_row_filter, record.key.row_filter),
             .metadata_json = try self.alloc.dupe(u8, self.user_metadata.get(record.key.username) orelse "{}"),

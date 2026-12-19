@@ -65,6 +65,8 @@ test "data runtime commit requirements activate prepared effects before source a
     try std.testing.expectEqual(protocol.batch_prepared_enrichments_protocol_version, runtime.DataServer.requiredRaftBatchProtocolVersion(prepared));
 }
 
+pub const qualify_statement_timeline = true;
+
 test "OCR recovery catalog requires every replica to decode duf11" {
     const protocol = @import("common/data_raft_protocol.zig");
     const sources = @import("antfly_local_sources");

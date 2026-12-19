@@ -1872,6 +1872,10 @@ pub fn routeQueryRequestToActiveReadIndex(
     req: *db_mod.types.SearchRequest,
 ) !void {
     try validateNamedFullTextQueryIndexes(alloc, table.indexes_json, req.full_text_queries);
+    // The default text index is incidental for exact row reductions.
+    // Binding it here changes owner admission and can force independent
+    // shard reads. Explicit index selections still follow normal routing.
+    if (@import("antfly_local_sources").api_local_query_contract.primaryReduction(req.*)) return;
     if (!queryNeedsPrimaryTextIndex(req.*)) return;
 
     const active_name = (try selectActiveFullTextIndexName(alloc, table)) orelse return;
@@ -6559,6 +6563,16 @@ test "metadata.query routing selects read schema full text index" {
     try routeQueryRequestToActiveReadIndex(std.testing.allocator, &table, &req);
     try std.testing.expectEqualStrings("full_text_index_v0", req.index_name.?);
     try std.testing.expectEqualStrings("full_text_index_v0", req.primary_text_index_name.?);
+
+    var reduction: db_mod.types.SearchRequest = .{
+        .limit = 0,
+        .count_only = true,
+        .aggregations_json = "{\"h\":{\"type\":\"date_histogram\",\"field\":\"at\",\"calendar_interval\":\"hour\"}}",
+    };
+    defer if (reduction.index_name) |name| std.testing.allocator.free(name);
+    defer if (reduction.primary_text_index_name) |name| std.testing.allocator.free(name);
+    try routeQueryRequestToActiveReadIndex(std.testing.allocator, &table, &reduction);
+    try std.testing.expect(reduction.index_name == null and reduction.primary_text_index_name == null);
 }
 
 test "metadata.query routing validates named full text retrieval and keeps schema filters separate" {

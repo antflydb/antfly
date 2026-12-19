@@ -1562,11 +1562,13 @@ pub const ProvisionedKernelOwnerSource = struct {
     catalog: table_catalog.CatalogSource,
     read_safety_barrier: read_gate.ReadSafetyBarrier,
     /// Selected once by the hosting runtime before any owner is opened.
+    standalone_snapshot_owner: bool = false,
     online_source_authority: @import("antfly_local_sources").storage_db_online_source_contract.Authority = .raft,
     row_policy_authority_secret: ?[]const u8 = null,
     row_policy_authority_issuer: ?[]const u8 = null,
     group_visible_root_generation: ?table_reads.GroupVisibleRootGenerationSource = null,
     transaction_recovery_source: ?transaction_recovery_source.Source = null,
+    timeline_recovery: ?TimelineRecovery = null,
     restore_descriptor_recovery: ?RestoreDescriptorRecovery = null,
     document_child_range_dispatch_source: ?table_write_source.TableWriteSource = null,
     resolution_candidate_source: ?runtime_callbacks.CandidateSource = null,
@@ -2135,6 +2137,37 @@ pub const ProvisionedKernelOwnerSource = struct {
         return self;
     }
 
+    /// Install before opening any owners. Never resolve routes, issue RPCs
+    /// or wait for queue space under the recovery lease. Copy the table name
+    /// before returning and revalidate the leader and decision on dequeue.
+    pub const TimelineRecovery = struct {
+        ptr: *anyopaque,
+        submit: *const fn (*anyopaque, []const u8, [16]u8, [16]u8, [16]u8, abi.StatementParticipantResult, u64) anyerror!void,
+        cancelled: ?*const std.atomic.Value(bool) = null,
+    };
+
+    pub fn withTimelineRecovery(self: *ProvisionedKernelOwnerSource, port: ?TimelineRecovery) *ProvisionedKernelOwnerSource {
+        self.timeline_recovery = port;
+        return self;
+    }
+
+    fn enqueueTimelineRecovery(ptr: ?*anyopaque, request: *const abi.StatementParticipantRequest, decision: *const abi.StatementParticipantResult, retry_cut: u64) callconv(.c) abi.Status {
+        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const port = self.timeline_recovery orelse return .invalid_argument;
+        if (request.version != abi.abi_version) return .invalid_abi;
+        if (request.table_name.len == 0 or request.table_name.ptr == null or
+            std.mem.allEqual(u8, &request.lineage, 0) or std.mem.allEqual(u8, &request.domain, 0) or
+            decision.ordinal != 0 or decision.phase == .absent)
+            return .invalid_argument;
+        if ((decision.phase == .begun or decision.phase == .prepared) and (decision.created_at == 0 or retry_cut != 0))
+            return .invalid_argument;
+        decision.validate(request.group_id) catch return .invalid_argument;
+        if (port.cancelled) |stop| if (stop.load(.acquire)) return transactionRecoveryStatus(error.Cancelled);
+        port.submit(port.ptr, request.table_name.slice(), request.id, request.lineage, request.domain, decision.*, retry_cut) catch |err|
+            return transactionRecoveryStatus(err);
+        return .ok;
+    }
+
     pub fn withTransactionRecoverySource(
         self: *ProvisionedKernelOwnerSource,
         source: ?transaction_recovery_source.Source,
@@ -2300,6 +2333,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .opening_observer = .{ .ptr = self, .sample = openingGroups },
             .ptr = self,
             .strict_read_index_absence = true,
+            .standalone_statement_owner = self.standalone_snapshot_owner,
             .remote_statement_fences_safe = self.read_safety_barrier.vtable.capture_frozen != null and self.read_safety_barrier.vtable.validate_frozen != null,
             .supports_sql_range_guards = true,
             .vtable = &.{
@@ -3151,6 +3185,91 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer response.deinit();
     }
 
+    fn acquireOrderedApplyLease(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        descriptor: descriptor_contract.Descriptor,
+        needs_index_catalog: bool,
+        position: db_types.OrderedApplyReceipt,
+    ) !Lease {
+        return if (!@import("builtin").is_test or self.apply_control_started.load(.acquire))
+            try self.acquireApplyOnlyWithCatalog(group_id, table_name, descriptor, needs_index_catalog, position)
+        else blk: {
+            // Direct owner tests and non-hosted callers have no progress
+            // driver or borrowed control executor. Hosted Raft always binds
+            // the control worker before attaching the state machine.
+            const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
+            defer alloc.free(path);
+            break :blk self.acquireDescriptorOnce(group_id, table_name, path, descriptor, .shared, .resident, .{ .historical_raft_apply = true, .prepare_graph_indexes = needs_index_catalog }) catch |err| switch (err) {
+                error.StorageKernelOwnerTransitionRequired => return error.StorageBusy,
+                else => return err,
+            };
+        };
+    }
+
+    /// The caller holds the replicated route for this log position. Never
+    /// consult current metadata or wait on a control task on the apply thread.
+    pub fn applyPreparedStatementAtRaftEntry(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        target: @import("../data/statement_entry.zig").Target,
+        position: db_types.OrderedApplyReceipt,
+        bytes: []const u8,
+        terminal_failure: *const fn (anyerror, db_types.BatchRequest) bool,
+    ) !void {
+        var applied = try self.applyReturningStatementAtRaftEntry(alloc, group_id, target, position, bytes, terminal_failure);
+        applied.deinit(alloc);
+    }
+
+    pub fn installStatementAtRaftEntry(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        install: *const @import("../data/statement_route.zig").Installation,
+        member: @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.Placement,
+    ) !void {
+        const record = &install.record;
+        const group = record.fence.route.group_id;
+        var lease = try self.acquireOrderedApplyLease(alloc, group, record.table, record.descriptor, false, record.installed);
+        defer lease.deinit();
+        const timeline = try lease.owner().timelineOwner(record.table, group);
+        try install.replayReplica(alloc, member, timeline);
+        lease.entry.apply_handoff_until_ns.store(0, .release);
+    }
+
+    /// Keep the validated row request alive for post-commit invalidation.
+    /// The caller releases it after notifying the write source.
+    pub fn applyReturningStatementAtRaftEntry(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        target: @import("../data/statement_entry.zig").Target,
+        position: db_types.OrderedApplyReceipt,
+        bytes: []const u8,
+        terminal_failure: *const fn (anyerror, db_types.BatchRequest) bool,
+    ) !@import("../data/statement_entry.zig").Owned {
+        if (position.term == 0 or position.index == 0 or group_id != target.fence.route.group_id) return error.InvalidTimelinePosition;
+        var decoded = try @import("../data/statement_entry.zig").decode(alloc, target, bytes);
+        errdefer decoded.deinit(alloc);
+        const fence = try std.json.Stringify.valueAlloc(alloc, target.fence.*, .{});
+        defer alloc.free(fence);
+        const rows = if (decoded.rows) |r| try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(alloc, r.req) else null;
+        defer if (rows) |body| alloc.free(body);
+        var lease = try self.acquireOrderedApplyLease(alloc, group_id, target.table, target.descriptor, rows != null or decoded.participant_body != null, position);
+        defer lease.deinit();
+        lease.owner().statementAtRaftEntry(target.table, fence, decoded.stamp, decoded.participant_body orelse rows orelse "", position.term, position.index) catch |err| {
+            if (err == error.IntentConflict) lease.entry.apply_handoff_until_ns.store(0, .release);
+            if (decoded.rows) |r| {
+                if (err == error.HistoryFull or terminal_failure(err, r.req)) lease.entry.apply_handoff_until_ns.store(0, .release);
+            }
+            return err;
+        };
+        lease.entry.apply_handoff_until_ns.store(0, .release);
+        return decoded;
+    }
+
     /// Apply one exact committed Raft entry. The provider persists the log
     /// identity in the same physical batch as the mutation, making retries
     /// after an apply-watermark crash safe across the compiled boundary.
@@ -3186,19 +3305,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // Their pinned graph write plan must exist before ordered apply.
         const needs_index_catalog = req.graph_writes.len != 0 or req.graph_deletes.len != 0 or
             req.writes.len != 0 or req.deletes.len != 0 or req.transforms.len != 0 or req.transaction != null;
-        var lease = if (!@import("builtin").is_test or self.apply_control_started.load(.acquire))
-            try self.acquireApplyOnlyWithCatalog(group_id, table_name, descriptor, needs_index_catalog, .{ .term = raft_term, .index = raft_index })
-        else blk: {
-            // Direct owner tests and non-hosted callers have no progress
-            // driver or borrowed control executor. Hosted Raft always binds
-            // the control worker before attaching the state machine.
-            const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
-            defer alloc.free(path);
-            break :blk self.acquireDescriptorOnce(group_id, table_name, path, descriptor, .shared, .resident, .{ .historical_raft_apply = true, .prepare_graph_indexes = needs_index_catalog }) catch |err| switch (err) {
-                error.StorageKernelOwnerTransitionRequired => return error.StorageBusy,
-                else => return err,
-            };
-        };
+        var lease = try self.acquireOrderedApplyLease(alloc, group_id, table_name, descriptor, needs_index_catalog, .{ .term = raft_term, .index = raft_index });
         defer lease.deinit();
         const request_json = try table_writes.encodeStorageKernelBatchRequest(alloc, req);
         defer alloc.free(request_json);
@@ -4850,7 +4957,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         };
     }
 
-    fn loadDescriptorWithDeadline(
+    pub fn loadDescriptorWithDeadline(
         self: *ProvisionedKernelOwnerSource,
         alloc: std.mem.Allocator,
         group_id: u64,
@@ -5027,6 +5134,9 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     const ReadControls = struct {
+        // The coordinator may hold earlier owners' mutation fences.
+        // It must release them before waiting for this owner's drain.
+        statement_capture: bool = false,
         trace_query_id: ?u64 = null,
         startup_shared_open: bool = false,
         // Auxiliary query reads can reuse warm owners while retaining their
@@ -5521,7 +5631,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         const source = self.transaction_recovery_source orelse return .{};
         const options = source.options();
         if (!options.enabled) return .{};
+        const notify = options.replicated_metadata and self.timeline_recovery != null;
         return .{
+            .timeline_ctx = if (notify) self else null,
+            .enqueue_timeline_fn = if (notify) enqueueTimelineRecovery else null,
             .enabled = 1,
             .lease_owned = @intFromBool(options.lease_owned),
             .replicated_metadata = @intFromBool(options.replicated_metadata),
@@ -5888,6 +6001,81 @@ pub const ProvisionedKernelOwnerSource = struct {
     ) !?Lease {
         var descriptor = try self.loadDescriptor(self.alloc, group_id, table_name);
         defer descriptor.deinit(self.alloc);
+        return self.borrowObservation(group_id, table_name, descriptor);
+    }
+
+    /// Metadata owns the admission fence. Rejoin the native owner on each
+    /// observation without holding a lease across RPCs or proposal locks.
+    pub const StatementVerifier = struct {
+        const visibility = @import("antfly_local_sources").storage_db_apply_receipts.visibility;
+        source: *ProvisionedKernelOwnerSource,
+        group: u64,
+        table: []const u8,
+        descriptor: LoadedDescriptor,
+        deadline: u64,
+
+        fn acquireOwner(self: StatementVerifier) !Lease {
+            const controls = ReadControls{ .execution_deadline_ns = self.deadline, .recovery = .join };
+            try controls.check();
+            var held = try self.source.acquireWithControls(self.group, self.table, controls);
+            errdefer held.deinit();
+            lock(&self.source.mutex.state);
+            defer self.source.mutex.unlock();
+            if (!residentObservationMatches(held.entry, &self.descriptor))
+                return error.InvalidTimelineOwner;
+            return held;
+        }
+
+        pub fn statementBinding(self: StatementVerifier) !visibility.Binding {
+            var held = try self.acquireOwner();
+            defer held.deinit();
+            return (try held.owner().timelineOwner(self.table, self.group)).binding;
+        }
+
+        pub fn verifyOrderedTimelineBaseline(self: StatementVerifier, entry: visibility.Entry, instant: @FieldType(visibility.Progress, "closed"), bounds: [32]u8) !visibility.InstalledBaseline {
+            var held = try self.acquireOwner();
+            defer held.deinit();
+            const timeline = try held.owner().timelineOwner(self.table, self.group);
+            return timeline.verifyOrderedTimelineBaseline(entry, instant, bounds);
+        }
+
+        pub fn predecessor(self: StatementVerifier) !u64 {
+            var held = try self.acquireOwner();
+            defer held.deinit();
+            const timeline = try held.owner().timelineOwner(self.table, self.group);
+            return timeline.predecessor();
+        }
+    };
+
+    pub fn statementVerifier(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, deadline: u64) StatementVerifier {
+        return .{ .source = self, .group = group, .table = table, .descriptor = descriptor, .deadline = deadline };
+    }
+
+    pub const StatementObservation = struct {
+        progress: @import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe,
+        participant: ?abi.StatementParticipantResult = null,
+    };
+
+    /// Admission may join a cold open. Keep one descriptor-matched lease
+    /// for both probes, never across peer I/O or proposal serialization.
+    pub fn observeStatement(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, id: ?[16]u8, deadline: u64) !StatementObservation {
+        const controls = ReadControls{ .execution_deadline_ns = deadline, .recovery = .join };
+        try controls.check();
+        var lease = try self.acquireWithControls(group, table, controls);
+        defer lease.deinit();
+        {
+            lock(&self.mutex.state);
+            defer self.mutex.unlock();
+            if (!residentObservationMatches(lease.entry, &descriptor)) return error.InvalidTimelineOwner;
+        }
+        const timeline = try lease.owner().timelineOwner(table, group);
+        const progress = try @import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe.require(timeline, lineage);
+        const participant = if (id) |key| try timeline.participant(lineage, key) else null;
+        try controls.check();
+        return .{ .progress = progress, .participant = participant };
+    }
+
+    fn borrowObservation(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, descriptor: LoadedDescriptor) !?Lease {
         // Observation cannot change residency. A cold open reserves lifecycle
         // changes until dense recovery completes, but only the short state
         // lock is needed to borrow a validated, already resident sibling.
@@ -5971,7 +6159,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         try controls.check();
         var lease = self.acquireDescriptorOnce(group_id, table_name, path, descriptor, if (exclusive) .exclusive else .shared, residency, controls) catch |err| switch (err) {
             error.StorageKernelOwnerStaleDescriptor => return err,
-            error.StorageKernelOwnerTransitionRequired, error.StorageKernelOwnerRegistryContended, error.StorageKernelColdSlotBusy => try self.acquireDescriptorAfterTransition(
+            error.StorageKernelOwnerTransitionRequired, error.StorageKernelOwnerRegistryContended, error.StorageKernelColdSlotBusy => if (controls.statement_capture) return error.Backpressured else try self.acquireDescriptorAfterTransition(
                 group_id,
                 table_name,
                 path,
@@ -7091,6 +7279,33 @@ pub const ProvisionedKernelOwnerSource = struct {
             return .{ .ptr = retained, .vtable = &.{ .invoke = RoutedGraphRead.invoke, .invoke_typed = RoutedGraphRead.invokeTyped, .release = RoutedGraphRead.close, .open_sql = RoutedGraphRead.openSql } };
         }
 
+        fn captureRanked(ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("antfly_local_sources").storage_statement_read_fence.RankedInput) !RoutedRankedRead.Read {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (input.table_id != self.route.table_id or !std.mem.eql(u8, input.table, self.table)) return error.CatalogGenerationChanged;
+            const proof = self.frozen_proof;
+            if (proof == null and !self.source.standalone_snapshot_owner) return error.SqlStatementSnapshotRequired;
+            // Activated readers stay private until repin or pinRanked
+            // validates the frozen quorum proof under this same fence.
+            // Recheck local ownership around the pin without two extra
+            // quorum round trips inside the mutation barrier.
+            const activated = self.route.statement_timeline != null;
+            if (activated) try validateLocal(self) else try validate(self);
+            const native = try self.native.captureRanked(alloc, input);
+            errdefer native.deinit();
+            if (activated) try validateLocal(self) else try validate(self);
+            var owner = self.owner.cloneRead();
+            errdefer owner.deinit();
+            const name = try alloc.dupe(u8, self.table);
+            errdefer alloc.free(name);
+            var route = self.route;
+            route.admission_cancellation = .none;
+            route.admission_deadline_ns = null;
+            route.admission_deadline_io = null;
+            const retained = try alloc.create(RoutedRankedRead);
+            retained.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = route, .group = self.group, .table = name, .cancellation = input.request.cancellation, .deadline_ns = input.request.execution_deadline_ns, .frozen_proof = proof };
+            return native.wrapLocal(retained, &.{ .retained_placement = RoutedRankedRead.retainedPlacement, .align_reserved = RoutedRankedRead.advance, .validate = RoutedRankedRead.validate, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .temporal = RoutedRankedRead.temporal, .background = RoutedRankedRead.background, .release = RoutedRankedRead.close });
+        }
+
         fn captureSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator) !@import("antfly_local_sources").storage_statement_read_fence.Snapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const frozen_proof = self.frozen_proof orelse return error.SqlStatementSnapshotRequired;
@@ -7198,6 +7413,128 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
     };
 
+    const RoutedRankedRead = struct {
+        const Read = @import("antfly_local_sources").storage_statement_read_fence.RankedRead;
+        alloc: std.mem.Allocator,
+        source: *ProvisionedKernelOwnerSource,
+        owner: Lease,
+        native: Read,
+        route: metadata_api.CatalogRouteFence,
+        group: u64,
+        table: []u8,
+        cancellation: ?db_types.CancellationToken,
+        deadline_ns: ?u64,
+        frozen_proof: ?read_gate.ReadSafetyBarrier.FrozenProof,
+
+        fn check(self: *@This()) !void {
+            const clock = @import("antfly_platform").time;
+            const cancel: db_types.CancellationToken = self.cancellation orelse .none;
+            try cancel.check();
+            const now = clock.monotonicNs();
+            const deadline = @min(self.deadline_ns orelse std.math.maxInt(u64), now +| 5 * std.time.ns_per_s);
+            if (now >= deadline) return error.DeadlineExceeded;
+            var route = self.route;
+            route.admission_deadline_ns = deadline;
+            route.admission_cancellation = cancel;
+            const proof = self.frozen_proof orelse {
+                if (!self.source.standalone_snapshot_owner) return error.SqlStatementSnapshotRequired;
+                return self.source.validateRoutedRead(self.alloc, route, self.group, self.table);
+            };
+            const barrier = self.source.read_safety_barrier;
+            const verify = barrier.vtable.validate_retained orelse return error.SqlStatementSnapshotRequired;
+            const budget = self.source.catalog.budget(self.source.catalog.routeFenceDeadline(route));
+            // A retained root owns no mutation fence. Match the main
+            // authority contract. Only retry unavailable observations,
+            // keeping the same reader, owner, route, proof and deadline.
+            while (true) {
+                try cancel.check();
+                budget.checkpoint() catch {
+                    if (self.deadline_ns) |end| if (clock.monotonicNs() >= end) return error.DeadlineExceeded;
+                    return error.ReadUnavailable;
+                };
+                self.source.validateRoutedRead(self.alloc, route, self.group, self.table) catch |err| {
+                    if (err != error.ReadUnavailable) return err;
+                    budget.sleepNs(std.time.ns_per_ms) catch return error.ReadUnavailable;
+                    continue;
+                };
+                verify(barrier.ptr, self.group, proof, deadline, cancel) catch |err| {
+                    if (err != error.ReadUnavailable) return err;
+                    budget.sleepNs(std.time.ns_per_ms) catch return error.ReadUnavailable;
+                    continue;
+                };
+                return;
+            }
+        }
+        fn retainedPlacement(raw: *anyopaque) !?Read.Placement {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const proof = self.frozen_proof orelse return null;
+            const barrier = self.source.read_safety_barrier;
+            const attest = barrier.vtable.retained_placement orelse return null;
+            try self.check();
+            const result = try attest(barrier.ptr, self.group, proof);
+            try self.check();
+            return result;
+        }
+        // Keep the native pin inside its own dispatch boundary. Only
+        // expose a completed handoff after revalidating route and policy.
+        fn advance(raw: *anyopaque) !?u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try validate(raw);
+            const advanced = try self.native.alignReserved();
+            try validate(raw);
+            return if (advanced) self.native.identity_generation else null;
+        }
+        fn validate(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.check();
+            try self.native.validate();
+        }
+        fn field(raw: *anyopaque, i: usize) !?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.check();
+            return self.native.componentField(i);
+        }
+        fn stats(raw: *anyopaque, a: std.mem.Allocator, i: usize) !Read.Stats {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.check();
+            const values = try self.native.componentStats(a, i);
+            errdefer @import("antfly_local_sources").search_distributed_stats.deinitTextFieldStats(a, values);
+            try self.check();
+            return values;
+        }
+        fn background(raw: *anyopaque, a: std.mem.Allocator, candidates: ?[]const u8) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.check();
+            const result = try self.native.backgroundCounts(a, candidates);
+            errdefer a.free(result);
+            try self.check();
+            return result;
+        }
+        fn temporal(raw: *anyopaque, a: std.mem.Allocator, shards: ?[]const u8) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.check();
+            const result = try self.native.temporalReduce(a, shards);
+            errdefer a.free(result);
+            try self.check();
+            return result;
+        }
+        fn search(raw: *anyopaque, a: std.mem.Allocator, lists: []const Read.Stats) !db_types.SearchResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.check();
+            var result = try self.native.search(a, lists);
+            errdefer result.deinit();
+            try self.check();
+            return result;
+        }
+        fn close(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.native.deinit();
+            self.owner.deinit();
+            self.alloc.free(self.table);
+            self.alloc.destroy(self);
+        }
+    };
+
     const RoutedStatementSnapshot = struct {
         alloc: std.mem.Allocator,
         source: *ProvisionedKernelOwnerSource,
@@ -7211,10 +7548,13 @@ pub const ProvisionedKernelOwnerSource = struct {
         frozen_proof: read_gate.ReadSafetyBarrier.FrozenProof,
 
         fn check(self: *@This()) !void {
+            return checkAuthority(self);
+        }
+        fn checkAuthority(self: anytype) !void {
             if (self.cancellation) |token| try token.check();
             if (self.deadline_ns) |deadline| if (@import("antfly_platform").time.monotonicNs() >= deadline) return error.DeadlineExceeded;
             try self.source.validateRoutedRead(self.alloc, self.route, self.group, self.table);
-            const validate = self.source.read_safety_barrier.vtable.validate_frozen orelse return error.SqlStatementSnapshotRequired;
+            const validate = self.source.read_safety_barrier.vtable.validate_retained orelse return error.SqlStatementSnapshotRequired;
             try validate(self.source.read_safety_barrier.ptr, self.group, self.frozen_proof, self.deadline_ns, self.cancellation orelse .none);
         }
         fn open(ptr: *anyopaque, alloc: std.mem.Allocator, input: table_read_source.RelationalStatementScan) !table_read_source.RelationalReadView {
@@ -7284,7 +7624,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
         try self.validateRoutedRead(alloc, route, group, table);
         try self.prepareRetainedScanRead(group, "", "", opts, consistency);
-        var owner = try self.acquireWithControls(group, table, .from(opts));
+        var controls = ReadControls.from(opts);
+        controls.statement_capture = true;
+        var owner = self.acquireWithControls(group, table, controls) catch |err| switch (err) {
+            error.Backpressured => return null,
+            else => return err,
+        };
         errdefer owner.deinit();
         const provider = try @import("../storage/relational_read_provider.zig").acquire(owner.owner().handle);
         const native = (try provider.tryFence(alloc, table, opts)) orelse {
@@ -7299,7 +7644,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (self.read_safety_barrier.vtable.capture_frozen) |capture_proof|
             retained.frozen_proof = try capture_proof(self.read_safety_barrier.ptr, group);
         try RetainedStatementFence.validateLocal(retained);
-        return .{ .graph_finalizes_validation = true, .ptr = retained, .vtable = &.{ .validate = RetainedStatementFence.validate, .open = RetainedStatementFence.open, .capture_snapshot = RetainedStatementFence.captureSnapshot, .capture_graph = RetainedStatementFence.captureGraph, .release = RetainedStatementFence.release } };
+        return .{ .graph_finalizes_validation = true, .ptr = retained, .vtable = &.{ .validate = RetainedStatementFence.validate, .open = RetainedStatementFence.open, .capture_snapshot = RetainedStatementFence.captureSnapshot, .capture_graph = RetainedStatementFence.captureGraph, .capture_ranked = RetainedStatementFence.captureRanked, .release = RetainedStatementFence.release } };
     }
 
     fn prepareRetainedScanRead(self: *ProvisionedKernelOwnerSource, group: u64, from: []const u8, to: []const u8, opts: db_types.ScanOptions, consistency: read_gate.ReadConsistency) !void {
@@ -10312,6 +10657,9 @@ test "owner descriptor changes close admission before draining existing readers"
             var old_descriptor = descriptor;
             old_descriptor.schema_json = entry.schema_json;
             try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", "/unused", old_descriptor, .shared, .resident, .{}));
+            // The existing lease cannot drain until the caller releases
+            // its partial cohort. Returning busy must not join that wait.
+            try std.testing.expectError(error.Backpressured, source.acquireDescriptorWithMode(1, "docs", "/unused", old_descriptor, false, .resident, .{ .statement_capture = true }));
         }
         try std.testing.expectEqual(@as(usize, 1), entry.active_users);
     }
@@ -10960,6 +11308,41 @@ test "publication cancellation and timeout release admission without invalidatin
         var replacement = try source.acquireDescriptor(1, "docs", path, descriptor);
         defer replacement.deinit();
     }
+}
+
+test "owner timeline queue preserves retirement and refuses cancelled or malformed notifications" {
+    const Recorder = struct {
+        count: usize = 0,
+        fn submit(ptr: *anyopaque, table: []const u8, id: [16]u8, lineage: [16]u8, domain: [16]u8, state: abi.StatementParticipantResult, retry_cut: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expect(id[0] == 4 and lineage[0] == 5 and domain[0] == 6);
+            try std.testing.expect(state.retired == 1 and state.groups[1] == 12 and retry_cut == 43);
+            self.count += 1;
+        }
+    };
+    var stop = std.atomic.Value(bool).init(false);
+    var recorder: Recorder = .{};
+    var owner: ProvisionedKernelOwnerSource = undefined;
+    _ = owner.withTimelineRecovery(.{ .ptr = &recorder, .submit = Recorder.submit, .cancelled = &stop });
+    const request = abi.StatementParticipantRequest{
+        .table_name = .fromSlice("docs"),
+        .group_id = 11,
+        .id = @splat(4),
+        .lineage = @splat(5),
+        .domain = @splat(6),
+    };
+    var state: abi.StatementParticipantResult = .{ .count = 2, .timestamp = 42, .phase = .aborted, .certified = 1, .retired = 1 };
+    state.groups[0] = 11;
+    state.groups[1] = 12;
+    const notify = ProvisionedKernelOwnerSource.enqueueTimelineRecovery;
+    try std.testing.expectEqual(abi.Status.ok, notify(&owner, &request, &state, 43));
+    state.groups[1] = 11;
+    try std.testing.expectEqual(abi.Status.invalid_argument, notify(&owner, &request, &state, 43));
+    state.groups[1] = 12;
+    stop.store(true, .release);
+    try std.testing.expect(notify(&owner, &request, &state, 43) != .ok);
+    try std.testing.expectEqual(@as(usize, 1), recorder.count);
 }
 
 test "owner recovery bulk callback preserves bounded identities and uncertain status" {

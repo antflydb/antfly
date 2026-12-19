@@ -396,7 +396,14 @@ def _start_stateful_server_with_retry(
     for _ in range(3):
         try:
             if os.environ.get("ANTFLY_E2E_STATEFUL_RAFT") == "1":
-                return StatefulAntflyServer(binary, "127.0.0.1", port)
+                return StatefulAntflyServer(
+                    binary,
+                    "127.0.0.1",
+                    port,
+                    metadata_auth_enabled=bool(
+                        os.environ.get("ANTFLY_HOURLY_TIMELINE_TABLE")
+                    ),
+                )
             return StandaloneAntflyServer(binary, "127.0.0.1", port)
         except RuntimeError as exc:
             last_error = exc
@@ -1260,11 +1267,13 @@ class StatefulAntflyServer:
         port: int,
         *,
         auth_enabled: bool = False,
+        metadata_auth_enabled: bool = False,
         data_config: dict | None = None,
     ):
         self.binary = binary
         self.host = host
         self.auth_enabled = auth_enabled
+        self.metadata_auth_enabled = metadata_auth_enabled
         self.metadata_admin_url: str | None = None
         self.metadata_proc: subprocess.Popen[str] | None = None
         self.data_proc: subprocess.Popen[str] | None = None
@@ -1322,10 +1331,18 @@ class StatefulAntflyServer:
             admin_port=self.metadata_admin_port,
             root=self.root,
         )
+        metadata_env = None
+        if self.metadata_auth_enabled:
+            metadata_command.extend(["--auth", "true"])
+            metadata_env = {
+                **os.environ,
+                "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD": AUTH_BOOTSTRAP_PASSWORD,
+            }
         self.metadata_proc = self.port_reservations.handoff_to(
             (self.metadata_port, self.metadata_admin_port),
             lambda: subprocess.Popen(
                 metadata_command,
+                env=metadata_env,
                 stdout=self.metadata_log_file,
                 stderr=subprocess.STDOUT,
                 cwd=self.root,

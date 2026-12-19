@@ -121,8 +121,9 @@ pub fn stableRandomSeed(group_id: u64, local_node_id: u64) u64 {
 }
 
 pub const HostDeps = struct {
-    /// Installed on each data group, including groups restored from catalog.
+    /// Each role uses its own admission policy, including on catalog restore.
     /// Runs under the same owner serialization as all Raft append paths.
+    metadata_proposal_admission: ?raft_engine.core.ProposalAdmission = null,
     data_proposal_admission: ?raft_engine.core.ProposalAdmission = null,
     /// Borrowed synchronization and monotonic clock authority; must outlive the host. The default
     /// supports blocking mutex waits without allocating a worker pool.
@@ -578,7 +579,12 @@ pub const Host = struct {
         const factory = self.deps.descriptor_factory orelse return error.MissingReplicaDescriptorFactory;
         var descriptor = try factory.buildDescriptor(record);
         errdefer factory.freeDescriptor(self.alloc, &descriptor);
-        if (self.cfg.metadata_group_id == null or record.group_id != self.cfg.metadata_group_id.?) {
+        if (self.cfg.metadata_group_id == record.group_id) {
+            if (self.deps.metadata_proposal_admission) |guard| {
+                if (descriptor.group.raft_config.proposal_admission != null) return error.ConflictingMetadataAdmission;
+                descriptor.group.raft_config.proposal_admission = guard;
+            }
+        } else {
             if (self.deps.data_proposal_admission) |admission|
                 descriptor.group.raft_config.proposal_admission = admission;
         }
@@ -648,7 +654,12 @@ pub const Host = struct {
         const factory = self.deps.descriptor_factory orelse return error.MissingReplicaDescriptorFactory;
         var descriptor = try factory.buildDescriptor(record);
         errdefer factory.freeDescriptor(self.alloc, &descriptor);
-        if (self.cfg.metadata_group_id == null or record.group_id != self.cfg.metadata_group_id.?) {
+        if (self.cfg.metadata_group_id == record.group_id) {
+            if (self.deps.metadata_proposal_admission) |guard| {
+                if (descriptor.group.raft_config.proposal_admission != null) return error.ConflictingMetadataAdmission;
+                descriptor.group.raft_config.proposal_admission = guard;
+            }
+        } else {
             if (self.deps.data_proposal_admission) |admission|
                 descriptor.group.raft_config.proposal_admission = admission;
         }

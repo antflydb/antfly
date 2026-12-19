@@ -135,6 +135,34 @@ test "opaque read session document pages and batch normalization own their outpu
     try std.testing.expectEqualStrings("b", normalized[0].key);
 }
 
+test "opaque read session ranked reader survives publication across the compiled boundary" {
+    const Contract = local.storage_engine.session_contract;
+    const Native = @import("antfly_runtime_abi").native_abi.TypeContract;
+    const Bridge = struct {
+        extern fn antfly_ranked_read_client_probe_v1(?*anyopaque, *const Native, *const Allocator, *Contract.ProbeResult) callconv(.c) u32;
+    };
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("opaque-ranked-reader-native");
+    defer directory.cleanup();
+    var database = try DB.open(alloc, directory.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer database.close();
+    try database.setSchemaJson(alloc,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try database.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    try database.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"archive\"}" }}, .sync_level = .full_index });
+    const layout = Native.of(DB);
+    var receipt: Contract.ProbeResult = .{};
+    const status = Bridge.antfly_ranked_read_client_probe_v1(&database, &layout, &alloc, &receipt);
+    if (status != 0) std.debug.print("compiled ranked read failed {s}\n", .{std.mem.sliceTo(&receipt.failure, 0)});
+    try std.testing.expectEqual(@as(u32, 0), status);
+    try std.testing.expectEqual(@as(u32, 1), receipt.owner_page);
+    try std.testing.expectEqual(@as(u32, 1), receipt.canceled);
+    var current = try database.search(alloc, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "body", .text = "current" } }, .limit = 1 });
+    defer current.deinit();
+    try std.testing.expectEqual(1, current.hits.len);
+}
+
 test "opaque read session document reader crosses native owner and retires bounded windows" {
     const Contract = local.storage_engine.session_contract;
     const Native = @import("antfly_runtime_abi").native_abi.TypeContract;
@@ -216,6 +244,9 @@ test "opaque read session capture fence allocation failure releases both admissi
         pub fn captureRelationalStatementSnapshotAtFence(_: *@This(), _: *const Fence) !DB.RelationalStatementSnapshot {
             return error.TestUnexpectedResult;
         }
+        pub fn tryRankedStatementReadFence(self: *@This()) !?Fence {
+            return self.tryStatementReadFence();
+        }
         pub fn tryEmbeddedBackupReadFence(self: *@This()) !?Fence {
             self.backup_requested = true;
             return self.tryStatementReadFence();
@@ -229,6 +260,13 @@ test "opaque read session capture fence allocation failure releases both admissi
     var replay = db.replay.tryAcquireCapture() orelse return error.TestUnexpectedResult;
     replay.release();
     db.alloc = std.testing.allocator;
+    {
+        const restricted = (try provider.tryRankedFence(&db)) orelse return error.TestUnexpectedResult;
+        defer provider.closeFence(restricted) catch unreachable;
+        _ = try provider.resolveRankedFence(restricted, &db);
+        try std.testing.expectError(error.UnsupportedQueryRequest, provider.resolveFence(restricted, &db));
+        try std.testing.expect(!db.backup_requested);
+    }
     const handle = (try provider.tryFence(&db, true)) orelse return error.TestUnexpectedResult;
     try std.testing.expect(db.backup_requested);
     try std.testing.expect(db.primary.tryAcquireCapture() == null);

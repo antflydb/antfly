@@ -291,6 +291,7 @@ func (c *CollaborationConnector) authorizeCurrent(ctx context.Context, config Co
 	c.observedScopes[key] = ref
 	if ref.Resource == "calendar" {
 		eventKey := "event/" + refKey(ref.Resource, ref.Container, ref.ID)
+		eventKey += "/" + refKey(configString(item.Metadata, "status"), configString(item.Metadata, "recurring_event_id"), fmt.Sprint(item.Metadata["details_visible"]))
 		if pinRevision {
 			eventKey += "/" + configString(item.Metadata, "etag")
 		}
@@ -301,6 +302,13 @@ func (c *CollaborationConnector) authorizeCurrent(ctx context.Context, config Co
 			}
 			if event.ID != ref.ID {
 				return ErrInvalidInput
+			}
+			// A deleted event cannot renew old details. A canceled
+			// occurrence may only renew its own recurrence exception.
+			if event.Status == "cancelled" && (event.RecurringEventID == "" ||
+				configString(item.Metadata, "status") != "cancelled" ||
+				configString(item.Metadata, "recurring_event_id") != event.RecurringEventID) {
+				return fmt.Errorf("%w: Calendar event cancelled", ErrInvalidInput)
 			}
 			if pinRevision && event.ETag != configString(item.Metadata, "etag") {
 				return &RevisionChangedError{Expected: configString(item.Metadata, "etag"), Actual: event.ETag}

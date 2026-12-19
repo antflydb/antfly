@@ -208,6 +208,7 @@ pub const QueryRecoveryFactory = struct {
 };
 
 pub const AsyncContext = struct {
+    publication_root_generation: ?u64 = null,
     apply_exclusive_held: bool = false,
     replay_publication: ?ReplayPublication = null,
     alloc: Allocator,
@@ -1141,6 +1142,9 @@ pub const BatchExecutionOptions = struct {
     replication_applied_lsn_marker: ?u64 = null,
     online_source_applied_index: ?u64 = null,
     ordered_apply_receipt: ?OrderedApplyReceipt = null,
+    // Internal ordered row commands only. Never inferred from physical time.
+    timeline_clock: ?@import("../statement_range.zig").RowClock = null,
+    timeline_assignment: ?@import("../statement_range.zig").AssignmentAt = null,
     /// Metadata-authorized native hidden-child receipt identity. Never
     /// writes the data-Raft watermark into a native source-authority root.
     native_initial_child_entry: ?OrderedApplyReceipt = null,
@@ -1163,6 +1167,7 @@ pub const BatchExecutionOptions = struct {
 pub const OrderedApplyReceipt = types.OrderedApplyReceipt;
 
 pub const TransactionResolution = struct {
+    timeline_decision: ?transactions_mod.TimelineDecision = null,
     txn_id: transactions_mod.TxnId,
     status: transactions_mod.TxnStatus,
     commit_version: u64,

@@ -491,7 +491,7 @@ fn cleanupLocatedWithBudget(db: *DB, found: ledger.Located, work: *CleanupWork, 
         const current = try ledger.pendingCleanupAt(&read, found.slot) orelse return;
         if (!std.mem.eql(u8, &current.progress.pin, &found.progress.pin) or !std.mem.eql(u8, &current.progress.namespace, &found.progress.namespace)) return;
     }
-    var mutation = if (physical) |lease| lease.beginMutation() else null;
+    var mutation = if (physical) |lease| lease.tryBeginMutation() orelse return else null;
     defer if (mutation) |*lease| lease.release();
     if (!try cleanupTrees(db, found, .released_all, work)) return;
     var txn = try db.core.store.beginWriteTxn();
