@@ -411,7 +411,7 @@ pub fn commitCoordinated(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: 
 pub fn prepareParticipant(x: Access, cuts: *sql.Adapter.TenantPolicies, req: Route, data: Batch, guards: []const Predicate, stream: Stream, prepared: []const local.sql_catalog.Mutation, tx: *Control) !local.api_distributed_txn_contract.TableCommitRequest {
     if (data.inserts != .object) return error.InvalidQueryRequest;
     const n = data.inserts.object.count();
-    const limit: usize = if (req.program != null) sql_mutation_limit else event_keys;
+    const limit: usize = if (req.program != null or req.op == .transaction) sql_mutation_limit else event_keys;
     if (n + data.deletes.len == 0 or n + data.deletes.len > limit) return error.InvalidQueryRequest;
     const writes = try x.a.alloc(local.storage_db_types.BatchWrite, n);
     var seen: std.StringHashMapUnmanaged(void) = .empty;

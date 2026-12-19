@@ -20,6 +20,9 @@ const Allocator = std.mem.Allocator;
 
 pub const Profile = struct {
     max_concurrent_requests: u16 = 8,
+    /// Per-request admission, independent of grants and table capabilities.
+    transaction_limits: TransactionLimits = .{},
+
     /// Optional node-local upstream authorization service. Only this
     /// operator-owned configuration selects where the node may connect.
     external_acl: ?ExternalACL = null,
@@ -33,6 +36,19 @@ pub const Profile = struct {
     /// Permit credential-bound read-only blocks and buffered SELECT cursors.
     pgwire_sessions: bool = false,
     tables: []const Table,
+
+    pub const TransactionLimits = struct {
+        statements: u16 = 128,
+        tables: u16 = 8,
+
+        pub const max_statements = 4096;
+        pub const max_tables = 64;
+
+        fn validate(self: TransactionLimits) !void {
+            if (self.statements == 0 or self.statements > max_statements or self.tables == 0 or self.tables > max_tables)
+                return error.InvalidConfig;
+        }
+    };
 
     pub const ExternalACL = struct {
         authority_id: u32,
@@ -145,6 +161,7 @@ pub const Profile = struct {
     };
 
     pub fn validate(self: Profile) !void {
+        try self.transaction_limits.validate();
         if (self.pgwire_sessions and !self.pgwire_reads) return error.InvalidConfig;
         if (self.pgwire_reads and self.grants_table_id == null) return error.InvalidConfig;
         if (self.max_concurrent_requests == 0 or self.tables.len > 4096 or self.grants_table_id == 0) return error.InvalidConfig;
@@ -485,4 +502,17 @@ test "native SQL, snapshot, log and executable job capabilities are independent 
     try std.testing.expectError(error.InvalidConfig, profile.validate());
     entry.server_jobs = true;
     try profile.validate();
+}
+
+test "tenant transaction admission preserves defaults and bounds custom fanout" {
+    var profile = Profile{ .tables = &.{} };
+    try profile.validate();
+    try std.testing.expectEqual(@as(u16, 128), profile.transaction_limits.statements);
+    try std.testing.expectEqual(@as(u16, 8), profile.transaction_limits.tables);
+    profile.transaction_limits = .{ .statements = 4096, .tables = 64 };
+    try profile.validate();
+    for ([_]Profile.TransactionLimits{ .{ .statements = 0 }, .{ .tables = 0 }, .{ .statements = 4097 }, .{ .tables = 65 } }) |bad| {
+        profile.transaction_limits = bad;
+        try std.testing.expectError(error.InvalidConfig, profile.validate());
+    }
 }

@@ -54,18 +54,22 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     try authorize(x, anchor);
     const a = x.a;
     const input = std.json.parseFromSliceLeaky(Payload, a, body, .{ .parse_numbers = false }) catch return error.InvalidQueryRequest;
-    if (input.id.len == 0 or input.id.len > 64 or input.statements.len == 0 or input.statements.len > 128) return error.InvalidQueryRequest;
+    const limits = (x.server.tenantProfile() orelse return error.Forbidden).transaction_limits;
+    comptime std.debug.assert(@TypeOf(limits).max_statements <= docs.sql_mutation_limit);
+    if (input.id.len == 0 or input.id.len > 64 or input.statements.len == 0 or input.statements.len > limits.statements) return error.InvalidQueryRequest;
     for (input.id) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return error.InvalidQueryRequest;
     var admission = try x.server.acquireSqlExecution(true);
     defer admission.release();
     const plans = try a.alloc(dml.Plan, input.statements.len);
     var parts: std.StringArrayHashMapUnmanaged(Participant) = .empty;
-    // Compiler results own their names and string literals. Copy the
-    // binding and key before releasing each plan.
+    // Retain only the bound plan, never thousands of compiler arenas.
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
     for (input.statements, plans, 0..) |statement, *plan, i| {
         try x.context.ensureActive();
         if (statement.statement.len > 16384 or !dml.candidate(statement.statement)) return error.InvalidQueryRequest;
-        var compiled = local.sql_compiler.compile(a, statement.statement, .{}) catch return error.InvalidQueryRequest;
+        defer _ = scratch.reset(.{ .retain_with_limit = 256 << 10 });
+        var compiled = local.sql_compiler.compile(scratch.allocator(), statement.statement, .{}) catch return error.InvalidQueryRequest;
         defer compiled.deinit();
         if (compiled.uses_sequences or compiled.uses_advisory) return error.Forbidden;
         plan.* = try dml.point(a, compiled, statement.parameters);
@@ -76,7 +80,7 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         try x.key(plan.route.key);
         const entry = try parts.getOrPut(a, plan.route.table);
         if (!entry.found_existing) entry.value_ptr.* = .{ .x = x, .name = plan.route.table };
-        if (parts.count() > 8) return error.SqlProgramLimitExceeded;
+        if (parts.count() > limits.tables) return error.SqlProgramLimitExceeded;
         if ((try entry.value_ptr.keys.getOrPut(a, plan.route.key)).found_existing) return error.InvalidQueryRequest;
     }
     // Resolve all targets in one catalog cut before reading any primaries.
@@ -89,8 +93,9 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     if (tables.len != parts.count() or tables[0].id != x.table.id) return error.Forbidden;
     const caller = adapter.identity.* orelse return error.Forbidden;
     const scopes = try a.alloc(S, tables.len);
+    var seen_ids: std.AutoHashMapUnmanaged(u64, void) = .empty;
     for (tables, parts.values(), 0..) |table, *part, i| {
-        for (tables[0..i]) |prev| if (prev.id == table.id) return error.Forbidden;
+        if ((try seen_ids.getOrPut(a, table.id)).found_existing) return error.Forbidden;
         try adapter.verify(a, table);
         part.x.table = table;
         part.x.caller = caller;

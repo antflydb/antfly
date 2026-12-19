@@ -35,10 +35,12 @@ type TenantTransactionResult struct {
 }
 
 // CommitTenantTransaction atomically commits the statements and a retry receipt.
+// The server's transaction_limits default to 128 statements and 8 tables.
+// A deployment may raise these to 4096 and 64, subject to request and storage limits.
 // On an ambiguous error retry the same input and ID under the same grant.
 // "recorded" confirms a prior decision. Visibility can still be pending.
 func (c *AntflyClient) CommitTenantTransaction(ctx context.Context, table, id string, statements []TenantStatement) (*TenantTransactionResult, error) {
-	if !tenantJobID.MatchString(id) || len(statements) == 0 || len(statements) > 128 {
+	if !tenantJobID.MatchString(id) || len(statements) == 0 || len(statements) > 4096 {
 		return nil, errors.New("invalid tenant transaction")
 	}
 	for _, s := range statements {
