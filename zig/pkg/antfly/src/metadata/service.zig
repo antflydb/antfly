@@ -1267,18 +1267,18 @@ fn statementCopyPhase(step: metadata_reconciler.PlannedSplitStep) ?transition_st
     };
 }
 
-fn hasQualifiedSplits(comptime Service: type) bool {
-    return Service == MetadataHttpService and @hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0;
+fn supportsStatementSplits(comptime Service: type) bool {
+    return Service == MetadataHttpService and metadata_api.statement_split_decoder_ready;
 }
 
 fn splitPlanCommand(service: anytype, record: transition_state.SplitTransitionRecord, epoch: ?u64, request: api_operation.RequestContext) !metadata_storage.TransitionCommand {
-    if (comptime hasQualifiedSplits(@TypeOf(service.*))) {
+    if (comptime supportsStatementSplits(@TypeOf(service.*))) {
         if (epoch) |previous| {
             if (record.phase != .prepare or record.attempt_epoch == 0 or record.attempt_epoch - 1 != previous)
                 return error.InvalidTableTransitionFence;
-            if (try service.qualifiedSplitCommand(record, null, .prepare, request)) |command| return command;
+            if (try service.statementSplitCommand(record, null, .prepare, request)) |command| return command;
         } else if (record.rollback_reason != null and (record.phase == .prepare or record.phase == .bootstrap_peer or record.phase == .replay_deltas or record.phase == .cutover_pending)) {
-            if (try service.qualifiedSplitCommand(record, record.phase, .rolling_back, request)) |command| return command;
+            if (try service.statementSplitCommand(record, record.phase, .rolling_back, request)) |command| return command;
         }
     }
     return if (epoch) |previous| .{ .admit_split_transition = .{ .expected_source_epoch = previous, .record = record } } else .{ .upsert_split_transition = record };
@@ -1314,10 +1314,10 @@ fn applyReconciliationPlanSequential(service: anytype, plan: *const metadata_rec
         try service.upsertSplitTransition(record);
         possible_admission.* = true;
     }
-    if (comptime hasQualifiedSplits(@TypeOf(service.*))) {
+    if (comptime supportsStatementSplits(@TypeOf(service.*))) {
         for (plan.split_steps) |step| {
             const phase = statementCopyPhase(step) orelse continue;
-            const command = try service.qualifiedSplitCommand(step.record, step.record.phase, phase, .{}) orelse continue;
+            const command = try service.statementSplitCommand(step.record, step.record.phase, phase, .{}) orelse continue;
             try service.proposeTransitionCommand(command);
             possible_admission.* = true;
         }
@@ -1431,7 +1431,7 @@ fn applyReconciliationPlanAndWaitAppliedWithContextMode(
     const command_capacity = plan.placement_upserts.len +|
         plan.table_upserts.len +|
         plan.split_admissions.len +|
-        (if (comptime hasQualifiedSplits(@TypeOf(service.*))) plan.split_steps.len else 0) +|
+        (if (comptime supportsStatementSplits(@TypeOf(service.*))) plan.split_steps.len else 0) +|
         plan.range_upserts.len +|
         plan.split_upserts.len +|
         plan.merge_upserts.len +|
@@ -1470,10 +1470,10 @@ fn applyReconciliationPlanAndWaitAppliedWithContextMode(
         commands.appendAssumeCapacity(.{ .upsert_range = record });
     for (plan.split_upserts) |record|
         commands.appendAssumeCapacity(try splitPlanCommand(service, record, null, request));
-    if (comptime hasQualifiedSplits(@TypeOf(service.*))) {
+    if (comptime supportsStatementSplits(@TypeOf(service.*))) {
         for (plan.split_steps) |step| {
             const phase = statementCopyPhase(step) orelse continue;
-            const command = try service.qualifiedSplitCommand(step.record, step.record.phase, phase, request) orelse continue;
+            const command = try service.statementSplitCommand(step.record, step.record.phase, phase, request) orelse continue;
             commands.appendAssumeCapacity(command);
         }
     }
@@ -11520,12 +11520,7 @@ pub const MetadataHttpService = struct {
         };
         after.* = row.transition_id;
         if (row.phase == .prepare or row.phase == .replay_deltas) {
-            const qualified = if (@hasDecl(@import("root"), "statement_qualification_table")) @import("root").statement_qualification_table else "";
-            if (qualified.len == 0) return;
-            const target = try @import("antfly_local_sources").system_catalog_domain.Target.parse(qualified);
-            const binding = try store.resolveSystemCatalogTable(a, group, target) orelse return;
-            if (binding.statement_timeline == null or binding.table_id != row.table_contract.table_id or
-                !std.mem.eql(u8, binding.name, row.table_contract.table_name)) return;
+            if (!try self.isStatementSplit(a, row)) return;
             const count = (try store.getTableTransitionFence(group, row.table_contract.table_id)).range_membership.count;
             if (count == 0 or count > 4096) return error.InvalidTableTransitionFence;
             request.deadline_ns = deadline +| count * 2 * std.time.ns_per_s;
@@ -13037,22 +13032,35 @@ pub const MetadataHttpService = struct {
         try self.proposeTransitionCommand(.{ .remove_store = .{ .store_id = store_id } });
     }
 
-    fn qualifiedSplitCommand(self: *MetadataHttpService, record: transition_state.SplitTransitionRecord, previous: ?transition_state.TransitionPhase, phase: transition_state.TransitionPhase, request: api_operation.RequestContext) !?metadata_storage.TransitionCommand {
-        const logical = if (@hasDecl(@import("root"), "statement_qualification_table")) @import("root").statement_qualification_table else "";
-        if (logical.len == 0) return null;
+    // The startup selector only chooses a table to migrate. Once a
+    // timeline exists, its physical table record owns every split phase,
+    // including recovery under another leader or a different selector.
+    fn isStatementSplit(self: *MetadataHttpService, a: std.mem.Allocator, row: transition_state.SplitTransitionRecord) !bool {
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        const contract = row.table_contract;
+        const table = try store.getTable(a, self.metadata_group_id, contract.table_id) orelse return false;
+        if (table.statement_timeline == null) return false;
+        if (!metadata_api.statement_split_decoder_ready) return error.TableTopologyProtocolUpgradeRequired;
+        if (!std.mem.eql(u8, table.name, contract.table_name)) return error.InvalidTableTransitionFence;
+        return true;
+    }
+
+    fn statementSplitCommand(self: *MetadataHttpService, record: transition_state.SplitTransitionRecord, previous: ?transition_state.TransitionPhase, phase: transition_state.TransitionPhase, request: api_operation.RequestContext) !?metadata_storage.TransitionCommand {
         try request.ensureActive();
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        const group = self.metadata_group_id;
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
-        const target = try @import("antfly_local_sources").system_catalog_domain.Target.parse(logical);
-        const table = try store.resolveSystemCatalogTable(scratch.allocator(), group, target) orelse return null;
-        if (table.statement_timeline == null or table.table_id != record.table_contract.table_id or !std.mem.eql(u8, table.name, record.table_contract.table_name)) return null;
-        const basis = try store.statementSplitBasis(group, table.table_id, .{ .deadline_ns = request.deadline_ns, .cancellation = request.cancellation }) orelse return null;
-        if (basis.active != (previous != null) or basis.ranges == 0 or (previous == null and basis.ranges >= 4096)) return null;
+        if (!try self.isStatementSplit(scratch.allocator(), record)) return null;
+        const basis = try store.statementSplitBasis(self.metadata_group_id, record.table_contract.table_id, .{ .deadline_ns = request.deadline_ns, .cancellation = request.cancellation });
+        if (basis == null or basis.?.active != (previous != null) or basis.?.ranges == 0 or (previous == null and basis.?.ranges >= 4096)) {
+            // Stale copy observations can be discarded. Never translate a
+            // blocked admission or cancellation into a legacy proposal.
+            if (phase == .bootstrap_peer or phase == .replay_deltas) return null;
+            return error.InvalidTableTransitionFence;
+        }
         var next = record;
         next.phase = phase;
-        return .{ .advance_statement_split = .{ .activation = basis.activation, .generation = basis.generation, .previous = previous, .record = next } };
+        return .{ .advance_statement_split = .{ .activation = basis.?.activation, .generation = basis.?.generation, .previous = previous, .record = next } };
     }
 
     pub fn upsertSplitTransition(self: *MetadataHttpService, record: transition_state.SplitTransitionRecord) !void {
@@ -15517,15 +15525,12 @@ pub const MetadataHttpService = struct {
         defer scratch.deinit();
         const a = scratch.allocator();
         const group = self.metadata_group_id;
-        const target = try @import("antfly_local_sources").system_catalog_domain.Target.parse(@import("root").statement_qualification_table);
-        const binding = try store.resolveSystemCatalogTable(a, group, target) orelse return true;
-        if (binding.statement_timeline == null or binding.table_id != queued.table_contract.table_id or
-            !std.mem.eql(u8, binding.name, queued.table_contract.table_name)) return true;
+        if (!try self.isStatementSplit(a, queued)) return true;
         if (!copying or queued.transition_id == 0) return false;
         const row = try store.nextActiveSplitTransition(a, group, queued.transition_id - 1) orelse return false;
         if (row.transition_id != queued.transition_id or row.attempt_epoch != queued.attempt_epoch or
             row.source_group_id != queued.source_group_id or row.destination_group_id != queued.destination_group_id or
-            row.table_contract.table_id != binding.table_id or !std.mem.eql(u8, row.table_contract.table_name, binding.name) or
+            row.table_contract.table_id != queued.table_contract.table_id or !std.mem.eql(u8, row.table_contract.table_name, queued.table_contract.table_name) or
             row.rollback_reason != null) return false;
         return switch (row.phase) {
             .prepare, .bootstrap_peer, .replay_deltas => true,
@@ -15538,7 +15543,7 @@ pub const MetadataHttpService = struct {
         defer self.transition_mutex.unlock(std.Options.debug_io);
         if (self.raft.transition_svc) |*transitions| {
             if (self.online_merge_runtime) |runtime| transitions.online_driver = runtime.driver;
-            if (comptime hasQualifiedSplits(MetadataHttpService))
+            if (comptime supportsStatementSplits(MetadataHttpService))
                 transitions.split_driver_guard = .{ .ptr = self, .allow = allowSplitDriver };
             transitions.ordinary_merge_guard = .{ .ptr = self, .require = requireOrdinaryMergeSafe };
         }
@@ -24050,8 +24055,19 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         const admission = metadata_api.DecisionAdmissionRequest{ .table_id = 99, .table_name = "docs" };
         try std.testing.expect((try svc.decisionAdmission(admission, .{})).stable);
         try std.testing.expectError(error.NotLeader, svc.advanceStatementSplit(decision_term + 1, step, request));
+        // This test root has no qualification table selector. A durable
+        // activation must still select the statement path.
+        const selected = try splitPlanCommand(&svc, step.record, 0, request);
+        try std.testing.expect(selected == .advance_statement_split);
+        try std.testing.expectEqualDeep(step, selected.advance_statement_split);
+        var wrong_name = step.record;
+        wrong_name.table_contract.table_name = "other";
+        try std.testing.expectError(error.InvalidTableTransitionFence, splitPlanCommand(&svc, wrong_name, 0, request));
         try svc.advanceStatementSplit(decision_term, step, request);
         try svc.advanceStatementSplit(decision_term, step, request);
+        try std.testing.expectError(error.InvalidTableTransitionFence, splitPlanCommand(&svc, step.record, 0, request));
+        try std.testing.expect(try MetadataHttpService.allowSplitDriver(&svc, step.record, true));
+        try std.testing.expect(!try MetadataHttpService.allowSplitDriver(&svc, step.record, false));
         // Even before a topology epoch changes, the decision index
         // blocks new transaction rosters until durable retirement.
         try std.testing.expect(!(try svc.decisionAdmission(admission, .{})).stable);
