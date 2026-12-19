@@ -1223,6 +1223,7 @@ const AgentGenerationRunner = struct {
         defer client.deinit();
         return try generating_runtime.executeChainWithOptions(a, &client, chain, .{
             .chatgpt = runner.chatgpt,
+            .authorization = ApiHttpServer.ManagedReadFence.generationControl(&runner.admission),
             .chatgpt_failure = &runner.chatgpt_failure,
             .chatgpt_pin = runner.chatgpt_pin,
             .personal_owner = runner.personal_owner,

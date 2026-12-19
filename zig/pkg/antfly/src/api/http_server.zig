@@ -10812,6 +10812,17 @@ pub const ApiHttpServer = struct {
             };
         }
 
+        /// The synchronous generation chain borrows the runner's original admission.
+        pub fn generationControl(admission: *const ?ManagedReadFence) generating_runtime.ChainControl {
+            const live = if (admission.*) |*value| value else return .{};
+            return .{ .context = live, .check_fn = checkGeneration };
+        }
+
+        fn checkGeneration(raw: *const anyopaque) !void {
+            const live: *const ManagedReadFence = @ptrCast(@alignCast(raw));
+            try live.checkAgent();
+        }
+
         pub fn checkAgent(self: ManagedReadFence) !void {
             try self.manager.confirmReadRevision(self.revision, self.username, self.instance, self.credential);
         }
@@ -12116,6 +12127,7 @@ pub const ApiHttpServer = struct {
         request_context: managed_embedder.RequestContext,
     ) !contextual_operations.OwnedResponse {
         try request_context.check();
+        const admission = ManagedReadFence.agent(authenticated_identity);
         var parsed = metadata_server_openapi.server.parseQueryBuilderAgentBody(self.alloc, body) catch
             return try contextual_operations.jsonErrorAlloc(self.alloc, 400, "invalid query builder request");
         defer parsed.deinit();
@@ -12158,6 +12170,7 @@ pub const ApiHttpServer = struct {
         var arena_impl = std.heap.ArenaAllocator.init(self.alloc);
         defer arena_impl.deinit();
         const QueryBuilderGenerationRunner = struct {
+            admission: ?ManagedReadFence,
             antfly_provider: ?managed_embedder.AntflyProvider,
             secret_store: ?*common_secrets.FileStore,
             inference_api_key: ?[]const u8,
@@ -12179,6 +12192,7 @@ pub const ApiHttpServer = struct {
                 var client = httpx.Client.initWithConfig(alloc, runner.io, .{ .keep_alive = false });
                 defer client.deinit();
                 return try generating_runtime.executeChainWithOptions(alloc, &client, chain, .{
+                    .authorization = ManagedReadFence.generationControl(&runner.admission),
                     .antfly_provider = runner.antfly_provider,
                     .secret_store = runner.secret_store,
                     .inference_api_key = runner.inference_api_key,
@@ -12188,6 +12202,7 @@ pub const ApiHttpServer = struct {
             }
         };
         var generation_runner = QueryBuilderGenerationRunner{
+            .admission = admission,
             .antfly_provider = self.antfly_provider,
             .secret_store = self.cfg.secret_store,
             .inference_api_key = self.cfg.inference_api_key,
@@ -12201,13 +12216,17 @@ pub const ApiHttpServer = struct {
             parsed.value,
             &collected_context,
             generation_runner.iface(),
-        ) catch |err| return queryBuilderFailureResponse(self.alloc, err);
-        return contextual_operations.json(
-            // Imported optional query components must be omitted when absent,
-            // not emitted as null: the public request schema is non-nullable.
-            try std.json.Stringify.valueAlloc(self.alloc, response, .{ .emit_null_optional_fields = false }),
-            false,
-        );
+        ) catch |err| {
+            if (admission) |live| live.checkAgent() catch |failure| return queryBuilderFailureResponse(self.alloc, failure);
+            return queryBuilderFailureResponse(self.alloc, err);
+        };
+        // Omit absent optional components because the public schema is non-nullable.
+        const encoded = try std.json.Stringify.valueAlloc(self.alloc, response, .{ .emit_null_optional_fields = false });
+        if (admission) |live| live.checkAgent() catch |err| {
+            self.alloc.free(encoded);
+            return queryBuilderFailureResponse(self.alloc, err);
+        };
+        return contextual_operations.json(encoded, false);
     }
 
     /// Shared, in-process query-builder delegation. The caller retains its
@@ -12961,7 +12980,7 @@ pub const ApiHttpServer = struct {
             const runner: *@This() = @ptrCast(@alignCast(runner_ptr));
             var client = httpx.Client.initWithConfig(inner_alloc, runner.io, .{ .keep_alive = false });
             defer client.deinit();
-            return try generating_runtime.executeChainWithOptions(inner_alloc, &client, chain, .{ .antfly_provider = runner.antfly_provider, .secret_store = runner.secret_store, .inference_api_key = runner.inference_api_key, .managed_connections = runner.managed_connections, .request_context = .{ .io = runner.io, .deadline_ns = runner.deadline_ns } }, messages);
+            return try generating_runtime.executeChainWithOptions(inner_alloc, &client, chain, .{ .authorization = ManagedReadFence.generationControl(&runner.admission), .antfly_provider = runner.antfly_provider, .secret_store = runner.secret_store, .inference_api_key = runner.inference_api_key, .managed_connections = runner.managed_connections, .request_context = .{ .io = runner.io, .deadline_ns = runner.deadline_ns } }, messages);
         }
     };
 
@@ -36313,6 +36332,7 @@ pub fn generationOutputErrorResponse(alloc: std.mem.Allocator, err: anyerror) !?
 }
 
 fn queryBuilderFailureResponse(alloc: std.mem.Allocator, err: anyerror) !contextual_operations.OwnedResponse {
+    if (err == error.Forbidden) return contextual_operations.jsonErrorAlloc(alloc, 403, "forbidden");
     if (try generationOutputErrorResponse(alloc, err)) |response| return response;
     return switch (err) {
         error.InvalidQueryBuilderRequest => try contextual_operations.jsonErrorAlloc(alloc, 400, "invalid query builder request"),

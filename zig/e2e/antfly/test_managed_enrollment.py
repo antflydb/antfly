@@ -202,7 +202,7 @@ def _document_confirmation_cluster(resources):
                 )
                 assert replay.status_code == 403, replay.text
 
-            def check_release(url, allowed_status):
+            def check_release(url, allowed_status, *, regrant):
                 def fetch():
                     return session.get(url, params={"decrypt": "true"}, timeout=5)
 
@@ -231,6 +231,11 @@ def _document_confirmation_cluster(resources):
                             if len(challenges) == 2:
                                 self.observe_read = None
                                 revoke()
+                                # Finish both mutations before forwarding the
+                                # challenge. Current membership alone would
+                                # incorrectly revive the old registration.
+                                if regrant:
+                                    authorize()
 
                 self.observe_read = observe
                 try:
@@ -251,29 +256,77 @@ def _document_confirmation_cluster(resources):
                 assert 403 in statuses and not {200, 404}.intersection(statuses)
                 assert denied.status_code == 403, denied.text
                 assert expected["notes"] not in denied.text
-                authorize()
-                assert fetch().status_code == allowed_status
+                if not regrant:
+                    authorize()
+                fresh = fetch()
+                assert fresh.status_code == allowed_status, fresh.text
+                if allowed_status == 200:
+                    assert fresh.json() == expected
 
-            check_release(endpoint, 200)
-            check_release(endpoint.removesuffix("visit-a") + "visit-missing", 404)
+            for regrant in (False, True):
+                check_release(endpoint, 200, regrant=regrant)
+                check_release(
+                    endpoint.removesuffix("visit-a") + "visit-missing",
+                    404,
+                    regrant=regrant,
+                )
+
+            def authorize_write():
+                requests.post(
+                    membership, auth=admin, json={"role": writer}, timeout=5
+                ).raise_for_status()
 
             def revoke_write():
                 requests.delete(
                     membership, auth=admin, params={"role": writer}, timeout=5
                 ).raise_for_status()
 
-            self.before_confirmation = revoke_write
-            rejected = session.post(
-                endpoint.removesuffix("/documents/visit-a") + "/batch",
-                json={"inserts": {"visit-a": {**expected, "visits": 98}}},
-                timeout=5,
-            )
-            assert self.before_confirmation is None
-            assert rejected.status_code == 403, rejected.text
-            requests.post(
-                membership, auth=admin, json={"role": writer}, timeout=5
-            ).raise_for_status()
-            assert read().json() == expected
+            def replace_write_grant():
+                revoke_write()
+                authorize_write()
+
+            def write(row):
+                return session.post(
+                    endpoint.removesuffix("/documents/visit-a") + "/batch",
+                    json={"inserts": {"visit-a": row}},
+                    timeout=5,
+                )
+
+            _, confirmations = self.point_proxies[issuer]
+            updated = {**expected, "visits": 98}
+            for hook in (revoke_write, replace_write_grant):
+                # Confirmation precedes the Raft leadership check, so a
+                # different voter can reject the write before routing retries.
+                windows = [
+                    (entries, len(entries))
+                    for _, entries in self.point_proxies.values()
+                ]
+                confirm_start = len(confirmations)
+                self.before_confirmation = hook
+                rejected = write(updated)
+                assert self.before_confirmation is None
+                assert rejected.status_code == 403, rejected.text
+                assert expected["notes"] not in rejected.text
+                assert any(
+                    path == "/internal/v1/managed/grant-confirm-v1" and status == 403
+                    for _, path, status, _ in confirmations[confirm_start:]
+                )
+                statuses = [
+                    status
+                    for entries, begin in windows
+                    for _, path, status, _ in entries[begin:]
+                    if path == "/internal/v1/managed/point-write-v1"
+                ]
+                assert 403 in statuses and 200 not in statuses, statuses
+                if hook is revoke_write:
+                    authorize_write()
+                assert read().json() == expected
+
+            # The same mutation may proceed only under a new registration.
+            for row in (updated, expected):
+                accepted = write(row)
+                assert accepted.status_code == 201, accepted.text
+                assert read().json() == row
             if issuer != 0:
                 revoke()
 

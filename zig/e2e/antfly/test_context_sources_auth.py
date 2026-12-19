@@ -3749,6 +3749,121 @@ def test_retrieval_rechecks_grant_after_model_call(
 
 
 @pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize(
+    "derived_artifact_auth_api", ["encrypted-raft", "encrypted-volume"], indirect=True
+)
+def test_retrieval_rechecks_grant_before_retry_and_fallback(
+    derived_artifact_auth_api,
+    echo_generator,  # noqa: F811 - imported pytest fixture
+):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from helpers import start_http_server
+
+    api = derived_artifact_auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.create_table("answers", {"num_shards": 1})
+    marker = "restricted nebula"
+    api.batch_write(
+        "answers",
+        {
+            "inserts": {"doc:a": {"title": marker, "body": marker}},
+            "sync_level": "full_index",
+        },
+    )
+    reader = "answer_reader"
+    _create_user(api, reader, [("answers", "read")])
+    permissions = f"/auth/v1/users/{reader}/permissions"
+    answer = "classified fallback answer"
+    calls = []
+    regrant = threading.Event()
+
+    class RateLimited(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            prompt = self.rfile.read(int(self.headers["Content-Length"]))
+            calls.append(("primary", marker in prompt.decode()))
+            if regrant.is_set():
+                result = api.request_raw(
+                    "DELETE", permissions + "?resource=answers&resourceType=table"
+                )
+                assert result.status_code == 204, result.text
+                api.post(
+                    permissions,
+                    {"resource": "answers", "resource_type": "table", "type": "read"},
+                )
+                regrant.clear()
+            body = b'{"error":"rate limit"}'
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def fallback(payload):
+        calls.append(("fallback", marker in json.dumps(payload)))
+        return json.dumps(
+            {"choices": [{"message": {"role": "assistant", "content": answer}}]}
+        ).encode()
+
+    echo_generator.reply = fallback
+
+    def run(attempts):
+        calls.clear()
+        generator = {"provider": "openai", "model": "gpt-4.1", "api_key": "fixture-key"}
+        return requests.post(
+            api.url + "/agents/retrieval",
+            auth=(reader, reader),
+            json={
+                "query": "find nebula",
+                "stream": False,
+                "chain": [
+                    {
+                        "generator": {**generator, "url": primary},
+                        "condition": "on_rate_limit",
+                        "retry": {"max_attempts": attempts, "initial_backoff_ms": 10},
+                    },
+                    {"generator": {**generator, "url": echo_generator.url}},
+                ],
+                "steps": {"generation": {}},
+                "queries": [
+                    {
+                        "table": "answers",
+                        "full_text_search": {"query": "body:nebula"},
+                        "limit": 5,
+                    }
+                ],
+            },
+            timeout=30,
+        )
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), RateLimited) as server:
+        thread = start_http_server(server)
+        primary = f"http://127.0.0.1:{server.server_port}/v1"
+        try:
+            for attempts in (2, 1):
+                # Prove the prompt can reach both the retry and fallback.
+                accepted = run(attempts)
+                assert accepted.status_code == 200, (accepted.text, calls)
+                assert accepted.json()["generation"] == answer
+                assert calls == [("primary", True)] * attempts + [("fallback", True)]
+
+                # The first 429 arrives after the source grant has changed.
+                # Even a successful regrant cannot authorize another handoff.
+                regrant.set()
+                denied = run(attempts)
+                assert not regrant.is_set()
+                assert calls == [("primary", True)], (denied.status_code, calls)
+                assert denied.status_code == 403, denied.text
+                assert marker not in denied.text and answer not in denied.text
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+@pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("derived_artifact_auth_api", ["encrypted-raft"], indirect=True)
 def test_lineage_wait_loses_admission_across_regrant(
     derived_artifact_auth_api: AuthApi,

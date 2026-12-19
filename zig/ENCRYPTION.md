@@ -7296,12 +7296,26 @@ search requests. It checks source and graph permissions before rendering
 custom reranker templates and again before handing candidates to the
 model. A denial prevents fallback delivery on that admission.
 For locally authenticated requests, agent generation checks the
-credential and admission revision before and after each model chain.
+credential and admission revision before each model attempt, including
+retries and fallback providers. The generation runtime checks again after
+provider quota waits and before returning the chain result. The public
+query builder carries the same admission through tool turns and checks
+it before releasing the serialized plan. Regranting access requires a
+fresh request.
 Retrieval and research repeat this check before returning buffered
 answers or writing events to the client. A stream already in progress
 ends with a fixed `Forbidden` error event on revocation. The checks cover future
 handoffs. They cannot retract results already sent to a client or
 provider.
+
+Stripped Debug CLI `56f5d3de6c19` passed eight local cases across
+encrypted Raft and an encrypted APFS volume. The [retrieval tests](e2e/antfly/test_context_sources_auth.py)
+revoked and restored the table grant during a rate-limited call. Only the
+initial provider received the prompt. With an unchanged grant the same
+request reached the configured retry and fallback. The [query builder
+test](e2e/antfly/test_query_builder_revocation.py) changed the grant during
+each of two tool turns. Each stale request returned HTTP 403 without a
+plan or another model call. Fresh requests completed both turns.
 
 The six-process [managed enrollment test](e2e/antfly/test_managed_enrollment.py)
 revokes read and write roles at the issuing node while another voter
@@ -7314,7 +7328,12 @@ checked that their nonces differed. Both the voter and coordinator
 returned HTTP 403. After regrant, the two reads returned 200 and 404
 respectively.
 
-The same package also rejected a stale
+The six-process drill also passed on `56f5d3de6c19` when the issuer
+removed and restored access inside the same confirmation callback for
+present and missing reads and batch writes. No voter accepted the stale
+write. A fresh registration could update and then restore the row.
+
+Package `5fbe0fb171ee` also rejected a stale
 conditional delete with HTTP 412 after a regrant on the last coordinator.
 The rejected plan left all three assignments intact. Applying a refreshed
 plan twice denied document reads on all three. Resuming a scoped table

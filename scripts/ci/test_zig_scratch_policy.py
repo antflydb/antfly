@@ -942,6 +942,52 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             "release.revalidate()", after[: after.index("rerankContentWithOptions(")]
         )
 
+    def test_generation_attempts_keep_the_original_admission(self):
+        api = ROOT / "antfly/src/api"
+        server = (api / "http_server.zig").read_text()
+        handlers = (api / "httpx_handler.zig").read_text()
+        for source, runner in (
+            (server, "ServerAgentGenerationRunner"),
+            (server, "QueryBuilderGenerationRunner"),
+            (handlers, "AgentGenerationRunner"),
+        ):
+            start = source.index(f"const {runner} = struct")
+            call = function_flow(source[start:], "executeChain")
+            self.assertIn("ManagedReadFence.generationControl(&runner.admission)", call)
+        builder = function_flow(server, "executeQueryBuilderAgentWithContext")
+        self.assertIn("ManagedReadFence.agent(authenticated_identity)", builder)
+        self.assertIn(".admission=admission", builder)
+        self.assertIn(
+            "live.checkAgent()",
+            builder[
+                builder.index("Stringify.valueAlloc(") : builder.index(
+                    "returncontextual_operations.json("
+                )
+            ],
+        )
+        runtime = (ROOT / "antfly-embedded/src/generating/mod.zig").read_text()
+        chain = function_flow(runtime, "executeChainWithOptions")
+        self.assertIn("tryself.options.authorization.check()", chain)
+        self.assertIn(".check_fn=Control.check", chain)
+        self.assertIn("tryeffective.authorization.check();returnresult;", chain)
+        gate = runtime[runtime.index("const AuthorizedAttempt = struct") :]
+        before, after = function_flow(gate, "before").split("tryself.inner.before(")
+        self.assertIn("tryself.authorization.check()", before)
+        self.assertIn("errdeferself.inner.after(self.inner.ptr,null)", after)
+        self.assertIn("tryself.authorization.check()", after)
+        dispatch = function_flow(gate, "generate")
+        self.assertIn("AuthorizedAttempt{.authorization=self.authorization", dispatch)
+        self.assertIn("constobserver=gate.observer()", dispatch)
+        library = (ROOT.parent / "lib/generating/src/mod.zig").read_text()
+        for function, loop, handoff in (
+            ("executeChainInternal", "for(chain,0..)", "factory.create("),
+            ("executeWithRetry", "while(true)", "generator.generate("),
+        ):
+            flow = function_flow(library, function)
+            self.assertIn(
+                "trycontrol.check()", flow[flow.index(loop) : flow.index(handoff)]
+            )
+
     def test_document_confirmation_covers_remote_reads_and_writes(self):
         src = ROOT / "antfly/src"
         server = (src / "api/http_server.zig").read_text()
