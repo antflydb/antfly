@@ -29,15 +29,25 @@ pub const Request = struct {
     has_token_observer: bool,
     exact_hybrid: bool,
 };
+/// Donor-layer count for a KV-only (no final-row output) prefill chunk,
+/// covering both E4B's and E2B's dense donor-layer shapes.
+pub fn metalKvOnlyDonorLayers(config: gpt_mod.Config) ?usize {
+    return config.metalE2bSharedKvPrefillDonorLayers() orelse config.sharedKvPrefillDonorLayers();
+}
+
+/// Chunk size for prepared-embedding prefill on the whole-model Metal
+/// runtime; qualifies the same E4B and E2B dense donor-layer shapes as
+/// `supportsPreparedMediaRuntime`.
 pub fn metalPreparedEmbeddingChunkRows(config: gpt_mod.Config, admitted_rows: usize) ?usize {
-    _ = config.sharedKvPrefillDonorLayers() orelse return null;
+    if (metalKvOnlyDonorLayers(config) == null) return null;
     return @min(@as(usize, 512), if (admitted_rows == 0) 512 else admitted_rows);
 }
 
-/// Prepared media can use the same resident decoder and KV policy as tokens.
-/// Keep qualification scoped until every additional geometry is measured.
+/// Qualifies f16-KV requests with E4B's or E2B's dense donor-layer shape, or
+/// A4B's qualified MoE decoder, to use the prepared/whole-model Metal runtime.
 pub fn supportsPreparedMediaRuntime(config: gpt_mod.Config, dtype: runtime.kv.pool.KvDType) bool {
     return dtype == .f16 and (config.sharedKvPrefillDonorLayers() != null or
+        config.metalE2bSharedKvPrefillDonorLayers() != null or
         (config.ple_hidden_size == 0 and gemma4_runtime.hasQualifiedA4bDecoder(config)));
 }
 
@@ -364,6 +374,48 @@ pub fn cudaCapturedPrefillGreedyEnabled() bool {
 pub fn metalPreparedPrefillHiddenCaptureEnabled() bool {
     return platform.env.getenvBoolDefault("ANTFLY_GEMMA4_MTP_ENABLE_METAL_PREFILL_HIDDEN_CAPTURE", false) and
         !platform.env.getenvBool("ANTFLY_GEMMA4_MTP_DISABLE_METAL_PREFILL_HIDDEN_CAPTURE");
+}
+
+test "Metal E2B dense layout qualifies for the prepared media runtime" {
+    // E2B's dense shape has its own donor-layer lookup; the E4B one
+    // rejects it.
+    const e2b_config = gpt_mod.Config{
+        .family = .gemma,
+        .position_encoding = .rope,
+        .gemma4_channel_protocol = true,
+        .hidden_size = 1536,
+        .num_hidden_layers = 35,
+        .vocab_size = 262144,
+        .ple_hidden_size = 256,
+        .num_kv_shared_layers = 20,
+        .intermediate_size = 6144,
+        .shared_layer_intermediate_size = 12288,
+        .num_attention_heads = 8,
+        .num_key_value_heads = 1,
+        .attention_head_dim = 256,
+        .global_head_dim = 512,
+        .sliding_window = 512,
+    };
+    try std.testing.expect(e2b_config.isGemma4E2bDenseLayout());
+    try std.testing.expect(e2b_config.sharedKvPrefillDonorLayers() == null);
+    try std.testing.expect(e2b_config.metalE2bSharedKvPrefillDonorLayers() != null);
+    try std.testing.expect(supportsPreparedMediaRuntime(e2b_config, .f16));
+    try std.testing.expect(prefersPreparedMediaRuntime(e2b_config, .f16));
+    for ([_]runtime.kv.pool.KvDType{ .f32, .bf16, .int8, .fp8, .int4 }) |dtype| try std.testing.expect(!supportsPreparedMediaRuntime(e2b_config, dtype));
+    var e2b_unsupported = e2b_config;
+    e2b_unsupported.hidden_size = 1537;
+    try std.testing.expect(!supportsPreparedMediaRuntime(e2b_unsupported, .f16));
+
+    // The prepared-embedding prefill chunks E2B at the same 512 rows as E4B.
+    try std.testing.expectEqual(@as(?usize, 512), metalPreparedEmbeddingChunkRows(e2b_config, 0));
+    try std.testing.expectEqual(@as(?usize, 1), metalPreparedEmbeddingChunkRows(e2b_config, 1));
+    try std.testing.expectEqual(@as(?usize, 128), metalPreparedEmbeddingChunkRows(e2b_config, 128));
+    try std.testing.expect(metalPreparedEmbeddingChunkRows(e2b_unsupported, 512) == null);
+
+    // A non-final chunk of a media prompt over 512 rows updates KV without a
+    // final row, which needs the donor-layer count.
+    try std.testing.expectEqual(@as(?usize, 15), metalKvOnlyDonorLayers(e2b_config));
+    try std.testing.expect(metalKvOnlyDonorLayers(e2b_unsupported) == null);
 }
 
 test "Metal shared KV prefill keeps admitted chunks and isolates unsupported adapters" {
