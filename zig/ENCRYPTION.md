@@ -7100,8 +7100,38 @@ HTTP clients also support projected decryption. Omitting `fields` requests
 every authorized leaf. A decrypted HTTP lookup rejects repeated or empty
 `fields` parameters and empty path components before grant issuance.
 
+A managed SQL statement signs the private column ordinals it needs for
+output, filters and other expressions. The storage owner checks every
+selected ordinal against the caller's live roles before opening a point
+row or a range cursor. A role covering two columns cannot widen a
+one-column projection. Each range page checks the signed selection
+again, including after a grant refresh.
+
+Embedded proof issuers can use the same claims for a named table with
+`policy.proof_binding`. Use one of these optional claims on a read grant
+and pass `decrypt=True` to the protected table API.
+
+| Claim | Example | Owner behavior |
+|---|---|---|
+| `document_projection` | `["patient.*", "-patient.notes"]` | Decrypt matching, authorized patient leaves except notes. Embedded reads retain public fields. |
+| `sql_projection` | `2` for `fields = ["attachment", "notes"]` | Decrypt only notes. Bit zero refers to the first entry in the enrolled policy, independent of schema column order. |
+
+The relational mask is a nonzero 16-bit integer. A bit outside the
+enrollment or a missing role rejects the whole selection. The owner
+rejects mixed claims, write grants with projections and projections for
+the wrong table kind. Without either claim, the owner uses the original
+role-based selection. [Embedded projection and restore tests](../py/packages/embedded/tests/test_protected_tables.py)
+
+Stripped Debug library `082f844c4931` passed the embedded projection
+tests with shared and separate role policies, including revocation and
+encrypted archive restore. With `ANTFLY_DOCUMENT_REKEY_ROWS=4097` and
+4 KiB notes, the independent-grant fixture resumed a field-key rotation
+after a separate process copied 128 rows. It checked projected reads
+from the predecessor and successor archives and verified every recovered
+document and version with the full grant.
+
 Projected grants share the 16 KiB signed token limit. Older strict
-decoders reject the additional claim, so upgrade data owners before
+decoders reject the additional claims, so upgrade data owners before
 enabling projected reads on coordinators. A rejected projection never
 triggers a retry with a broader grant. Requests without a projection
 keep the existing wire format.

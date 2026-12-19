@@ -11202,7 +11202,7 @@ pub const ApiHttpServer = struct {
                 .required_role = if (scope.access == .read) authority.read_role else authority.write_role,
                 .decrypt_role = if (selection.decrypt != .none and authority.decrypt_roles.len == 0) authority.decrypt_role else null,
                 .decrypt_roles = decrypt_roles,
-                .require_all_decrypt_roles = selection.decrypt == .selected,
+                .sql_projection = if (selection.decrypt == .selected) selection.decrypt.selected.mask else null,
                 .include_principal_instance = selection.tracked,
             },
         );
@@ -46432,6 +46432,8 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             try std.testing.expectEqual(expected_instance, verified.value.managed_principal_instance);
             if (self.route.grant_authority.?.kind == .relational) {
                 const grant_roles = self.route.grant_authority.?;
+                if (self.expected_decrypt_role != null) try std.testing.expectEqual(@as(?u16, 2), verified.value.sql_projection);
+                if (!decrypt) try std.testing.expect(verified.value.sql_projection == null);
                 try std.testing.expectEqualStrings(if (access == .write) grant_roles.write_role else grant_roles.read_role, verified.value.sql_roles[0]);
                 try std.testing.expectEqual(@as(usize, if (decrypt) 2 else 1), verified.value.sql_roles.len);
                 if (decrypt) try std.testing.expectEqualStrings(self.expected_decrypt_role orelse grant_roles.decrypt_role, verified.value.sql_roles[1]);
@@ -46470,6 +46472,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             defer verified.deinit();
             try std.testing.expectEqual(@as(usize, if (decrypt) 2 else 1), verified.value.sql_roles.len);
             try std.testing.expectEqualStrings(self.route.grant_authority.?.read_role, verified.value.sql_roles[0]);
+            try std.testing.expectEqual(@as(?u16, if (decrypt) 1 else null), verified.value.sql_projection);
             if (decrypt) try std.testing.expectEqualStrings(self.route.grant_authority.?.decrypt_role, verified.value.sql_roles[1]);
 
             var wire: std.Io.Writer.Allocating = .init(alloc);

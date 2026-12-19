@@ -123,7 +123,11 @@ class ProtectedTable:
     def get_columns(
         self, proof: str | bytes, key: str | bytes, *, decrypt: bool = False, raw: bool = False
     ) -> tuple[Any, dict[str, bytes] | None]:
-        """Return a public row and its private columns by name when requested and authorized."""
+        """Return public data and the private columns allowed by the signed proof.
+
+        A trusted issuer may restrict a read to specific policy ordinals with
+        sql_projection, including when multiple columns share a decrypt role.
+        """
         policy = self._relational_policy()
         row, private = self.get(proof, key, decrypt=decrypt, raw=raw)
         if private is None:
@@ -151,11 +155,10 @@ class ProtectedTable:
                 raise ValueError("invalid private column payload")
             values[name] = private[label_end:end]
             offset = end
-        if (
-            offset != len(private)
-            or not values
-            or ("decrypt_roles" not in policy and len(values) != len(policy["fields"]))
-        ):
+        # The native owner authenticates the projection. A strict subset
+        # can be valid even for a shared role. Every returned label must
+        # still occur exactly once and in policy order.
+        if offset != len(private) or not values:
             raise ValueError("invalid private column payload")
         return row, values
 

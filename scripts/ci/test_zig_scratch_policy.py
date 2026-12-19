@@ -870,7 +870,7 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         embedded = ROOT / "antfly-embedded/src"
         authority = (embedded / "usermgr/row_policy_authority.zig").read_text()
         for name in ("sign", "requireScope"):
-            self.assertIn("validDocumentProjection(", function_flow(authority, name))
+            self.assertIn("validManagedProjection(", function_flow(authority, name))
         documents = (embedded / "storage/lite/protected_documents.zig").read_text()
         admit = function_flow(documents, "admit")
         roles = admit.index("fields.count()==0")
@@ -881,6 +881,39 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         reveal = function_flow(documents, "revealDocument")
         self.assertLess(
             reveal.index("grant.decrypted_fields.isSet(i)"), reveal.index("s.unseal(")
+        )
+
+    def test_managed_column_selection_is_bound_before_point_and_range_reads(self):
+        server = (ROOT / "antfly/src/api/http_server.zig").read_text()
+        cut = function_flow(server, "signManagedSqlCut")
+        self.assertIn(
+            ".sql_projection=if(selection.decrypt==.selected)selection.decrypt.selected.mask",
+            cut,
+        )
+        embedded = ROOT / "antfly-embedded/src"
+        manager = (embedded / "usermgr/user_manager.zig").read_text()
+        self.assertIn(
+            ".sql_projection=managed.sql_projection",
+            function_flow(manager, "signManagedSqlGrant"),
+        )
+        documents = (embedded / "storage/lite/protected_documents.zig").read_text()
+        admit = function_flow(documents, "admit")
+        mask = admit.index("user.sql_projection)|mask|")
+        check = admit.index("!selected.subsetOf(fields)", mask)
+        self.assertIn(
+            "fields=selected", admit[check : admit.index(".decrypted_fields=fields")]
+        )
+        point = function_flow(documents, "lookupRow")
+        self.assertIn("projectedFields(s,grant.decrypted_fields,", point)
+        self.assertIn("revealPrivate(s,a,grant.decrypted_fields,", point)
+        self.assertIn(
+            "!selected.subsetOf(grant.decrypted_fields)",
+            function_flow(documents, "openRange"),
+        )
+        cursor = documents[documents.index("pub const RangeCursor =") :]
+        self.assertIn(
+            "!c.selected.subsetOf(grant.decrypted_fields)",
+            function_flow(cursor, "next"),
         )
 
     def test_managed_reads_revalidate_before_release(self):

@@ -42,7 +42,19 @@ def test_policy_hex_preserves_binary_and_utf8_identifiers():
     assert _policy_hex("\x00é") == "00c3a9"
 
 
-def _proof(secret, policy, grants, access, *, relational, auth_revision=7, catalog_epoch=None, principal="test-user"):
+def _proof(
+    secret,
+    policy,
+    grants,
+    access,
+    *,
+    relational,
+    auth_revision=7,
+    catalog_epoch=None,
+    principal="test-user",
+    sql_projection=None,
+    document_projection=None,
+):
     payload = {
         "principal": principal,
         "roles": ["$antfly.sql.role:" + role if relational else role for role in grants],
@@ -56,13 +68,17 @@ def _proof(secret, policy, grants, access, *, relational, auth_revision=7, catal
         "access": access,
         "expires": int(time.time()) + 25,
     }
+    if sql_projection is not None:
+        payload["sql_projection"] = sql_projection
+    if document_projection is not None:
+        payload["document_projection"] = document_projection
     body = base64.urlsafe_b64encode(json.dumps(payload).encode()).rstrip(b"=")
     derived = hmac.digest(secret, b"antfly/row-policy-principal/key/v1", "sha256")
     if binding := policy.get("proof_binding"):
         prefix = b"m1:"
         domain = (
             b"antfly/managed-policy-principal/v1\x00"
-            + bytes(policy["id"])
+            + bytes.fromhex(_policy_hex(policy["id"]))
             + binding["namespace"].encode()
             + b"\x00"
             + binding["physical_name"].encode()
@@ -865,6 +881,8 @@ def test_named_relational_columns_survive_archive_and_restore(require_native, tm
         decrypt = _proof(secret, policy, full_roles, "read", relational=True)
         attachment_only = _proof(secret, policy, [reader, decryptor], "read", relational=True)
         notes_only = _proof(secret, policy, [reader, notes_role], "read", relational=True)
+        first = _proof(secret, policy, full_roles, "read", relational=True, sql_projection=1)
+        second = _proof(secret, policy, full_roles, "read", relational=True, sql_projection=2)
         table.put_columns(write, "row", public, private_columns=private)
         with pytest.raises(ValueError, match="match the enrolled columns"):
             table.put_columns(write, "row", {"visits": 5}, private_columns={"notes": b"replacement"})
@@ -874,9 +892,27 @@ def test_named_relational_columns_survive_archive_and_restore(require_native, tm
             table.get_columns(read, "row", decrypt=True)
         assert table.get_columns(read, "row") == (public, None)
         assert table.get_columns(decrypt, "row", decrypt=True) == (public, private)
+        assert table.get_columns(first, "row", decrypt=True) == (public, {"attachment": b""})
+        assert table.get_columns(second, "row", decrypt=True) == (public, {"notes": notes})
         if independent_roles:
             assert table.get_columns(attachment_only, "row", decrypt=True) == (public, {"attachment": b""})
             assert table.get_columns(notes_only, "row", decrypt=True) == (public, {"notes": notes})
+        # Even a correctly signed mixed-format grant cannot authorize a read.
+        mixed = _proof(
+            secret, policy, full_roles, "read", relational=True, sql_projection=1, document_projection=["attachment"]
+        )
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.get_columns(mixed, "row", decrypt=True)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.get_columns(first, "row")
+        for mask in (0, 4, 5):
+            invalid = _proof(secret, policy, full_roles, "read", relational=True, sql_projection=mask)
+            with pytest.raises(af.errors.InvalidArgumentError):
+                table.get_columns(invalid, "row", decrypt=True)
+        if independent_roles:
+            partial = _proof(secret, policy, [reader, decryptor], "read", relational=True, sql_projection=3)
+            with pytest.raises(af.errors.InvalidArgumentError):
+                table.get_columns(partial, "row", decrypt=True)
         selected = table.select(read, "SELECT * FROM reports")
         columns = [column["name"] for column in selected["columns"]]
         assert {"attachment", "notes"}.isdisjoint(columns)
@@ -918,9 +954,14 @@ else:
         table = db.protected_table("reports")
         assert table.get_columns(read, "row") == (public, None)
         assert table.get_columns(decrypt, "row", decrypt=True) == (public, private)
+        assert table.get_columns(first, "row", decrypt=True) == (public, {"attachment": b""})
+        assert table.get_columns(second, "row", decrypt=True) == (public, {"notes": notes})
         if independent_roles:
             assert table.get_columns(attachment_only, "row", decrypt=True) == (public, {"attachment": b""})
             assert table.get_columns(notes_only, "row", decrypt=True) == (public, {"notes": notes})
+        db.set_protected_table_revisions(8, 4)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.get_columns(second, "row", decrypt=True)
 
 
 def test_document_decryption_redacts_independently_protected_siblings(require_native, tmp_path):
@@ -962,7 +1003,23 @@ def test_document_decryption_redacts_independently_protected_siblings(require_na
             table.get(read, "row", decrypt=True)
         assert table.get(notes, "row", decrypt=True) == ({"patient": {"notes": "treatment", "visits": 2}}, None)
         assert table.get(both, "row", decrypt=True) == (row, None)
+        projected = _proof(
+            secret,
+            policy,
+            ["diagnosis", "notes", "reader"],
+            "read",
+            relational=False,
+            document_projection=["patient.*", "-patient.diagnosis"],
+        )
+        expected = {"patient": {"notes": "treatment", "visits": 2}}
+        assert table.get(projected, "row", decrypt=True) == (expected, None)
+        value, version = table.get_versioned(projected, "row", decrypt=True)
+        assert value == expected and version > 0
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.get(projected, "row")
         db.set_protected_table_revisions(8, 4)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.get_versioned(projected, "row", decrypt=True)
         with pytest.raises(af.errors.InvalidArgumentError):
             table.get(both, "row", decrypt=True)
         diagnosis = _proof(secret, policy, ["diagnosis", "reader"], "read", relational=False, auth_revision=8)
@@ -1528,6 +1585,15 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
     def token(access, grants):
         return _proof(secret, policy, grants, access, relational=relational)
 
+    def check_projection(owner):
+        grants = [roles[0], roles[2]]
+        if multiple_columns:
+            proof = _proof(secret, policy, grants, "read", relational=True, sql_projection=2)
+            assert owner.get_columns(proof, "1", decrypt=True) == ({"visits": 1}, {"notes": b"private\x00\x01"})
+        elif not relational:
+            proof = _proof(secret, policy, grants, "read", relational=False, document_projection=["-patient.notes"])
+            assert owner.get(proof, "1", decrypt=True) == ({"patient": {"visits": 1}}, None)
+
     deploy("old", ["old"])
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
@@ -1703,6 +1769,7 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         db.configure_protected_tables(options, signing_secret=secret)
         table = db.protected_table("reports")
         assert table.key_dependencies(operator_secret=secret) == original
+        check_projection(table)
     deploy("new", ["new"])
     restored = tmp_path / "restored"
     with af.open(restored, storage=af.Storage.DIRECTORY) as db:
@@ -1718,6 +1785,7 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         assert "retired_generations" not in table.policy()
         assert table.policy().get("file_cipher") == ("aes256_gcm" if file_cipher else None)
         assert table.key_dependencies(operator_secret=secret) == successor
+        check_projection(table)
         if multiple_columns:
             assert table.get_columns(token("read", [roles[0], roles[2]]), "1", decrypt=True) == (
                 {"visits": 1},
@@ -1789,6 +1857,15 @@ def test_document_rekey_with_independent_grants_and_retained_archives(require_na
             expected = document(i)
             del expected["patient"][omitted]
             assert table.get(proof("reader", allowed), key, decrypt=True) == (expected, None)
+            scoped = _proof(
+                secret,
+                policy,
+                ["reader", "notes", "diagnosis"],
+                "read",
+                relational=False,
+                document_projection=[f"patient.{allowed}"],
+            )
+            assert table.get(scoped, key, decrypt=True) == (expected, None)
 
     deploy(["old", "new"], ["old", "new", "final"])
     with af.open(source, storage=af.Storage.DIRECTORY) as db:

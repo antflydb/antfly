@@ -1971,7 +1971,7 @@ pub const UserManager = struct {
         required_role: []const u8,
         decrypt_role: ?[]const u8 = null,
         decrypt_roles: []const []const u8 = &.{},
-        require_all_decrypt_roles: bool = false,
+        sql_projection: ?u16 = null,
     };
 
     /// Managed relational grants carry immutable SQL role instances and the
@@ -1992,6 +1992,10 @@ pub const UserManager = struct {
         try requireManagedLogicalTable(scope, logical_table);
         const legacy = [1][]const u8{managed.decrypt_role orelse ""};
         const decrypt_roles = if (managed.decrypt_role != null) &legacy else managed.decrypt_roles;
+        if (managed.sql_projection) |mask| {
+            if (mask == 0 or decrypt_roles.len == 0 or
+                (managed.decrypt_role == null and @popCount(mask) != decrypt_roles.len)) return error.Forbidden;
+        }
         if (containsManagedRole(decrypt_roles, managed.required_role)) return error.Forbidden;
         var storage: [max_fields + 1][sql.role_alias_prefix.len + 32]u8 = undefined;
         var count: usize = 0;
@@ -2013,7 +2017,7 @@ pub const UserManager = struct {
             has_decrypt = has_decrypt or !required;
         }
         if (!has_required or (decrypt_roles.len != 0 and !has_decrypt)) return error.Forbidden;
-        if (managed.require_all_decrypt_roles) for (decrypt_roles) |expected| {
+        if (managed.sql_projection != null) for (decrypt_roles) |expected| {
             for (storage[0..count]) |signed| {
                 if (std.mem.eql(u8, signed[sql.role_alias_prefix.len..], expected)) break;
             } else return error.Forbidden;
@@ -2049,6 +2053,7 @@ pub const UserManager = struct {
             .principal = username,
             .roles = aliases[0..count],
             .sql_roles = role_ids[0..count],
+            .sql_projection = managed.sql_projection,
             .managed_principal_instance = if (managed.include_principal_instance) delegation.principal_instance else null,
             .auth_revision = managed.revision,
         }, scope, now_seconds);
@@ -3332,15 +3337,18 @@ test "SQL privileges credential caps and policy aliases preserve native permissi
     try std.testing.expectEqual(@as(usize, 2), partial_claims.value.sql_roles.len);
     try std.testing.expectEqualStrings(&present_hex, partial_claims.value.sql_roles[0]);
     try std.testing.expectEqualStrings(decrypt_grant.required_role, partial_claims.value.sql_roles[1]);
-    decrypt_grant.require_all_decrypt_roles = true;
+    decrypt_grant.sql_projection = 3;
     try std.testing.expectError(error.Forbidden, manager.signManagedSqlGrant(a, "alice", read_credential, "docs", partial, secret, "cluster", managed, 100, decrypt_grant));
     decrypt_grant.decrypt_roles = &.{&present_hex};
+    try std.testing.expectError(error.Forbidden, manager.signManagedSqlGrant(a, "alice", read_credential, "docs", partial, secret, "cluster", managed, 100, decrypt_grant));
+    decrypt_grant.sql_projection = 2;
     var complete = partial;
     complete.roles = &.{ role, present_role, fake };
     const projected_token = try manager.signManagedSqlGrant(a, "alice", read_credential, "docs", complete, secret, "cluster", managed, 100, decrypt_grant);
     defer a.free(projected_token);
     var projected_claims = try authority.verify(a, secret, "cluster", managed, 100, projected_token);
     defer projected_claims.deinit();
+    try std.testing.expectEqual(@as(?u16, 2), projected_claims.value.sql_projection);
     try std.testing.expectEqual(@as(usize, 2), projected_claims.value.sql_roles.len);
     try std.testing.expectEqualStrings(&present_hex, projected_claims.value.sql_roles[0]);
     try std.testing.expectEqualStrings(decrypt_grant.required_role, projected_claims.value.sql_roles[1]);

@@ -542,6 +542,7 @@ const State = struct {
         if (user.purpose != .ordinary or user.policy_principal != null or user.setting_principal != null)
             return error.Forbidden;
         if (user.document_projection.len != 0 and (self.column_schema != null or !decrypt)) return error.Forbidden;
+        if (user.sql_projection != null and (self.column_schema == null or !decrypt)) return error.Forbidden;
         const grants = if (self.column_schema != null) user.sql_roles else user.roles;
         if (!hasRole(grants, if (access == .write) p.write_role else p.read_role)) return error.Forbidden;
         var fields: FieldMask = .empty;
@@ -553,6 +554,13 @@ const State = struct {
                 for (0..p.paths().len) |i| fields.set(i);
             }
             if (fields.count() == 0) return error.Forbidden;
+            // A role can cover several columns. A signed SQL projection
+            // requires every requested ordinal and grants no siblings.
+            if (user.sql_projection) |mask| {
+                const selected: FieldMask = .{ .mask = mask };
+                if (!selected.subsetOf(fields)) return error.Forbidden;
+                fields = selected;
+            }
             // A public-only projection still requires decrypt authority.
             // Intersect before revealDocument can open any field envelope.
             if (user.document_projection.len != 0) {
@@ -4395,6 +4403,46 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             .auth_revision = 7,
         }, multi.policy.principalScope(.read), now);
         const payload = try column_values.encode(scratch, multi.policy.fields, &.{ "", "private-binary\x00\xff" });
+        {
+            var shared = cfg;
+            shared.policy.field = "";
+            shared.policy.fields = multi.policy.fields;
+            shared.policy.proof_binding = .{ .namespace = "public", .physical_name = "table:8" };
+            const shared_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "shared.aflite" });
+            const enrolled = try ColumnTable.create(a, io, shared_path, shared, multi_schema);
+            defer enrolled.close();
+            const write = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "alice", .roles = &.{alias ++ wr}, .sql_roles = &.{wr}, .auth_revision = 7 }, shared.policy.principalScope(.write), now);
+            try enrolled.insert(write, "row", "{\"visits\":3}", payload);
+            const scoped = shared.policy.principalScope(.read);
+            var claims: roles.PinnedRoles = .{
+                .principal = "alice",
+                .roles = &.{ alias ++ rdr, alias ++ priv },
+                .sql_roles = &.{ rdr, priv },
+                .auth_revision = 7,
+                .sql_projection = 1,
+            };
+            const first = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, claims, scoped, now);
+            var limited = (try enrolled.get(a, first, "row", true)).?;
+            defer limited.deinit(a);
+            try std.testing.expectEqualSlices(u8, try column_values.encode(scratch, &.{"attachment"}, &.{""}), limited.private_value.?.bytes);
+            try std.testing.expectError(error.Forbidden, enrolled.openRange(first, .{ .private_columns = &.{"notes"} }));
+            const cursor = try enrolled.openRange(first, .{ .private_columns = &.{"attachment"} });
+            defer cursor.close();
+            claims.sql_projection = 2;
+            const second = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, claims, scoped, now);
+            try std.testing.expectError(error.Forbidden, cursor.next(a, second, .{ .rows = 1 }));
+            var page = try cursor.next(a, first, .{ .rows = 1 });
+            defer page.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), page.rows.len);
+            claims.sql_projection = 5;
+            const invalid = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, claims, scoped, now);
+            try std.testing.expectError(error.Forbidden, enrolled.get(a, invalid, "row", true));
+            claims.sql_projection = 0;
+            try std.testing.expectError(error.InvalidRowPolicyPrincipal, roles.sign(scratch, cfg.signing_secret, cfg.issuer, claims, scoped, now));
+            claims.sql_projection = 1;
+            claims.document_projection = &.{"notes"};
+            try std.testing.expectError(error.InvalidRowPolicyPrincipal, roles.sign(scratch, cfg.signing_secret, cfg.issuer, claims, scoped, now));
+        }
         const owner = try ColumnTable.create(a, io, multi_path, multi, multi_schema);
         {
             defer owner.close();
