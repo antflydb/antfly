@@ -1065,7 +1065,13 @@ pub fn transcriptSpansFromSegmentsAlloc(alloc: Allocator, text: []const u8, segm
         }
         const start = found;
         const end = start + phrase.len;
-        const segment_end_ms = @max(segment.end_ms, segment.start_ms);
+        // Consume even an untimed phrase so a later repetition cannot
+        // inherit its offsets. Keep the text, but never invent a clock.
+        if (segment.end_ms <= segment.start_ms) {
+            cursor = end;
+            continue;
+        }
+        const segment_end_ms = segment.end_ms;
         const speaker_index = speakers.indexOf(segment.speaker);
         var speaker_bits = speakerBit(speaker_index);
         for (segment.speakers) |label| speaker_bits |= speakerBit(speakers.indexOf(label));
@@ -1170,6 +1176,14 @@ fn appendWordSentenceSpans(
             .speakers = @truncate(speaker_bits),
             .extra_speakers = speaker_mask.extra(speaker_bits),
         });
+    }
+    // If the word clock collapsed, use the actual phrase interval
+    // for the entire phrase. Do not leave a mix of both resolutions.
+    for (spans.items[first_len..]) |span| {
+        if (span.end_ms <= span.start_ms) {
+            spans.shrinkRetainingCapacity(first_len);
+            return false;
+        }
     }
     if (located == 0) {
         spans.shrinkRetainingCapacity(first_len);
@@ -7308,11 +7322,25 @@ test "transcript spans locate provider segments inside the joined transcript" {
     };
     const spans = try transcriptSpansFromSegmentsAlloc(alloc, text, &segments);
     defer alloc.free(spans);
-    try std.testing.expectEqual(@as(usize, 3), spans.len);
+    try std.testing.expectEqual(@as(usize, 2), spans.len);
     try std.testing.expectEqual(TranscriptSpan{ .char_start = 0, .char_end = 12, .start_ms = 0, .end_ms = 900 }, spans[0]);
     try std.testing.expectEqual(TranscriptSpan{ .char_start = 13, .char_end = 25, .start_ms = 900, .end_ms = 1800 }, spans[1]);
-    // An inverted segment keeps its start and never ends before it.
-    try std.testing.expectEqual(TranscriptSpan{ .char_start = 26, .char_end = 36, .start_ms = 2000, .end_ms = 2000 }, spans[2]);
+}
+
+test "transcript spans keep repeated untimed text separate and fall back to a valid phrase clock" {
+    const alloc = std.testing.allocator;
+    const words = [_]TranscriptWordInput{
+        .{ .text = "Yes.", .start_ms = 10, .end_ms = 12 },
+        .{ .text = "No.", .start_ms = 12, .end_ms = 12 },
+    };
+    const segments = [_]TranscriptSegmentInput{
+        .{ .text = "Yes.", .start_ms = 10, .end_ms = 10 },
+        .{ .text = "Yes. No.", .start_ms = 10, .end_ms = 20, .words = &words },
+    };
+    const spans = try transcriptSpansFromSegmentsAlloc(alloc, "Yes. Yes. No.", &segments);
+    defer alloc.free(spans);
+    try std.testing.expectEqual(@as(usize, 1), spans.len);
+    try std.testing.expectEqual(TranscriptSpan{ .char_start = 5, .char_end = 13, .start_ms = 10, .end_ms = 20 }, spans[0]);
 }
 
 test "transcript spans split a timed phrase at sentence ends using its words" {
