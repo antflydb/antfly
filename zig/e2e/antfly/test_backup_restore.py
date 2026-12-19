@@ -2360,6 +2360,11 @@ class ThreeByThreeBackupCluster:
         )
 
     def acquire_quepaxa_work(self, session, table, snapshot, group, voter):
+        return (
+            self.quepaxa_work_token(session, table, snapshot, group, voter) is not None
+        )
+
+    def quepaxa_work_token(self, session, table, snapshot, group, voter):
         node = self.data_node_ids[voter]
         placement = next(
             intent["record"]
@@ -2380,9 +2385,11 @@ class ThreeByThreeBackupCluster:
             timeout=10,
         )
         if reply.status_code == 503 and reply.text == "shard work owner unavailable":
-            return False
+            return None
         assert reply.status_code == 200, (reply.text, self.debug_logs())
-        return True
+        token = bytes(reply.json())
+        assert len(token) == 104
+        return token
 
     def wait_for_group_leader(self, group_id: int, *, timeout_s: float = 30.0) -> dict:
         """Wait for the data group's asynchronous report within one deadline."""

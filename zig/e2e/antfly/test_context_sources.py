@@ -195,7 +195,24 @@ def _status(response) -> int:
 def test_hosted_enrichment_rejects_late_result_after_worker_handoff(
     three_by_three_backup_cluster, echo_generator, monkeypatch
 ):
-    cluster = three_by_three_backup_cluster
+    _check_late_result(three_by_three_backup_cluster, echo_generator, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
+)
+def test_hosted_enrichment_rejects_prior_generation_on_same_node(
+    three_by_three_backup_cluster, echo_generator, monkeypatch
+):
+    _check_late_result(
+        three_by_three_backup_cluster,
+        echo_generator,
+        monkeypatch,
+        return_to_author=True,
+    )
+
+
+def _check_late_result(cluster, echo_generator, monkeypatch, *, return_to_author=False):
     table = "enrichment_handoff"
     cluster._enroll_store_roots()
     started = threading.Event()
@@ -256,7 +273,13 @@ def test_hosted_enrichment_rejects_late_result_after_worker_handoff(
             assert found is not None, cluster.debug_logs()
             return found
 
+        def assignment(voter):
+            return cluster.quepaxa_work_token(session, table, snapshot, group, voter)
+
         former = wait_owner()
+        if return_to_author:
+            initial = assignment(former)
+            assert initial is not None
         try:
             _batch_cluster_docs_when_writable(
                 cluster, session, table, inserts={"row": {"body": "same revision"}}
@@ -271,6 +294,25 @@ def test_hosted_enrichment_rejects_late_result_after_worker_handoff(
                 assert not echo_generator.first_reply_sent.is_set()
             finally:
                 process.send_signal(signal.SIGCONT)
+            if return_to_author:
+                # Return ownership to the author while its provider call is
+                # outstanding. A node-only fence would accept this result.
+                for _ in range(6):
+                    other = cluster.data_procs[successor]
+                    other.send_signal(signal.SIGSTOP)
+                    try:
+                        successor = wait_owner(successor)
+                    finally:
+                        other.send_signal(signal.SIGCONT)
+                    if successor == former:
+                        break
+                assert successor == former, cluster.debug_logs()
+                renewed = assignment(former)
+                assert renewed is not None
+                # Same group, application, incarnation, configuration and node.
+                assert initial[:64] == renewed[:64]
+                assert initial[64:72] < renewed[64:72]
+                assert not echo_generator.first_reply_sent.is_set()
             release_first.set()
             assert echo_generator.first_reply_sent.wait(5)
             assert not echo_generator.errors

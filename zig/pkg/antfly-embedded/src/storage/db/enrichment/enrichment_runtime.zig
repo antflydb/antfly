@@ -10086,7 +10086,7 @@ const PlatformEnrichmentRuntime = struct {
     scoped_retry_backlog: types.DocumentArtifactReprocessStatus.Backlog = .{},
     scoped_retry_maintenance: bool = false,
     /// Produced outputs submitted for ordered publication and not yet seen
-    /// accepted, keyed by their exact producer input. A replay retry before
+    /// accepted, keyed by producer input and work token. A replay retry before
     /// the owner applies the publication resubmits these bytes instead of
     /// invoking the provider again.
     submitted_outputs: SubmittedOutputs = .{},
@@ -21126,19 +21126,18 @@ const SubmittedOutputs = struct {
     }
 };
 
-/// Producer-input identity of an asset item, shared by its unordered and
-/// ordered attempts. Null for private artifacts.
+/// Share retries of the same rendered input within one assignment. Catalog
+/// activation may change without invalidating that assignment. A worker that
+/// loses ownership and later regains it must not re-author its old output.
 fn submittedOutputKey(item: *AssetProducerBatchItem) !?[32]u8 {
-    // What the provider output depends on: the producer and its exact
-    // rendered input (which already carries any context block). Catalog
-    // epochs, guard revisions and whether ordered authority exists yet are
-    // excluded: they can change between attempts without changing the
-    // output, and an ordered owner re-validates every publication.
     const privacy = @import("../../../privacy/document.zig");
     const name = requestArtifactName(item.request);
     if (privacy.isArtifactName(name) or privacy.consumerPolicyVersion(name) != null) return null;
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("antfly-submitted-output-v3\x00");
+    hash.update("antfly-submitted-output-v4\x00");
+    const work = if (item.producer_context) |context| context.work_token else null;
+    hash.update(&.{@intFromBool(work != null)});
+    if (work) |token| hash.update(&token);
     var tag: [8]u8 = undefined;
     std.mem.writeInt(u64, &tag, @backingInt(item.producer_type), .little);
     hash.update(&tag);
@@ -22494,8 +22493,8 @@ fn applyAssetProducerBatchOutput(
         const submitted = try submittedOutputKey(item);
         if (comptime builtin.os.tag != .freestanding) if (submitted) |key| try runtime.submitted_outputs.put(runtime.alloc, key, produced);
         // Keep the output across retries (pending, catalog activation drift,
-        // owner rejections); only acceptance retires it. The output depends
-        // on the producer input alone, and every resubmission is validated.
+        // owner rejections) within this work assignment. A later assignment
+        // cannot reuse this entry even if it runs on the same node.
         try enqueueAssetProducerOutput(runtime, item.request, value, item.artifact_key, validated, scope);
         if (comptime builtin.os.tag != .freestanding) if (submitted) |key| runtime.submitted_outputs.remove(runtime.alloc, key);
         return;
