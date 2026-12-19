@@ -83,6 +83,17 @@ changed draw at step twelve. The bounds here cover two backup proposers,
 three recorders and two draw ranks.
 Run `make tla-check-quepaxa-slow-recovery-draws` from `zig/`.
 
+The [lost reply model](../../specs/tla/QuePaxaRetryDraw.tla) adds a
+phase-zero request whose recorder saves the vote before its reply is lost.
+One such request can be outstanding at a time. The proposer can advance
+on the other two replies or retry using the same draw. Through step
+fourteen, TLC explored 3,239,300 distinct states to depth 36 with agreement
+throughout. Disabling the phase-three carry produced conflicting decisions.
+The [WAL replay](src/contracts.zig) reopens the recorder at step eight,
+checks the retransmission and reply byte fields, ignores a late duplicate
+and recovers the original decision. Run `make tla-check-quepaxa-retry-draw`
+from `zig/`.
+
 ## Ordered log
 
 The log supports windowed command IDs composed of an issuing prefix index and
