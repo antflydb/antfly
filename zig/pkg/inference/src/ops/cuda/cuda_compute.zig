@@ -11517,7 +11517,11 @@ fn cudaQMatmulVariantChoice() QMatmulVariantChoice {
 }
 
 fn cudaQMatmulKernelVariant() ?kernels_mod.QMatmulVariant {
-    return switch (cudaQMatmulVariantChoice()) {
+    return qMatmulKernelVariantFor(cudaQMatmulVariantChoice());
+}
+
+fn qMatmulKernelVariantFor(choice: QMatmulVariantChoice) ?kernels_mod.QMatmulVariant {
+    return switch (choice) {
         .legacy => null,
         .auto => .tc_hmma,
         .fast_r2c4 => .fast_r2c4,
@@ -11671,9 +11675,25 @@ fn mxbaiQ4Variant(rows: usize, in_dim: usize, out_dim: usize) ?kernels_mod.QMatm
     return cudaQMatmulKernelVariant();
 }
 
+/// One row stays on the per-row tile kernels unless a variant is named: the
+/// tensor-core kernel unpacks the whole matrix for a single row (Qwen3 0.6B
+/// decode on a GB10: 84 against 169 tok/s, same token ids).
 fn mxbaiQ4TiledVariant(rows: usize, in_dim: usize, out_dim: usize) ?kernels_mod.QMatmulVariant {
+    return q4TiledVariantFor(cudaQMatmulVariantChoice(), rows, in_dim, out_dim);
+}
+
+fn q4TiledVariantFor(choice: QMatmulVariantChoice, rows: usize, in_dim: usize, out_dim: usize) ?kernels_mod.QMatmulVariant {
     if (rows == 0 or in_dim % 256 != 0 or !isApprovedQuantLinearShape(in_dim, out_dim)) return null;
-    return cudaQMatmulKernelVariant();
+    if (rows == 1 and choice == .auto) return null;
+    return qMatmulKernelVariantFor(choice);
+}
+
+test "CUDA Q4_K one-row projections take the tensor-core kernel only when named" {
+    try std.testing.expectEqual(@as(?kernels_mod.QMatmulVariant, null), q4TiledVariantFor(.auto, 1, 1024, 3072));
+    try std.testing.expectEqual(@as(?kernels_mod.QMatmulVariant, .tc_hmma), q4TiledVariantFor(.auto, 2, 1024, 3072));
+    try std.testing.expectEqual(@as(?kernels_mod.QMatmulVariant, .tc_hmma), q4TiledVariantFor(.tc_hmma, 1, 1024, 3072));
+    try std.testing.expectEqual(@as(?kernels_mod.QMatmulVariant, .fast_r2c4), q4TiledVariantFor(.fast_r2c4, 1, 1024, 3072));
+    try std.testing.expectEqual(@as(?kernels_mod.QMatmulVariant, null), q4TiledVariantFor(.legacy, 64, 1024, 3072));
 }
 
 pub fn cudaTensorCoreQuantRequested() bool {
