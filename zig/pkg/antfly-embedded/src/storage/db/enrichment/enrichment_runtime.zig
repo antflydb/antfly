@@ -22757,6 +22757,20 @@ fn processDocumentExtractionAsset(
     if (initial or (reprocess.pending and reprocess.sequence != 0)) {
         if (ordered) |token| try resumeStagedExtraction(runtime, request, token, manifest_key, reprocess.sequence, to_generation);
     }
+    // A review emits a recovery record even when the existing transcript
+    // wins. Proposing that format after the provider returns can invalidate
+    // our own catalog token and charge the same review twice. Give a queued
+    // upgrade a turn to apply, then recapture the receipt and authority.
+    if (reprocess.review_only and ordered != null) {
+        const ready = blk: {
+            var read = try runtime.store.beginProbe();
+            defer read.abort();
+            const active = (try ordered_publication.authority(&read)) orelse return error.ArtifactCatalogDrift;
+            break :blk try @import("../artifact_catalog_activation.zig").recoveryFenced(&read, active);
+        };
+        if (!ready and try proposeReaderFloor(runtime, @import("../artifact_inventory.zig").ocr_recovery_protocol))
+            return error.ArtifactPublicationPending;
+    }
     const protect_ocr = reprocess.only_incomplete and (published.retained_ocr orelse 1) != 0;
 
     // A completed repair adds no JSON decoding to the fingerprint fast path.
@@ -31177,7 +31191,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
                     const active = (try ordered_publication.authority(&read)) orelse break :ready false;
                     break :ready try @import("../artifact_catalog_activation.zig").recoveryFenced(&read, active);
                 };
-                if (!self.recovery_ready.?) try proposeReaderFloor(self.runtime, @import("../artifact_inventory.zig").ocr_recovery_protocol);
+                if (!self.recovery_ready.? and !self.review_only) _ = try proposeReaderFloor(self.runtime, @import("../artifact_inventory.zig").ocr_recovery_protocol);
             }
             if (!self.recovery_ready.?) {
                 if (self.retain_published_units) return error.ArtifactPublicationPending;
@@ -31192,7 +31206,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
                     const authority = (try ordered_publication.authority(&read)) orelse break :ready false;
                     break :ready try @import("../artifact_catalog_activation.zig").readerProvenanceFenced(&read, authority);
                 };
-                if (!self.reader_provenance_ready.?) try proposeReaderFloor(self.runtime, @import("../artifact_inventory.zig").document_reader_provenance_protocol);
+                if (!self.reader_provenance_ready.? and !self.review_only) _ = try proposeReaderFloor(self.runtime, @import("../artifact_inventory.zig").document_reader_provenance_protocol);
             }
             // This is a borrowed copy. Keep available legacy whole-page
             // attribution and publish on the installed floor during rollout.
@@ -35770,16 +35784,16 @@ fn requestMediaWindowProtocol(runtime: *EnrichmentRuntime, receipt_pending: ?*bo
     }
 }
 
-fn proposeReaderFloor(runtime: *EnrichmentRuntime, floor: u16) !void {
+fn proposeReaderFloor(runtime: *EnrichmentRuntime, floor: u16) !bool {
     // The freestanding runtime has no replicas to carry through an upgrade.
-    if (comptime builtin.os.tag == .freestanding) return;
+    if (comptime builtin.os.tag == .freestanding) return false;
     // Older replicas may hold the floor throughout a rolling upgrade. Keep
     // proposals bounded across documents and avoid retrying their OCR.
     const now = runtime.deadline_clock.nowRealtimeMs();
     const next = runtime.next_reader_provenance_proposal_ms.load(.monotonic);
-    if (now < next or runtime.next_reader_provenance_proposal_ms.cmpxchgStrong(next, now +| 1000, .monotonic, .monotonic) != null) return;
-    _ = requestArtifactEffectProtocol(runtime, floor) catch |err| switch (err) {
-        error.ArtifactPublicationPending => return,
+    if (now < next or runtime.next_reader_provenance_proposal_ms.cmpxchgStrong(next, now +| 1000, .monotonic, .monotonic) != null) return false;
+    return requestArtifactEffectProtocol(runtime, floor) catch |err| switch (err) {
+        error.ArtifactPublicationPending => false,
         else => return err,
     };
 }

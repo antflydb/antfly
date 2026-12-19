@@ -857,6 +857,10 @@ def _assert_pdf_review_preview_and_preserve(
     assert "_source" in hit, json.dumps(hit)
     unit = hit["_source"]
     assert unit["text"].strip() == "AB12345678"
+    recovery = unit["provenance"]["ocr_recovery"]
+    assert recovery["route"] == "quality_retry"
+    assert recovery["outcome"] == "rejected"
+    assert recovery["calls"] == 1
     quality = unit["provenance"]["quality"]
     assert quality["status"] == "needs_review"
     assert quality["human_verified"] is False
@@ -1105,6 +1109,10 @@ def _assert_pdf_region_recovery(
         ]
         recovered = units[8] if pages == 25 else units[0]
         assert recovered["method"] == "ocr_text_regions"
+        if pages == 1:
+            recovery = recovered["ocr_recovery"]
+            assert recovery["route"] == "regions"
+            assert recovery["calls"] == 2
         assert recovered["ocr_render_policy"]["sampling"] == "pdf"
         assert recovered["ocr_rendered_bytes"] == (
             recovered["ocr_rendered_width"] * recovered["ocr_rendered_height"] * 4
