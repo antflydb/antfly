@@ -783,26 +783,14 @@ pub fn step(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *con
     return logits;
 }
 
-/// Run one token through a recorded plan, so a backend with command frames
-/// or stream capture (`PlanCompute`'s segments) replays the step instead of
-/// dispatching each call: every per-visit scalar the step takes (position,
-/// token id, the depth row, the KV range) is already a plain argument on
-/// one of the backend's optional entries, or a host slice hashed only by
-/// length once `plan.beginStep` marks the forward dynamic, so the same
-/// recording guides every later token at the same key. Returns F32 logits
-/// `[1, unpadded_vocab_size]` detached to `cb` (the wrapped, unplanned
-/// backend); the caller frees them on `cb`, as with `step`.
-pub fn stepPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, token: u32) !CT {
+/// The recordable part of one planned decode step: everything from the
+/// embedding lookup through detaching the logits and the next histories off
+/// the plan, so `plan.end()` (run by the caller, after this returns) only
+/// has to flush and keep the trace. Kept separate from `stepPlanned` so a
+/// forward that the plan declines (see there) can be discarded and retried
+/// from a clean `Step` without the retry loop duplicating this body.
+fn stepPlannedOnce(forward: *ComputeBackend, cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, state: *Step, model: *const Model, seq: *Sequence, token: u32, detached: *[visit_count][4]?CT) !CT {
     const text = model.text;
-    if (token >= text.unpadded_vocab_size) return error.InvalidInkling2Token;
-    var append = try seq.pages.prepareAppend(1);
-    var committed = false;
-    defer if (!committed) append.abort();
-    const position: usize = seq.position();
-    plan.beginStep(plan_mod.key("inkling2-ops-step", &.{}), position, position + 1);
-    var forward = plan.backend();
-    var state: Step = .{ .cb = &forward, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &append, .position = @intCast(position) };
-    defer state.deinit();
     try state.uploadPageIds();
     const embedded = try state.need(try forward.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = &.{token}, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
     try state.copyRows(seq.stack, 0, embedded, 0, 1);
@@ -829,21 +817,69 @@ pub fn stepPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, alloc
     const raw_logits = try plan.detach(logits);
     logits_in_plan = false;
     errdefer cb.free(raw_logits);
-    var detached: [visit_count][4]?CT = @splat(@splat(null));
-    errdefer for (&detached) |kinds| for (kinds) |maybe| if (maybe) |t| cb.free(t);
-    for (&state.next, &detached) |*kinds, *out_kinds| for (kinds, out_kinds) |*candidate, *out| if (candidate.*) |tensor| {
+    errdefer for (detached) |kinds| for (kinds) |maybe| if (maybe) |t| cb.free(t);
+    for (&state.next, detached) |*kinds, *out_kinds| for (kinds, out_kinds) |*candidate, *out| if (candidate.*) |tensor| {
         out.* = try plan.detach(tensor);
         candidate.* = null;
     };
-    try plan.end();
-    append.commit();
-    committed = true;
-    for (&seq.histories, &detached) |*kinds, *next| for (kinds, next) |*history, *candidate| if (candidate.*) |tensor| {
-        cb.free(history.*);
-        history.* = tensor;
-        candidate.* = null;
-    };
     return raw_logits;
+}
+
+/// Run one token through a recorded plan, so a backend with command frames
+/// or stream capture (`PlanCompute`'s segments) replays the step instead of
+/// dispatching each call: every per-visit scalar the step takes (position,
+/// token id, the depth row, the KV range) is already a plain argument on
+/// one of the backend's optional entries, or a host slice hashed only by
+/// length once `plan.beginStep` marks the forward dynamic, so the same
+/// recording guides every later token at the same key. Returns F32 logits
+/// `[1, unpadded_vocab_size]` detached to `cb` (the wrapped, unplanned
+/// backend); the caller frees them on `cb`, as with `step`.
+///
+/// Retries once on `error.PlanDiverged`, same as `plan.Session.run` and
+/// `plan.runOnce`: a CUDA segment that stream capture can't record (the
+/// backend's capture probe disables it mid-forward) declines its frame and
+/// asks for the whole forward again, unframed. `uploadPageIds` and the KV
+/// append live outside the plan and are idempotent for the same position,
+/// so rerunning the body on the same `append` is safe.
+pub fn stepPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, token: u32) !CT {
+    const text = model.text;
+    if (token >= text.unpadded_vocab_size) return error.InvalidInkling2Token;
+    var append = try seq.pages.prepareAppend(1);
+    var committed = false;
+    defer if (!committed) append.abort();
+    const position: usize = seq.position();
+
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        plan.beginStep(plan_mod.key("inkling2-ops-step", &.{}), position, position + 1);
+        var forward = plan.backend();
+        var state: Step = .{ .cb = &forward, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &append, .position = @intCast(position) };
+        var detached: [visit_count][4]?CT = @splat(@splat(null));
+        const failure: anyerror = blk: {
+            const raw_logits = stepPlannedOnce(&forward, cb, plan, &state, model, seq, token, &detached) catch |err| break :blk err;
+            plan.end() catch |err| {
+                cb.free(raw_logits);
+                for (&detached) |kinds| for (kinds) |maybe| if (maybe) |t| cb.free(t);
+                break :blk err;
+            };
+            state.deinit();
+            append.commit();
+            committed = true;
+            for (&seq.histories, &detached) |*kinds, *next| for (kinds, next) |*history, *candidate| if (candidate.*) |tensor| {
+                cb.free(history.*);
+                history.* = tensor;
+                candidate.* = null;
+            };
+            return raw_logits;
+        };
+        state.deinit();
+        plan.abandon();
+        if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
+        switch (failure) {
+            error.PlanDiverged => if (attempt != 0) return failure,
+            else => return failure,
+        }
+    }
 }
 
 /// The highest logit's token, chosen on the backend where it can (one id
